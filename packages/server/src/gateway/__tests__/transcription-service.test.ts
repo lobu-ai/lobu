@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
-import type { ProviderConfigEntry } from "@lobu/core";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { generateWorkerToken, type ProviderConfigEntry } from "@lobu/core";
+import { createAudioRoutes } from "../routes/internal/audio.js";
 import {
   ProviderHttpError,
   TranscriptionService,
@@ -190,5 +191,104 @@ describe("TranscriptionService provider selection", () => {
     if ("error" in result) {
       expect(result.error).toContain("No transcription provider configured");
     }
+  });
+
+  describe("speech synthesis picks its own credential", () => {
+    const originalFetch = globalThis.fetch;
+    const previousEncryptionKey = process.env.ENCRYPTION_KEY;
+    const calls: Array<{ url: string; authorization: string | null }> = [];
+
+    /** The catalog order production uses: groq is listed before openai. */
+    const service = (
+      orgKeys: Record<string, { apiKey: string; baseUrl?: string }>,
+      profiles: Record<string, string> = {}
+    ) => {
+      calls.length = 0;
+      globalThis.fetch = mock(async (url: string, init?: RequestInit) => {
+        calls.push({ url: String(url), authorization: new Headers(init?.headers).get("authorization") });
+        return Response.json({ text: "heard" });
+      }) as any;
+      const built = new TranscriptionService(
+        {
+          getBestProfile: async (_agentId: string, providerId: string) =>
+            profiles[providerId] ? { credential: profiles[providerId] } : null,
+        } as any,
+        async () => ({
+          groq: {
+            ...openAiProviderConfig().openai!,
+            displayName: "Groq",
+            upstreamBaseUrl: "https://api.groq.com/openai/v1",
+          },
+          ...openAiProviderConfig(),
+        }),
+        // A row resolves here only when it has a block for the modality.
+        async (_agentId, slug) => (orgKeys[slug]?.baseUrl ? orgKeys[slug]! : null)
+      );
+      built.setInferenceProviderCredentialSource(async (_agentId, slug, modality) => {
+        const row = orgKeys[slug];
+        if (!row) return null;
+        return { kind: slug, apiKey: row.apiKey, baseUrl: modality === "tts" ? row.baseUrl : undefined };
+      });
+      return built;
+    };
+
+    const capabilities = async (built: TranscriptionService) => {
+      const token = generateWorkerToken("u1", "conv", "deployment", { channelId: "c1", agentId: "agent" });
+      const res = await createAudioRoutes(built).request("/internal/audio/capabilities", {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      return res.json();
+    };
+
+    beforeEach(() => {
+      process.env.ENCRYPTION_KEY = "0123456789abcdef".repeat(4);
+    });
+
+    afterEach(() => {
+      globalThis.fetch = originalFetch;
+      if (previousEncryptionKey === undefined) delete process.env.ENCRYPTION_KEY;
+      else process.env.ENCRYPTION_KEY = previousEncryptionKey;
+    });
+
+    test.each([
+      ["org keys", { groq: { apiKey: "groq-key" }, openai: { apiKey: "openai-key" } }, {}],
+      ["auth profiles", {}, { groq: "groq-key", openai: "openai-key" }],
+    ])("groq and openai %s: OpenAI gets the OpenAI key", async (_name, orgKeys, profiles) => {
+      const result = await service(orgKeys, profiles).synthesize("hello", "agent");
+      expect("audioBuffer" in result).toBe(true);
+      expect(calls).toEqual([
+        { url: "https://api.openai.com/v1/audio/speech", authorization: "Bearer openai-key" },
+      ]);
+    });
+
+    test("groq only: nothing is sent and only transcription is reported", async () => {
+      const built = service({ groq: { apiKey: "groq-key" } });
+      expect(await built.synthesize("hello", "agent")).toEqual({
+        error: "No audio provider configured",
+        availableProviders: ["openai"],
+      });
+      expect(calls).toEqual([]);
+      expect(await capabilities(built)).toEqual({
+        available: true,
+        provider: "openai",
+        features: { transcription: true, synthesis: false },
+      });
+    });
+
+    test("a key for a custom speech endpoint is not sent to OpenAI for transcription", async () => {
+      const built = service({
+        chatgpt: { apiKey: "private-key", baseUrl: "https://speech.example.test/v1/audio/speech" },
+      });
+      expect("error" in (await built.transcribe(Buffer.from("audio"), "agent"))).toBe(true);
+      expect(calls).toEqual([]);
+      expect(await capabilities(built)).toMatchObject({
+        available: true,
+        features: { transcription: false, synthesis: true },
+      });
+      await built.synthesize("hello", "agent");
+      expect(calls).toEqual([
+        { url: "https://speech.example.test/v1/audio/speech", authorization: "Bearer private-key" },
+      ]);
+    });
   });
 });

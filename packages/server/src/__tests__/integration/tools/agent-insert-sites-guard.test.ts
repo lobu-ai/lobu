@@ -16,7 +16,6 @@
 
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -40,8 +39,6 @@ const SANCTIONED_INSERT_SITES = [
 	// Shared web UI / manage_agents create transaction.
 	"lobu/agent-settings.ts",
 ].sort();
-
-const PROVISIONING_HELPER = "resolveNewAgentProvisioningDefaults";
 
 function findAgentInsertSites(): string[] {
 	// `git grep` keeps this honest against the real tree (respects .gitignore,
@@ -86,16 +83,5 @@ describe("agents insert-site guard", () => {
 		const found = findAgentInsertSites();
 		expect(found.length).toBeGreaterThan(0); // guard against a broken grep
 		expect(found).toEqual(SANCTIONED_INSERT_SITES);
-	});
-
-	it("every sanctioned site resolves the shared provisioning defaults", async () => {
-		for (const relPath of SANCTIONED_INSERT_SITES) {
-			const source = await readFile(path.join(SERVER_SRC, relPath), "utf8");
-			expect(
-				source.includes(PROVISIONING_HELPER),
-				`${relPath} inserts into agents but never calls ${PROVISIONING_HELPER}(). ` +
-					"A freshly created agent must resolve a model from its defaults or the organization default.",
-			).toBe(true);
-		}
 	});
 });

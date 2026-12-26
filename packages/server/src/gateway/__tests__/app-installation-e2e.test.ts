@@ -15,16 +15,15 @@
  *      event — github is poll-canonical); redelivery just re-stamps next_run_at;
  *      a star commits a durable record job for the stargazers feed.
  *   2. reject/transfer: org A active → transfer to org B (atomic demote+activate)
- *      → delivery now triggers B's feeds, not A's; a 2nd concurrent active insert
- *      for the same tenant is rejected by the partial unique index.
+ *      → delivery now triggers B's feeds, not A's.
  *   3. token mint via `resolveExecutionAuth`: an app_installation-backed
  *      connection mints + returns a usable bearer credential, with the GitHub
  *      `/access_tokens` exchange MOCKED (registry seam / injected fetch — never
  *      api.github.com); a revoked/suspended install → null creds, no crash.
- *   4. multi-replica: (a) a delivery lands with NO warm in-memory state (stateless,
- *      Postgres-mediated); (b) concurrent install upserts for one tenant converge
- *      to exactly one active row (advisory-lock path).
- *   5. unknown install (delivery before the install callback) → 200 ack, no event.
+ *
+ * The store's own invariants (one active row per tenant, concurrent upserts) are
+ * in connections/__tests__/app-installation-store.test.ts; an unknown install's
+ * ack is in app-webhooks.test.ts.
  */
 
 import { createHmac } from "node:crypto";
@@ -452,50 +451,6 @@ describe("app-installation e2e: reject / transfer ownership", () => {
 		// No raw events on either side throughout the transfer.
 		expect(await allEventCount()).toBe(0);
 	});
-
-	test("a 2nd concurrent active insert for the same tenant is rejected by the unique index", async () => {
-		await seedAgentRow(AGENT_A, { organizationId: ORG_A });
-		const { getDb } = await import("../../db/client.js");
-		const sql = getDb();
-
-		// First active row claims the partial-unique slot.
-		await createPostgresAppInstallationStore().upsert({
-			organizationId: ORG_A,
-			provider: PROVIDER,
-			providerInstance: INSTANCE,
-			providerAppId: APP_ID,
-			externalTenantId: TENANT,
-			status: "active",
-		});
-
-		// A RAW second active insert for the SAME tuple (bypassing the store's
-		// transfer transaction) must violate app_installations_active_tenant.
-		let violated = false;
-		try {
-			await sql`
-        INSERT INTO app_installations (
-          organization_id, provider, provider_instance, provider_app_id,
-          external_tenant_id, status, metadata
-        )
-        VALUES (
-          ${ORG_B}, ${PROVIDER}, ${INSTANCE}, ${APP_ID},
-          ${TENANT}, ${"active"}, ${sql.json({})}
-        )
-      `;
-		} catch (error) {
-			violated = (error as { code?: string }).code === "23505";
-		}
-		expect(violated).toBe(true);
-
-		// Still exactly one active owner.
-		const rows = await sql`
-      SELECT count(*)::int AS n FROM app_installations
-      WHERE provider = ${PROVIDER} AND provider_instance = ${INSTANCE}
-        AND provider_app_id = ${APP_ID} AND external_tenant_id = ${TENANT}
-        AND status = 'active'
-    `;
-		expect(rows[0].n).toBe(1);
-	});
 });
 
 describe("app-installation e2e: token mint via resolveExecutionAuth", () => {
@@ -674,91 +629,6 @@ describe("app-installation e2e: token mint via resolveExecutionAuth", () => {
 			credentialDb: getDb() as any,
 		});
 		expect(result.credentials).toBeNull();
-	});
-});
-
-describe("app-installation e2e: multi-replica safety", () => {
-	test("a delivery triggers with NO warm in-memory state (stateless, Postgres-mediated)", async () => {
-		await seedAgentRow(AGENT_A, { organizationId: ORG_A });
-		const installId = await seedActiveInstall(ORG_A);
-		const feedId = await seedGithubFeed(ORG_A, installId);
-
-		// Simulate a COLD pod: a freshly-built router + a freshly-built store, no
-		// memoized instance, no warm cache. The delivery must still resolve the
-		// install from Postgres and mark the feed due — proving any replica can
-		// serve any delivery.
-		const coldRouter = createAppWebhookRoutes({
-			installationStore: createPostgresAppInstallationStore(),
-			providers: [createGithubAppWebhookProvider({ appId: APP_ID })],
-			resolveAppWebhookSecret: async () => APP_SECRET,
-		});
-
-		const res = await coldRouter.fetch(
-			issuesDelivery(issuesBody(), { deliveryId: "gh-cold-1" }),
-		);
-		expect(res.status).toBe(200);
-		expect((await res.json()).triggered).toBe(true);
-		expect(await feedNextRunAt(feedId)).not.toBeNull();
-		expect(await allEventCount()).toBe(0);
-	});
-
-	test("concurrent install upserts for one tenant converge to exactly one active row", async () => {
-		await seedAgentRow(AGENT_A, { organizationId: ORG_A });
-		await seedAgentRow(AGENT_B, { organizationId: ORG_B });
-
-		// Two independent stores (two pods) race to activate the SAME tenant — one
-		// for org A, one for org B. The advisory-lock + partial-unique-index path
-		// must serialize them to a single active owner, no crash.
-		const storeA = createPostgresAppInstallationStore();
-		const storeB = createPostgresAppInstallationStore();
-		const upsert = (
-			store: ReturnType<typeof createPostgresAppInstallationStore>,
-			org: string,
-		) =>
-			store.upsert({
-				organizationId: org,
-				provider: PROVIDER,
-				providerInstance: INSTANCE,
-				providerAppId: APP_ID,
-				externalTenantId: TENANT,
-				status: "active",
-			});
-
-		const results = await Promise.allSettled([
-			upsert(storeA, ORG_A),
-			upsert(storeB, ORG_B),
-			upsert(storeA, ORG_A),
-			upsert(storeB, ORG_B),
-		]);
-		// The transfer path never throws — every caller resolves (transfer demotes
-		// the prior owner under the lock rather than colliding on the index).
-		const rejected = results.filter((r) => r.status === "rejected");
-		expect(rejected.length).toBe(0);
-
-		const { getDb } = await import("../../db/client.js");
-		const sql = getDb();
-		const active = await sql`
-      SELECT count(*)::int AS n FROM app_installations
-      WHERE provider = ${PROVIDER} AND provider_instance = ${INSTANCE}
-        AND provider_app_id = ${APP_ID} AND external_tenant_id = ${TENANT}
-        AND status = 'active'
-    `;
-		expect(active[0].n).toBe(1);
-	});
-});
-
-describe("app-installation e2e: unknown install (delivery before callback)", () => {
-	test("a delivery for a tenant with no install acks 200, lands no event, does not throw", async () => {
-		await seedAgentRow(AGENT_A, { organizationId: ORG_A });
-		// No install seeded — the provider delivered before the install callback.
-		const router = buildRouter();
-
-		const res = await router.fetch(
-			issuesDelivery(issuesBody("9999999"), { deliveryId: "gh-unknown-1" }),
-		);
-		expect(res.status).toBe(200);
-		expect((await res.json()).landed).toBe(false);
-		expect(await allEventCount()).toBe(0);
 	});
 });
 

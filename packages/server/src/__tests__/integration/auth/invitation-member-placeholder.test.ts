@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
@@ -9,10 +9,6 @@ import {
 import { post } from "../../setup/test-helpers";
 import { provisionMemberAndCoreIdentities } from "../../../auth/subject-identities";
 import { ensureMemberEntity } from "../../../utils/member-entity";
-
-vi.mock("../../../email/send", () => ({
-	sendTransactionalEmail: vi.fn().mockResolvedValue({ id: null }),
-}));
 
 describe("invitation member placeholder", () => {
 	let orgId: string;

@@ -595,48 +595,9 @@ describe('automation config audit #3664', () => {
     expect(rows.length).toBe(beforeCount);
   });
 
-  it('approval apply carries requester + approval run, not only approver', async () => {
-    const { insertToolConfigChange } = await import('../../../tools/admin/helpers/config-audit');
-    const { getTestDb: getDb } = await import('../../setup/test-db');
-    const sql = getDb();
-    // created_by is FK-bound to users.id — use a real approver user, not a
-    // literal, so the insert exercises the real path instead of tripping FK.
+  it('approval queue apply stamps requester, approver and approval run on the config event', async () => {
     const approver = await createTestUser({ email: 'audit3664-approver@test.com' });
     await addUserToOrganization(approver.id, orgId, 'owner');
-    const approverCtx = {
-      organizationId: orgId,
-      userId: approver.id,
-      memberRole: 'owner',
-      agentId: null,
-      isAuthenticated: true,
-      clientId: null,
-      scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
-      tokenType: 'session',
-      scopedToOrg: true,
-      allowCrossOrg: false,
-      approvalRunId: 999,
-      approvalRequesterId: userId,
-      approvalApproverId: approver.id,
-    } as any;
-    await insertToolConfigChange(approverCtx, {
-      organizationId: orgId,
-      resourceKind: 'automation',
-      resourceId: '12345',
-      op: 'updated',
-      action: 'update',
-      summary: 'approval apply test',
-      before: { agent_kind: null },
-      state: { agent_kind: 'codex' },
-      changedFields: ['agent_kind'],
-    }, sql);
-    const rows = await configEvents(orgId, '12345');
-    expect(rows.length).toBe(1);
-    expect(rows[0].metadata.requested_by).toBe(userId);
-    expect(rows[0].metadata.approved_by).toBe(approver.id);
-    expect(rows[0].metadata.approval_run_id).toBe('999');
-  });
-
-  it('approval queue apply stamps requester + approval run on the config event', async () => {
     const created = (await owner.automations.create({
       slug: 'audit-approval-queue',
       name: 'Audit Approval Queue',
@@ -679,7 +640,7 @@ describe('automation config audit #3664', () => {
       'manage_operations',
       { action: 'approve', run_id: pending.run_id },
       TEST_ENV,
-      baseCtx(null, userId)
+      baseCtx(null, approver.id)
     )) as { approved?: true };
     expect(approveRes.approved).toBe(true);
     const rows = await configEvents(orgId, created.automation_id);
@@ -687,7 +648,7 @@ describe('automation config audit #3664', () => {
     expect(applied.length).toBeGreaterThan(0);
     const last = applied[applied.length - 1];
     expect(last.metadata.requested_by).toBe(userId);
-    expect(last.metadata.approved_by).toBe(userId);
+    expect(last.metadata.approved_by).toBe(approver.id);
     expect(String(last.metadata.approval_run_id)).toBe(String(pending.run_id));
     expect(last.payload_data.state.tags).toContain('queued-tag');
   });

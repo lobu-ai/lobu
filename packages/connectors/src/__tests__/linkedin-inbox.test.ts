@@ -2010,6 +2010,10 @@ describe("LinkedIn direct messages", () => {
       messages: { [DM]: [INBOUND] },
       showSent: false,
     });
+    dom.window.setTimeout = ((run: () => void) => {
+      queueMicrotask(run);
+      return 1;
+    }) as any;
     try {
       await expect(
         api.send({ expected_account: "urn:li:fs_miniProfile:synthetic-self", conversation_id: "2-synthetic-dm==", text: "hi", run_id: "k" })
@@ -2018,7 +2022,7 @@ describe("LinkedIn direct messages", () => {
     } finally {
       dom.window.close();
     }
-  }, 15_000);
+  });
 
   test("send_message opens a conversation with a connection from their profile URL, once per run, then reuses it", async () => {
     const conversations: Array<Record<string, unknown>> = [];

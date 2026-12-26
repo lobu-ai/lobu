@@ -23,26 +23,14 @@ import {
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import * as context from "../../../../internal/context.js";
-import * as credentials from "../../../../internal/credentials.js";
 import { applyCommand } from "../apply-cmd.js";
+import { stubCliContext } from "./fixtures.js";
 
 const tempDirs: string[] = [];
 const originalWrite = process.stdout.write.bind(process.stdout);
 
 beforeEach(() => {
-  spyOn(process.stdout, "write").mockImplementation(() => true);
-  spyOn(context, "resolveContext").mockResolvedValue({
-    name: "prod",
-    url: "https://app.lobu.ai/api/v1",
-    source: "config",
-  });
-  spyOn(credentials, "getToken").mockResolvedValue("tok");
-  spyOn(context, "getActiveOrg").mockResolvedValue("acme");
-  spyOn(context, "loadContextConfig").mockResolvedValue({
-    currentContext: "prod",
-    contexts: { prod: { url: "https://app.lobu.ai/api/v1" } },
-  });
+  stubCliContext("acme");
 });
 
 afterEach(() => {
@@ -425,6 +413,81 @@ export default defineConfig({ agents: [], connectors: [connectorFromFile("./fixt
     expect(calls.some((call) => call.body.action === "install_connector")).toBe(
       false
     );
+  });
+
+  test.each([
+    [
+      "a class",
+      `export default class Fixture {
+      definition = { key: "zz.applyfixture", name: "Fixture", version: "1.0.0" };
+      async execute() { return { success: true }; }
+    }`,
+    ],
+    [
+      // No \`definition = {\` literal: only the server's answer reveals the key.
+      "defineConnector",
+      `import { defineConnector } from "@lobu/connector-sdk";
+export default defineConnector({ key: "zz.applyfixture", name: "Fixture", version: "1.0.0" });`,
+    ],
+  ])("prune uninstalls the last local connector once the config drops it (%s)", async (_label, source) => {
+    const config = (connectors: string) =>
+      `import { defineConfig, connectorFromFile } from "@lobu/cli/config";
+export default defineConfig({ agents: [], prune: true, connectors: [${connectors}] });`;
+    const dir = mkProject(
+      config(`connectorFromFile("./fixture.connector.ts")`)
+    );
+    writeFileSync(join(dir, "fixture.connector.ts"), source);
+    const { fetchStub } = makeFetch();
+    let installed = false;
+    let manifest: unknown;
+    const fetchConnector = (async (url, init) => {
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+      if (String(url).includes("/manage_catalog"))
+        return Response.json({
+          installed: {
+            connectors: {
+              items: installed
+                ? [
+                    {
+                      id: "zz.applyfixture",
+                      name: "Fixture",
+                      detail: {
+                        installed: true,
+                        connector_definition_id: 11,
+                        version: "1.0.0",
+                      },
+                    },
+                  ]
+                : [],
+            },
+          },
+        });
+      if (String(url).endsWith("/deployments/latest"))
+        return Response.json({ deployment: manifest ? { manifest } : null });
+      if (String(url).endsWith("/deployments")) manifest = body.manifest;
+      if (body.action === "install_connector") {
+        installed = true;
+        return Response.json({
+          installed: true,
+          connector_key: "zz.applyfixture",
+          version: "1.0.0",
+        });
+      }
+      if (body.action === "uninstall_connector") {
+        expect(body.connector_key).toBe("zz.applyfixture");
+        installed = false;
+        return Response.json({ success: true });
+      }
+      if (String(url).includes("/manage_connections"))
+        return Response.json({ connections: [] });
+      return fetchStub(url, init);
+    }) as typeof fetch;
+
+    await runApply(dir, fetchConnector);
+    expect(installed).toBe(true);
+    writeFileSync(join(dir, "lobu.config.ts"), config(""));
+    await runApply(dir, fetchConnector);
+    expect(installed).toBe(false);
   });
 
   test("a persona edit leaves undeclared model fallbacks unmanaged", async () => {

@@ -7,14 +7,14 @@
  * and never declared. This reads the lists the lane is BUILT from, not a
  * fixture, so a drift fails here rather than in front of a customer.
  *
- * Runs in CI's format-lint job beside the other source-scanning gates.
+ * Runs in CI's `unit` job with the rest of scripts/.
  */
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "bun:test";
 import { createConversationTools } from "@lobu/plugin-conversations";
-import { createMediaTools } from "@lobu/plugin-media/portable";
+import { createMediaTools } from "@lobu/plugin-media";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const read = (relative: string) =>

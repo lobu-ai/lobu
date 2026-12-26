@@ -37,17 +37,6 @@ describe('relationship type purpose', () => {
     orgId = org.id;
   });
 
-  it('stamps authorization when a caller supplies the purpose at create', async () => {
-    await ensureRelationshipType({
-      organizationId: orgId,
-      slug: 'member_of',
-      name: 'Member of',
-      description: 'ACL membership',
-      purpose: PURPOSE_AUTHORIZATION,
-    });
-    expect(await purposeOf(orgId, 'member_of')).toBe('authorization');
-  });
-
   it('classifies member_of at initialization', async () => {
     // #2825 established the writer flag in the earlier release. Reverting this
     // initializer to omit the purpose would now leave an org's ACL type
@@ -61,7 +50,7 @@ describe('relationship type purpose', () => {
     // other source of unclassified rows: one created during the deploy window by
     // a pod still running the pre-classification code. Without this repair such
     // a row is a live ACL type the trigger ignores — permanently, since nothing
-    // else revisits it.
+    // else revisits it — and every member loses access once reads need the stamp.
     const sql = getTestDb();
     await sql`
       INSERT INTO entity_relationship_types
@@ -72,30 +61,6 @@ describe('relationship type purpose', () => {
     expect(await purposeOf(orgId, 'member_of')).toBeNull();
 
     await ensureMemberOfType(orgId);
-    expect(await purposeOf(orgId, 'member_of')).toBe('authorization');
-  });
-
-  it('repairs an unclassified row it adopts', async () => {
-    // The rolling-deploy case: an older pod created `member_of` without the
-    // classification. Because this statement upserts rather than create-or-fails,
-    // it lands on that row — and leaving it unclassified would drop every
-    // member's access once the ACL reads require the stamp.
-    const sql = getTestDb();
-    await sql`
-      INSERT INTO entity_relationship_types
-        (slug, name, description, organization_id, is_symmetric, created_by, created_at, updated_at)
-      VALUES ('member_of', 'Member of', 'legacy row', ${orgId}, false, NULL,
-              current_timestamp, current_timestamp)
-    `;
-    expect(await purposeOf(orgId, 'member_of')).toBeNull();
-
-    await ensureRelationshipType({
-      organizationId: orgId,
-      slug: 'member_of',
-      name: 'Member of',
-      description: 'ACL membership',
-      purpose: PURPOSE_AUTHORIZATION,
-    });
     expect(await purposeOf(orgId, 'member_of')).toBe('authorization');
   });
 

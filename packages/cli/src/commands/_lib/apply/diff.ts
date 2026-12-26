@@ -127,26 +127,11 @@ export interface AutomationDiffRow
    * `update`). Apply uses this to route writes to the right admin action.
    */
   versionBoundFields?: string[];
-  /**
-   * True when the desired automation declares a `reaction_script` — server stores
-   * it write-only, so the diff can't tell whether it changed; apply always
-   * re-pushes (idempotent). Matches the auth-profile credentials pattern.
-   * An explicit `null` (reaction removal) also counts as declared; apply
-   * clears it via `set_reaction_script`.
-   */
-  reactionScriptDeclared?: boolean;
 }
 
 export interface ConnectorDefinitionDiffRow extends BaseRow {
   kind: "connector-definition";
   desired?: DesiredConnectorDefinition;
-  /**
-   * Whether the desired connector is currently installed remotely. When the
-   * connector key isn't known up front (a local `.ts` the server hasn't
-   * compiled), this is `false` and the verb is "create" — `install_connector`
-   * is idempotent and reports `updated: false` on apply if nothing changed.
-   */
-  installedRemotely?: boolean;
 }
 
 export interface AuthProfileDiffRow
@@ -557,9 +542,8 @@ export const UPDATE_FIELD_TABLES = {
 
 /**
  * The shared create / noop / update shape behind most `diffX` functions.
- * `extras` is merged into every row (create/noop/update); `updateExtras`
- * adds verb-specific props derived from the changed-field list (e.g.
- * `willRestart`). `changedFields` is attached automatically on update.
+ * `extras` is merged into every row (create/noop/update); `changedFields`
+ * is attached automatically on update.
  */
 function buildDiffRow<D, R, K extends string, F extends string = string>(opts: {
   kind: K;
@@ -568,7 +552,6 @@ function buildDiffRow<D, R, K extends string, F extends string = string>(opts: {
   remote: R | undefined;
   fields: ReadonlyArray<DiffField<D, R, F>>;
   extras?: Record<string, unknown>;
-  updateExtras?: (changed: F[]) => Record<string, unknown>;
 }): {
   kind: K;
   verb: DiffVerb;
@@ -609,7 +592,6 @@ function buildDiffRow<D, R, K extends string, F extends string = string>(opts: {
     remote,
     changedFields: changed,
     ...extras,
-    ...(opts.updateExtras?.(changed) ?? {}),
   };
 }
 
@@ -1884,14 +1866,12 @@ function diffAutomation(
   desired: DesiredAutomation,
   remote: RemoteAutomation | undefined
 ): AutomationDiffRow {
-  const reactionScriptDeclared = desired.reactionScript !== undefined;
   if (!remote) {
     return {
       kind: "automation",
       verb: "create",
       id: desired.slug,
       desired,
-      ...(reactionScriptDeclared ? { reactionScriptDeclared: true } : {}),
     };
   }
 
@@ -1904,7 +1884,7 @@ function diffAutomation(
   ];
   const versionBound = changedIn("version");
   const changed: string[] = [...changedIn("row"), ...versionBound];
-  if (reactionScriptDeclared) changed.push("reaction_script");
+  if (desired.reactionScript !== undefined) changed.push("reaction_script");
   if (changed.length === 0) {
     return {
       kind: "automation",
@@ -1922,7 +1902,6 @@ function diffAutomation(
     remote,
     changedFields: changed,
     ...(versionBound.length > 0 ? { versionBoundFields: versionBound } : {}),
-    ...(reactionScriptDeclared ? { reactionScriptDeclared: true } : {}),
   };
 }
 
@@ -1949,14 +1928,12 @@ function diffConnectorDefinition(
   // Local files have no resolved key during planning; the static hint lets
   // the plan recognise an installed definition without compiling the source.
   const key = desired.key ?? desired.declaredKeyHint;
-  const installedRemotely = key ? installedKeys.has(key) : false;
   return {
     kind: "connector-definition",
     // Installed definitions reuse update_connector_source with the read version.
-    verb: installedRemotely ? "update" : "create",
+    verb: key && installedKeys.has(key) ? "update" : "create",
     id,
     desired,
-    installedRemotely,
   };
 }
 

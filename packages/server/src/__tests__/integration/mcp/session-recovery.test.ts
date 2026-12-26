@@ -25,7 +25,6 @@ import {
   createTestOrganization,
   createTestPAT,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get, post } from '../../setup/test-helpers';
 
@@ -37,7 +36,6 @@ describe('MCP session recovery', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Recovery Org' });
     publicOrg = await createTestOrganization({ name: 'Recovery Public Org', visibility: 'public' });
     user = await createTestUser({});
@@ -108,6 +106,30 @@ describe('MCP session recovery', () => {
     expect(response.status).toBe(401);
     expect(await sessionRowExists(sessionId)).toBe(true);
     expect((await toolsList(sessionId, { token })).status).toBe(200);
+
+    // On another replica only the persisted row is left. Knowing the session id
+    // must not be enough to end the owner's session there either.
+    clearInMemoryMcpSessionsForTests();
+    expect((await toolsList(sessionId, {})).status).toBe(401);
+    const stranger = await createTestUser({});
+    await addUserToOrganization(stranger.id, org.id);
+    const { token: strangerToken } = await createTestPAT(stranger.id, org.id);
+    expect((await toolsList(sessionId, { token: strangerToken })).status).toBe(404);
+    expect((await toolsList(sessionId, { token })).status).toBe(200);
+  });
+
+  it('reports a database failure during recovery as a server error the client can retry', async () => {
+    const { token } = await createTestPAT(user.id, org.id);
+    const sessionId = await initSession({ token });
+    clearInMemoryMcpSessionsForTests();
+    const getSession = vi.spyOn(McpSessionStore.prototype, 'getSession')
+      .mockRejectedValueOnce(new Error('connection terminated'));
+    try {
+      expect((await toolsList(sessionId, { token })).status).toBe(500);
+      expect((await toolsList(sessionId, { token })).status).toBe(200);
+    } finally {
+      getSession.mockRestore();
+    }
   });
 
   it('recovers from the persisted row after only the in-memory transport is gone (replica hop)', async () => {

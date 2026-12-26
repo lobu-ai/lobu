@@ -6,8 +6,7 @@
  * `TURN_DEFAULT_DEADLINE_MS` execution window, and `sweepExpiredTurns` turns a
  * lapsed marker into a terminal WORKER_UNRESPONSIVE. Heartbeat extensions keep
  * that backstop window so the run reaper decides first. Two things
- * therefore have to happen, and the subprocess lane did both from
- * `/worker/response`, a route this lane never calls:
+ * therefore have to happen:
  *
  *  1. WHILE the turn runs, each heartbeat pushes the deadline forward.
  *     Without it a turn outliving its marker's deadline was failed mid-flight
@@ -17,10 +16,9 @@
  *     sweep publishes a second, contradictory error to a user who already
  *     saw the reply.
  *
- * Retiring it EARLIER than terminal is a bug in the other direction:
- * `hasLiveTurnForMessage` gates worker token refresh on this marker, so a
- * discharge while the guest is still streaming denies its next refresh and
- * the reply arrives empty. Both `insertAgentTurnResponse` callers set the run
+ * Retiring it EARLIER than terminal is a bug in the other direction: a guest
+ * that dies afterwards leaves the client with no terminal event at all. Both
+ * `insertAgentTurnResponse` callers set the run
  * terminal in the same transaction first, which is what makes it safe there.
  */
 import { beforeAll, beforeEach, describe, expect, test } from "bun:test";

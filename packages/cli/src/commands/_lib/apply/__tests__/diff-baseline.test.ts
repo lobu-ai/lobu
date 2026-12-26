@@ -9,34 +9,14 @@ import {
   ownedKey,
   type RemoteSnapshot,
 } from "../diff.js";
+import { emptyRemote, emptyState } from "./fixtures.js";
 
 chalk.level = 0;
 
 function buildState(entityTypes: DesiredEntityType[]): DesiredState {
-  return {
-    agents: [],
-    prune: false,
+  return emptyState({
     memorySchema: { entityTypes, relationshipTypes: [] },
-    automations: [],
-    connectors: { definitions: [], authProfiles: [], connections: [] },
-    providers: [],
-    requiredSecrets: [],
-  };
-}
-
-function emptyRemote(): RemoteSnapshot {
-  return {
-    agents: [],
-    agentSettings: new Map(),
-    entityTypes: [],
-    relationshipTypes: [],
-    automations: [],
-    connectorDefinitions: [],
-    authProfiles: [],
-    connections: [],
-    feedsByConnectionId: new Map(),
-    inferenceProviders: [],
-  };
+  });
 }
 
 function taskType(

@@ -17,7 +17,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const CONNECTOR_KEY = 'demo.sdk-host-error-codes';
@@ -31,15 +30,15 @@ describe('SDK host user-input errors are typed', () => {
   let closeDbSingleton: typeof import('../../../db/client').closeDbSingleton;
 
   beforeAll(async () => {
-    // A sibling that imports sdk_run first can leave its cyclic registry entries
-    // uninitialized in Vitest's shared module cache. Load from the tool entrypoint.
+    // Load sdk_run ahead of the registry that imports it. A cycle between them
+    // would leave run_sdk and query_sdk without a handler here.
     vi.resetModules();
+    await import('../../../tools/sdk_run');
     ({ executeTool } = await import('../../../tools/execute'));
     ({ closeDbSingleton } = await import('../../../db/client'));
     const { initWorkspaceProvider } = await import('../../../workspace');
     await cleanupTestDatabase();
     await initWorkspaceProvider();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'SDK Host Error Codes' });
     const user = await createTestUser({ email: 'sdk-host-error-codes@test.example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');
@@ -101,6 +100,8 @@ describe('SDK host user-input errors are typed', () => {
     executeTool(tool, args, {} as Env, auth) as Promise<any>;
   const script = (body: string) => `export default async (ctx, client) => ${body};`;
 
+  const guidance = (asReadTimeout(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })) as Error).message;
+
   it.each([
     ['an unknown column', 'SELECT nope_column FROM events'],
     ['an unknown table', 'SELECT id FROM nope_table'],
@@ -112,7 +113,7 @@ describe('SDK host user-input errors are typed', () => {
 
   it('reports a client.query statement timeout with the same code query_sql returns', async () => {
     const viaSql = await call('query_sql', { sql: SLOW_SQL });
-    expect(viaSql.error_code).toBe('UPSTREAM_TIMEOUT');
+    expect(viaSql).toMatchObject({ error_code: 'UPSTREAM_TIMEOUT', error: guidance });
 
     const viaSdk = await call('query_sdk', { script: script(`client.query(${JSON.stringify(SLOW_SQL)})`) });
     expect(viaSdk.success).toBe(false);
@@ -155,7 +156,6 @@ describe('SDK host user-input errors are typed', () => {
   }
 
   it('reports a client.knowledge.read the database stopped as the retryable timeout query_sql returns', async () => {
-    const guidance = (asReadTimeout(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })) as Error).message;
     const since = new Date(Date.now() - 90 * 86_400_000).toISOString();
     const read = `client.knowledge.read({ query: 'synthetic timeout probe', since: ${JSON.stringify(since)}, limit: 10 })`;
     // What a script that catches the failure reads off it.
@@ -169,10 +169,6 @@ describe('SDK host user-input errors are typed', () => {
     const uncaught = await withCanceledEventsRead(() => call('query_sdk', { script: script(read) }));
     expect(uncaught.success).toBe(false);
     expect(uncaught.error).toMatchObject({ code: 'UPSTREAM_TIMEOUT', retryable: true, message: guidance });
-
-    // Member SQL stopped at its cap answers the same.
-    const viaSql = await call('query_sql', { sql: SLOW_SQL });
-    expect(viaSql).toMatchObject({ error_code: 'UPSTREAM_TIMEOUT', error: guidance });
   }, 30_000);
 
   it('reports a client.org() target outside the grant as PERMISSION', async () => {

@@ -14,6 +14,7 @@ import {
   createTestConnectorDefinition,
   createTestOrganization,
   createTestUser,
+  ownerToolContext as ctxFor,
 } from '../../setup/test-fixtures';
 
 const TEST_ENV = {} as Env;
@@ -21,21 +22,6 @@ const CONNECTOR_KEY = 'pause.oauth';
 const CONNECTOR_SCOPE = 'connector.read';
 const ALPHA_SCOPE = 'feed.alpha';
 const BETA_SCOPE = 'feed.beta';
-
-function ctxFor(organizationId: string, userId: string): ToolContext {
-  return {
-    organizationId,
-    userId,
-    memberRole: 'owner',
-    agentId: null,
-    isAuthenticated: true,
-    clientId: null,
-    scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
-    tokenType: 'oauth',
-    scopedToOrg: true,
-    allowCrossOrg: false,
-  } as ToolContext;
-}
 
 type SeededFeed = {
   key: 'alpha' | 'beta';

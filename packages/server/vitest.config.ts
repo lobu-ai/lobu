@@ -31,6 +31,10 @@ export default defineConfig({
     // separate process whose env does not reliably reach the forked workers.
     env: {
       AUTOMATION_ARRIVAL_SETTLE_MS: "0",
+      // The secret test-fixtures.ts signs sessions with. Files on one worker
+      // share cached auth instances, so one built from the process environment
+      // must accept those sessions too.
+      BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
     },
     // Integration tests need a DB ready before any test file starts. Unit tests
     // don't touch the DB, so they run fast regardless.
@@ -89,22 +93,18 @@ export default defineConfig({
       "**/node_modules/**",
       "**/dist/**",
     ],
-    testTimeout: 30_000,
+    // Files share the machine with two others, so a test that spawns processes
+    // takes about twice as long as it does alone.
+    testTimeout: 60_000,
     hookTimeout: 60_000,
-    // Integration tests share one Postgres. Running multiple files in
-    // parallel means one file's `cleanupTestDatabase()` can wipe another file's
-    // fixtures mid-run. Serialize files so fixtures stay stable.
+    // Files truncate the database between tests, so each worker gets its own
+    // copy of the migrated one and `worker-database.ts` points it there.
     pool: "forks",
-    maxWorkers: 1,
-    fileParallelism: false,
-    // CRITICAL for the shared DB singleton in db/client.ts: with vitest's
-    // default `isolate: true`, each test file gets a fresh module registry —
-    // so each one re-runs `let dbSingleton = null` and opens its own pool.
-    // `idle_timeout: 0` in db/client.ts means those orphaned pools' sockets
-    // never close, and 70+ files × 5 connections each blew past the
-    // pgvector-image `max_connections=100` with the classic "sorry, too many
-    // clients already" error. Sharing the module graph (`isolate: false`)
-    // keeps the singleton truly singleton across the whole run.
+    maxWorkers: 3,
+    setupFiles: ["./src/__tests__/setup/worker-database.ts"],
+    // Files on one worker share its module graph, and so the DB singleton in
+    // db/client.ts. With `isolate: true` every file would open its own pool,
+    // whose sockets never close (`idle_timeout: 0`).
     isolate: false,
     // CI splits this suite with `--shard`; balance the split by measured file
     // durations instead of Vitest's equal-count hash split (see the sequencer).

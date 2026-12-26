@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, mock, setSystemTime, test } from 'bun:test';
-import { connectorSdkMock } from './connector-sdk.mock';
+import { connectorSdkMock, HttpStatusError } from './connector-sdk.mock';
 import { runSync } from './sync-harness';
 
 mock.module('@lobu/connector-sdk', connectorSdkMock);
@@ -46,6 +46,16 @@ function provider(count: number) {
       calls.push(url);
       const intercepted = intercept?.(url);
       if (intercepted !== undefined) return intercepted;
+      const size = Number(url.searchParams.get('per_page') ?? 30);
+      const offset = (Number(url.searchParams.get('page') ?? 1) - 1) * size;
+      const compared = url.pathname.match(/\/compare\/(\w+)\.\.\.(\w+)$/);
+      if (compared) {
+        const [base, head] = [snapshots.get(compared[1]), snapshots.get(compared[2])];
+        if (!base || !head) throw new HttpStatusError({ status: 404 });
+        const known = new Set(base.map((item) => item.sha));
+        const ahead = head.filter((item) => !known.has(item.sha)).reverse();
+        return { commits: ahead.slice(offset, offset + size) };
+      }
       const sha = url.searchParams.get('sha');
       const source = sha ? snapshots.get(sha) : history;
       if (!source) throw new Error('Unknown snapshot');
@@ -55,13 +65,11 @@ function provider(count: number) {
         const date = item.commit.committer.date;
         return (!since || date >= since) && (!until || date <= until);
       });
-      const size = Number(url.searchParams.get('per_page') ?? 30);
-      const offset = (Number(url.searchParams.get('page') ?? 1) - 1) * size;
       return filtered.slice(offset, offset + size);
     },
   });
   return {
-    connector, calls, initial, setHistory,
+    connector, calls, initial, setHistory, snapshots,
     intercept: (handler: typeof intercept) => { intercept = handler; },
   };
 }
@@ -119,6 +127,37 @@ describe('GitHub commits pagination', () => {
     expect(second.status).toBe('complete');
     const third = await sync(api.connector, second.checkpoint);
     expect(third.events.map((event) => event.metadata?.sha)).toContain(next.sha);
+  });
+
+  test('collects a commit made before the last sync but pushed after it', async () => {
+    setSystemTime(new Date(START));
+    const api = provider(3);
+    const first = await sync(api.connector, null);
+    expect(first.events).toHaveLength(3);
+    // Committed three weeks before the first sync, merged after it.
+    const late = Array.from({ length: 101 }, (_, i) => commit(5000 + i, '2026-09-07T00:00:00.000Z'));
+    api.setHistory([...late, ...api.initial]);
+    setSystemTime(new Date(LATER));
+    const second = await sync(api.connector, first.checkpoint);
+    expect(second.status).toBe('complete');
+    expect(second.events.map((event) => event.metadata?.sha).sort())
+      .toEqual(late.map((item) => item.sha).sort());
+    api.calls.length = 0;
+    const third = await sync(api.connector, second.checkpoint);
+    expect(third.events).toHaveLength(0);
+    expect(api.calls).toHaveLength(1);
+  });
+
+  test('scans by date when the last collected commit is gone', async () => {
+    setSystemTime(new Date(START));
+    const api = provider(3);
+    const first = await sync(api.connector, null);
+    api.snapshots.clear();
+    const next = commit(4000, '2026-09-28T00:30:00.000Z');
+    api.setHistory([next]);
+    const second = await sync(api.connector, first.checkpoint);
+    expect(second.events.map((event) => event.metadata?.sha)).toEqual([next.sha]);
+    expect(second.status).toBe('complete');
   });
 
   test('a full final budget page is not proof of completion', async () => {

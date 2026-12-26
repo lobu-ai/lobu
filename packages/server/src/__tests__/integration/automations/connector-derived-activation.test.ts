@@ -231,136 +231,35 @@ describe("platform-derived connector activation", () => {
 		});
 	});
 
-	it("queues nothing on the first sync before any successful run (backfill)", async () => {
+	/** An Automation listening for tweets on a feed with a running sync. */
+	async function seedStreamListener(options: { priorSync: boolean; deleted?: boolean }) {
 		const { org, user, ctx } = await seedOwnerContext();
-		const agent = await createTestAgent({
-			organizationId: org.id,
-			ownerUserId: user.id,
-		});
+		const agent = await createTestAgent({ organizationId: org.id, ownerUserId: user.id });
 		const connection = await createTestConnection({
-			organization_id: org.id,
-			connector_key: "x",
-			slug: "xconn-coldstart",
-			created_by: user.id,
+			organization_id: org.id, connector_key: "x", slug: "xconn-stream", created_by: user.id,
 		});
 		const db = getTestDb();
 		await db`
 			INSERT INTO connector_definitions (organization_id, key, name, feeds_schema, status)
-			VALUES (${org.id}, 'x', 'X', ${db.json({
-				home_feed: { eventKinds: { tweet: {} } },
-			})}, 'active')
+			VALUES (${org.id}, 'x', 'X', ${db.json({ home_feed: { eventKinds: { tweet: {} } } })}, 'active')
 		`;
-		const [feed] = await db`
-			INSERT INTO feeds (organization_id, connection_id, feed_key, status, created_at, updated_at)
-			VALUES (${org.id}, ${connection.id}, 'home_feed', 'active', NOW(), NOW())
+		const [feed] = await db<{ id: number }[]>`
+			INSERT INTO feeds (organization_id, connection_id, feed_key, status, deleted_at, created_at, updated_at)
+			VALUES (${org.id}, ${connection.id}, 'home_feed', 'active', ${options.deleted ? new Date() : null}, NOW(), NOW())
 			RETURNING id
 		`;
-		const feedId = Number((feed as { id: number }).id);
-		// No prior completed sync — this is the cold-start backfill.
-		const [run] = await db`
-			INSERT INTO runs
-				(organization_id, run_type, feed_id, connection_id, connector_key, connector_version, status, approval_status, created_at)
-			VALUES
-				(${org.id}, 'sync', ${feedId}, ${connection.id}, 'x', '1.0.0', 'running', 'auto', current_timestamp)
-			RETURNING id
-		`;
-		const runId = Number((run as { id: number }).id);
-		const created = await manageAutomations(
-			{
-				action: "create",
-				slug: "x-cold-listener",
-				name: "X cold listener",
-				prompt: "Draft a reply worth making.",
-				managed_agent_id: agent.agentId,
-				triggers: [
-					{
-						kind: "event",
-						source: "connector",
-						connector_key: "x",
-						connection_id: connection.id,
-						event_types: ["tweet"],
-						execution: "turn",
-						active_run: "queue",
-						output: "silent",
-						skip_if_unchanged: true,
-					},
-				],
-			},
-			{} as Env,
-			ctx,
-		);
-		if (created.action !== "create" || !("automation_id" in created)) {
-			throw new Error("Automation creation did not complete");
+		let runId = 0;
+		// A prior completed sync puts the feed past its cold-start backfill.
+		for (const status of options.priorSync ? ["completed", "running"] : ["running"]) {
+			const [run] = await db<{ id: number }[]>`
+				INSERT INTO runs
+					(organization_id, run_type, feed_id, connection_id, connector_key, connector_version, status, approval_status, created_at)
+				VALUES
+					(${org.id}, 'sync', ${feed.id}, ${connection.id}, 'x', '1.0.0', ${status}, 'auto', current_timestamp)
+				RETURNING id
+			`;
+			runId = Number(run.id);
 		}
-		const automationId = Number(created.automation_id);
-
-		const res = await post("/api/workers/stream", {
-			body: {
-				type: "batch",
-				run_id: runId,
-				items: [
-					{
-						id: "1",
-						origin_type: "tweet",
-						title: "someone: hello",
-						payload_text: "hello",
-						occurred_at: "2026-08-11T10:00:00.000Z",
-					},
-				],
-			},
-		});
-		expect(res.status).toBe(200);
-
-		const runs = await db`
-			SELECT id FROM runs WHERE automation_id = ${automationId}
-		`;
-		expect(runs).toHaveLength(0);
-	});
-
-	it("queues a run through the real ingest seam (connector definition → feed → stream)", async () => {
-		const { org, user, ctx } = await seedOwnerContext();
-		const agent = await createTestAgent({
-			organizationId: org.id,
-			ownerUserId: user.id,
-		});
-		const connection = await createTestConnection({
-			organization_id: org.id,
-			connector_key: "x",
-			slug: "xconn-stream",
-			created_by: user.id,
-		});
-		const db = getTestDb();
-
-		// Install the connector definition so the derive seam can resolve the
-		// feed's eventKinds and read its activation context.
-		await db`
-			INSERT INTO connector_definitions (organization_id, key, name, feeds_schema, status)
-			VALUES (${org.id}, 'x', 'X', ${db.json({
-				home_feed: { eventKinds: { tweet: { description: "A tweet" } } },
-			})}, 'active')
-		`;
-		const [feed] = await db`
-			INSERT INTO feeds (organization_id, connection_id, feed_key, status, created_at, updated_at)
-			VALUES (${org.id}, ${connection.id}, 'home_feed', 'active', NOW(), NOW())
-			RETURNING id
-		`;
-		const feedId = Number((feed as { id: number }).id);
-		// A prior successful sync puts the feed in steady state (backfill done).
-		await db`
-			INSERT INTO runs
-				(organization_id, run_type, feed_id, connection_id, connector_key, connector_version, status, approval_status, created_at)
-			VALUES
-				(${org.id}, 'sync', ${feedId}, ${connection.id}, 'x', '1.0.0', 'completed', 'auto', current_timestamp)
-		`;
-		const [run] = await db`
-			INSERT INTO runs
-				(organization_id, run_type, feed_id, connection_id, connector_key, connector_version, status, approval_status, created_at)
-			VALUES
-				(${org.id}, 'sync', ${feedId}, ${connection.id}, 'x', '1.0.0', 'running', 'auto', current_timestamp)
-			RETURNING id
-		`;
-		const runId = Number((run as { id: number }).id);
-
 		const created = await manageAutomations(
 			{
 				action: "create",
@@ -389,233 +288,55 @@ describe("platform-derived connector activation", () => {
 			throw new Error("Automation creation did not complete");
 		}
 		const automationId = Number(created.automation_id);
+		return {
+			connectionId: connection.id,
+			streamTweet: (id: string) => post("/api/workers/stream", {
+				body: {
+					type: "batch",
+					run_id: runId,
+					items: [
+						{
+							id,
+							origin_type: "tweet",
+							title: "someone: hello",
+							payload_text: "hello",
+							occurred_at: "2026-08-11T10:00:00.000Z",
+						},
+					],
+				},
+			}),
+			queuedInputs: async () => (await db<{ approved_input: unknown }[]>`
+				SELECT approved_input FROM runs WHERE automation_id = ${automationId}
+			`).map((run) => run.approved_input),
+		};
+	}
 
-		const res = await post("/api/workers/stream", {
-			body: {
-				type: "batch",
-				run_id: runId,
-				items: [
-					{
-						id: "2083959735481716957",
-						origin_type: "tweet",
-						title: "someone: hello",
-						payload_text: "hello from the home timeline",
-						occurred_at: "2026-08-11T10:00:00.000Z",
-					},
-				],
-			},
-		});
-		expect(res.status).toBe(200);
-
-		const runs = await db`
-			SELECT approved_input
-			FROM runs
-			WHERE automation_id = ${automationId}
-			ORDER BY id ASC
-		`;
-		expect(runs).toHaveLength(1);
-		expect(runs[0]?.approved_input).toMatchObject({
-			dispatch_source: "event",
-			trigger_execution: "turn",
-			delivery_ids: [expect.stringMatching(new RegExp(`^derived:x:${connection.id}:event:\\d+$`))],
-		});
+	it("queues nothing on the first sync before any successful run (backfill)", async () => {
+		const { streamTweet, queuedInputs } = await seedStreamListener({ priorSync: false });
+		expect((await streamTweet("1")).status).toBe(200);
+		expect(await queuedInputs()).toHaveLength(0);
 	});
 
 	it("queues nothing for a deleted feed even if a late batch arrives", async () => {
-		const { org, user, ctx } = await seedOwnerContext();
-		const agent = await createTestAgent({
-			organizationId: org.id,
-			ownerUserId: user.id,
-		});
-		const connection = await createTestConnection({
-			organization_id: org.id,
-			connector_key: "x",
-			slug: "xconn-deleted",
-			created_by: user.id,
-		});
-		const db = getTestDb();
-		await db`
-			INSERT INTO connector_definitions (organization_id, key, name, feeds_schema, status)
-			VALUES (${org.id}, 'x', 'X', ${db.json({
-				home_feed: { eventKinds: { tweet: {} } },
-			})}, 'active')
-		`;
-		const [feed] = await db`
-			INSERT INTO feeds (organization_id, connection_id, feed_key, status, deleted_at, created_at, updated_at)
-			VALUES (${org.id}, ${connection.id}, 'home_feed', 'active', NOW(), NOW(), NOW())
-			RETURNING id
-		`;
-		const feedId = Number((feed as { id: number }).id);
-		// A prior completed sync puts the feed past cold start, so the deleted_at
-		// guard — not the backfill gate — is what must suppress the late batch.
-		await db`
-			INSERT INTO runs
-				(organization_id, run_type, feed_id, connection_id, connector_key, connector_version, status, approval_status, created_at)
-			VALUES
-				(${org.id}, 'sync', ${feedId}, ${connection.id}, 'x', '1.0.0', 'completed', 'auto', current_timestamp)
-		`;
-		const [run] = await db`
-			INSERT INTO runs
-				(organization_id, run_type, feed_id, connection_id, connector_key, connector_version, status, approval_status, created_at)
-			VALUES
-				(${org.id}, 'sync', ${feedId}, ${connection.id}, 'x', '1.0.0', 'running', 'auto', current_timestamp)
-			RETURNING id
-		`;
-		const runId = Number((run as { id: number }).id);
-		const created = await manageAutomations(
-			{
-				action: "create",
-				slug: "x-deleted-listener",
-				name: "X deleted listener",
-				prompt: "Draft a reply worth making.",
-				managed_agent_id: agent.agentId,
-				triggers: [
-					{
-						kind: "event",
-						source: "connector",
-						connector_key: "x",
-						connection_id: connection.id,
-						event_types: ["tweet"],
-						execution: "turn",
-						active_run: "queue",
-						output: "silent",
-						skip_if_unchanged: true,
-					},
-				],
-			},
-			{} as Env,
-			ctx,
-		);
-		if (created.action !== "create" || !("automation_id" in created)) {
-			throw new Error("Automation creation did not complete");
-		}
-		const automationId = Number(created.automation_id);
-
-		const res = await post("/api/workers/stream", {
-			body: {
-				type: "batch",
-				run_id: runId,
-				items: [
-					{
-						id: "1",
-						origin_type: "tweet",
-						title: "someone: hello",
-						payload_text: "hello",
-						occurred_at: "2026-08-11T10:00:00.000Z",
-					},
-				],
-			},
-		});
+		const { connectionId, streamTweet, queuedInputs } = await seedStreamListener({ priorSync: true, deleted: true });
 		// The page is refused whole: a deleted feed accepts no events, so there
 		// is nothing an Automation could be activated by.
-		expect(res.status).toBe(409);
-		const events = await db`
-			SELECT id FROM events WHERE connection_id = ${connection.id}
-		`;
-		expect(events).toHaveLength(0);
-
-		const runs = await db`
-			SELECT id FROM runs WHERE automation_id = ${automationId}
-		`;
-		expect(runs).toHaveLength(0);
+		expect((await streamTweet("1")).status).toBe(409);
+		expect(await getTestDb()`SELECT id FROM events WHERE connection_id = ${connectionId}`).toHaveLength(0);
+		expect(await queuedInputs()).toHaveLength(0);
 	});
 
-	it("derives a bounded delivery_id from an origin_id at the ingest limit", async () => {
+	it("queues a run through the real ingest seam, with a bounded delivery_id for an origin_id at the limit", async () => {
 		// The stream bounds origin_id, but derived delivery identity must still
 		// use the persisted event id rather than copying the source key.
-		const { org, user, ctx } = await seedOwnerContext();
-		const agent = await createTestAgent({
-			organizationId: org.id,
-			ownerUserId: user.id,
-		});
-		const connection = await createTestConnection({
-			organization_id: org.id,
-			connector_key: "x",
-			slug: "xconn-overlong",
-			created_by: user.id,
-		});
-		const db = getTestDb();
-		await db`
-			INSERT INTO connector_definitions (organization_id, key, name, feeds_schema, status)
-			VALUES (${org.id}, 'x', 'X', ${db.json({
-				home_feed: { eventKinds: { tweet: {} } },
-			})}, 'active')
-		`;
-		const [feed] = await db`
-			INSERT INTO feeds (organization_id, connection_id, feed_key, status, created_at, updated_at)
-			VALUES (${org.id}, ${connection.id}, 'home_feed', 'active', NOW(), NOW())
-			RETURNING id
-		`;
-		const feedId = Number((feed as { id: number }).id);
-		await db`
-			INSERT INTO runs
-				(organization_id, run_type, feed_id, connection_id, connector_key, connector_version, status, approval_status, created_at)
-			VALUES
-				(${org.id}, 'sync', ${feedId}, ${connection.id}, 'x', '1.0.0', 'completed', 'auto', current_timestamp)
-		`;
-		const [run] = await db`
-			INSERT INTO runs
-				(organization_id, run_type, feed_id, connection_id, connector_key, connector_version, status, approval_status, created_at)
-			VALUES
-				(${org.id}, 'sync', ${feedId}, ${connection.id}, 'x', '1.0.0', 'running', 'auto', current_timestamp)
-			RETURNING id
-		`;
-		const runId = Number((run as { id: number }).id);
-		const created = await manageAutomations(
-			{
-				action: "create",
-				slug: "x-overlong-listener",
-				name: "X overlong listener",
-				prompt: "Draft a reply worth making.",
-				managed_agent_id: agent.agentId,
-				triggers: [
-					{
-						kind: "event",
-						source: "connector",
-						connector_key: "x",
-						connection_id: connection.id,
-						event_types: ["tweet"],
-						execution: "turn",
-						active_run: "queue",
-						output: "silent",
-						skip_if_unchanged: true,
-					},
-				],
-			},
-			{} as Env,
-			ctx,
-		);
-		if (created.action !== "create" || !("automation_id" in created)) {
-			throw new Error("Automation creation did not complete");
-		}
-		const automationId = Number(created.automation_id);
-
-		const res = await post("/api/workers/stream", {
-			body: {
-				type: "batch",
-				run_id: runId,
-				items: [
-					{
-						id: "k".repeat(MAX_ORIGIN_ID_BYTES),
-						origin_type: "tweet",
-						title: "someone: hello",
-						payload_text: "hello",
-						occurred_at: "2026-08-11T10:00:00.000Z",
-					},
-				],
-			},
-		});
-		expect(res.status).toBe(200);
-
-		const runs = await db`
-			SELECT approved_input
-			FROM runs
-			WHERE automation_id = ${automationId}
-			ORDER BY id ASC
-		`;
-		expect(runs).toHaveLength(1);
-		expect(
-			(runs[0]?.approved_input as { delivery_ids?: string[] }).delivery_ids?.[0],
-		).toMatch(new RegExp(`^derived:x:${connection.id}:event:\\d+$`));
+		const { connectionId, streamTweet, queuedInputs } = await seedStreamListener({ priorSync: true });
+		expect((await streamTweet("k".repeat(MAX_ORIGIN_ID_BYTES))).status).toBe(200);
+		expect(await queuedInputs()).toEqual([
+			expect.objectContaining({
+				dispatch_source: "event",
+				trigger_execution: "turn",
+				delivery_ids: [expect.stringMatching(new RegExp(`^derived:x:${connectionId}:event:\\d+$`))],
+			}),
+		]);
 	});
 });

@@ -910,7 +910,10 @@ async function handleUpdateFeed(
   // Reject cross-org entity_ids on update too (skip when clearing to []).
   if (args.entity_ids !== undefined && args.entity_ids.length > 0) {
     try {
-      await assertEntityIdsInOrg(sql, organizationId, args.entity_ids);
+      const [stored] = await sql`
+        SELECT entity_ids FROM feeds WHERE id = ${args.feed_id} AND organization_id = ${organizationId}
+      `;
+      await assertEntityIdsInOrg(sql, organizationId, args.entity_ids, parsePgNumberArray(stored?.entity_ids));
     } catch (err) {
       return { error: getErrorMessage(err) };
     }
@@ -970,6 +973,7 @@ async function handleUpdateFeed(
       JOIN connections c ON c.id = f.connection_id
       LEFT JOIN LATERAL (${feedDefinitionSelection(tx)}) cd ON TRUE
       WHERE f.id = ${args.feed_id} AND f.organization_id = ${organizationId}
+        AND f.deleted_at IS NULL AND c.deleted_at IS NULL
       FOR UPDATE OF f
     `;
     if (existing.length === 0) {

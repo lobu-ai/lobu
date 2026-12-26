@@ -25,7 +25,7 @@ import { buildResourcePermalink } from '../../utils/url-builder';
 import { resolveRunInitiator } from '../initiator';
 import type { ToolContext } from '../registry';
 import { getOrgUrlContext } from '../view-urls';
-import { resolveApprovalChatOrigin } from './approval-delivery';
+import { queueWebChatApprovalCard, resolveApprovalChatOrigin, webChatCardTarget } from './approval-delivery';
 
 /** Where the approval notice links to and which conversation it answers. */
 type ApprovalDelivery = Awaited<ReturnType<typeof getOrgUrlContext>> & {
@@ -70,7 +70,7 @@ export async function holdInternalApproval(
     author?: string;
     delivery: ApprovalDelivery;
   }
-): Promise<{ runId: number; eventId: number; approvalUrl: string | undefined }> {
+): Promise<{ runId: number; eventId: number; approvalUrl: string | undefined; message: string }> {
   const initiator = resolveRunInitiator(ctx);
   const [run] = await tx<{ id: number }>`
     INSERT INTO runs (
@@ -90,6 +90,10 @@ export async function holdInternalApproval(
     RETURNING id
   `;
   const runId = Number(run.id);
+  const cardTarget = webChatCardTarget(ctx, {
+    resource_kind: (held.metadata.resourceKind as string | undefined) ?? null,
+    tool: held.actionKey,
+  });
 
   const event = await insertEvent(
     {
@@ -111,6 +115,7 @@ export async function holdInternalApproval(
         action_key: held.actionKey,
         initiator: { kind: initiator.initiatorKind, ...initiator.initiatorRef },
         status: 'pending_approval',
+        ...(cardTarget ? { conversationId: cardTarget.conversationId } : {}),
         ...currentMcpActivityEventMetadata(ctx),
       },
       authorName: ctx.clientId ?? held.author ?? 'agent',
@@ -138,5 +143,27 @@ export async function holdInternalApproval(
     mcpActivity: currentMcpActivityAttribution(ctx),
     actionOrigin,
   }, tx);
-  return { runId, eventId, approvalUrl };
+  const cardShown = await queueWebChatApprovalCard(tx, cardTarget, eventId);
+  return { runId, eventId, approvalUrl, message: heldChangeMessage(ctx, held.label, { runId, approvalUrl, cardShown }) };
+}
+
+/** What the caller's model is told: how the person can review the change from where they are. */
+function heldChangeMessage(
+  ctx: ToolContext,
+  label: string,
+  held: { runId: number; approvalUrl: string | undefined; cardShown: boolean }
+): string {
+  const queued = `${label} is queued for approval.`;
+  // Narrating a change the card already shows duplicates it and leaves a dead
+  // link in the thread once the approval is decided.
+  if (held.cardShown) {
+    return `${queued} A confirmation card with the change details and Approve/Reject buttons is now shown to the user in the chat — reply with at most one short sentence and do NOT restate the change or include an approval link.`;
+  }
+  const review = held.approvalUrl
+    ? `give the user this link to review it: ${held.approvalUrl}`
+    : 'ask a workspace admin to review it in their Lobu inbox';
+  // Only an MCP client can draw the get_approval card; an agent turn cannot.
+  return ctx.agentTurn
+    ? `${queued} No confirmation card is shown in this conversation, so ${review}.`
+    : `${queued} Call get_approval with run_id ${held.runId} to show the confirmation card, or ${review}.`;
 }

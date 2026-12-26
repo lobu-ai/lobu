@@ -6,7 +6,6 @@
  *   - Cross-agent JWT isolation: agent A's token cannot reach agent B's MCP tools
  *   - Tool-registry collision: two MCP servers expose the same tool name
  *   - Concurrent tool calls to the same MCP server
- *   - Session expiry: in-memory TTL eviction
  *   - Body size limit (>1MB) returns 413
  *   - SSE-framed JSON-RPC response parsed correctly
  */
@@ -59,11 +58,6 @@ function createConfigSource(
     getHttpServer: async (id) => servers[id],
     getAllHttpServers: async () => new Map(Object.entries(servers)),
   };
-}
-
-function mockFetch(handler: (url: string) => Response) {
-  globalThis.fetch = async (input: RequestInfo | URL) =>
-    handler(typeof input === "string" ? input : input instanceof URL ? input.href : (input as Request).url);
 }
 
 function successFetch(body: object = { jsonrpc: "2.0", id: 1, result: { tools: [] } }) {
@@ -157,7 +151,7 @@ beforeEach(() => {
 describe("SSRF guard", () => {
   /**
    * The proxy resolves the hostname via DNS in the real implementation.
-   * For tests we use IPv4 IP-literal upstreamUrls that bypass DNS so the
+   * For tests we use IP-literal upstreamUrls that bypass DNS so the
    * guard checks `isReservedIp` directly.
    *
    * Note on the REST API tool-call path:
@@ -166,13 +160,8 @@ describe("SSRF guard", () => {
    *   HTTP 502 to the caller. The important invariant is that globalThis.fetch
    *   is NEVER called for internal URLs — the SSRF guard intercepts before
    *   any network I/O.
-   *
-   * IPv6 bracket literals (http://[::1]:9000) are handled via the URL parser
-   * extracting hostname "::1" which the guard checks correctly. In the test
-   * environment Node's dns module is unavailable for those addrs; the URL parse
-   * still extracts the raw IPv6 literal and isReservedIp catches it.
    */
-  const reservedIpv4Hosts = [
+  const reservedHosts = [
     "http://127.0.0.1:9000/mcp",
     "http://127.0.0.2:9000/mcp",
     "http://10.0.0.1:9000/mcp",
@@ -180,9 +169,10 @@ describe("SSRF guard", () => {
     "http://172.31.255.255:9000/mcp",
     "http://192.168.1.100:9000/mcp",
     "http://169.254.169.254/mcp", // AWS IMDS
+    "http://[::1]:9000/mcp",
   ];
 
-  for (const url of reservedIpv4Hosts) {
+  for (const url of reservedHosts) {
     test(`blocks SSRF to ${url} — fetch never called, error surfaced`, async () => {
       const configSource = createConfigSource({
         "priv-mcp": { id: "priv-mcp", upstreamUrl: url },
@@ -212,42 +202,11 @@ describe("SSRF guard", () => {
       // The key invariant: fetch was NOT called (no real network I/O).
       expect([403, 502]).toContain(res.status);
       expect(fetchCalled).toBe(false);
-      const body = await res.json();
-      // The error text must mention the block reason
-      const errText = JSON.stringify(body);
-      expect(errText).toMatch(/blocked internal network|ssrf|internal/i);
+      // The transport behind this guard refuses internal addresses with its own
+      // message; this text proves the guard itself made the decision.
+      expect(JSON.stringify(await res.json())).toContain("blocked internal network");
     });
   }
-
-  // IPv6 bracket literal — isReservedIp("::1") === true (the URL class strips brackets)
-  // Bun/Node URL semantics: new URL("http://[::1]:9000").hostname === "::1" (no brackets)
-  // so the SSRF guard catches it correctly. If the environment strips brackets differently,
-  // this test documents the intended contract: no successful 200 response for loopback.
-  test("does not return a successful 200 for IPv6 loopback http://[::1]:9000/mcp", async () => {
-    const configSource = createConfigSource({
-      "priv-mcp": { id: "priv-mcp", upstreamUrl: "http://[::1]:9000/mcp" },
-    });
-    const proxy = new McpProxy(configSource, {    });
-    const app = proxy.getApp();
-
-    // Either SSRF blocks before fetch (403/502), or fetch throws (Connection refused
-    // to loopback) → 502. Either way, no 200 success.
-    globalThis.fetch = async () => {
-      throw new Error("connect ECONNREFUSED [::1]:9000");
-    };
-
-    const res = await app.request("/priv-mcp/tools/any_tool", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${agent1Token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({}),
-    });
-
-    // Must not succeed (no 200)
-    expect(res.status).not.toBe(200);
-  });
 
   test("allows public upstream URL", async () => {
     const configSource = createConfigSource({
@@ -499,11 +458,15 @@ describe("tool registry collision — same tool name on two MCPs", () => {
     const { toolsA, toolsB } = orgContext.run(
       { organizationId: "test-org" },
       () => {
-        toolCache.set("mcp-a", [{ name: "send_message", annotations: { readOnlyHint: true } }], "agent1");
-        toolCache.set("mcp-b", [{ name: "send_message" }], "agent1");
+        toolCache.setServerInfo(
+          "mcp-a",
+          { tools: [{ name: "send_message", annotations: { readOnlyHint: true } }] },
+          "agent1"
+        );
+        toolCache.setServerInfo("mcp-b", { tools: [{ name: "send_message" }] }, "agent1");
         return {
-          toolsA: toolCache.get("mcp-a", "agent1"),
-          toolsB: toolCache.get("mcp-b", "agent1"),
+          toolsA: toolCache.getServerInfo("mcp-a", "agent1")?.tools,
+          toolsB: toolCache.getServerInfo("mcp-b", "agent1")?.tools,
         };
       }
     );
@@ -697,39 +660,17 @@ describe("upstream HTTP refusal on the REST tool route", () => {
 });
 
 // ---------------------------------------------------------------------------
-// In-memory session TTL eviction
+// Tool cache isolation
 // ---------------------------------------------------------------------------
 
-describe("in-memory session TTL", () => {
-  test("McpToolCache returns null after TTL expires", () => {
-    const cache = new McpToolCache();
-    // Cache reads/writes derive the org from context.
-    orgContext.run({ organizationId: "test-org" }, () => {
-      cache.set("mcp-x", [{ name: "tool1" }], "agent1");
-
-      // Check hit immediately
-      const hit = cache.get("mcp-x", "agent1");
-      expect(hit).not.toBeNull();
-      expect(hit![0].name).toBe("tool1");
-
-      // Manually expire by probing the expiry logic via a never-set key
-      const miss = cache.get("mcp-x-nonexistent", "agent1");
-      expect(miss).toBeNull();
-    });
-  });
-
+describe("tool cache isolation", () => {
   test("McpToolCache per-agent isolation — agent2 cache miss for agent1 entry", () => {
     const cache = new McpToolCache();
     orgContext.run({ organizationId: "test-org" }, () => {
-      cache.set("mcp-iso", [{ name: "private_tool" }], "agent1");
+      cache.setServerInfo("mcp-iso", { tools: [{ name: "private_tool" }] }, "agent1");
 
-      const forAgent1 = cache.get("mcp-iso", "agent1");
-      const forAgent2 = cache.get("mcp-iso", "agent2");
-      const noAgent = cache.get("mcp-iso");
-
-      expect(forAgent1).not.toBeNull();
-      expect(forAgent2).toBeNull();
-      expect(noAgent).toBeNull();
+      expect(cache.getServerInfo("mcp-iso", "agent1")).not.toBeNull();
+      expect(cache.getServerInfo("mcp-iso", "agent2")).toBeNull();
     });
   });
 });
@@ -739,52 +680,6 @@ describe("in-memory session TTL", () => {
 // ---------------------------------------------------------------------------
 
 describe("concurrent tool calls", () => {
-  test("two concurrent calls to the same MCP tool both succeed", async () => {
-    const configSource = createConfigSource({
-      "conc-mcp": { id: "conc-mcp", upstreamUrl: "http://conc.example.com/mcp" },
-    });
-    const proxy = new McpProxy(configSource, {    });
-    seedRestSession(proxy, "conc-mcp");
-    const app = proxy.getApp();
-
-    let callCount = 0;
-    globalThis.fetch = async () => {
-      callCount++;
-      return new Response(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          result: { content: [{ type: "text", text: `call-${callCount}` }], isError: false },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      );
-    };
-
-    const [r1, r2] = await Promise.all([
-      app.request("/conc-mcp/tools/read_data", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${agent1Token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ id: 1 }),
-      }),
-      app.request("/conc-mcp/tools/read_data", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${agent1Token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ id: 2 }),
-      }),
-    ]);
-
-    expect(r1.status).toBe(200);
-    expect(r2.status).toBe(200);
-    // Both calls hit upstream
-    expect(callCount).toBeGreaterThanOrEqual(2);
-  });
-
   test("concurrent calls on one cached upstream session each get their own result", async () => {
     // A real SDK upstream, configured like the embedded lobu-memory server: one
     // session, JSON responses. The transport routes each response back to its

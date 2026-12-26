@@ -7,10 +7,11 @@
  */
 import postgres from "postgres";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { Env } from "../../../index";
 import { executeTool, type AuthContext } from "../../../tools/execute";
 import {
 	compileView,
+	listViews,
+	projectView,
 	getServedView,
 	getView,
 	serverCompileStamp,
@@ -18,19 +19,18 @@ import {
 } from "../../../views/views";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
-import { addUserToOrganization, createTestOrganization, createTestUser } from "../../setup/test-fixtures";
+import {
+	addUserToOrganization,
+	createTestEnv,
+	createTestOrganization,
+	createTestUser,
+	ownerAuthContext,
+} from "../../setup/test-fixtures";
 import { viewModule } from "./view-module";
 
 import { useViewValidator } from "../../setup/view-validator";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 const validator = useViewValidator(TEST_ENV);
 
 const BODY = "export default function Board() { return null; }";
@@ -54,22 +54,7 @@ describe("getServedView", () => {
 		orgId = (await createTestOrganization({ name: "served view rebuild" })).id;
 		const owner = await createTestUser({ email: "served-view-owner@test.com" });
 		await addUserToOrganization(owner.id, orgId, "owner");
-		ctx = {
-			organizationId: orgId,
-			tokenOrganizationId: orgId,
-			userId: owner.id,
-			memberRole: "owner",
-			agentId: null,
-			requestedAgentId: null,
-			isAuthenticated: true,
-			clientId: null,
-			scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-			tokenType: "oauth",
-			requestUrl: `http://localhost/api/${orgId}`,
-			baseUrl: "",
-			scopedToOrg: true,
-			allowCrossOrg: false,
-		};
+		ctx = ownerAuthContext(orgId, owner.id);
 	});
 
 	async function set(args: Record<string, unknown>) {
@@ -115,6 +100,18 @@ describe("getServedView", () => {
 
 		expect(served?.updated_at).toBe(before?.updated_at);
 		expect(served?.compiled_code).toBe(before?.compiled_code);
+	});
+
+	it("lists the same metadata a single read projects, stale build included", async () => {
+		await set({ source_code: SOURCE });
+		const projected = async () => projectView((await getView(orgId, "board"))!);
+		const fresh = await projected();
+		expect(await listViews(orgId)).toEqual([fresh]);
+
+		await makeStale();
+		const stale = await projected();
+		expect(stale.content_hash).not.toBe(fresh.content_hash);
+		expect(await listViews(orgId)).toEqual([stale]);
 	});
 
 	it("never rebuilds a caller-supplied bundle", async () => {

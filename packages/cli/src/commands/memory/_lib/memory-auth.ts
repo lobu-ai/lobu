@@ -6,7 +6,6 @@ import {
   getToken,
   resolveContext,
   setActiveOrg as setContextActiveOrg,
-  setMemoryUrl as setContextMemoryUrl,
 } from "../../../internal/index.js";
 import { readMcpBinding, validateOrgSlug } from "../../../internal/context.js";
 import {
@@ -18,8 +17,6 @@ import { ValidationError } from "./errors.js";
 export interface MemorySession {
   mcpUrl: string;
   org?: string;
-  tokenType?: string;
-  updatedAt?: string;
 }
 
 export function normalizeMcpUrl(input: string): string {
@@ -71,10 +68,6 @@ export async function setActiveOrg(orgSlug: string, context?: string) {
   );
 }
 
-export async function setActiveMcpUrl(mcpUrl: string, context?: string) {
-  await setContextMemoryUrl(mcpUrl, context);
-}
-
 export async function getActiveSession(context?: string): Promise<{
   session: MemorySession | null;
   key: string | null;
@@ -84,8 +77,6 @@ export async function getActiveSession(context?: string): Promise<{
     session: {
       mcpUrl: key,
       org,
-      tokenType: "Bearer",
-      updatedAt: new Date().toISOString(),
     },
     key,
   };
@@ -235,7 +226,6 @@ export async function getUsableToken(
       session: {
         mcpUrl,
         org: orgFromMcpUrl(mcpUrl) ?? undefined,
-        tokenType: "Bearer",
       },
     };
   }
@@ -287,8 +277,6 @@ export async function getUsableToken(
     session: {
       mcpUrl: sessionUrl,
       org,
-      tokenType: "Bearer",
-      updatedAt: new Date().toISOString(),
     },
   };
 }

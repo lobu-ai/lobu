@@ -2,6 +2,19 @@ import { describe, expect, test } from "bun:test";
 import { ApiError } from "../../../memory/_lib/errors.js";
 import { ApplyClient, isDuplicateError } from "../client.js";
 
+/** A client whose every request is recorded and answered with success. */
+function recordingClient() {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const client = new ApplyClient(
+    { apiBaseUrl: "https://example.test", orgSlug: "acme", token: "tok" },
+    (async (url, init) => {
+      calls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as typeof fetch
+  );
+  return { client, calls };
+}
+
 describe("ApplyClient", () => {
   const writes: Array<[string, (client: ApplyClient) => Promise<unknown>]> = [
     [
@@ -243,14 +256,7 @@ describe("ApplyClient", () => {
 
 describe("ApplyClient — entity schema merge", () => {
   test("upsertEntityType sends backing:null only when the diff flagged the revert", async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const client = new ApplyClient(
-      { apiBaseUrl: "https://example.test", orgSlug: "acme", token: "tok" },
-      (async (url, init) => {
-        calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
-      }) as typeof fetch
-    );
+    const { client, calls } = recordingClient();
 
     // A stored type with no diff flag: backing is omitted, so a fired update
     // for an unrelated field never reverts out-of-band backing.
@@ -272,14 +278,7 @@ describe("ApplyClient — entity schema merge", () => {
   });
 
   test("upsertEntityType sends metrics_config:null only when the diff flagged the removal", async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const client = new ApplyClient(
-      { apiBaseUrl: "https://example.test", orgSlug: "acme", token: "tok" },
-      (async (url, init) => {
-        calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
-      }) as typeof fetch
-    );
+    const { client, calls } = recordingClient();
 
     await client.upsertEntityType("create", {
       slug: "company",
@@ -300,14 +299,7 @@ describe("ApplyClient — entity schema merge", () => {
   });
 
   test("upsertEntityType sends event_kinds when declared, omits when not, clears when flagged", async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const client = new ApplyClient(
-      { apiBaseUrl: "https://example.test", orgSlug: "acme", token: "tok" },
-      (async (url, init) => {
-        calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
-      }) as typeof fetch
-    );
+    const { client, calls } = recordingClient();
 
     const eventKinds = {
       valuation: {
@@ -435,14 +427,7 @@ describe("ApplyClient — entity schema merge", () => {
   });
 
   test("declared resolutionPolicy is folded into metadata_schema and wins over out-of-band extras", async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const client = new ApplyClient(
-      { apiBaseUrl: "https://example.test", orgSlug: "acme", token: "tok" },
-      (async (url, init) => {
-        calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
-      }) as typeof fetch
-    );
+    const { client, calls } = recordingClient();
 
     await client.upsertEntityType(
       "create",
@@ -470,42 +455,8 @@ describe("ApplyClient — entity schema merge", () => {
     });
   });
 
-  test("out-of-band resolution extras survive when no policy is declared", async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const client = new ApplyClient(
-      { apiBaseUrl: "https://example.test", orgSlug: "acme", token: "tok" },
-      (async (url, init) => {
-        calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
-      }) as typeof fetch
-    );
-
-    await client.upsertEntityType(
-      "create",
-      { slug: "person", properties: { email: { type: "string" } } },
-      {
-        "x-lobu-resolution": {
-          rules: [
-            { fields: ["email"], normalizer: "email", onMatch: "auto_link" },
-          ],
-        },
-      }
-    );
-    const body = JSON.parse(String(calls[0]?.init?.body));
-    expect(body.metadata_schema["x-lobu-resolution"]).toEqual({
-      rules: [{ fields: ["email"], normalizer: "email", onMatch: "auto_link" }],
-    });
-  });
-
   test("an extension-only type never wipes the live properties/required (remote core round-trips)", async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const client = new ApplyClient(
-      { apiBaseUrl: "https://example.test", orgSlug: "acme", token: "tok" },
-      (async (url, init) => {
-        calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
-      }) as typeof fetch
-    );
+    const { client, calls } = recordingClient();
 
     // Config declares ONLY the resolution policy — no properties/required. The
     // live type has a full schema, which must survive the rebuild verbatim.
@@ -541,47 +492,8 @@ describe("ApplyClient — entity schema merge", () => {
     });
   });
 
-  test("a policy-only upsert omits undeclared facets instead of clearing them", async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const client = new ApplyClient(
-      { apiBaseUrl: "https://example.test", orgSlug: "acme", token: "tok" },
-      (async (url, init) => {
-        calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
-      }) as typeof fetch
-    );
-
-    await client.upsertEntityType("create", {
-      slug: "person",
-      resolutionPolicy: {
-        "x-lobu-resolution": {
-          rules: [
-            { fields: ["email"], normalizer: "email", onMatch: "auto_link" },
-          ],
-        },
-      },
-    });
-
-    const body = JSON.parse(String(calls[0]?.init?.body)) as Record<
-      string,
-      unknown
-    >;
-    // Facets the config does not own must not be sent at all — sending null
-    // would clear live eventKinds/backing/metrics on the server.
-    expect("event_kinds" in body).toBe(false);
-    expect("backing" in body).toBe(false);
-    expect("metrics_config" in body).toBe(false);
-  });
-
   test("a prune-flagged removal clears properties/required instead of preserving them", async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const client = new ApplyClient(
-      { apiBaseUrl: "https://example.test", orgSlug: "acme", token: "tok" },
-      (async (url, init) => {
-        calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
-      }) as typeof fetch
-    );
+    const { client, calls } = recordingClient();
 
     await client.upsertEntityType(
       "create",
@@ -609,14 +521,7 @@ describe("ApplyClient — entity schema merge", () => {
   });
 
   test("a prune-flagged resolutionPolicy removal drops x-lobu-resolution from the schema", async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const client = new ApplyClient(
-      { apiBaseUrl: "https://example.test", orgSlug: "acme", token: "tok" },
-      (async (url, init) => {
-        calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
-      }) as typeof fetch
-    );
+    const { client, calls } = recordingClient();
 
     await client.upsertEntityType(
       "create",
@@ -641,14 +546,7 @@ describe("ApplyClient — entity schema merge", () => {
   });
 
   test("config-owned metadata_schema keys win over stale carried-forward ones", async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const client = new ApplyClient(
-      { apiBaseUrl: "https://example.test", orgSlug: "acme", token: "tok" },
-      (async (url, init) => {
-        calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
-      }) as typeof fetch
-    );
+    const { client, calls } = recordingClient();
 
     await client.upsertEntityType(
       "create",

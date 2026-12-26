@@ -315,21 +315,6 @@
         "typescript": "^5.8.3",
       },
     },
-    "packages/plugin-mcp": {
-      "name": "@lobu/plugin-mcp",
-      "version": "0.0.0",
-      "dependencies": {
-        "@lobu/core": "workspace:*",
-        "@lobu/plugin-api": "workspace:*",
-        "@lobu/plugin-toolkit": "workspace:*",
-        "@mariozechner/pi-coding-agent": "^0.73.1",
-        "@sinclair/typebox": "^0.34.33",
-      },
-      "devDependencies": {
-        "@types/node": "^20.19.9",
-        "typescript": "^5.8.3",
-      },
-    },
     "packages/plugin-media": {
       "name": "@lobu/plugin-media",
       "version": "0.0.0",
@@ -1083,8 +1068,6 @@
     "@lobu/plugin-conversations": ["@lobu/plugin-conversations@workspace:packages/plugin-conversations"],
 
     "@lobu/plugin-host": ["@lobu/plugin-host@workspace:packages/plugin-host"],
-
-    "@lobu/plugin-mcp": ["@lobu/plugin-mcp@workspace:packages/plugin-mcp"],
 
     "@lobu/plugin-media": ["@lobu/plugin-media@workspace:packages/plugin-media"],
 

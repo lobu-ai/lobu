@@ -7,35 +7,15 @@ import {
 import { executePlan } from "../apply-cmd.js";
 import { ApplyClient, type RemoteAutomation } from "../client.js";
 import { buildAttributionAndOwned, toBaseline } from "../deployment.js";
-import type { DesiredAutomation, DesiredState } from "../desired-state.js";
+import type { DesiredAutomation } from "../desired-state.js";
 import { computeDiff, type RemoteSnapshot } from "../diff.js";
 import { mapProjectToDesiredState } from "../map-config.js";
-
-function emptyState(): DesiredState {
-  return {
-    agents: [],
-    prune: false,
-    memorySchema: { entityTypes: [], relationshipTypes: [] },
-    automations: [],
-    connectors: { definitions: [], authProfiles: [], connections: [] },
-    providers: [],
-    requiredSecrets: [],
-  };
-}
+import { emptyRemote, emptyState } from "./fixtures.js";
 
 function snapshot(automation: RemoteAutomation): RemoteSnapshot {
-  return {
-    agents: [],
-    agentSettings: new Map(),
-    entityTypes: [],
-    relationshipTypes: [],
+  return emptyRemote({
     automations: [automation],
-    connectorDefinitions: [],
-    authProfiles: [],
-    connections: [],
-    feedsByConnectionId: new Map(),
-    inferenceProviders: [],
-  };
+  });
 }
 
 describe("Automation execution config", () => {

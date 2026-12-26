@@ -385,6 +385,7 @@ describe('RedditConnector runtime', () => {
     }) as typeof fetch;
 
     const connector = new RedditConnector();
+    connector.RATE_LIMIT_MS = 0;
     const result = await runSync(connector, {
       feedKey: 'posts',
       config: { subreddit: 'lobu' },
@@ -1042,7 +1043,7 @@ describe('RedditConnector live source reads', () => {
         ...readOptions,
         match: { path: 'subreddit', values: ['lobu'] },
       })
-    ).rejects.toThrow('do not support match filters');
+    ).rejects.toThrow("cannot filter on 'subreddit'");
 
     globalThis.fetch = (async () => listing([redditPost('loop')], 't3_loop')) as typeof fetch;
     await expect(

@@ -14,6 +14,7 @@ import {
 	type AppInstallationStore,
 	createPostgresAppInstallationStore,
 } from "../../lobu/stores/app-installation-store.js";
+import { tryGetOrgId } from "../../lobu/stores/org-context.js";
 import { PostgresSecretStore } from "../../lobu/stores/postgres-secret-store.js";
 // inference_providers row access (per-modality custom upstreams) — the store
 // owns the SQL + api_key_ref decrypt; core-services owns org resolution.
@@ -49,13 +50,12 @@ import { UserAuthProfileStore } from "../auth/settings/user-auth-profile-store.j
 import { UserAgentsStore } from "../auth/user-agents-store.js";
 import { AutomationSubscriptionService } from "../channels/automation-subscription-service.js";
 import { registerBuiltInCommands } from "../commands/built-in-commands.js";
-import type { AgentConfig, GatewayConfig } from "../config/index.js";
+import type { GatewayConfig } from "../config/index.js";
 import { ConversationStateStore } from "../connections/conversation-state-store.js";
 import { sweepStalePendingInteractions } from "../connections/pending-interaction-store.js";
 import { createGatewayStateAdapter } from "../connections/state-adapter.js";
 import type { RuntimeProviderCredentialResolver } from "../embedded.js";
 import { ArtifactStore } from "../files/artifact-store.js";
-import { WorkerGateway } from "../worker-dispatch/worker-gateway.js";
 import type { IMessageQueue } from "../infrastructure/queue/index.js";
 import { QueueProducer, RunsQueue } from "../infrastructure/queue/index.js";
 import { sweepCompletedRuns } from "../infrastructure/queue/runs-queue.js";
@@ -71,22 +71,16 @@ import {
 	AwsSecretsManagerSecretStore,
 	SecretStoreRegistry,
 } from "../secrets/index.js";
-import { InMemoryAgentStore } from "../stores/in-memory-agent-store.js";
 import { sweepExpiredRateLimits, sweepExpiredQuotaHistory } from "../utils/rate-limiter.js";
 import { BedrockModelCatalog } from "./bedrock-model-catalog.js";
 import { BedrockOpenAIService } from "./bedrock-openai-service.js";
-import {
-	buildRegistryMap,
-	DeclaredAgentRegistry,
-	entryFromAgentConfig,
-} from "./declared-agent-registry.js";
+import { DeclaredAgentRegistry } from "./declared-agent-registry.js";
 import { ImageGenerationService } from "./image-generation-service.js";
 import type {
 	InferenceProviderConfigSource,
 	InferenceProviderCredentialSource,
 } from "./inference-provider-source.js";
 import { InstructionService } from "./instruction-service.js";
-import { ProviderConfigResolver } from "./provider-config-resolver.js";
 import {
 	ProviderRegistryService,
 	resolveProviderRegistryPath,
@@ -143,12 +137,10 @@ export class CoreServices {
 	// Bundled Provider Registry
 	// ============================================================================
 	private providerRegistryService?: ProviderRegistryService;
-	private providerConfigResolver?: ProviderConfigResolver;
 
 	// ============================================================================
 	// Worker Gateway
 	// ============================================================================
-	private workerGateway?: WorkerGateway;
 
 	// ============================================================================
 	// Agent Configuration Services
@@ -179,21 +171,14 @@ export class CoreServices {
 
 
 	// ============================================================================
-	// Agent Sub-Stores (injectable — host can provide its own implementations)
+	// Agent Sub-Stores (provided by the host)
 	// ============================================================================
-	private configStore?: AgentConfigStore;
-	private connectionStore?: AgentConnectionStore;
+	private readonly configStore: AgentConfigStore;
+	private readonly connectionStore: AgentConnectionStore;
 	private appInstallationStore?: AppInstallationStore;
 
-	// SDK-embedded agents (passed via `GatewayConfig.agents`). lobu.config.ts
-	// file-declared agents have been moved out of the gateway boot path —
-	// they enter Postgres via `lobu apply`.
-	private configAgents: AgentConfig[] = [];
-
 	// Options stored for deferred initialization
-	private options?: {
-		configStore?: AgentConfigStore;
-		connectionStore?: AgentConnectionStore;
+	private options: {
 		providerRegistry?: ProviderRegistryEntry[];
 		secretStore?: SecretStoreRegistry;
 		providerCredentialResolver?: RuntimeProviderCredentialResolver;
@@ -204,9 +189,9 @@ export class CoreServices {
 
 	constructor(
 		private readonly config: GatewayConfig,
-		options?: {
-			configStore?: AgentConfigStore;
-			connectionStore?: AgentConnectionStore;
+		options: {
+			configStore: AgentConfigStore;
+			connectionStore: AgentConnectionStore;
 			providerRegistry?: ProviderRegistryEntry[];
 			secretStore?: SecretStoreRegistry;
 			providerCredentialResolver?: RuntimeProviderCredentialResolver;
@@ -215,16 +200,15 @@ export class CoreServices {
 		},
 	) {
 		this.options = options;
-		if (options?.configStore) this.configStore = options.configStore;
-		if (options?.connectionStore)
-			this.connectionStore = options.connectionStore;
+		this.configStore = options.configStore;
+		this.connectionStore = options.connectionStore;
 	}
 
-	getConfigStore(): AgentConfigStore | undefined {
+	getConfigStore(): AgentConfigStore {
 		return this.configStore;
 	}
 
-	getConnectionStore(): AgentConnectionStore | undefined {
+	getConnectionStore(): AgentConnectionStore {
 		return this.connectionStore;
 	}
 
@@ -340,7 +324,7 @@ export class CoreServices {
 		}
 
 		const stateAdapter =
-			this.options?.stateAdapter ?? createGatewayStateAdapter();
+			this.options.stateAdapter ?? createGatewayStateAdapter();
 		await stateAdapter.connect();
 		const sessionStore = new StateAdapterSessionStore(
 			new ConversationStateStore(stateAdapter),
@@ -368,7 +352,7 @@ export class CoreServices {
 
 		const defaultSecretStore = new PostgresSecretStore();
 		this.secretStore =
-			this.options?.secretStore ??
+			this.options.secretStore ??
 			new SecretStoreRegistry(
 				defaultSecretStore,
 				{ secret: defaultSecretStore },
@@ -397,28 +381,6 @@ export class CoreServices {
 		// for agent settings + metadata; the AgentSettingsStore / AgentMetadataStore
 		// wrappers below add the declared-agent overlay and convenience helpers
 		// without duplicating the storage layer.
-		if (!this.configStore || !this.connectionStore) {
-			if (this.config.agents?.length) {
-				const inMemoryStore = new InMemoryAgentStore();
-				if (!this.configStore) this.configStore = inMemoryStore;
-				if (!this.connectionStore) this.connectionStore = inMemoryStore;
-
-				await this.populateStoreFromAgentConfigs(
-					inMemoryStore,
-					this.config.agents,
-				);
-				logger.debug(
-					`Agent sub-stores initialized (in-memory, ${this.config.agents.length} agent(s) from config)`,
-				);
-			} else {
-				throw new Error(
-					"No agent sub-stores configured: provide configStore/connectionStore via CoreServices options, or pass agents via GatewayConfig.agents. (lobu.config.ts is no longer read at gateway boot — push agents with `lobu apply`.)",
-				);
-			}
-		} else {
-			logger.debug("Using host-provided agent sub-stores (embedded mode)");
-		}
-
 		this.agentSettingsStore = new AgentSettingsStore(this.configStore);
 		this.agentMetadataStore = new AgentMetadataStore(this.configStore);
 		logger.debug(
@@ -481,14 +443,8 @@ export class CoreServices {
 			throw new Error("Secret store must be initialized before auth services");
 		}
 
-		// Declared registry: read-only snapshot of SDK-declared agents (passed
-		// via `GatewayConfig.agents`). No second copy is kept — declared
-		// settings live in memory.
+		// Declared registry: empty, because every agent lives in Postgres.
 		this.declaredAgentRegistry = new DeclaredAgentRegistry();
-		this.declaredAgentRegistry.replaceAll(buildRegistryMap(this.configAgents));
-		// Plumb registry into the settings store so getSettings
-		// returns declared settings for declared agents (no second copy exists
-		// by design — see one-shot cleanup below).
 		this.agentSettingsStore.setDeclaredAgents(this.declaredAgentRegistry);
 
 		// User-scoped auth profile store: durable per-(userId, agentId)
@@ -501,7 +457,7 @@ export class CoreServices {
 			declaredAgents: this.declaredAgentRegistry,
 			userAuthProfiles: this.userAuthProfileStore,
 			secretStore: this.secretStore,
-			runtimeCredentialResolver: this.options?.providerCredentialResolver,
+			runtimeCredentialResolver: this.options.providerCredentialResolver,
 			agentOwnerResolver: async (agentId) =>
 				(await this.agentSettingsStore?.getMetadata(agentId))?.owner.userId,
 			agentOrgResolver: async (agentId) =>
@@ -514,26 +470,6 @@ export class CoreServices {
 			this.authProfilesManager,
 		);
 		this.artifactStore = new ArtifactStore();
-
-		// Embedded SDK mode: per-agent in-memory credentials supplied via
-		// `provider.key` are exposed as ephemeral profiles. Credentials with
-		// a `secretRef` come through the declared registry (no separate
-		// ephemeral copy needed).
-		if (this.configAgents.length > 0) {
-			for (const agent of this.configAgents) {
-				for (const provider of agent.providers || []) {
-					if (!provider.key || provider.secretRef) continue;
-					this.authProfilesManager.registerEphemeralProfile({
-						agentId: agent.id,
-						provider: provider.id,
-						credential: provider.key,
-						authType: "api-key",
-						label: `${provider.id} (from config)`,
-						makePrimary: true,
-					});
-				}
-			}
-		}
 
 		logger.debug(
 			"Auth profile, model preference, transcription, and image generation services initialized",
@@ -554,7 +490,7 @@ export class CoreServices {
 
 		// Load providers.json first so subscription OAuth configs (and config-
 		// driven API-key providers) come from data, not hard-coded TS.
-		const injectedProviders = this.options?.providerRegistry;
+		const injectedProviders = this.options.providerRegistry;
 		if (injectedProviders) {
 			this.providerRegistryService = new ProviderRegistryService(
 				undefined,
@@ -574,12 +510,9 @@ export class CoreServices {
 				);
 			}
 		}
-		this.providerConfigResolver = new ProviderConfigResolver(
-			this.providerRegistryService,
-		);
 
 		const configProvidersEarly =
-			await this.providerConfigResolver.getProviderConfigs();
+			await this.providerRegistryService.getProviderConfigs();
 		const oauthLoaded = loadOAuthProvidersFromConfigs(configProvidersEarly);
 		if (oauthLoaded.length === 0) {
 			logger.warn(
@@ -632,8 +565,8 @@ export class CoreServices {
 		logger.debug("Bedrock provider module registered");
 
 		this.transcriptionService?.setProviderConfigSource(() =>
-			this.providerConfigResolver
-				? this.providerConfigResolver.getProviderConfigs()
+			this.providerRegistryService
+				? this.providerRegistryService.getProviderConfigs()
 				: Promise.resolve({}),
 		);
 
@@ -776,13 +709,9 @@ export class CoreServices {
 		this.mcpProxy = new McpProxy(this.mcpConfigService, {
 			toolCache: mcpToolCache,
 			agentSettingsStore: this.agentSettingsStore,
-			isReadOnlyLobuTool: this.options?.isReadOnlyLobuTool,
+			isReadOnlyLobuTool: this.options.isReadOnlyLobuTool,
 		});
 		logger.debug("MCP proxy initialized");
-
-		// Initialize worker gateway
-		this.workerGateway = new WorkerGateway(this.queue);
-		logger.debug("Worker gateway initialized");
 
 		// Initialize all registered modules
 		await moduleRegistry.initAll();
@@ -805,36 +734,6 @@ export class CoreServices {
 			automationSubscriptionService: this.getAutomationSubscriptionService(),
 		});
 		logger.debug("Command registry initialized with built-in commands");
-	}
-
-	// ============================================================================
-	// SDK-Embedded Helpers
-	// ============================================================================
-
-	private async populateStoreFromAgentConfigs(
-		store: InMemoryAgentStore,
-		agents: AgentConfig[],
-	): Promise<void> {
-		for (const agent of agents) {
-			await store.saveMetadata(agent.id, {
-				agentId: agent.id,
-				name: agent.name,
-				description: agent.description,
-				owner: { platform: "system", userId: "config" },
-				createdAt: Date.now(),
-			});
-			await store.saveSettings(agent.id, {
-				...entryFromAgentConfig(agent).settings,
-				updatedAt: Date.now(),
-			} as any);
-		}
-
-		// Store agent configs for credential seeding and connection seeding later
-		this.configAgents = agents;
-	}
-
-	getConfigAgents(): AgentConfig[] {
-		return this.configAgents;
 	}
 
 	// ============================================================================
@@ -888,18 +787,21 @@ export class CoreServices {
 	}
 
 	/**
-	 * Resolve an agent's owning organization id from `public.agents`. Used by
-	 * the secret proxy to compute the `expectedOrganizationId` it hands to
-	 * placeholder lookups. No cache — the SecretProxy is called once per
-	 * upstream request, and a SELECT by primary key on `agents.id` is cheap
-	 * enough that we'd rather avoid the staleness window of a TTL cache.
+	 * Resolve an agent's owning organization id. The ambient org wins; without
+	 * one the id is looked up in `public.agents`, and an id that several orgs own
+	 * (`lobu-builder` exists in every org) resolves to null rather than to an
+	 * arbitrary tenant. No cache — the SecretProxy is called once per upstream
+	 * request, and this SELECT is cheap enough that we'd rather avoid the
+	 * staleness window of a TTL cache.
 	 */
 	private async resolveAgentOrgId(agentId: string): Promise<string | null> {
+		const ambient = tryGetOrgId();
+		if (ambient) return ambient;
 		const sql = getDb();
 		const rows = (await sql`
-      SELECT organization_id FROM agents WHERE id = ${agentId} LIMIT 1
+      SELECT organization_id FROM agents WHERE id = ${agentId} LIMIT 2
     `) as Array<{ organization_id?: string }>;
-		return rows[0]?.organization_id ?? null;
+		return rows.length === 1 ? (rows[0]?.organization_id ?? null) : null;
 	}
 
 	/**
@@ -964,10 +866,6 @@ export class CoreServices {
 	getSecretStore(): SecretStoreRegistry {
 		if (!this.secretStore) throw new Error("Secret store not initialized");
 		return this.secretStore;
-	}
-
-	getWorkerGateway(): WorkerGateway | undefined {
-		return this.workerGateway;
 	}
 
 	getMcpProxy(): McpProxy | undefined {
@@ -1079,10 +977,6 @@ export class CoreServices {
 
 	getProviderRegistryService(): ProviderRegistryService | undefined {
 		return this.providerRegistryService;
-	}
-
-	getProviderConfigResolver(): ProviderConfigResolver | undefined {
-		return this.providerConfigResolver;
 	}
 
 	getExternalAuthClient(): ExternalAuthClient | undefined {

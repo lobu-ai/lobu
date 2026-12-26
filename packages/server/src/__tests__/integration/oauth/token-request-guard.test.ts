@@ -1,10 +1,10 @@
 import { Hono } from 'hono';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { OAuthClientsStore } from '../../../auth/oauth/clients';
+import { hashClientSecret, OAuthClientsStore } from '../../../auth/oauth/clients';
 import { OAuthProvider } from '../../../auth/oauth/provider';
 import { oauthRoutes } from '../../../auth/oauth/routes';
 import { hashToken } from '../../../auth/oauth/utils';
-import { pgTextArray } from '../../../db/client';
+import { type DbClient, pgTextArray } from '../../../db/client';
 import type { Env } from '../../../index';
 import { resetRateLimiterForTests } from '../../../utils/rate-limiter';
 import { initWorkspaceProvider } from '../../../workspace';
@@ -13,6 +13,7 @@ import { captureLogEvents } from '../../setup/test-helpers';
 import {
   addUserToOrganization,
   createTestOrganization,
+  createTestSession,
   createTestUser,
 } from '../../setup/test-fixtures';
 
@@ -214,6 +215,26 @@ describe('OAuth token request guards', () => {
     }
   );
 
+  it.each([
+    '/oauth/register',
+    '/oauth/device_authorization',
+    '/oauth/device/email',
+    '/oauth/device/approve',
+    '/oauth/revoke',
+  ])('rejects a JSON body that is not an object at %s', async (path) => {
+    const { cookieHeader } = await createTestSession((await createTestUser()).id);
+    for (const body of ['null', '[]', '"text"', '5']) {
+      const response = await post(appForPeer(), path, body, { Cookie: cookieHeader, Origin: 'http://localhost' }, {
+        ...TEST_ENV,
+        // The secret the test session cookie is signed with.
+        BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
+      });
+      const text = await response.text();
+      expect(response.status, `${body}: ${text}`).toBe(400);
+      expect(JSON.parse(text)).toMatchObject({ error: 'invalid_request' });
+    }
+  });
+
   it('rejects duplicate form parameters instead of choosing an ambiguous credential', async () => {
     const response = await post(appForPeer(), TOKEN_PATHS[0],
       'grant_type=refresh_token&client_id=one&client_id=two&refresh_token=fake',
@@ -275,6 +296,20 @@ describe('OAuth token request guards', () => {
     const valid = await post(app, TOKEN_PATHS[1],
       new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken }), headers);
     expect(valid.status).toBe(200);
+  });
+
+  it('checks a client secret without blocking other requests', async () => {
+    const stored = { client_secret: await hashClientSecret('right-secret'), client_secret_expires_at: null };
+    // Answers without I/O, so only the hash itself can let other work run.
+    const store = new OAuthClientsStore((async () => [stored]) as unknown as DbClient);
+    for (const [secret, valid] of [['right-secret', true], ['wrong-secret', false]] as const) {
+      let otherWorkRan = false;
+      setImmediate(() => { otherWorkRan = true; });
+      expect(await store.verifyClientCredentials('client', secret)).toBe(valid);
+      expect(otherWorkRan).toBe(true);
+    }
+    stored.client_secret = 'not-a-hash';
+    expect(await store.verifyClientCredentials('client', 'right-secret')).toBe(false);
   });
 
   describe('refused token requests', () => {

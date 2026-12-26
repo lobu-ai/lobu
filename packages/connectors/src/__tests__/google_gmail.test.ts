@@ -932,6 +932,22 @@ describe('Gmail drafts and threaded replies', () => {
     expect(decoded).toBe(unicodeSubject);
   });
 
+  test('encodes non-ASCII display names and leaves the addresses readable', async () => {
+    const { run, sent } = compose([]);
+    const input = {
+      to: '"Yılmaz, Ayşe" <ayse@example.com>, "Smith, Bob" <bob@example.com>',
+      cc: 'Zoë <zoe@example.com>, plain@example.com',
+      subject: 'Hello',
+      body: 'Merhaba',
+    };
+    expect((await run('send_email', input)).success).toBe(true);
+    const { headers, rawHeaders } = sent();
+    expect([...rawHeaders].every((char) => char.charCodeAt(0) < 128)).toBe(true);
+    const word = (text: string) => `=?UTF-8?B?${Buffer.from(text, 'utf-8').toString('base64')}?=`;
+    expect(headers.get('to')).toBe(`${word('Yılmaz, Ayşe')} <ayse@example.com>, "Smith, Bob" <bob@example.com>`);
+    expect(headers.get('cc')).toBe(`${word('Zoë')} <zoe@example.com>, plain@example.com`);
+  });
+
   test('create_draft without thread_id still requires a recipient and subject', async () => {
     const { run, posts } = compose([]);
     const result = await run('create_draft', { subject: 'Hello', body: 'Hi' });

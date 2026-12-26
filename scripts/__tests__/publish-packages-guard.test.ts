@@ -37,7 +37,7 @@ function unpublishableManifest() {
       "@lobu/core": "workspace:*",
       "@lobu/plugin-api": "workspace:*",
       "@lobu/plugin-host": "workspace:*",
-      "@lobu/plugin-mcp": "workspace:*",
+      "@lobu/plugin-media": "workspace:*",
       "@lobu/plugin-memory": "workspace:*",
     },
   };
@@ -74,9 +74,9 @@ describe("rewriteWorkspaceRefs publishability guard", () => {
         rewriteWorkspaceRefs({
           name: "@lobu/unpublishable-fixture",
           version: "14.3.0",
-          [section]: { "@lobu/plugin-mcp": "1.2.3" },
+          [section]: { "@lobu/plugin-media": "1.2.3" },
         })
-      ).toThrow(/@lobu\/plugin-mcp/);
+      ).toThrow(/@lobu\/plugin-media/);
     }
   });
 
@@ -98,9 +98,11 @@ describe("rewriteWorkspaceRefs publishability guard", () => {
       name: "@lobu/cli",
       version: "14.3.0",
       dependencies: {},
-      devDependencies: { "@lobu/plugin-mcp": "workspace:*" },
+      devDependencies: { "@lobu/plugin-media": "workspace:*" },
     }) as { devDependencies: Record<string, string> };
-    expect(pkg.devDependencies["@lobu/plugin-mcp"]).not.toContain("workspace:");
+    expect(pkg.devDependencies["@lobu/plugin-media"]).not.toContain(
+      "workspace:"
+    );
   });
 
   it("still rejects a workspace ref outside the @lobu scope", () => {

@@ -107,6 +107,15 @@ const note = (organizationId: string, originId: string, supersedesEventId?: numb
 	supersedesEventId,
 });
 
+/**
+ * The stream heard nothing before this write: an earlier leaked invalidation
+ * would arrive in an earlier frame, or in the same batch beside the marker.
+ */
+async function expectFirstInvalidationIsMarker(stream: OpenStream, organizationId: string) {
+	const marker = await insertEvent(note(organizationId, "marker"));
+	expect(namedEvents(await stream.waitFor(isContentInvalidation))).toEqual([`event:${marker.id}`]);
+}
+
 /** Write one event from a separate Node process through the canonical insert path. */
 async function insertEventInOtherProcess(organizationId: string, originId: string) {
 	const script = `
@@ -147,7 +156,7 @@ describe("cross-replica content invalidation", () => {
 			await insertEventInOtherProcess(org.id, `cross-process-${Date.now()}`);
 			expect(await stream.waitFor(isContentInvalidation)).not.toBeNull();
 			// Tenant isolation: the other org's stream never hears about it.
-			expect(await otherStream.waitFor(isContentInvalidation, 500)).toBeNull();
+			await expectFirstInvalidationIsMarker(otherStream, other.id);
 		} finally {
 			stream.close();
 			otherStream.close();
@@ -167,15 +176,11 @@ describe("cross-replica content invalidation", () => {
 					throw new Error("rollback");
 				})
 				.catch(() => undefined);
-			expect(await stream.waitFor(isContentInvalidation, 1_000)).toBeNull();
 
-			await getTestDb().begin(async (tx) => {
-				await insertEvent(
-					{ entityIds: [], organizationId: org.id, originId: "committed", semanticType: "note", title: "committed" },
-					{ sql: tx as never },
-				);
-			});
-			expect(await stream.waitFor(isContentInvalidation)).not.toBeNull();
+			// The committed write is the first the stream hears of.
+			const committed = await getTestDb().begin((tx) =>
+				insertEvent(note(org.id, "committed"), { sql: tx as never }));
+			expect(namedEvents(await stream.waitFor(isContentInvalidation))).toEqual([`event:${committed.id}`]);
 		} finally {
 			stream.close();
 		}
@@ -233,14 +238,16 @@ describe("cross-replica content invalidation", () => {
 		try {
 			const before = stream.frames.length;
 			// Kill this process's LISTEN backend: NOTIFYs sent before it
-			// re-subscribes are lost, so clients must re-read durable state.
-			await getTestDb()`
+			// re-subscribes are lost, so clients must re-read durable state. Every
+			// channel shares it, so its last statement may be another's UNLISTEN.
+			const killed = await getTestDb()`
 				SELECT pg_terminate_backend(pid)
 				FROM pg_stat_activity
 				WHERE datname = current_database()
 				  AND pid <> pg_backend_pid()
-				  AND query ILIKE 'listen%'
+				  AND query ~* '^(un)?listen'
 			`;
+			expect(killed.length).toBeGreaterThan(0);
 			const resync = await stream.waitFor((frame) => frame.startsWith("event: connected"), 10_000, before);
 			expect(resync).not.toBeNull();
 
@@ -283,7 +290,7 @@ describe("cross-replica content invalidation", () => {
 				WHERE organization_id = ${org.id} AND origin_type = 'tool_invocation'
 			`;
 			expect(audits.length).toBeGreaterThan(0);
-			expect(await stream.waitFor(isContentInvalidation, 1_000)).toBeNull();
+			await expectFirstInvalidationIsMarker(stream, org.id);
 		} finally {
 			stream.close();
 		}

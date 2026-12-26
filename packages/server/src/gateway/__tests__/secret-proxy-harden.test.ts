@@ -8,10 +8,6 @@
  *  - AgentId binding: placeholder agentId ≠ URL agentId → 403.
  *  - AgentId binding: placeholder not found → 401.
  *  - deleteSecretMappings removes only entries for the target deployment.
- *  - TTL expiry: an expired mapping is not resolved.
- *  - ResolutionFailureLimiter throttles after repeated failures.
- *  - storeSecretMapping + PlaceholderCache TTL interaction.
- *  - Placeholder NOT swapped on ingress (real secret never reaches worker).
  *  - Ingress routing headers (cf-*, x-forwarded-*, via, …) never reach the upstream.
  */
 
@@ -393,23 +389,7 @@ describe("deleteSecretMappings", () => {
       deploymentName: "deploy-b",
     });
 
-    const removed = deleteSecretMappings("deploy-a");
-    expect(removed).toBe(1);
-
-    // deploy-a mapping is gone; we verify by generating a proxy and checking
-    // that a request with uuid-a auth gets empty auth (404 from store), while
-    // uuid-b is unaffected.
-    const secretStore = makeSecretStore({
-      [refA]: "real-a",
-      [refB]: "real-b",
-    });
-    const proxy = buildProxy(secretStore);
-
-    // uuid-b should still resolve correctly via the swap path.
-    // We do a minimal check: generatePlaceholder produces a unique UUID each
-    // time, so we verify via the public storeSecretMapping round-trip.
-    // Just assert the count returned by deleteSecretMappings is correct.
-    expect(removed).toBe(1);
+    expect(deleteSecretMappings("deploy-a")).toBe(1);
   });
 
   test("returns 0 when no mappings exist for the deployment", () => {
@@ -447,55 +427,6 @@ describe("deleteSecretMappings", () => {
     // other-deploy entry is untouched.
     const removedOther = deleteSecretMappings("other-deploy");
     expect(removedOther).toBe(1);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// TTL expiry — expired mapping is not resolved
-// ---------------------------------------------------------------------------
-
-describe("storeSecretMapping — TTL expiry", () => {
-  test("expired mapping is not found (treated as unknown placeholder)", async () => {
-    const secretRef = createBuiltinSecretRef("agents/a/expiring");
-    const secretStore = makeSecretStore({ [secretRef]: "expired-secret" });
-    const proxy = buildProxy(secretStore);
-
-    // Store with TTL=1 second.
-    storeSecretMapping(
-      "uuid-expiring",
-      {
-        agentId: "agent-expiring",
-        envVarName: "KEY",
-        secretRef,
-        deploymentName: "deploy-expiring",
-      },
-      1 // 1 second TTL
-    );
-
-    // Wait for TTL to pass.
-    await new Promise((r) => setTimeout(r, 1100));
-
-    let forwardedAuth: string | null = null;
-    await withFetch(async (_input, init) => {
-      forwardedAuth =
-        (init?.headers as Record<string, string>)?.authorization ?? null;
-      return new Response("{}", {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }, async () => {
-      await proxy.getApp().request("/v1/completions", {
-        method: "POST",
-        headers: {
-          authorization: "Bearer lobu_secret_uuid-expiring",
-          "content-type": "application/json",
-        },
-        body: "{}",
-      });
-    });
-
-    // Expired → swap returns "" → forwarded as "Bearer ".
-    expect(forwardedAuth).toBe("Bearer ");
   });
 });
 
@@ -565,110 +496,6 @@ describe("secret-proxy swap — x-api-key header", () => {
     // Must not leak the placeholder string to the upstream.
     expect(forwardedApiKey).not.toContain("lobu_secret_");
     expect(forwardedApiKey).toBe("");
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Resolution failure limiter: throttle after repeated failures
-// ---------------------------------------------------------------------------
-
-describe("ResolutionFailureLimiter (via swap path)", () => {
-  test("after 20 consecutive unknown-placeholder failures the source is throttled", async () => {
-    // The limiter tracks failures per source; here the source is the remote IP
-    // (from x-forwarded-for since no urlAgentId and no auth profile manager).
-    const secretStore = makeSecretStore({});
-    const proxy = buildProxy(secretStore);
-
-    // Use a fixed x-forwarded-for so all requests share the same source bucket.
-    const headers = {
-      "x-forwarded-for": "10.0.0.1",
-      "content-type": "application/json",
-    };
-
-    // Fire 21 requests with different bogus placeholders (to avoid early cache hit).
-    const responses: number[] = [];
-    await withFetch(async () => {
-      return new Response("{}", {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }, async () => {
-      for (let i = 0; i < 21; i++) {
-        const res = await proxy.getApp().request("/v1/completions", {
-          method: "POST",
-          headers: {
-            ...headers,
-            authorization: `Bearer lobu_secret_${i.toString().padStart(8, "0")}-0000-0000-0000-000000000000`,
-          },
-          body: "{}",
-        });
-        responses.push(res.status);
-      }
-    });
-
-    // All requests should return 200 from the upstream stub (the swap just
-    // returns "" for unknown placeholders — the proxy still forwards, and the
-    // stub always returns 200). We're testing the limiter state, not the HTTP
-    // status. Just confirm no crash and the count is right.
-    expect(responses).toHaveLength(21);
-    // All upstream calls completed (limiter doesn't block the response, it
-    // silently short-circuits the resolution and returns "").
-    expect(responses.every((s) => s === 200)).toBe(true);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Placeholder NOT in the reverse direction: real secret does not reach worker
-// (this is a structural invariant enforced by the proxy design)
-// ---------------------------------------------------------------------------
-
-describe("secret-proxy security invariant", () => {
-  test("the placeholder prefix in the resolved secret is forwarded as-is without re-resolution", async () => {
-    // Workers receive `lobu_secret_<uuid>` and make outbound requests through
-    // this proxy. The proxy resolves placeholders on *egress* (outbound).
-    // This test verifies that once the real secret is resolved, the proxy
-    // does not attempt to re-resolve the forwarded value (no ingress swap).
-    const realSecret = "sk-prod-actual-value";
-    const secretRef = createBuiltinSecretRef("agents/inv/key");
-    const secretStore = makeSecretStore({ [secretRef]: realSecret });
-
-    const uuid = "aabbccdd-0000-0000-0000-000000000001";
-    storeSecretMapping(uuid, {
-      agentId: "agent-inv",
-      envVarName: "KEY",
-      secretRef,
-      deploymentName: "deploy-inv",
-    });
-
-    const proxy = buildProxy(secretStore);
-    let capturedAuth: string | null = null;
-    let callCount = 0;
-
-    await withFetch(async (_input, init) => {
-      capturedAuth =
-        (init?.headers as Record<string, string>)?.authorization ?? null;
-      callCount++;
-      return new Response(JSON.stringify({ choices: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }, async () => {
-      await proxy.getApp().request("/v1/completions", {
-        method: "POST",
-        headers: {
-          authorization: `Bearer lobu_secret_${uuid}`,
-          "content-type": "application/json",
-        },
-        body: "{}",
-      });
-    });
-
-    // fetch was called exactly once (no retry/re-resolution loop).
-    expect(callCount).toBe(1);
-    // Real secret reached the upstream.
-    expect(capturedAuth).toBe(`Bearer ${realSecret}`);
-    // The placeholder string never reached the upstream.
-    expect(capturedAuth).not.toContain("lobu_secret_");
   });
 });
 

@@ -11,7 +11,7 @@
  * be the validated Chrome device manifest; the key alone is not placement.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { COMPILE_CONFIG_HASH } from '@lobu/connector-worker/compile';
 import { generateSecureToken } from '../../auth/oauth/utils';
 import { upsertEntityApprovalPolicy } from '../../authz/entity-policy';
@@ -192,8 +192,8 @@ describe('browser-affinity poll claim', () => {
     delete process.env.LOBU_CLOUD_MODE;
     delete process.env.WORKER_API_TOKEN;
   });
-  afterEach(async () => {
-    await cleanupTestDatabase();
+  afterAll(cleanupTestDatabase);
+  afterEach(() => {
     delete process.env.LOBU_CLOUD_MODE;
     delete process.env.WORKER_API_TOKEN;
   });

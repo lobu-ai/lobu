@@ -34,10 +34,11 @@ import { initWorkspaceProvider } from "../../../workspace";
 import { listEntityApprovalPolicies, resolveActingPrincipal, resolveConnectorPolicy, resolveWriteEffect, upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
 import { mcpRequest, mcpToolsCall, postForm } from "../../setup/test-helpers";
 import { TestApiClient } from "../../setup/test-mcp-client";
-import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
+import { cleanupTestDatabase, getTestDb, waitForLockWait } from "../../setup/test-db";
 import { addUserToOrganization, createTestAccessToken, createTestAgent, createTestConnection, createTestConnectorDefinition, createTestEntity, createTestOAuthClient, createTestOrganization, createTestPAT, createTestSession, createTestUser } from "../../setup/test-fixtures";
 
 const env = { ENVIRONMENT: "test", DATABASE_URL: process.env.DATABASE_URL, BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only", RATE_LIMIT_ENABLED: "false" } as Env;
+const LOOKUP_ACTION = { lookup: { name: "Lookup", kind: "read" } };
 let org: Awaited<ReturnType<typeof createTestOrganization>>;
 let owner: Awaited<ReturnType<typeof createTestUser>>;
 let cookie: string;
@@ -53,6 +54,39 @@ function request(method: string, route: string, body?: unknown, token?: string) 
 }
 // Rule ids are stored identity; scope assertions compare the rest.
 const withoutIds = (rules: Array<Record<string, unknown>>) => rules.map(({ id: _id, ...rule }) => rule);
+/** Answers `https://<host>` in place of a real OpenAPI provider that has one operation. */
+function fakeProvider(host: string, operationId: string, method: "get" | "post") {
+  const realFetch = globalThis.fetch;
+  const spec = { openapi: "3.0.0", paths: { [`/${operationId}`]: { [method]: { operationId, responses: { "200": { description: "ok" } } } } } };
+  const provider = {
+    delivered: 0,
+    failing: false,
+    openapiConfig: { specUrl: `https://${host}/spec`, serverUrl: `https://${host}` },
+    restore: () => transport.mockRestore(),
+  };
+  const transport = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, opts) => {
+    if (!String(url).startsWith(`https://${host}/`)) return realFetch(url, opts);
+    const { pathname } = new URL(String(url));
+    if (pathname === "/spec") return Response.json(spec);
+    if (pathname !== `/${operationId}`) return new Response(null, { status: 404 });
+    provider.delivered++;
+    return Response.json({ delivered: provider.delivered }, { status: provider.failing ? 503 : 200 });
+  });
+  return provider;
+}
+/** Plan and apply `policies` the way lobu apply does. */
+async function applyConfig(
+  client: ApplyClient, policies: unknown[],
+  { prune = false, projectId, projectDir, resolveConnections }: { prune?: boolean; projectId?: string; projectDir?: string; resolveConnections?: boolean } = {},
+) {
+  const remote = await fetchRemotePolicies(client);
+  const mapped = mapPolicies(policies, projectId);
+  const desired = projectDir ? resolvePolicySources(mapped, projectDir) : mapped;
+  if (resolveConnections) resolvePolicyConnections(desired, await client.listConnections({ includeManaged: true }));
+  const rows = diffPolicies(desired, remote, prune, projectId);
+  await applyPolicies(client, rows, remote, () => {});
+  return rows.map(row => [row.id, row.verb]);
+}
 async function snapshot(token?: string, query = "") {
   const response = await request("GET", path() + query, undefined, token);
   expect(response.status).toBe(200);
@@ -82,8 +116,7 @@ describe("connector policy collection", () => {
   it("saves an opt-in quota without resetting its stable identity or ordinary permissions", async () => {
     const ordinaryBefore = await snapshot();
     const connectorKey = "quota-example";
-    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id });
-    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id, actions_schema: LOOKUP_ACTION });
     await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const route = path() + "?hook=operation_quota";
     const before = await request("GET", route);
@@ -148,8 +181,7 @@ describe("connector policy collection", () => {
   it("shows a manager the whole per-person limit when there is no person, and keeps a personless refusal in call history",async()=>{
     const sql=getTestDb();
     const connectorKey="person-quota-fixture";
-    await createTestConnectorDefinition({ key: connectorKey, name: "Person quota fixture", organization_id: org.id });
-    await sql`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnectorDefinition({ key: connectorKey, name: "Person quota fixture", organization_id: org.id, actions_schema: LOOKUP_ACTION });
     const connection=await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const route=path()+"?hook=operation_quota";
     const { revision }=await (await request("GET",route)).json();
@@ -209,8 +241,7 @@ describe("connector policy collection", () => {
   it("lists an unreadable limit by id instead of failing discovery and the collection, and deletes it only when named",async()=>{
     const sql=getTestDb();
     const connectorKey="quota-unreadable";
-    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id });
-    await sql`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id, actions_schema: LOOKUP_ACTION });
     const connection=await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const route=path()+"?hook=operation_quota";
     const rule={ max_calls: 2, targets: [{ operation_key: connectorKey + "::lookup" }], window: { kind: "fixed", seconds: 900 } };
@@ -271,26 +302,11 @@ describe("connector policy collection", () => {
     const keys=["quota-provider-one","quota-provider-two"];
     const ids:number[]=[];
     const budget_id=crypto.randomUUID();
-    let delivered=0;
-    let failProvider=false;
-    const fixture=createServer((req,res)=>{
-      res.setHeader("Content-Type","application/json");
-      if (req.url==="/spec") {
-        res.end(JSON.stringify({openapi:"3.0.0",paths:{"/search":{get:{operationId:"search",responses:{"200":{description:"ok"}}}}}}));
-      } else if (req.url==="/search") {delivered++;res.statusCode=failProvider?503:200;res.end(JSON.stringify({delivered}));}
-      else {res.statusCode=404;res.end();}
-    });
-    await new Promise<void>(resolve=>fixture.listen(0,"127.0.0.1",resolve));
-    const fixtureUrl="http://127.0.0.1:"+(fixture.address() as AddressInfo).port;
-    const fetchOutsideFixture=globalThis.fetch;
-    const transport=vi.spyOn(globalThis,"fetch").mockImplementation((url,opts)=>{
-      if (!String(url).startsWith("https://quota-provider.example.test/")) return fetchOutsideFixture(url,opts);
-      return fetchOutsideFixture(fixtureUrl+new URL(String(url)).pathname,{method:opts?.method});
-    });
+    const provider=fakeProvider("quota-provider.example.test","search","get");
     try {
       for (const key of keys) {
         await createTestConnectorDefinition({key,name:"Quota test provider",organization_id:org.id,auth_schema:{methods:[{type:"none"}]}});
-        await sql`UPDATE connector_definitions SET openapi_config=${sql.json({specUrl:"https://quota-provider.example.test/spec",serverUrl:"https://quota-provider.example.test"})} WHERE organization_id=${org.id} AND key=${key}`;
+        await sql`UPDATE connector_definitions SET openapi_config=${sql.json(provider.openapiConfig)} WHERE organization_id=${org.id} AND key=${key}`;
         ids.push((await createTestConnection({organization_id:org.id,connector_key:key,created_by:owner.id,visibility:"private"})).id);
       }
       const config={budget_id,per:"pooled",targets:keys.map(k=>({operation_key:k+"::search"})),max_calls:1,window:{kind:"fixed",seconds:3600},keep_call_history:true};
@@ -307,7 +323,7 @@ describe("connector policy collection", () => {
       const outcomes=await Promise.all([execute(0),execute(1)]);
       const blocked=outcomes.findIndex(r=>r.success===false);
       expect(outcomes.filter(r=>r.success).map(r=>r.return_value),JSON.stringify(outcomes)).toMatchObject([{status:"completed"}]);
-      expect(delivered).toBe(1);
+      expect(provider.delivered).toBe(1);
       const failure=outcomes[blocked].error;
       expect(failure).toMatchObject({code:"RATE_LIMITED",details:{error_code:"RATE_LIMITED",reason:"quota_exhausted",run_id:expect.any(Number),retry_at:expect.any(String)}});
       const repeat=await execute(blocked);
@@ -321,7 +337,7 @@ describe("connector policy collection", () => {
       const calls=await (await request("GET",path()+"/"+budget_id+"/calls")).json();
       expect(calls.calls.map((c:{outcome:string})=>c.outcome).sort()).toEqual(["admitted","refused"]);
       expect((await (await request("GET",path()+"?hook=operation_quota")).json()).usage[budget_id]).toMatchObject({used:1,remaining:0,over:0,refused:1});
-      expect(delivered).toBe(1);
+      expect(provider.delivered).toBe(1);
       const other=await createTestUser();
       await addUserToOrganization(other.id,org.id,"admin");
       const otherPat=await createTestPAT(other.id,org.id,{scope:"mcp:read mcp:write policies:write"});
@@ -335,10 +351,10 @@ describe("connector policy collection", () => {
       expect((await (await request("GET",nextUrl)).json()).calls[0].run_id).not.toBe(page.calls[0].run_id);
       expect((await request("GET",nextUrl,undefined,otherPat.token)).status).toBe(400);
       await sql`UPDATE write_policy_action_effects SET effect='log' WHERE policy_id=${row.id}`;
-      failProvider=true;
+      provider.failing = true;
       const failed=await sdk("client.operations.execute("+JSON.stringify({connection_id:ids[0],operation_key:"search",input:{},idempotency_key:"quota-provider-failure"})+")");
       expect(failed.success).toBe(false);
-      expect(delivered).toBe(2);
+      expect(provider.delivered).toBe(2);
       const [overCard]=await sql`SELECT metadata FROM current_event_records WHERE organization_id=${org.id}
         AND run_id=${failed.error.details.run_id} AND semantic_type='operation'`;
       expect(overCard.metadata).toMatchObject({status:"failed",quota:{outcome:"over"}});
@@ -375,7 +391,7 @@ describe("connector policy collection", () => {
       // With several limits on the action, the refusal names the one that set retry_at: by its actions and cap.
       expect(overlap.error.message).toContain(`Blocked by usage limit "${keys[0]}::search: 1 call per 3600s" until ${longReset}.`);
       expect((await tryOverlap()).error).toEqual(overlap.error);
-      expect(delivered).toBe(2);
+      expect(provider.delivered).toBe(2);
       const overlapSnapshot = await (await request("GET", quotaPath)).json();
       for (const { budget_id: veto } of [short, long]) {
         expect(overlapSnapshot.usage[veto]).toMatchObject({ used: 1, refused: 1, over: 0 });
@@ -386,7 +402,7 @@ describe("connector policy collection", () => {
 
       // A counter another claim holds past every lock retry: the gateway-run call did
       // not run, is not a connector issue, and a new idempotency_key runs it.
-      failProvider = false;
+      provider.failing = false;
       const used = quotaCounterKey(org.id, { ...config, on_exceed: "log" } as Parameters<typeof quotaCounterKey>[1], null, "used");
       let releaseCounter!: () => void;
       const counterLocked = new Promise<void>(locked => {
@@ -413,7 +429,7 @@ describe("connector policy collection", () => {
       expect(busy.error.details.next_action).toContain("did not start");
       expect(busy.error.details.next_action).toContain("new idempotency_key");
       expect(busy.error.details.next_action).not.toContain("upstream service");
-      expect(delivered).toBe(2);
+      expect(provider.delivered).toBe(2);
       const [busyRun] = await sql`SELECT status, approval_status FROM runs WHERE id=${busy.error.details.run_id}`;
       expect(busyRun).toEqual({ status: "failed", approval_status: "auto" });
       // A same-key replay answers as the first call did: no fingerprint for a failure never recorded.
@@ -422,33 +438,19 @@ describe("connector policy collection", () => {
       expect(busyReplay.error.details).not.toHaveProperty("failure_fingerprint");
       expect(busyReplay.error.details.next_action).toBe(busy.error.details.next_action);
       expect((await busyCall("quota-busy-retry")).return_value).toMatchObject({ status: "completed" });
-      expect(delivered).toBe(3);
+      expect(provider.delivered).toBe(3);
     } finally {
-      transport.mockRestore();
-      await new Promise<void>(resolve=>fixture.close(()=>resolve()));
+      provider.restore();
     }
   });
 
   it("runs a custom policy file: compiled on write, charged only for what it returns, refused on a Block error, never leaked by discovery",async()=>{
     const sql=getTestDb();
     const key="custom-policy-provider";
-    let delivered=0;
-    const fixture=createServer((req,res)=>{
-      res.setHeader("Content-Type","application/json");
-      if (req.url==="/spec") res.end(JSON.stringify({openapi:"3.0.0",paths:{"/export":{post:{operationId:"export",responses:{"200":{description:"ok"}}}}}}));
-      else if (req.url==="/export") {delivered++;res.end(JSON.stringify({delivered}));}
-      else {res.statusCode=404;res.end();}
-    });
-    await new Promise<void>(resolve=>fixture.listen(0,"127.0.0.1",resolve));
-    const fixtureUrl="http://127.0.0.1:"+(fixture.address() as AddressInfo).port;
-    const fetchOutsideFixture=globalThis.fetch;
-    const transport=vi.spyOn(globalThis,"fetch").mockImplementation((url,opts)=>{
-      if (!String(url).startsWith("https://custom-policy.example.test/")) return fetchOutsideFixture(url,opts);
-      return fetchOutsideFixture(fixtureUrl+new URL(String(url)).pathname,{method:opts?.method});
-    });
+    const provider=fakeProvider("custom-policy.example.test","export","post");
     try {
       await createTestConnectorDefinition({key,name:"Custom policy provider",organization_id:org.id,auth_schema:{methods:[{type:"none"}]}});
-      await sql`UPDATE connector_definitions SET openapi_config=${sql.json({specUrl:"https://custom-policy.example.test/spec",serverUrl:"https://custom-policy.example.test"})} WHERE organization_id=${org.id} AND key=${key}`;
+      await sql`UPDATE connector_definitions SET openapi_config=${sql.json(provider.openapiConfig)} WHERE organization_id=${org.id} AND key=${key}`;
       const connectionId=(await createTestConnection({organization_id:org.id,connector_key:key,created_by:owner.id})).id;
       const pat=await createTestPAT(owner.id,org.id,{scope:"mcp:read mcp:write"});
       const agent=await createTestAgent({organizationId:org.id,ownerUserId:owner.id});
@@ -522,7 +524,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
       const firstBulk=await execute({mode:"bulk"},"custom-bulk-1");
       expect(firstBulk.return_value,JSON.stringify(firstBulk)).toMatchObject({status:"completed"});
       expect(await sql`SELECT key,count FROM rate_limits WHERE key LIKE ${"%"+budget_id+"%"}`).toEqual([{key:bulkCounter,count:1}]);
-      expect(delivered).toBe(2);
+      expect(provider.delivered).toBe(2);
       // A replay of the same idempotency key charges nothing more; the next bulk call is refused before the provider.
       expect((await execute({mode:"bulk"},"custom-bulk-1")).return_value).toMatchObject({status:"completed",run_id:firstBulk.return_value.run_id});
       const refused=await execute({mode:"bulk"},"custom-bulk-2");
@@ -537,7 +539,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
       expect((await (await request("GET",route)).json()).custom_usage)
         .toEqual({[budget_id]:[{key:"bulk",used:1,refused:1,over:0,reset_at:expect.stringMatching(/T00:00:00\.000Z$/)}]});
       expect((await execute({mode:"single"},"custom-single-2")).return_value).toMatchObject({status:"completed"});
-      expect(delivered).toBe(3);
+      expect(provider.delivered).toBe(3);
       expect((await explain({mode:"bulk"})).limits[0]).toMatchObject({result:{key:"bulk"},used:1,remaining:0,refused:1});
 
       // A throwing file refuses under Block, naming the entry and the error, and only logs under Log.
@@ -557,7 +559,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
       // The refusal card names the limit and the file's error in the same shape a Log failure uses.
       expect(blockedCard.metadata.quota).toEqual({limit:`"${budget_id}"`,errors:[{budget_id,error:"ScriptError: no mode"}]});
       expect((await history())[0]).toEqual({run_id:blocked.error.details.run_id,outcome:"refused",decided_at:expect.any(String),error:"ScriptError: no mode"});
-      expect(delivered).toBe(3);
+      expect(provider.delivered).toBe(3);
       expect((await put([{...current,source:throwing,config:{},on_exceed:"log"}])).status).toBe(200);
       const logged=await execute({mode:"explode"},"custom-throw-log");
       expect(logged.return_value,JSON.stringify(logged)).toMatchObject({status:"completed"});
@@ -570,7 +572,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
       expect(loggedCard.metadata).toMatchObject({status:"completed",quota:{outcome:"admitted",errors:[{budget_id,error:"ScriptError: no mode"}]}});
       const [failedCard]=await sql`SELECT payload_text AS content FROM events WHERE run_id=${logged.return_value.run_id} AND semantic_type='operation' AND title LIKE '%Usage limit failed'`;
       expect(failedCard.content).toContain(`Usage limit "${budget_id}" could not be evaluated: ScriptError: no mode.`);
-      expect(delivered).toBe(4);
+      expect(provider.delivered).toBe(4);
 
       // Only an explicit null leaves a call uncounted: a missing return, a non-JSON value or a malformed limit is the file's error.
       const window='{ seconds: 60 }';
@@ -600,22 +602,22 @@ export default ({ call, config }) => call.input.mode === "bulk"
       const oldShape=await execute({mode:"single"},"custom-old-window");
       expect(oldShape.success,JSON.stringify(oldShape)).toBe(false);
       expect(oldShape.error.message).toContain(`result.window: ${shape}.`);
-      expect(delivered).toBe(4);
+      expect(provider.delivered).toBe(4);
       // The same file returning { calendar, timezone } charges its counter in that timezone's day.
       expect((await put([{...current,source:'export default () => ({ key: "k", max: 5, window: { calendar: "day", timezone: "Asia/Tokyo" } });',config:{},on_exceed:"deny"}])).status).toBe(200);
       const tokyo=await execute({mode:"single"},"custom-calendar-window");
       expect(tokyo.return_value,JSON.stringify(tokyo)).toMatchObject({status:"completed"});
-      expect(delivered).toBe(5);
+      expect(provider.delivered).toBe(5);
       expect((await explain({mode:"single"})).limits[0]).toMatchObject({result:{key:"k",max:5,window:{kind:"calendar",unit:"day",timezone:"Asia/Tokyo"}},
         used:1,remaining:4,reset_at:expect.stringMatching(/T15:00:00\.000Z$/)});
       expect((await put([{...current,source:"export default () => {};",config:{},on_exceed:"deny"}])).status).toBe(200);
       const noReturn=await execute({mode:"single"},"custom-no-return-block");
       expect(noReturn.success,JSON.stringify(noReturn)).toBe(false);
       expect(noReturn.error.message).toContain("returned nothing");
-      expect(delivered).toBe(5);
+      expect(provider.delivered).toBe(5);
       expect((await put([{...current,source:"export default () => {};",config:{},on_exceed:"log"}])).status).toBe(200);
       expect((await execute({mode:"single"},"custom-no-return-log")).return_value).toMatchObject({status:"completed"});
-      expect(delivered).toBe(6);
+      expect(provider.delivered).toBe(6);
       expect((await put([{...current,source:"export default () => null;",config:{},on_exceed:"deny"}])).status).toBe(200);
       expect((await explain({mode:"single"})).limits[0]).toMatchObject({result:null});
 
@@ -625,7 +627,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
       const timedOut=await execute({mode:"single"},"custom-timeout");
       expect(timedOut.success,JSON.stringify(timedOut)).toBe(false);
       expect(timedOut.error.message).toContain("TimeoutError");
-      expect(delivered).toBe(6);
+      expect(provider.delivered).toBe(6);
       // A stored file whose schema falls outside the subset (written before the check, or edited in place) fails closed, even under Log.
       expect((await put([{...current,source:"export default () => null;",config:{},on_exceed:"log"}])).status).toBe(200);
       await sql`UPDATE write_approval_policies SET condition=jsonb_set(condition,'{0,source}',${sql.json(
@@ -635,7 +637,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
       const unusable=await execute({mode:"single"},"custom-unsupported-schema");
       expect(unusable.success,JSON.stringify(unusable)).toBe(false);
       expect(unusable.error.message).toContain("unsupported schema keyword: pattern");
-      expect(delivered).toBe(6);
+      expect(provider.delivered).toBe(6);
       // The audit trail records that the file changed, never its source.
       const audits=await sql`SELECT to_jsonb(e) AS event FROM current_event_records e WHERE organization_id=${org.id} AND semantic_type='change'
         AND metadata->>'resource_kind'='guardrail' AND metadata->>'resource_id'=${budget_id}`;
@@ -643,32 +645,17 @@ export default ({ call, config }) => call.input.mode === "bulk"
       expect(JSON.stringify(audits)).not.toContain("SOURCE-MARKER");
       expect(JSON.stringify(audits)).toContain("source_sha256");
     } finally {
-      transport.mockRestore();
-      await new Promise<void>(resolve=>fixture.close(()=>resolve()));
+      provider.restore();
     }
   },60_000);
 
   it("keeps an approved gateway run's approval through a busy counter and runs it once from its retry task",async()=>{
     const sql=getTestDb();
     const key="quota-provider-approved";
-    let delivered=0;
-    const fixture=createServer((req,res)=>{
-      res.setHeader("Content-Type","application/json");
-      if (req.url==="/spec") {
-        res.end(JSON.stringify({openapi:"3.0.0",paths:{"/search":{get:{operationId:"search",responses:{"200":{description:"ok"}}}}}}));
-      } else if (req.url?.startsWith("/search")) {delivered++;res.end(JSON.stringify({delivered}));}
-      else {res.statusCode=404;res.end();}
-    });
-    await new Promise<void>(resolve=>fixture.listen(0,"127.0.0.1",resolve));
-    const fixtureUrl="http://127.0.0.1:"+(fixture.address() as AddressInfo).port;
-    const fetchOutsideFixture=globalThis.fetch;
-    const transport=vi.spyOn(globalThis,"fetch").mockImplementation((url,opts)=>{
-      if (!String(url).startsWith("https://quota-approved.example.test/")) return fetchOutsideFixture(url,opts);
-      return fetchOutsideFixture(fixtureUrl+new URL(String(url)).pathname,{method:opts?.method});
-    });
+    const provider=fakeProvider("quota-approved.example.test","search","get");
     try {
       await createTestConnectorDefinition({key,name:"Approved quota provider",organization_id:org.id,auth_schema:{methods:[{type:"none"}]}});
-      await sql`UPDATE connector_definitions SET openapi_config=${sql.json({specUrl:"https://quota-approved.example.test/spec",serverUrl:"https://quota-approved.example.test"})} WHERE organization_id=${org.id} AND key=${key}`;
+      await sql`UPDATE connector_definitions SET openapi_config=${sql.json(provider.openapiConfig)} WHERE organization_id=${org.id} AND key=${key}`;
       const connectionId=(await createTestConnection({organization_id:org.id,connector_key:key,created_by:owner.id,visibility:"private"})).id;
       await upsertEntityApprovalPolicy(org.id,{resourceClass:"connector_action",connectionId,effects:{execute:"approval"}});
       const config={budget_id:crypto.randomUUID(),per:"pooled",targets:[{operation_key:key+"::search"}],max_calls:10,window:{kind:"fixed",seconds:3600},keep_call_history:false};
@@ -707,7 +694,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
       let approved;
       try { approved=await approve(runId); } finally { await release(); }
       expect(approved,JSON.stringify(approved)).toMatchObject({approved:true,message:"Operation approved and queued, waiting for execution."});
-      expect(delivered).toBe(0);
+      expect(provider.delivered).toBe(0);
       const [parked]=await sql`SELECT status,approval_status,claimed_by,run_metadata FROM runs WHERE id=${runId}`;
       expect(parked).toMatchObject({status:"pending",approval_status:"approved",claimed_by:null,run_metadata:{[ADMISSION_RETRY_METADATA_KEY]:1}});
       const first=await retryTask(runId,1);
@@ -729,7 +716,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
         await sql.unsafe("DROP TRIGGER admission_retry_test_failure ON rate_limits");
         await sql.unsafe("DROP FUNCTION admission_retry_test_failure()");
       }
-      expect(delivered).toBe(0);
+      expect(provider.delivered).toBe(0);
       expect((await sql`SELECT count FROM rate_limits WHERE key=${used}`)[0].count).toBe(0);
       expect((await sql`SELECT status,approval_status,claimed_by,run_metadata FROM runs WHERE id=${runId}`)[0])
         .toMatchObject({status:"pending",approval_status:"approved",claimed_by:null,run_metadata:{[ADMISSION_RETRY_METADATA_KEY]:1}});
@@ -737,7 +724,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
 
       // Two replicas run the task at once: one claims and executes, the provider is called once.
       await Promise.all([runOperationAdmissionRetryTask(first.action_input.payload),runOperationAdmissionRetryTask(first.action_input.payload)]);
-      expect(delivered).toBe(1);
+      expect(provider.delivered).toBe(1);
       const [done]=await sql`SELECT status,approval_status,action_output,run_metadata FROM runs WHERE id=${runId}`;
       expect(done).toMatchObject({status:"completed",approval_status:"approved",action_output:{body:{delivered:1}}});
       expect(done.run_metadata).not.toHaveProperty(ADMISSION_RETRY_METADATA_KEY);
@@ -748,7 +735,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
       expect(followups[0].prompt).toContain("was approved and completed");
       // A redelivered task finds nothing parked and runs nothing.
       await runOperationAdmissionRetryTask(first.action_input.payload);
-      expect(delivered).toBe(1);
+      expect(provider.delivered).toBe(1);
 
       // Busy through every backoff: it fails once, as never started, with no connector issue.
       const stuck=await execute("approved-stuck");
@@ -769,7 +756,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
         write.mockRestore();
         await release();
       }
-      expect(delivered).toBe(1);
+      expect(provider.delivered).toBe(1);
       expect(await sql`SELECT 1 FROM runs WHERE idempotency_key=${`${OPERATION_ADMISSION_RETRY_TASK}:${stuck}:4`}`).toHaveLength(0);
       const [failed]=await sql`SELECT status,approval_status,error_message,run_metadata FROM runs WHERE id=${stuck}`;
       expect(failed).toMatchObject({status:"failed",approval_status:"approved",error_message:expect.stringContaining("through every retry"),
@@ -803,17 +790,16 @@ export default ({ call, config }) => call.input.mode === "bulk"
         await sql.unsafe("DROP TRIGGER admission_retry_test_terminal_failure ON events");
         await sql.unsafe("DROP FUNCTION admission_retry_test_terminal_failure()");
       }
-      expect(delivered).toBe(2);
+      expect(provider.delivered).toBe(2);
       const [executed]=await sql`SELECT status,action_output,run_metadata FROM runs WHERE id=${terminalFailure}`;
       expect(executed).toMatchObject({status:"running",action_output:{body:{delivered:2}}});
       expect(executed.run_metadata).not.toHaveProperty(ADMISSION_RETRY_METADATA_KEY);
       await runOperationAdmissionRetryTask(terminalTask.action_input.payload);
       expect(await approve(terminalFailure)).toMatchObject({approved:true});
       expect(await card(terminalFailure)).toBe("completed");
-      expect(delivered).toBe(2);
+      expect(provider.delivered).toBe(2);
     } finally {
-      transport.mockRestore();
-      await new Promise<void>(resolve=>fixture.close(()=>resolve()));
+      provider.restore();
     }
   },60_000);
 
@@ -1019,11 +1005,9 @@ export default ({ call, config }) => call.input.mode === "bulk"
   });
 
   it.each(["action", "connection", "connector"] as const)("preserves unchanged rules for a removed %s without accepting new grants", async target => {
-    await createTestConnectorDefinition({ organization_id: org.id, key: "policy-retired", name: "Retired policy fixture" });
+    await createTestConnectorDefinition({ organization_id: org.id, key: "policy-retired", name: "Retired policy fixture",
+      supports_execute: true, actions_schema: { inspect: { name: "Inspect", kind: "read" } } });
     const connection = await createTestConnection({ organization_id: org.id, connector_key: "policy-retired" });
-    await getTestDb()`UPDATE connector_definitions SET supports_execute = true,
-      actions_schema = '{"inspect":{"name":"Inspect","kind":"read"}}'::jsonb
-      WHERE organization_id = ${org.id} AND key = 'policy-retired'`;
     const scope = target === "connection" ? { connection_id: connection.id }
       : target === "connector" ? { connector_key: "policy-retired" }
       : { operation_key: "policy-retired::inspect" };
@@ -1081,11 +1065,9 @@ export default ({ call, config }) => call.input.mode === "bulk"
   });
 
   it("runtime reads cannot mix policy headers and effects across a replacement", async () => {
-    await createTestConnectorDefinition({ organization_id: org.id, key: "policy-race", name: "Policy race fixture" });
+    await createTestConnectorDefinition({ organization_id: org.id, key: "policy-race", name: "Policy race fixture",
+      supports_execute: true, actions_schema: { inspect: { name: "Inspect", kind: "read" } } });
     const connection = await createTestConnection({ organization_id: org.id, connector_key: "policy-race" });
-    await getTestDb()`UPDATE connector_definitions SET supports_execute = true,
-      actions_schema = '{"inspect":{"name":"Inspect","kind":"read"}}'::jsonb
-      WHERE organization_id = ${org.id} AND key = 'policy-race'`;
     const before = await snapshot();
     const initial = await request("PUT", path(), { revision: before.revision, rules: [{ effect: "auto" }, { operation_category: "read", effect: "deny" }] });
     expect(initial.status).toBe(200);
@@ -1199,13 +1181,12 @@ describe("conversation rules: after a lookup, block a send in the same conversat
   let connectionId: number;
   let agentId: string;
   beforeEach(async () => {
-    await createTestConnectorDefinition({ key, name: "Conversation rule fixture", organization_id: org.id, auth_schema: { methods: [{ type: "none" }] } });
     const sql = getTestDb();
     // 128 more reads fill a conversation to its cap.
     const actions = { lookup: { name: "Lookup", kind: "read" }, send: { name: "Send", kind: "write" },
       ...Object.fromEntries(Array.from({ length: 128 }, (_, i) => [`read_${i}`, { name: `Read ${i}`, kind: "read" }])) };
-    await sql`UPDATE connector_definitions SET supports_execute = true, actions_schema = ${sql.json(actions)}
-      WHERE organization_id = ${org.id} AND key = ${key}`;
+    await createTestConnectorDefinition({ key, name: "Conversation rule fixture", organization_id: org.id, auth_schema: { methods: [{ type: "none" }] },
+      supports_execute: true, actions_schema: actions });
     await sql`UPDATE connector_versions SET compiled_code = ${`
       class ConnectorRuntime {
         async sync() { return { items: [] }; }
@@ -1470,7 +1451,7 @@ describe("conversation rules: after a lookup, block a send in the same conversat
     await sql.begin(async tx => {
       await tx`SELECT 1 FROM public.conversations WHERE organization_id = ${org.id} AND conversation_id = 'slack:C7' FOR UPDATE`;
       const waiting = execute(e, "lookup");
-      await new Promise(resolve => setTimeout(resolve, 150));
+      await waitForLockWait("%FROM public.conversations%FOR UPDATE%");
       expect(await sql`SELECT key FROM rate_limits WHERE key = ${used} FOR UPDATE NOWAIT`).toHaveLength(1);
       expect((await waiting).return_value).toMatchObject({ status: "in_progress" });
     });
@@ -1554,8 +1535,7 @@ describe("policies managed in code", () => {
   it("keys usage limits to lobu.config with a budget id derived from the key", async () => {
     const pat = await configPat();
     const connectorKey = "quota-config-fixture";
-    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id });
-    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id, actions_schema: LOOKUP_ACTION });
     await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const route = path() + "?hook=operation_quota";
     const target = [{ operation_key: connectorKey + "::lookup" }];
@@ -1602,8 +1582,7 @@ describe("policies managed in code", () => {
   it("accepts a config key scoped to a project as <project-id>/<key> on every collection, and nothing looser", async () => {
     const pat = await configPat();
     const connectorKey = "project-key-fixture";
-    await createTestConnectorDefinition({ key: connectorKey, name: "Project fixture", organization_id: org.id });
-    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnectorDefinition({ key: connectorKey, name: "Project fixture", organization_id: org.id, actions_schema: LOOKUP_ACTION });
     await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const rule = (config_key: string) => ({ config_key, operation_category: "write", effect: "approval" });
     const rules = await put(path(), (await snapshot()).revision, [rule("crm-sync/ask-before-writes")], pat);
@@ -1635,8 +1614,7 @@ describe("policies managed in code", () => {
   it("keys a custom policy file to lobu.config through a policies:write token only", async () => {
     const pat = await configPat();
     const connectorKey = "custom-config-fixture";
-    await createTestConnectorDefinition({ key: connectorKey, name: "Custom fixture", organization_id: org.id });
-    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnectorDefinition({ key: connectorKey, name: "Custom fixture", organization_id: org.id, actions_schema: LOOKUP_ACTION });
     await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const route = path() + "?hook=operation_quota";
     const keyed = { config_key: "bulk-exports", policy: "custom", targets: [{ operation_key: connectorKey + "::lookup" }],
@@ -1660,8 +1638,7 @@ describe("policies managed in code", () => {
     const pat = await configPat();
     const sql = getTestDb();
     const connectorKey = "quota-repair-fixture";
-    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id });
-    await sql`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id, actions_schema: LOOKUP_ACTION });
     await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const route = path() + "?hook=operation_quota";
     const keyed = { config_key: "repair-budget", max_calls: 2, targets: [{ operation_key: connectorKey + "::lookup" }], window: { kind: "fixed", seconds: 900 } };
@@ -1688,8 +1665,7 @@ describe("policies managed in code", () => {
     const pat = await configPat();
     const sql = getTestDb();
     const connectorKey = "dry-run-fixture";
-    await createTestConnectorDefinition({ key: connectorKey, name: "Dry run fixture", organization_id: org.id });
-    await sql`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnectorDefinition({ key: connectorKey, name: "Dry run fixture", organization_id: org.id, actions_schema: LOOKUP_ACTION });
     await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const state = async () => ({
       rows: (await sql`SELECT id, config_key, hook, condition, updated_at FROM write_approval_policies WHERE organization_id = ${org.id} ORDER BY id`),
@@ -1764,8 +1740,7 @@ describe("policies managed in code", () => {
   it("stores what lobu apply sends for every policy kind, reads it back unchanged, and prunes only keyed rows", async () => {
     const pat = await configPat();
     const connectorKey = "apply-contract-fixture";
-    await createTestConnectorDefinition({ key: connectorKey, name: "Apply fixture", organization_id: org.id });
-    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"},"export":{"name":"Export","kind":"write"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnectorDefinition({ key: connectorKey, name: "Apply fixture", organization_id: org.id, actions_schema: { ...LOOKUP_ACTION, export: { name: "Export", kind: "write" } } });
     await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const page = await (await put(path(), (await snapshot()).revision, [{ operation_category: "read", effect: "approval" }])).json();
     const declared = [
@@ -1804,13 +1779,8 @@ describe("policies managed in code", () => {
     const afterLookup = `export default ({ conversation }) => !!conversation && (conversation.truncated || conversation.operations.includes("${connectorKey}::lookup"));\n`;
     await writeFile(join(projectDir, "policies", "after-lookup.ts"), afterLookup);
     const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
-    const reconcile = async (policies: unknown[], prune = false) => {
-      // The policies:write token reads every collection, including the schema floor.
-      const remote = await fetchRemotePolicies(client);
-      const rows = diffPolicies(resolvePolicySources(mapPolicies(policies), projectDir), remote, prune);
-      await applyPolicies(client, rows, remote, () => {});
-      return rows.map(row => [row.id, row.verb]);
-    };
+    // The policies:write token reads every collection, including the schema floor.
+    const reconcile = (policies: unknown[], prune = false) => applyConfig(client, policies, { prune, projectDir });
     expect(await reconcile(declared)).toEqual(declared.map(entry => [entry.key, "create"]));
     // What apply sent is exactly what the routes return: a second plan is all noops.
     expect(await reconcile(declared)).toEqual(declared.map(entry => [entry.key, "noop"]));
@@ -1864,17 +1834,10 @@ describe("policies managed in code", () => {
   it("scopes each project's keys to its id: two projects apply to one workspace and each prune leaves the other's keys", async () => {
     const pat = await configPat();
     const connectorKey = "project-scope-fixture";
-    await createTestConnectorDefinition({ key: connectorKey, name: "Project fixture", organization_id: org.id });
-    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"},"export":{"name":"Export","kind":"write"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnectorDefinition({ key: connectorKey, name: "Project fixture", organization_id: org.id, actions_schema: { ...LOOKUP_ACTION, export: { name: "Export", kind: "write" } } });
     await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
-    /** Plan and apply one project's `policies`, the way lobu apply does for a config with this `id`. */
-    const reconcile = async (projectId: string | undefined, policies: unknown[], prune = false) => {
-      const remote = await fetchRemotePolicies(client);
-      const rows = diffPolicies(mapPolicies(policies, projectId), remote, prune, projectId);
-      await applyPolicies(client, rows, remote, () => {});
-      return rows.map(row => [row.id, row.verb]);
-    };
+    const reconcile = (projectId: string | undefined, policies: unknown[], prune = false) => applyConfig(client, policies, { prune, projectId });
     const keys = async () => (await getTestDb()`SELECT config_key FROM write_approval_policies
       WHERE organization_id = ${org.id} AND config_key IS NOT NULL ORDER BY config_key`).map(row => row.config_key);
     const page = await (await put(path(), (await snapshot()).revision, [{ operation_category: "read", effect: "approval" }])).json();
@@ -1918,20 +1881,14 @@ describe("policies managed in code", () => {
     const pat = await configPat();
     const sql = getTestDb();
     const connectorKey = "all-or-nothing-fixture";
-    await createTestConnectorDefinition({ key: connectorKey, name: "All or nothing fixture", organization_id: org.id });
-    await sql`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnectorDefinition({ key: connectorKey, name: "All or nothing fixture", organization_id: org.id, actions_schema: LOOKUP_ACTION });
     await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
     const state = async () => ({
       rows: await sql`SELECT id, config_key, condition, updated_at FROM write_approval_policies WHERE organization_id = ${org.id} ORDER BY id`,
       changes: Number((await sql`SELECT count(*) AS n FROM events WHERE organization_id = ${org.id} AND semantic_type = 'change'`)[0].n),
     });
-    const reconcile = async (policies: unknown[], prune = false) => {
-      const remote = await fetchRemotePolicies(client);
-      const rows = diffPolicies(mapPolicies(policies), remote, prune);
-      await applyPolicies(client, rows, remote, () => {});
-      return rows.map(row => [row.id, row.verb]);
-    };
+    const reconcile = (policies: unknown[], prune = false) => applyConfig(client, policies, { prune });
     const kept = { key: "kept-rule", kind: "rule", category: "destructive", mode: "block" };
     expect(await reconcile([kept])).toEqual([["kept-rule", "create"]]);
     const before = await state();
@@ -1953,12 +1910,7 @@ describe("policies managed in code", () => {
   it("moves a key between collections when its kind changes, without prune, including a swap", async () => {
     const pat = await configPat();
     const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
-    const reconcile = async (policies: unknown[]) => {
-      const remote = await fetchRemotePolicies(client);
-      const rows = diffPolicies(mapPolicies(policies), remote, false);
-      await applyPolicies(client, rows, remote, () => {});
-      return rows.map(row => [row.id, row.verb]);
-    };
+    const reconcile = (policies: unknown[]) => applyConfig(client, policies);
     const where = async () => Object.fromEntries((await getTestDb()`SELECT config_key, resource_class, hook, principal_kind
       FROM write_approval_policies WHERE organization_id = ${org.id} AND config_key IS NOT NULL`)
       .map(row => [row.config_key, [row.resource_class, row.hook, row.principal_kind]]));
@@ -1990,11 +1942,9 @@ describe("policies managed in code", () => {
 
   /** A write and a read action that run, on one connection. */
   async function runnableConnector(key: string, slug?: string) {
-    await createTestConnectorDefinition({ key, name: "Runnable fixture", organization_id: org.id, auth_schema: { methods: [{ type: "none" }] } });
+    await createTestConnectorDefinition({ key, name: "Runnable fixture", organization_id: org.id, auth_schema: { methods: [{ type: "none" }] },
+      supports_execute: true, actions_schema: { ...LOOKUP_ACTION, send: { name: "Send", kind: "write" } } });
     const sql = getTestDb();
-    await sql`UPDATE connector_definitions SET supports_execute = true,
-      actions_schema = '{"send":{"name":"Send","kind":"write"},"lookup":{"name":"Lookup","kind":"read"}}'::jsonb
-      WHERE organization_id = ${org.id} AND key = ${key}`;
     await sql`UPDATE connector_versions SET compiled_code = ${`
       class ConnectorRuntime {
         async sync() { return { items: [] }; }
@@ -2004,16 +1954,9 @@ describe("policies managed in code", () => {
     `} WHERE connector_key = ${key}`;
     return createTestConnection({ organization_id: org.id, connector_key: key, created_by: owner.id, ...(slug ? { slug } : {}) });
   }
-  /** Plan and apply `policies` the way lobu apply does, resolving connection slugs first. */
-  async function applyDeclared(client: ApplyClient, policies: unknown[], prune = false, projectDir?: string) {
-    const remote = await fetchRemotePolicies(client);
-    const mapped = mapPolicies(policies);
-    const desired = projectDir ? resolvePolicySources(mapped, projectDir) : mapped;
-    resolvePolicyConnections(desired, await client.listConnections({ includeManaged: true }));
-    const rows = diffPolicies(desired, remote, prune);
-    await applyPolicies(client, rows, remote, () => {});
-    return rows.map(row => [row.id, row.verb]);
-  }
+  /** {@link applyConfig}, resolving connection slugs first. */
+  const applyDeclared = (client: ApplyClient, policies: unknown[], prune = false, projectDir?: string) =>
+    applyConfig(client, policies, { prune, projectDir, resolveConnections: true });
 
   it("holds an agent's call under a declared Ask rule for every agent, and not an app's", async () => {
     const key = "every-agent-fixture";
@@ -2431,16 +2374,13 @@ describe("caller action allowlists", () => {
 
   it("holds named operations for Ask or Check and applies workspace restrictions", async () => {
     const key = "caller-allowlist-fixture";
-    await createTestConnectorDefinition({
-      key, name: "Caller allowlist fixture", organization_id: org.id, auth_schema: { methods: [{ type: "none" }] },
-    });
     const sql = getTestDb();
     const actions = {
       ...Object.fromEntries(["ask", "check", "log", "restricted", "outside"].map(name => [name, { name, kind: "write" }])),
       lookup: { name: "lookup", kind: "read" },
     };
-    await sql`UPDATE connector_definitions SET supports_execute = true, actions_schema = ${sql.json(actions)}
-      WHERE organization_id = ${org.id} AND key = ${key}`;
+    await createTestConnectorDefinition({ key, name: "Caller allowlist fixture", organization_id: org.id, auth_schema: { methods: [{ type: "none" }] },
+      supports_execute: true, actions_schema: actions });
     await sql`UPDATE connector_versions SET compiled_code = ${`
       class ConnectorRuntime {
         async sync() { return { items: [] }; }
@@ -2555,10 +2495,8 @@ describe("connected app caller identity", () => {
   }
   let connectionId: number;
   beforeEach(async () => {
-    await createTestConnectorDefinition({ key: "app-policy", name: "App policy fixture", organization_id: org.id, auth_schema: { methods: [{ type: "none" }] } });
-    await getTestDb()`UPDATE connector_definitions SET supports_execute = true,
-      actions_schema = '{"needs_approval":{"name":"Needs approval","kind":"write"}}'::jsonb
-      WHERE organization_id = ${org.id} AND key = 'app-policy'`;
+    await createTestConnectorDefinition({ key: "app-policy", name: "App policy fixture", organization_id: org.id, auth_schema: { methods: [{ type: "none" }] },
+      supports_execute: true, actions_schema: { needs_approval: { name: "Needs approval", kind: "write" } } });
     connectionId = (await createTestConnection({ organization_id: org.id, connector_key: "app-policy", created_by: owner.id })).id;
     await setRules(path(), [{ effect: "auto" }]);
   });
@@ -2851,12 +2789,7 @@ describe("connected app caller identity", () => {
       await addModelProvider();
       const pat = await createTestPAT(owner.id, org.id, { scope: "policies:write" });
       const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat.token });
-      const reconcile = async (policies: unknown[]) => {
-        const remote = await fetchRemotePolicies(client);
-        const rows = diffPolicies(mapPolicies(policies), remote, false);
-        await applyPolicies(client, rows, remote, () => {});
-        return rows.map(row => row.verb);
-      };
+      const reconcile = async (policies: unknown[]) => (await applyConfig(client, policies)).map(([, verb]) => verb);
       const stored = async () => (await listEntityApprovalPolicies(org.id, "connector_action"))
         .find(policy => policy.configKey === "no-payments")?.condition;
       const declared = (when: unknown[]) => [{ key: "no-payments", kind: "rule", category: "write", mode: "block", when }];

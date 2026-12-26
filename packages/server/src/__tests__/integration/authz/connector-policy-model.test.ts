@@ -59,8 +59,8 @@ describe("org connector policy scopes", () => {
 			key: "policy-fixture",
 			name: "Policy fixture",
 			organization_id: orgId,
+			actions_schema: { classify: { name: "Classify", kind: "write" }, read: { name: "Read", kind: "read" } },
 		});
-		await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"classify":{"name":"Classify","kind":"write"},"read":{"name":"Read","kind":"read"}}'::jsonb WHERE organization_id = ${orgId} AND key = 'policy-fixture'`;
 		connectionId = (
 			await createTestConnection({
 				organization_id: orgId,

@@ -104,10 +104,16 @@ describe('built web app assets', () => {
     expect(response.headers.get('cache-control')).toBe('no-store');
   });
 
-  it('keeps fingerprinted scripts immutable', async () => {
-    const response = await app.request('http://localhost/assets/index-abc.js');
+  // Only a URL that changes with the file's content may be kept for good.
+  it.each([
+    ['assets/index-abc.js', 'public, max-age=31536000, immutable'],
+    ['icon.png?v=0123abcd', 'public, max-age=31536000, immutable'],
+    ['icon.png', 'public, max-age=86400'],
+    ['logo.svg', 'public, max-age=86400'],
+  ])('serves %s with cache-control %s', async (file, cacheControl) => {
+    const response = await app.request(`http://localhost/${file}`);
     expect(response.status).toBe(200);
-    expect(response.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    expect(response.headers.get('cache-control')).toBe(cacheControl);
   });
 
   // On an org subdomain host the first segment is an entity type, so

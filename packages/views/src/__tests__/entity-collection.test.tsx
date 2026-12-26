@@ -94,6 +94,9 @@ type Message = {
   params?: Record<string, unknown>;
 };
 
+/** A type that has not been created yet reads as null, not as an error. */
+let typeExists = true;
+
 /** What the host answers each request with. */
 function answer(message: Message): unknown {
   if (message.method === "ui/initialize")
@@ -107,11 +110,9 @@ function answer(message: Message): unknown {
   if (name === "manage_entity_schema")
     return {
       structuredContent: {
-        entity_type: {
-          slug: "matter",
-          name: "Matter",
-          metadata_schema: SCHEMA,
-        },
+        entity_type: typeExists
+          ? { slug: "matter", name: "Matter", metadata_schema: SCHEMA }
+          : null,
       },
     };
   const filters = (input.filters ?? []) as Array<{
@@ -169,6 +170,7 @@ let host: Host;
 let el: HTMLElement;
 
 beforeEach(() => {
+  typeExists = true;
   dom = new JSDOM("<!doctype html><html><body></body></html>", {
     url: "https://views.test/",
     pretendToBeVisual: true,
@@ -265,6 +267,25 @@ describe("EntityCollection without native components", () => {
       record: { entity_id: 11, entity_type: "matter" },
       mode: "peek",
     });
+  });
+
+  test.each([
+    undefined,
+    "open",
+  ])("Retry reads a missing type again (preset %s)", async (preset) => {
+    typeExists = false;
+    await mount({ entityType: "matter", preset });
+    expect(el.querySelector('[role="alert"]')?.textContent).toContain(
+      "Entity type not found."
+    );
+    typeExists = true;
+    const retry = [...el.querySelectorAll("button")].find(
+      (b) => b.textContent === "Retry"
+    );
+    await act(async () => retry?.click());
+    await settle();
+    expect(el.querySelector('[role="alert"]')).toBeNull();
+    expect(el.textContent).toContain("Acme v. Beta");
   });
 
   test("lists in the preset's order with the preset's columns", async () => {

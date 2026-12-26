@@ -71,7 +71,8 @@ export async function requireExists(
 }
 
 /**
- * Validate that every entity id in `entityIds` belongs to `organizationId`.
+ * Validate that every entity id in `entityIds` is a live entity of
+ * `organizationId`.
  *
  * Feeds and automations carry an `entity_ids` array used to link synced events to
  * in-org entities. A cross-org entity id (e.g. a feed in org A pointing at an
@@ -80,13 +81,15 @@ export async function requireExists(
  *
  * Returns the deduped list of ids that ARE in the org (empty/undefined input
  * returns `[]`). Throws an Error naming the offending ids when any id is
- * missing or belongs to another org. `entities` has no soft-delete column, so
- * a row simply present + org-scoped is sufficient.
+ * missing, deleted, or belongs to another org. Deleting an entity leaves
+ * existing links in place, so an update passes the ids it already stores as
+ * `alreadyLinked`: resending one that was since deleted is not a new link.
  */
 export async function assertEntityIdsInOrg(
   sql: DbClient,
   organizationId: string,
-  entityIds: number[] | null | undefined
+  entityIds: number[] | null | undefined,
+  alreadyLinked: number[] = []
 ): Promise<number[]> {
   const requested = [...new Set((entityIds ?? []).map(Number).filter(Number.isFinite))];
   if (requested.length === 0) return [];
@@ -95,6 +98,7 @@ export async function assertEntityIdsInOrg(
     SELECT id FROM entities
     WHERE organization_id = ${organizationId}
       AND id = ANY(${pgBigintArray(requested)}::bigint[])
+      AND (deleted_at IS NULL OR id = ANY(${pgBigintArray(alreadyLinked)}::bigint[]))
   `;
   const found = new Set(rows.map((r) => Number(r.id)));
   const invalid = requested.filter((id) => !found.has(id));

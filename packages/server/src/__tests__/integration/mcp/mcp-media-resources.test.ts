@@ -8,7 +8,6 @@ import type { AddressInfo } from 'node:net';
 import { agentGuestBundle } from '@lobu/connector-worker/agent-turn';
 import { IsolateExecutor } from '@lobu/connector-worker/executor/isolate';
 import { MCP_PROTOCOL_VERSION } from '@lobu/core';
-import type { Context } from 'hono';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getDb } from '../../../db/client';
 import {
@@ -16,7 +15,6 @@ import {
   eventArtifactBinding,
   runArtifactBinding,
 } from '../../../gateway/files/artifact-store';
-import type { Env } from '../../../index';
 import * as lobuGateway from '../../../lobu/gateway';
 import { clearInMemoryMcpSessionsForTests } from '../../../mcp-handler';
 import { insertEvent } from '../../../utils/insert-event';
@@ -28,29 +26,11 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
+import { mockWorkerCtx } from '../../setup/worker-ctx';
 import { post } from '../../setup/test-helpers';
 import { syntheticImage } from '../../../../../../scripts/__tests__/fixtures/synthetic-image';
 import { materializeActionOutputAttachments } from '../../../utils/inline-attachments';
-
-function mockWorkerCtx(body: unknown): {
-  ctx: Context<{ Bindings: Env }>;
-  result: () => { body: unknown; status: number };
-} {
-  let captured: { body: unknown; status: number } = { body: undefined, status: 200 };
-  const ctx = {
-    req: { json: async () => body, method: 'POST', path: '/', raw: new Request('http://localhost/') },
-    var: {},
-    get: () => undefined,
-    set: () => undefined,
-    json: (responseBody: unknown, status?: number) => {
-      captured = { body: responseBody, status: status ?? 200 };
-      return captured as unknown as Response;
-    },
-  } as unknown as Context<{ Bindings: Env }>;
-  return { ctx, result: () => captured };
-}
 
 /** The actual MCP result crosses the isolate and provider serializer as bytes. */
 async function modelRequestAfterObservation(toolResult: unknown): Promise<string> {
@@ -109,7 +89,6 @@ describe('MCP media resources', () => {
     restoreCoreServices = () => coreServices.mockRestore();
 
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({
       name: 'MCP Media Org',
       slug: 'mcp-media-org',

@@ -25,35 +25,11 @@ import { runAutomationPreparationTask } from '../../../automations/preparation-t
 import type { Env } from '../../../index';
 import { verifyWorkerToken } from '@lobu/core';
 import type { DbClient } from '../../../db/client';
-import { generateSecureToken, hashToken } from '../../../auth/oauth/utils';
 import { resolvePublicOrigin } from '../../../utils/public-origin';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, createTestEntity } from '../../setup/test-fixtures';
+import { createTestAgent, createTestEntity, createWorkerBoundPat } from '../../setup/test-fixtures';
 import { mcpToolsCall, post } from '../../setup/test-helpers';
 import { TestWorkspace } from '../../setup/test-mcp-client';
-
-async function createWorkerBoundPat(
-  userId: string,
-  organizationId: string,
-  workerId: string,
-  scope = 'device_worker:run'
-): Promise<{ token: string }> {
-  const sql = getTestDb();
-  const token = `owl_pat_${generateSecureToken(24)}`;
-  const tokenHash = hashToken(token);
-  const tokenPrefix = token.substring(0, 12);
-  await sql`
-    INSERT INTO personal_access_tokens (
-      token_hash, token_prefix, user_id, organization_id, name, scope, worker_id,
-      created_at, updated_at
-    ) VALUES (
-      ${tokenHash}, ${tokenPrefix}, ${userId}, ${organizationId},
-      ${`Test worker PAT (${workerId})`}, ${scope}, ${workerId},
-      NOW(), NOW()
-    )
-  `;
-  return { token };
-}
 
 async function setupDevicePinnedAutomation(opts: {
   workerId: string;

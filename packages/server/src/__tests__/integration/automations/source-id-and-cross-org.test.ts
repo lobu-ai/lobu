@@ -21,6 +21,7 @@ import {
 	createTestConnection,
 	createTestEntity,
 	createTestEvent,
+	arrivalsSettled,
 	createTestOrganization,
 	createTestUser,
 	settledArrival,
@@ -145,6 +146,7 @@ describe("manage_automations source-id + cross-org guards", () => {
 			],
 		})) as { automation_id: string };
 
+		await arrivalsSettled();
 		const result = (await owner.knowledge.read({
 			automation_id: created.automation_id,
 			since: "yesterday",

@@ -45,6 +45,7 @@ import {
 	wireProxyEgressStores,
 } from "../gateway/proxy/proxy-manager";
 import { SecretStoreRegistry } from "../gateway/secrets/index";
+import { createTranscriptRoutes } from "../gateway/worker-dispatch/transcript-routes";
 import type { CoreServices } from "../gateway/services/core-services";
 import type { Env } from "../index";
 import { BootConfigError } from "../utils/errors";
@@ -370,7 +371,7 @@ export async function initLobuGateway(options?: {
 		logger.info("[Lobu] Embedded worker egress proxy started");
 
 		logger.info("[Lobu] Starting embedded orchestrator");
-		orchestrator = new Orchestrator(gatewayConfig.orchestration);
+		orchestrator = new Orchestrator();
 		await orchestrator.start();
 		logger.info("[Lobu] Embedded orchestrator started");
 
@@ -399,7 +400,6 @@ export async function initLobuGateway(options?: {
 
 		coreServices = gateway.getCoreServices();
 		await orchestrator.injectCoreServices(
-			coreServices.getSecretStore(),
 			coreServices.getProviderCatalogService(),
 			coreServices.getGrantStore() ?? undefined,
 			coreServices.getAgentSettingsStore() ?? undefined,
@@ -411,41 +411,6 @@ export async function initLobuGateway(options?: {
 
 		wireProxyEgressStores(coreServices);
 		logger.info("[Lobu] Egress grant + policy stores wired into HTTP proxy");
-
-		// Wire the deployment manager's idle clock into the worker gateway so every
-		// worker-driven HTTP response (delta / status_update / ACK / terminal reply)
-		// refreshes the deployment's lastActivity. Without this the idle reaper can
-		// scale a worker running one long turn to 0 mid-turn (its lastActivity stays
-		// frozen at last dispatch). Both objects exist here; they are built
-		// separately so the wiring lives at the composition root.
-		//
-		// Claim-side recycle gate: the job router (dispatch chokepoint) consults
-		// the deployment manager's pod-local lease/fingerprint state before
-		// delivering a claimed turn, and recycles a stale worker in place. Wired
-		// here for the same reason as the tracker above — the gateway and the
-		// orchestrator are built separately.
-		//
-		// All three integrations are announced, and their absence is announced louder.
-		// Each only takes effect when a worker gateway exists, and all features are
-		// invisible when they silently do not: a missing tracker shows up as a
-		// worker killed mid-turn, and a missing recycle gate shows up as 401s an
-		// hour into a warm conversation. Neither symptom points back here, and
-		// there is no other way to answer "is the gate live on this pod?" — so
-		// the skip is logged rather than swallowed by the optional chain.
-		const workerGatewayToWire = coreServices.getWorkerGateway();
-		if (workerGatewayToWire) {
-			const deploymentManager = orchestrator.getDeploymentManager();
-			workerGatewayToWire.setDeploymentActivityTracker(
-				deploymentManager,
-			);
-			logger.info(
-				"[Lobu] Worker idle-clock tracker wired; readiness watchdog awaiting HTTP listener startup",
-			);
-		} else {
-			logger.warn(
-				"[Lobu] No worker gateway on this pod — the readiness watchdog and idle-clock tracker are inactive; workers can be reported ready before connecting",
-			);
-		}
 
 		// Initialize Chat SDK connection manager for platform connections
 		chatInstanceManager = new ChatInstanceManager();
@@ -518,12 +483,6 @@ export async function initLobuGateway(options?: {
 			};
 		};
 
-		const workerGateway = coreServices.getWorkerGateway();
-		logger.info(
-			{ hasWorkerGateway: !!workerGateway, hasGetApp: !!workerGateway?.getApp },
-			"[Lobu] Worker gateway check",
-		);
-
 		// Prime the bundled app-installation methods so the org-less gateway wiring
 		// (app-webhook provider registration in createGatewayApp) can read each
 		// connector's declared credential env-var names synchronously instead of
@@ -545,7 +504,6 @@ export async function initLobuGateway(options?: {
 
 		const rawLobuApp = createGatewayApp({
 			secretProxy: coreServices.getSecretProxy(),
-			workerGateway,
 			mcpProxy: coreServices.getMcpProxy(),
 			interactionService: coreServices.getInteractionService(),
 			platformRegistry: gateway.getPlatformRegistry(),
@@ -554,9 +512,6 @@ export async function initLobuGateway(options?: {
 			authProvider,
 			bundledIntegrationConnectors,
 		});
-
-		// Mount worker gateway routes before wrapping in lobuApp (createGatewayApp
-		// doesn't include these — they're only mounted in the standalone CLI gateway)
 
 		// Embedded Lobu auth routes need the Lobu Better Auth session, but they are mounted
 		// outside the main app's auth middleware. Hydrate the shared user/session context here.
@@ -568,11 +523,8 @@ export async function initLobuGateway(options?: {
 		// createLobuOrgContextMiddleware for the precedence + membership invariant.
 		lobuApp.use("*", createLobuOrgContextMiddleware());
 
-		// Worker gateway routes must be mounted first (before rawLobuApp's catch-all)
-		if (workerGateway?.getApp) {
-			lobuApp.route("/worker", workerGateway.getApp());
-			logger.info("[Lobu] Worker gateway routes mounted at /lobu/worker/*");
-		}
+		// Before rawLobuApp, which carries its own app-wide middleware.
+		lobuApp.route("/worker/transcript", createTranscriptRoutes());
 		lobuApp.route("/", rawLobuApp);
 
 		logger.info("[Lobu] Embedded gateway initialized");

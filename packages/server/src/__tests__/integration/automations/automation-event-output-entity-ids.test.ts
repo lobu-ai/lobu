@@ -17,7 +17,7 @@ import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { computePendingWindow } from '../../../utils/window-utils';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, createTestConnection, createTestEntity, createTestEvent, denyAgentRecordRead } from '../../setup/test-fixtures';
+import { arrivalsSettled, createTestAgent, createTestConnection, createTestEntity, createTestEvent, denyAgentRecordRead } from '../../setup/test-fixtures';
 import { initWorkspaceProvider } from '../../../workspace';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
 
@@ -96,6 +96,7 @@ async function completeRun(
 ) {
   const client = options.client ?? h.api;
   await h.sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '10 minutes' WHERE id = ${h.automationId}`;
+  await arrivalsSettled();
   const pending = await computePendingWindow(h.sql as unknown as DbClient, h.automationId);
   const queued = await createAutomationRun({
     organizationId: h.workspace.org.id,
@@ -326,6 +327,7 @@ describe('Automation event output entity_ids', () => {
       organization_id: h.workspace.org.id, entity_id: h.bound.id,
       semantic_type: 'change', content: 'Unrelated lifecycle event.',
     });
+    await arrivalsSettled();
 
     const result = await h.api.knowledge.read({
       automation_id: h.automationId, since: 'today', until: 'today',
@@ -363,6 +365,7 @@ describe('Automation event output entity_ids', () => {
       supersedes_event_id: source.id, content: 'Renew Friday. Prefer email.', semantic_type: 'note',
       entity_ids: [h.bound.id],
     }) as { id: number };
+    await arrivalsSettled();
     const result = await h.api.knowledge.read({
       automation_id: h.automationId, since: 'today', until: 'today',
     }) as { sources: { content: Array<{ id: number; document_key: string }> } };

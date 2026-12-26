@@ -24,9 +24,6 @@
  * after N concurrent ingests of the same (connection_id, origin_id) — half
  * fresh-new, half content-changing — there is EXACTLY ONE current
  * (non-superseded) row, and no insert throws.
- *
- * Vitest CI gap note (mirrors neighbors): runs against the dev/CI pgvector DB
- * via DATABASE_URL; the integration job runs it in CI.
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -36,7 +33,6 @@ import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   createTestConnection,
   createTestOrganization,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('insertEvent > concurrent dedup on (connection_id, origin_id)', () => {
@@ -46,7 +42,6 @@ describe('insertEvent > concurrent dedup on (connection_id, origin_id)', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Dedup Race Org' });
     const conn = await createTestConnection({

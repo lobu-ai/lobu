@@ -22,6 +22,7 @@
  */
 import { getDb } from "../db/client";
 import { getLobuCoreServices } from "../lobu/gateway";
+import { runInKnownOrg } from "../lobu/stores/org-context";
 import {
   runArtifactBinding,
   parseRunArtifactBinding,
@@ -465,7 +466,9 @@ async function pickTranscriptionAgent(
     ORDER BY created_at ASC
   `) as Array<{ id: string }>;
   for (const row of rows) {
-    const cfg = await transcriptionService.getConfig(row.id);
+    const cfg = await runInKnownOrg(organizationId, () =>
+      transcriptionService.getConfig(row.id)
+    );
     if (cfg) return row.id;
   }
   return null;
@@ -503,10 +506,8 @@ export async function transcribeOne(
     );
     return "failed";
   }
-  const result = await transcriptionService.transcribe(
-    stored.bytes,
-    agentId,
-    job.mimeType
+  const result = await runInKnownOrg(organizationId, () =>
+    transcriptionService.transcribe(stored.bytes, agentId, job.mimeType)
   );
   if ("error" in result) {
     // Record provider health from the STATUS, never the wording. This path

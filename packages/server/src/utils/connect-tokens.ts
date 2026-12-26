@@ -112,12 +112,11 @@ export async function resolveConnectToken(token: string): Promise<ConnectTokenRo
   const sql = getDb();
 
   const rows = await sql`
-    SELECT ct.*, cd.name AS connector_name
-    FROM connect_tokens ct
-    LEFT JOIN connector_definitions cd ON cd.key = ct.connector_key AND cd.status = 'active'
-    WHERE ct.token = ${token}
-      AND ct.status = 'pending'
-      AND ct.expires_at > NOW()
+    SELECT *
+    FROM connect_tokens
+    WHERE token = ${token}
+      AND status = 'pending'
+      AND expires_at > NOW()
     LIMIT 1
   `;
 
@@ -132,24 +131,23 @@ export async function resolveConnectToken(token: string): Promise<ConnectTokenRo
 export async function expireStaleConnectTokens(): Promise<number> {
   const sql = getDb();
 
-  // Expire tokens
-  const expired = await sql`
-    UPDATE connect_tokens
-    SET status = 'expired'
-    WHERE status = 'pending' AND expires_at <= NOW()
-    RETURNING connection_id
-  `;
+  // Both steps commit together: an expired token is never selected again, so a
+  // failed revoke must leave it pending for the next run.
+  const expiredCount = await sql.begin(async (tx) => {
+    const expired = await tx<{ connection_id: number | string | null }>`
+      UPDATE connect_tokens
+      SET status = 'expired'
+      WHERE status = 'pending' AND expires_at <= NOW()
+      RETURNING connection_id
+    `;
+    // A link that only authorizes an auth profile has no connection.
+    const connectionIds = expired
+      .filter((row) => row.connection_id !== null)
+      .map((row) => String(row.connection_id));
+    if (connectionIds.length === 0) return expired.length;
 
-  if (expired.length === 0) return 0;
-
-  // Revoke connections that no longer have any pending tokens
-  const connectionIds = expired
-    .map((r: any) => r.connection_id)
-    .filter((id: unknown): id is number => Number.isFinite(Number(id)))
-    .map((id) => String(id));
-
-  if (connectionIds.length > 0) {
-    await sql`
+    // Revoke connections that no longer have any pending tokens
+    await tx`
       UPDATE connections
       SET status = 'revoked',
           error_message = ${CONNECT_TOKEN_EXPIRED_ERROR},
@@ -162,8 +160,9 @@ export async function expireStaleConnectTokens(): Promise<number> {
             AND connect_tokens.status = 'pending'
         )
     `;
-  }
+    return expired.length;
+  });
 
-  logger.info(`[ConnectTokens] Expired ${expired.length} stale connect tokens`);
-  return expired.length;
+  if (expiredCount > 0) logger.info(`[ConnectTokens] Expired ${expiredCount} stale connect tokens`);
+  return expiredCount;
 }

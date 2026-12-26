@@ -18,7 +18,7 @@ import {
 } from '../../../utils/stable-keys';
 import { computePendingWindow } from '../../../utils/window-utils';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, createTestEntity, createTestEvent } from '../../setup/test-fixtures';
+import { arrivalsSettled, createTestAgent, createTestEntity, createTestEvent } from '../../setup/test-fixtures';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
 import type { ToolContext } from '../../../tools/registry';
 
@@ -395,6 +395,7 @@ describe('Automation event outputs', () => {
     // The observations were stored when the producer's run completed, after
     // its window closed; a datetime `until` stops at its instant, so the
     // consumer's range reaches through the rest of today.
+    await arrivalsSettled();
     const triggerRead = (await api.knowledge.read({
       automation_id: consumerId,
       content_ids: [Number(observationTask.action_input.payload.eventId)],

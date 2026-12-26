@@ -6,6 +6,7 @@ import {
   type RuntimeConnectorDefinition,
   type EventAttributionRule,
 } from "@lobu/connector-sdk";
+import { readBoundedJson } from "./bounded-json.ts";
 import { readUserMilestones } from "./user-milestones.ts";
 
 const productUserAttributions: EventAttributionRule[] = [
@@ -56,7 +57,6 @@ interface AnalyticsConfig {
   CLICKHOUSE_URL: string;
 }
 
-const MAX_BYTES = 2 * 1024 * 1024;
 const TOTAL = "__lobu_analytics_total__";
 type FetchLike = (
   input: string | URL | Request,
@@ -288,37 +288,7 @@ async function jsonResponse(response: Response): Promise<unknown> {
       { status }
     );
   }
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("Analytics returned no response body");
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      size += next.value.byteLength;
-      if (size > MAX_BYTES) throw new Error("Analytics response exceeds 2 MiB");
-      chunks.push(next.value);
-    }
-  } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      /* Keep the original read failure. */
-    }
-    reader.releaseLock();
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.length;
-  }
-  try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  } catch {
-    throw new Error("Analytics returned invalid JSON");
-  }
+  return readBoundedJson(response, "Analytics");
 }
 
 function count(value: unknown): number {
@@ -472,7 +442,7 @@ export default class ClickHouseAnalyticsConnector extends ConnectorRuntime<
   > = {
     key: "clickhouse.analytics",
     name: "ClickHouse analytics",
-    version: "2.0.5",
+    version: "2.0.6",
     description:
       "Run governed read-only SQL against an organization-owned ClickHouse analytics endpoint. Discover accessible tables and columns with SELECT from system.tables and system.columns; information_schema requires separate grants. A parameterized view (its create_table_query has {name:Type} placeholders) lists no columns; call it with arguments, e.g. SELECT * FROM db.view(name = 'value'). An alias is visible everywhere in the query, so never alias an aggregate with the name of a column it reads.",
     authSchema: {

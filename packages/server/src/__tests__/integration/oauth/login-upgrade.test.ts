@@ -19,7 +19,6 @@ import {
   createTestOrganization,
   createTestSession,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get, mcpRequest, post as requestPost } from '../../setup/test-helpers';
 
@@ -30,7 +29,6 @@ const post = (path: string, options?: Parameters<typeof requestPost>[1]) =>
 
 async function seedLogin() {
   const sql = getTestDb();
-  await seedSystemEntityTypes();
   const home = await createTestOrganization({ name: 'Upgrade Home', slug: 'upgrade-home' });
   const other = await createTestOrganization({ name: 'Upgrade Other', slug: 'upgrade-other' });
   const stranger = await createTestOrganization({ name: 'Upgrade Stranger', slug: 'upgrade-stranger' });

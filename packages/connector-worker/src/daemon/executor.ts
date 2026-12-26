@@ -37,7 +37,7 @@ import {
   completeSyncOnce,
   isRetriableDeliveryFailure,
 } from './terminal-delivery.js';
-import type { SyncExecutor, ExecutorResult } from '../executor/interface.js';
+import type { SyncExecutor } from '../executor/interface.js';
 import { envelopeToContentItem } from '../executor/runtime.js';
 import { PartialEmbeddingError } from '../embeddings-requests.js';
 import { withoutDeploymentProviderKeys } from '../env.js';

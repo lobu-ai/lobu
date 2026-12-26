@@ -54,7 +54,8 @@ describe("connection attention — the three prod shapes this exists to separate
 	});
 
 	// The working shape: verified collecting end-to-end, 6s from inbound message
-	// to stored row.
+	// to stored row. "Syncs fine, produces nothing" is healthy too: a mailbox label
+	// with no mail collects zero forever, so the verdict never reads an item count.
 	test("a collecting connection reports healthy", () => {
 		const attention = deriveConnectionHealthSemantics({
 			status: "active",
@@ -77,18 +78,6 @@ describe("never_collected", () => {
 			],
 		});
 		expect(attention).toBe("never_collected");
-	});
-
-	test("a feed that syncs successfully but collects nothing is NOT never_collected", () => {
-		// "Syncs fine, produces nothing" is routine, not a defect: a mailbox label
-		// with no mail collects zero forever. The verdict folds the feed-level
-		// never_run, never the item count — same reasoning connector-health.ts
-		// applies before it pages a human.
-		const attention = deriveConnectionHealthSemantics({
-			status: "active",
-			feeds: [healthyFeed()],
-		});
-		expect(attention).toBe("healthy");
 	});
 
 	test("one feed that has ever collected clears it for the connection", () => {
@@ -307,14 +296,5 @@ describe("only collector feeds are folded", () => {
 			),
 		});
 		expect(attention).toBe("healthy");
-	});
-
-	test("a collector connection with no feed rows at all is still no_feeds", () => {
-		const attention = deriveConnectionHealthSemantics({
-			status: "active",
-			connector_has_auto_syncable_feeds: true,
-			feeds: [],
-		});
-		expect(attention).toBe("no_feeds");
 	});
 });

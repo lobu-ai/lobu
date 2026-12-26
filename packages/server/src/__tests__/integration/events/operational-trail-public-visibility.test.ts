@@ -44,7 +44,6 @@ import {
   createTestOrganization,
   createTestUser,
   ownerToolContext,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const QUERY = 'warehouse';
@@ -135,7 +134,6 @@ describe('operational trail > public-read exclusion', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Operational Trail Org', visibility: 'public' });
     alice = await createTestUser({ email: 'alice-operational-trail@example.com' });

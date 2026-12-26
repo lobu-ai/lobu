@@ -272,6 +272,7 @@ export class ImageGenerationService {
     options: ImageGenerationOptions
   ): Promise<{ imageBuffer: Buffer; mimeType: string }> {
     const format = options.format || "png";
+    const model = config.model || OPENAI_IMAGE_DEFAULT_MODEL;
     const response = await fetch(
       config.baseUrl || OPENAI_IMAGE_DEFAULT_URL,
       {
@@ -281,13 +282,14 @@ export class ImageGenerationService {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          model: config.model || OPENAI_IMAGE_DEFAULT_MODEL,
+          model,
           prompt,
           size: options.size || "1024x1024",
           quality: options.quality || "auto",
           background: options.background || "auto",
           output_format: format,
-          response_format: "b64_json",
+          // GPT image models do not support this parameter: they always answer base64.
+          ...(model.includes("gpt-image") ? {} : { response_format: "b64_json" }),
         }),
         signal: AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS),
       }

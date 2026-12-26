@@ -482,10 +482,6 @@ export class OAuthClient extends BaseOAuth2Client {
     }
     return data;
   }
-
-  getConfig(): OAuthProviderConfig {
-    return { ...this.config };
-  }
 }
 
 /**

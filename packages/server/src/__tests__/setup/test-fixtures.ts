@@ -19,16 +19,30 @@ import { generateSecureToken, hashToken } from '../../auth/oauth/utils';
 import { pgBigintArray, pgTextArray } from '../../db/client';
 import { ensureUniqueConnectionSlug } from '../../utils/connections';
 import { getConfiguredEmbeddingModel } from '../../utils/embeddings';
+import type { Env } from '../../index';
+import type { AuthContext } from '../../tools/execute';
 import type { ToolContext } from '../../tools/registry';
 import { provisionMemberAndCoreIdentities } from '../../auth/subject-identities';
 import { listCatalogConnectorDefinitions } from '../../utils/connector-catalog';
 import { ensureRelationshipType, upsertEdges } from '../../utils/edge-writes';
+import { readArrivalHorizon } from '../../utils/window-utils';
 import { MANUAL_RELATIONSHIP_CLAIM_KEY } from '../../utils/relationship-claims';
 import { withAclEdgeWrite } from '../../utils/relationship-validation';
 import { getTestDb } from './test-db';
 
-const TEST_SYSTEM_ORG_ID = 'default';
 const TEST_AUTH_SECRET = 'test-auth-secret-for-testing-only';
+
+/** The bindings a tool or route call runs with; a fresh object per suite. */
+export function createTestEnv(): Env {
+  return {
+    ENVIRONMENT: 'test',
+    DATABASE_URL: process.env.DATABASE_URL,
+    JWT_SECRET: 'test-jwt-secret-for-testing-only',
+    BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
+    MAX_CONSECUTIVE_FAILURES: '3',
+    RATE_LIMIT_ENABLED: 'false',
+  };
+}
 
 // ============================================
 // Organization Fixtures
@@ -153,6 +167,52 @@ export function ownerToolContext(
   } as ToolContext;
 }
 
+/** An org owner's `AuthContext` with full MCP scopes, as `executeTool` takes it. */
+export function ownerAuthContext(
+  organizationId: string,
+  userId: string,
+  overrides: Partial<AuthContext> = {}
+): AuthContext {
+  return {
+    organizationId,
+    tokenOrganizationId: organizationId,
+    userId,
+    memberRole: 'owner',
+    agentId: null,
+    requestedAgentId: null,
+    isAuthenticated: true,
+    clientId: null,
+    scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
+    tokenType: 'oauth',
+    requestUrl: `http://localhost/api/${organizationId}`,
+    baseUrl: '',
+    scopedToOrg: true,
+    allowCrossOrg: false,
+    ...overrides,
+  };
+}
+
+/** Mark an org as the user's personal workspace, as provisioning stores it. */
+export async function markPersonalOrg(organizationId: string, userId: string): Promise<void> {
+  await getTestDb()`
+    UPDATE "organization"
+    SET metadata = ${JSON.stringify({ personal_org_for_user_id: userId })}
+    WHERE id = ${organizationId}
+  `;
+}
+
+/** {@link ownerToolContext} for a named person, an agent, or an agent acting for a person. */
+export function actorToolContext(
+  organizationId: string,
+  actor: { userId?: string | null; agentId?: string | null },
+): ToolContext {
+  return {
+    ...ownerToolContext(organizationId, ''),
+    userId: actor.userId ?? null,
+    agentId: actor.agentId ?? null,
+  };
+}
+
 /**
  * Seed an org with `user` as owner, returning both plus a ready owner
  * `ToolContext`. Collapses the org + user + membership + context boilerplate
@@ -215,18 +275,6 @@ export async function createTestAgent(options: {
 // ============================================
 
 /**
- * Seed a chat connection directly into the unified `connections` table in the
- * folded shape the runtime reads (mirror of `upsertChatConnectionProjection` +
- * the Stage-1 backfill). Replaces the legacy `INSERT INTO agent_connections`
- * fixture now that `connections` is the sole source of truth.
- *
- * `id` is the runtime connection id; the slug is derived the same way the
- * projection does (`slackinst-` ids pass through, everything else gets the
- * `agentconn-` namespace). `settings` and `metadata` fold into
- * `config.{settings,chatMetadata}`; `metadata.teamId` lifts into the first-class
- * `external_tenant_id` column. Legacy status maps stopped/* → paused.
- */
-/**
  * Insert a workspace library skill and its subjects directly, skipping the
  * manage_skills writer and its policy, for tests that only read the library. `appliesTo` defaults to every
  * principal; pass agent ids to scope it.
@@ -279,6 +327,18 @@ export function createTestLoopPolicy(
   });
 }
 
+/**
+ * Seed a chat connection directly into the unified `connections` table in the
+ * folded shape the runtime reads (mirror of `upsertChatConnectionProjection` +
+ * the Stage-1 backfill). Replaces the legacy `INSERT INTO agent_connections`
+ * fixture now that `connections` is the sole source of truth.
+ *
+ * `id` is the runtime connection id; the slug is derived the same way the
+ * projection does (`slackinst-` ids pass through, everything else gets the
+ * `agentconn-` namespace). `settings` and `metadata` fold into
+ * `config.{settings,chatMetadata}`; `metadata.teamId` lifts into the first-class
+ * `external_tenant_id` column. Legacy status maps stopped/* → paused.
+ */
 export async function insertChatConnectionRow(opts: {
   id: string;
   organizationId: string;
@@ -353,91 +413,6 @@ interface TestEntity {
   organization_id: string;
 }
 
-/**
- * Re-seed system entity types after cleanupTestDatabase() truncates them.
- * Must be called in beforeAll if tests use manage_entity (which validates entity_type).
- */
-export async function seedSystemEntityTypes(): Promise<void> {
-  const sql = getTestDb();
-
-  await sql`
-    INSERT INTO "organization" (id, name, slug, "createdAt")
-    VALUES (${TEST_SYSTEM_ORG_ID}, 'Lobu System', 'public-lobu', NOW())
-    ON CONFLICT (id) DO NOTHING
-  `;
-
-  // Brand gets a typed schema so metadata-validation tests can verify constraints
-  const brandSchema = JSON.stringify({
-    type: 'object',
-    properties: {
-      industry: { type: 'string' },
-      founded_year: { type: 'number' },
-      headquarters: { type: 'string' },
-      website: { type: 'string' },
-      domain: { type: 'string' },
-      category: { type: 'string' },
-    },
-    additionalProperties: true,
-  });
-
-  const types: [string, string, string, string, string][] = [
-    [
-      'brand',
-      'Brand',
-      'A company, product line, or brand identity',
-      '🏢',
-      brandSchema,
-    ],
-    ['product', 'Product', 'A specific product, app, or service', '📦', '{}'],
-    ['competitor', 'Competitor', 'A competing brand or product', '🎯', '{}'],
-    ['feature', 'Feature', 'A product feature or capability', '✨', '{}'],
-    ['campaign', 'Campaign', 'A marketing campaign or initiative', '📢', '{}'],
-    ['topic', 'Topic', 'A subject area or theme to monitor', '💡', '{}'],
-  ];
-
-  for (const [slug, name, description, icon, schema] of types) {
-    const existing = await sql`
-      SELECT id
-      FROM entity_types
-      WHERE slug = ${slug}
-        AND organization_id = ${TEST_SYSTEM_ORG_ID}
-      LIMIT 1
-    `;
-    if (existing.length === 0) {
-      await sql`
-        INSERT INTO entity_types (
-          organization_id,
-          slug,
-          name,
-          description,
-          icon,
-          metadata_schema,
-          created_at,
-          updated_at
-        )
-        VALUES (
-          ${TEST_SYSTEM_ORG_ID},
-          ${slug},
-          ${name},
-          ${description},
-          ${icon},
-          ${sql.json(JSON.parse(schema))},
-          current_timestamp,
-          current_timestamp
-        )
-      `;
-    } else {
-      // Always refresh the schema in case a prior test run used an empty one
-      await sql`
-        UPDATE entity_types
-        SET metadata_schema = ${sql.json(JSON.parse(schema))}
-        WHERE slug = ${slug}
-          AND organization_id = ${TEST_SYSTEM_ORG_ID}
-      `;
-    }
-  }
-}
-
 export async function createTestEntity(options: {
   name: string;
   entity_type?: string;
@@ -468,9 +443,8 @@ export async function createTestEntity(options: {
     }
   }
 
-  // Tests routinely create entities in fresh orgs without first calling
-  // seedSystemEntityTypes(); ensure the requested type exists so the FK
-  // (entities.entity_type_id) resolves without forcing every test to seed.
+  // Tests routinely create entities in fresh orgs; ensure the requested type
+  // exists so the FK (entities.entity_type_id) resolves without a separate seed.
   const entityTypeSlug = options.entity_type || 'brand';
   let typeRows = await sql<{ id: number }[]>`
     SELECT id FROM entity_types
@@ -520,6 +494,24 @@ export async function createTestEntity(options: {
   };
 }
 
+/** An entity type that carries compiled entity rules. */
+export async function createTestEntityTypeWithRules(
+  organizationId: string, slug: string, rulesCompiled: string | null,
+): Promise<void> {
+  const sql = getTestDb();
+  await sql`
+    INSERT INTO entity_types (organization_id, slug, name, metadata_schema,
+                              rules_compiled, created_at, updated_at)
+    VALUES (${organizationId}, ${slug}, ${slug}, ${sql.json({ type: 'object' })},
+            ${rulesCompiled}, current_timestamp, current_timestamp)
+  `;
+}
+
+export async function readEntityMetadata(id: number): Promise<Record<string, unknown>> {
+  const [{ metadata }] = await getTestDb()`SELECT metadata FROM entities WHERE id = ${id}`;
+  return typeof metadata === 'string' ? JSON.parse(metadata) : metadata;
+}
+
 // ============================================
 // OAuth Client Fixtures
 // ============================================
@@ -559,7 +551,7 @@ export async function createTestOAuthClient(options?: {
       token_endpoint_auth_method, client_name, software_id, software_version, metadata, created_at, updated_at
     ) VALUES (
       ${client_id},
-      ${hashClientSecret(client_secret)},
+      ${await hashClientSecret(client_secret)},
       ${pgTextArray(redirect_uris)}::text[],
       ${pgTextArray(grant_types)}::text[],
       ${pgTextArray(['code'])}::text[],
@@ -648,30 +640,6 @@ export async function createAccountAccessToken(
   return { token: credentials.token };
 }
 
-export async function createExpiredAccessToken(
-  userId: string,
-  organizationId: string,
-  clientId: string,
-): Promise<TestAccessToken> {
-  const sql = getTestDb();
-  const token = generateSecureToken(32);
-  const tokenHash = hashToken(token);
-  const id = generateSecureToken(16);
-  const expiresAt = new Date(Date.now() - 3600 * 1000); // Expired 1 hour ago
-
-  await sql`
-    INSERT INTO oauth_tokens (
-      id, token_type, token_hash, client_id, user_id, organization_id,
-      scope, expires_at, created_at
-    ) VALUES (
-      ${id}, 'access', ${tokenHash}, ${clientId}, ${userId}, ${organizationId},
-      'mcp:read mcp:write', ${expiresAt}, NOW() - INTERVAL '2 hours'
-    )
-  `;
-
-  return { token, userId, organizationId };
-}
-
 // ============================================
 // Personal Access Token Fixtures
 // ============================================
@@ -704,7 +672,7 @@ export async function insertAgentTurnRun(message: Pick<MessagePayload, 'organiza
 export async function createTestPAT(
   userId: string,
   organizationId: string,
-  options?: { scope?: string; name?: string },
+  options?: { scope?: string; name?: string; workerId?: string | null },
 ): Promise<TestPAT> {
   const sql = getTestDb();
   const token = `owl_pat_${generateSecureToken(24)}`;
@@ -713,15 +681,24 @@ export async function createTestPAT(
 
   const [row] = await sql<{ id: number }[]>`
     INSERT INTO personal_access_tokens (
-      token_hash, token_prefix, user_id, organization_id, name, scope, created_at, updated_at
+      token_hash, token_prefix, user_id, organization_id, name, scope, worker_id, created_at, updated_at
     ) VALUES (
-      ${tokenHash}, ${tokenPrefix}, ${userId}, ${organizationId}, ${options?.name ?? 'Test PAT'}, ${options?.scope ?? null}, NOW(), NOW()
+      ${tokenHash}, ${tokenPrefix}, ${userId}, ${organizationId}, ${options?.name ?? 'Test PAT'}, ${options?.scope ?? null},
+      ${options?.workerId ?? null}, NOW(), NOW()
     )
     RETURNING id
   `;
 
   return { id: Number(row.id), token, userId, organizationId };
 }
+
+/**
+ * The PAT a paired device holds. A null `workerId` is the shape of every
+ * credential that was not minted for one device, OAuth access tokens included.
+ */
+export const createWorkerBoundPat = (
+  userId: string, organizationId: string, workerId: string | null, scope = 'device_worker:run',
+) => createTestPAT(userId, organizationId, { scope, workerId });
 
 // ============================================
 // Connector Definition Fixtures
@@ -779,6 +756,8 @@ export async function createTestConnectorDefinition(options: {
   feeds_schema?: Record<string, Record<string, unknown>>;
   auth_schema?: Record<string, unknown>;
   automation_events?: Array<Record<string, unknown>>;
+  actions_schema?: Record<string, unknown>;
+  supports_execute?: boolean;
   organization_id?: string | null;
 }): Promise<TestConnectorDefinition> {
   const sql = getTestDb();
@@ -810,7 +789,7 @@ export async function createTestConnectorDefinition(options: {
   await sql`
     INSERT INTO connector_definitions (
       key, name, version, feeds_schema, auth_schema, automation_events,
-      organization_id,
+      actions_schema, supports_execute, organization_id,
       status, created_at, updated_at
     ) VALUES (
       ${options.key},
@@ -819,6 +798,8 @@ export async function createTestConnectorDefinition(options: {
       ${sql.json(feedsSchema)},
       ${sql.json(options.auth_schema ?? {})},
       ${options.automation_events ? sql.json(options.automation_events) : null},
+      ${options.actions_schema ? sql.json(options.actions_schema) : null},
+      ${options.supports_execute ?? null},
       ${options.organization_id ?? null},
       'active',
       NOW(), NOW()
@@ -944,6 +925,18 @@ interface TestEvent {
  */
 export function settledArrival(): Date {
   return new Date(Date.now() - 30 * 60_000);
+}
+
+/**
+ * Wait until a window opened now reaches everything stored so far. For rows that
+ * must arrive after an earlier window, which {@link settledArrival} would not.
+ */
+export async function arrivalsSettled(): Promise<void> {
+  const sql = getTestDb();
+  const [{ stored_by }] = await sql<{ stored_by: Date }[]>`SELECT clock_timestamp() AS stored_by`;
+  while ((await readArrivalHorizon(sql)) <= new Date(stored_by)) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 export async function createTestEvent(options: {

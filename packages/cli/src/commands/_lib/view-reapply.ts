@@ -11,6 +11,7 @@
  * joins the set on the next save.
  */
 import { statSync, watch } from "node:fs";
+import { resolve } from "node:path";
 import { loadProjectConfig } from "./apply/desired-state.js";
 import { collectViewWatchFiles } from "./view-bundler.js";
 
@@ -33,7 +34,6 @@ export async function collectViewReapplySet(
   for (const src of project.views ?? []) {
     const rel = src.path.trim();
     if (!rel || rel.startsWith("/") || rel.includes("\\")) continue;
-    const { resolve } = await import("node:path");
     const abs = resolve(cwd, rel);
     for (const file of await collectViewWatchFiles(abs)) files.add(file);
   }
@@ -48,7 +48,28 @@ export interface ViewReapplyEvents {
 }
 
 /**
- * Reapply `set.files` on change and call `onChange` after 750 ms quiet.
+ * Native file identity for a watched path (`dev:ino:size:mtimeMs`). An
+ * atomic rename replaces the inode at the same path while the old Node
+ * per-file subscription stays attached to the replaced file, so path
+ * equality alone cannot detect the swap. `dev:ino` alone is insufficient:
+ * Linux (overlayfs/tmpfs) reuses a freed inode number immediately, so two
+ * rapid atomic renames can alias back to the same `dev:ino`, and a
+ * truncate-in-place save keeps the same `dev:ino` with new bytes. `size`
+ * plus `mtimeMs` (sub-millisecond float, distinct even ~0.3 ms apart)
+ * disambiguate both. A missing file maps to null so a later reappearance
+ * also reconciles.
+ */
+export function fileIdentity(path: string): string | null {
+  try {
+    const st = statSync(path);
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reapply `set.files` on change and call `onChange` after `debounceMs` quiet.
  * Returns `close` plus `update`.
  *
  * One coordinator lives for the whole loop: `update` replaces only the
@@ -72,30 +93,11 @@ export interface ViewReapplyEvents {
  * reconciles; only a save that lands DURING the apply does. The next
  * stable graph and unchanged identities add nothing and schedule nothing
  * further.
- *
- * Native file identity for a watched path (`dev:ino:size:mtimeMs`). An
- * atomic rename replaces the inode at the same path while the old Node
- * per-file subscription stays attached to the replaced file, so path
- * equality alone cannot detect the swap. `dev:ino` alone is insufficient:
- * Linux (overlayfs/tmpfs) reuses a freed inode number immediately, so two
- * rapid atomic renames can alias back to the same `dev:ino`, and a
- * truncate-in-place save keeps the same `dev:ino` with new bytes. `size`
- * plus `mtimeMs` (sub-millisecond float, distinct even ~0.3 ms apart)
- * disambiguate both. A missing file maps to null so a later reappearance
- * also reconciles.
  */
-export function fileIdentity(path: string): string | null {
-  try {
-    const st = statSync(path);
-    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
-  } catch {
-    return null;
-  }
-}
-
 export function startViewReapply(
   set: ViewReapplySet,
-  events: ViewReapplyEvents
+  events: ViewReapplyEvents,
+  debounceMs = 750
 ): { close: () => void; update: (next: ViewReapplySet) => void } {
   let subs: Array<ReturnType<typeof watch>> = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -145,7 +147,7 @@ export function startViewReapply(
   };
   const schedule = () => {
     if (closed || timer) return;
-    timer = setTimeout(fire, 750);
+    timer = setTimeout(fire, debounceMs);
   };
   const subscribe = (files: string[]) => {
     for (const sub of subs) sub.close();

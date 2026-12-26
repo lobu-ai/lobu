@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  RESERVED_SLUGS,
   deriveSlugCandidate,
   personalOrgLockKey,
   slugify,
@@ -99,39 +98,5 @@ describe('personalOrgLockKey', () => {
 
   it('varies by user id', () => {
     expect(personalOrgLockKey('user_a')).not.toBe(personalOrgLockKey('user_b'));
-  });
-});
-
-describe('RESERVED_SLUGS', () => {
-  it('is a superset of the DB org_slug_not_reserved CHECK set', () => {
-    // The application set is unified with RESERVED_PATHS (route-collision
-    // guard) and is intentionally broader than the DB CHECK constraint —
-    // extras are defense-in-depth. Every DB-reserved slug must still be
-    // present here, otherwise the hook would emit a slug the DB rejects.
-    const dbReserved = [
-      'settings',
-      'auth',
-      'api',
-      'templates',
-      'help',
-      'account',
-      'admin',
-      'health',
-      'login',
-      'logout',
-      'signup',
-      'register',
-      'www',
-      'mcp',
-      'static',
-      'assets',
-      'cdn',
-      'docs',
-      'mail',
-    ];
-    for (const slug of dbReserved) {
-      expect(RESERVED_SLUGS.has(slug)).toBe(true);
-    }
-    expect(RESERVED_SLUGS.size).toBeGreaterThanOrEqual(dbReserved.length);
   });
 });

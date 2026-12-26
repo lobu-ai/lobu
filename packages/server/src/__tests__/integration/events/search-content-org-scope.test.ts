@@ -20,7 +20,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('searchContentByText > org-scope visibility', () => {
@@ -37,7 +36,6 @@ describe('searchContentByText > org-scope visibility', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     callerOrg = await createTestOrganization({ name: 'Caller Org' });
     otherOrg = await createTestOrganization({ name: 'Other Org' });
@@ -119,58 +117,18 @@ describe('searchContentByText > org-scope visibility', () => {
     ).id;
   });
 
-  it('finds events stamped directly to the caller org with no entity bridge', async () => {
-    // Sanity: confirm fixture state is committed before reading.
-    const sql = getTestDb();
-    await sql`SELECT 1`;
-
+  it('returns every event the caller org owns and none another org owns', async () => {
     const result = await searchContentByText(null, {
       read_restrictions: [],
       organization_id: callerOrg.id,
       limit: 50,
     });
     const ids = new Set(result.content.map((c) => c.id));
-    expect(ids.has(directOrgEventId)).toBe(true);
-  });
-
-  it('finds events linked via entity_ids in the caller org', async () => {
-    const result = await searchContentByText(null, {
-      read_restrictions: [],
-      organization_id: callerOrg.id,
-      limit: 50,
-    });
-    const ids = new Set(result.content.map((c) => c.id));
-    expect(ids.has(entityBridgeEventId)).toBe(true);
-  });
-
-  it('finds events ingested through a connection in the caller org', async () => {
-    const result = await searchContentByText(null, {
-      read_restrictions: [],
-      organization_id: callerOrg.id,
-      limit: 50,
-    });
-    const ids = new Set(result.content.map((c) => c.id));
-    expect(ids.has(connectionBridgeEventId)).toBe(true);
-  });
-
-  it('does not leak events that belong entirely to another org', async () => {
-    const result = await searchContentByText(null, {
-      read_restrictions: [],
-      organization_id: callerOrg.id,
-      limit: 50,
-    });
-    const ids = new Set(result.content.map((c) => c.id));
-    expect(ids.has(foreignEventId)).toBe(false);
-  });
-
-  it('keeps an event another org owns out, even when it tags our entity', async () => {
-    const result = await searchContentByText(null, {
-      read_restrictions: [],
-      organization_id: callerOrg.id,
-      limit: 50,
-    });
-    const ids = new Set(result.content.map((c) => c.id));
-    expect(ids.has(crossLinkedFromOtherEventId)).toBe(false);
+    expect.soft(ids.has(directOrgEventId), 'stamped to the org, no entity bridge').toBe(true);
+    expect.soft(ids.has(entityBridgeEventId), 'linked via entity_ids').toBe(true);
+    expect.soft(ids.has(connectionBridgeEventId), 'ingested through a connection').toBe(true);
+    expect.soft(ids.has(foreignEventId), 'owned by another org').toBe(false);
+    expect.soft(ids.has(crossLinkedFromOtherEventId), 'owned by another org, tags our entity').toBe(false);
   });
 
   it('the other org sees only the events it owns', async () => {
@@ -186,6 +144,7 @@ describe('searchContentByText > org-scope visibility', () => {
     expect(ids.has(entityBridgeEventId)).toBe(false);
     expect(ids.has(connectionBridgeEventId)).toBe(false);
   });
+
   it('counts visible semantic backlog only after reconciliation and reports the cap', async () => {
     const sql = getTestDb();
     const owner = await createTestUser({ email: 'private-backlog@example.com' });

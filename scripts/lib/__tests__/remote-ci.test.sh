@@ -191,7 +191,7 @@ fi
 grep -Fq 'node scripts/ci-paths.mjs smokes' <<<"$optional_filter" ||
   fail "optional smoke filter does not execute the shared event-range helper"
 vitest_job="$(workflow_job "$workflow" server-integration-vitest)"
-grep -q -- '--shard=${{ matrix.shard }}/5' <<<"$vitest_job" ||
+grep -q -- '--shard=${{ matrix.shard }}/3' <<<"$vitest_job" ||
   fail "static isolated Vitest shard is missing"
 if grep -q 'depot/tests-run-action' <<<"$vitest_job"; then
   fail "timing regrouping is unsafe for the order-sensitive shared-DB suite"
@@ -216,6 +216,19 @@ runner="$repo/scripts/run-remote-ci.sh"
   if REMOTE_CI_PROVIDER=local GATE_PROVISION=0 bash "$runner" nosuchjob >/dev/null 2>&1; then
     fail "unknown job in the local fallback was accepted"
   fi
+
+  # A deep smoke that fails inside the sdk-cli-e2e fan-in must fail the gate.
+  gate_bin="$(mktemp -d "${TMPDIR:-/tmp}/lobu-gate-bin.XXXXXX")"
+  for tool in node make; do printf '#!/bin/sh\nexit 0\n' > "$gate_bin/$tool"; done
+  chmod +x "$gate_bin/node" "$gate_bin/make"
+  for smoke in sdk-e2e sdk-e2e-error cli-smoke; do echo 'exit 0' > "scripts/$smoke.sh"; done
+  PATH="$gate_bin:$PATH" bash scripts/lib/gate-runner.sh sdk-cli-e2e >/dev/null 2>&1 ||
+    fail "sdk-cli-e2e failed with every smoke green"
+  echo 'exit 1' > scripts/sdk-e2e.sh
+  if PATH="$gate_bin:$PATH" bash scripts/lib/gate-runner.sh sdk-cli-e2e >/dev/null 2>&1; then
+    fail "a failed SDK smoke passed the sdk-cli-e2e gate"
+  fi
+  rm -rf "$gate_bin" scripts/sdk-e2e.sh scripts/sdk-e2e-error.sh scripts/cli-smoke.sh
 
   # Mocked daytona: list succeeds (logged in), create records its args then
   # fails. Explicit Daytona selection must pass memory in GB and fail

@@ -9,7 +9,11 @@ import { join } from "node:path";
 import chalk from "chalk";
 import { resolveApiClient } from "../internal/index.js";
 import { printJson } from "../internal/output.js";
-import { agentCountsText, fetchAgents } from "./_lib/agents-view.js";
+import {
+  AGENT_ID_PATTERN,
+  agentCountsText,
+  fetchAgents,
+} from "./_lib/agents-view.js";
 
 import type { CloudCommandOptions as AgentCommandOptions } from "./_lib/cloud-options.js";
 
@@ -184,8 +188,6 @@ interface AgentScaffoldOptions {
   description?: string;
 }
 
-const AGENT_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
-
 /** Scaffold a new local agent dir + print the `defineAgent` block to add. */
 export async function agentScaffoldCommand(
   agentId: string,
@@ -194,7 +196,7 @@ export async function agentScaffoldCommand(
   if (!AGENT_ID_PATTERN.test(agentId)) {
     console.error(
       chalk.red(
-        `\n  Invalid agent id "${agentId}". Use lowercase alphanumeric + hyphens.\n`
+        `\n  Invalid agent id "${agentId}". Use 3-60 lowercase letters, digits or hyphens, starting with a letter.\n`
       )
     );
     process.exit(1);
@@ -240,7 +242,7 @@ export async function agentScaffoldCommand(
   const description = options.description ?? "";
   // The config is typed TypeScript, so we don't mutate it for the user — print
   // the `defineAgent` block to paste (with editor autocomplete + type-checking).
-  const constName = agentId.replace(/-([a-z0-9])/g, (_, c: string) =>
+  const constName = agentId.replace(/-+([a-z0-9]?)/g, (_, c: string) =>
     c.toUpperCase()
   );
   const snippet = [

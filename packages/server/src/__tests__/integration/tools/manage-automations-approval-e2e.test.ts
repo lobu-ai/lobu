@@ -19,7 +19,6 @@
 
 import { beforeAll, describe, expect, it } from "vitest";
 import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
-import type { Env } from "../../../index";
 import type { AuthContext } from "../../../tools/execute";
 import { executeTool } from "../../../tools/execute";
 import type { ToolUserError } from "../../../utils/errors";
@@ -28,20 +27,15 @@ import { expectHeldWithItsNotification } from "../../setup/held-approval";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	createTestAgent,
+	createTestEnv,
 	createTestOrganization,
 	createTestUser,
 	addUserToOrganization,
 	createTestWorkspaceSkill,
+	ownerAuthContext,
 } from "../../setup/test-fixtures";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 
 type PendingApproval = {
 	status: "pending_approval";
@@ -75,22 +69,8 @@ describe("manage_automations — builder gate e2e", () => {
 		memberRole: "owner" | "member",
 		scopes: string[],
 		boundAgentId: string | null = null
-	): AuthContext => ({
-		organizationId: orgIdValue,
-		tokenOrganizationId: orgIdValue,
-		userId,
-		memberRole,
-		agentId: boundAgentId,
-		requestedAgentId: boundAgentId,
-		isAuthenticated: true,
-		clientId: null,
-		scopes,
-		tokenType: "oauth",
-		requestUrl: `http://localhost/api/${orgIdValue}`,
-		baseUrl: "",
-		scopedToOrg: true,
-		allowCrossOrg: false,
-	});
+	): AuthContext =>
+		ownerAuthContext(orgIdValue, userId, { memberRole, agentId: boundAgentId, requestedAgentId: boundAgentId, scopes });
 
 	beforeAll(async () => {
 		await cleanupTestDatabase();

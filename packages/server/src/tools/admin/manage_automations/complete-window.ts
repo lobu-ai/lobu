@@ -6,10 +6,8 @@
  * durable task inside the same transaction (see automations/reaction-enqueue).
  */
 
-import Ajv from 'ajv';
 import { summarizeSourceWindowPages } from '../../../automations/source-window-pages';
 import { normalizeAutomationSources } from '../../../automations/source-refs';
-import addFormats from 'ajv-formats';
 import {
   enqueueWorkspaceEventActivations,
   findSubscribedWorkspaceEventTypes,
@@ -19,8 +17,9 @@ import {
   deriveWorkspaceEventCausality,
   type WorkspaceEventActivationTaskPayload,
 } from '../../../automations/workspace-event-contract';
-import { createDbClientFromEnv, getDb, parsePgNumberArray, pgBigintArray } from '../../../db/client';
+import { getDb, parsePgNumberArray, pgBigintArray } from '../../../db/client';
 import type { Env } from '../../../index';
+import { createSchemaCompiler } from '../../../utils/ajv-singleton';
 import { ToolUserError } from '../../../utils/errors';
 import { verifyWindowToken } from '../../../utils/jwt';
 import logger from '../../../utils/logger';
@@ -46,6 +45,7 @@ import type { ToolContext } from '../../registry';
 import type { ManageAutomationsArgs } from '../manage_automations';
 import { normalizeExtractedData, parseJson, requireAutomationAccess } from './shared';
 import { getErrorMessage } from '@lobu/core';
+import { createAjv } from '@lobu/core/ajv';
 import { classifyRunOutcome } from "../../../runs/run-outcome";
 import { claimPendingAutomationRun } from '../../../runs/queue-service';
 import { encodeExternalAutomationClaimOwner } from './claim-next-window';
@@ -60,8 +60,9 @@ const CAPTURE_PREVIEW_CONTENT_CAP = 200;
 // Initialize AJV for JSON Schema validation
 // removeAdditional: true strips fields like 'embedding' that workers add but aren't in the schema
 // This allows workers to add internal fields while still validating the core schema
-const ajv = new Ajv({ allErrors: true, strict: false, removeAdditional: true });
-addFormats(ajv);
+const compileExtractionSchema = createSchemaCompiler(() =>
+  createAjv({ allErrors: true, strict: false, removeAdditional: true })
+);
 
 function validateEntityOutputKeys(
   extractedData: Record<string, unknown>,
@@ -215,7 +216,7 @@ export async function handleCompleteWindow(
     }
   }
 
-  const pgSql = createDbClientFromEnv(env);
+  const pgSql = getDb();
   await requireAutomationAccess(pgSql, [String(automationId)], ctx, 'write');
 
   // The lane this caller belongs to. A live session and an eval replay must
@@ -399,7 +400,7 @@ export async function handleCompleteWindow(
     }
   );
   if (extractionSchema) {
-    const validate = ajv.compile(extractionSchema);
+    const validate = compileExtractionSchema(extractionSchema);
     // Validate a deep copy since removeAdditional:true mutates the data
     // This allows workers to include internal fields like 'embedding' that aren't in the schema
     const dataCopy = structuredClone(extractedData);

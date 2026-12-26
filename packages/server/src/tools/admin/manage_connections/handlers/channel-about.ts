@@ -1,5 +1,6 @@
-import { setManualChannelAboutEdges } from "../../../../authz/channel-about";
-import { getDb } from "../../../../db/client";
+import { channelAboutClaimKey, channelResourceIdentity, setManualChannelAboutEdges } from "../../../../authz/channel-about";
+import { getDb, pgBigintArray } from "../../../../db/client";
+import { RELATIONSHIP_CLAIMS_METADATA_KEY } from "../../../../utils/relationship-claims";
 import { withFailureCode } from "../../../../utils/errors";
 import { resolveSubscriptionTeam } from "../../../../gateway/channels/subscription-scope-resolver";
 import { assertEntityIdsInOrg } from "../../helpers/db-helpers";
@@ -52,7 +53,18 @@ export async function handleSetChannelAbout(
 		undefined;
 
 	try {
-		await assertEntityIdsInOrg(sql, organizationId, args.about_entity_ids);
+		const { key } = channelResourceIdentity(connection.connector_key, teamId, args.channel_id);
+		const claimKey = channelAboutClaimKey(connection.id, key);
+		const linked = await sql<{ to_entity_id: number }>`
+			SELECT to_entity_id
+			FROM entity_relationships
+			WHERE organization_id = ${organizationId}
+			  AND to_entity_id = ANY(${pgBigintArray(args.about_entity_ids)}::bigint[])
+			  AND deleted_at IS NULL
+			  AND metadata -> ${RELATIONSHIP_CLAIMS_METADATA_KEY} ? ${claimKey}
+		`;
+		await assertEntityIdsInOrg(sql, organizationId, args.about_entity_ids,
+			linked.map((row) => Number(row.to_entity_id)));
 		await setManualChannelAboutEdges({
 			organizationId,
 			connectionId: connection.id,

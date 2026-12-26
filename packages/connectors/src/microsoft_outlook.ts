@@ -123,6 +123,17 @@ function formatRecipients(
   return recipients.map((r) => r.emailAddress.name || r.emailAddress.address).join(', ');
 }
 
+/** Graph states the zone beside the time; without an offset `Date` reads it as local. */
+function graphDate(time: { dateTime: string; timeZone: string }): Date {
+  const utc = time.timeZone === 'UTC' && !/(?:Z|[+-]\d{2}:\d{2})$/.test(time.dateTime);
+  return new Date(utc ? `${time.dateTime}Z` : time.dateTime);
+}
+
+/** The Graph message id of an action input, which may be the event's origin_id. */
+function graphMessageId(input: Record<string, unknown>): string | undefined {
+  return (input.message_id as string | undefined)?.replace(/^outlook_msg_/, '');
+}
+
 const FILE_ATTACHMENT_TYPE = '#microsoft.graph.fileAttachment';
 
 /**
@@ -402,7 +413,7 @@ export default class MicrosoftOutlookConnector extends ConnectorRuntime {
     http: HttpClient,
     input: Record<string, unknown>
   ): Promise<ActionResult> {
-    const messageId = input.message_id as string;
+    const messageId = graphMessageId(input);
     if (!messageId) return { success: false, error: 'message_id is required.', error_code: 'VALIDATION' };
 
     const response = (await http.get(
@@ -437,7 +448,7 @@ export default class MicrosoftOutlookConnector extends ConnectorRuntime {
     http: HttpClient,
     input: Record<string, unknown>
   ): Promise<ActionResult> {
-    const messageId = input.message_id as string;
+    const messageId = graphMessageId(input);
     const attachmentId = input.attachment_id as string;
     if (!messageId) return { success: false, error: 'message_id is required.', error_code: 'VALIDATION' };
     if (!attachmentId) return { success: false, error: 'attachment_id is required.', error_code: 'VALIDATION' };
@@ -581,7 +592,7 @@ export default class MicrosoftOutlookConnector extends ConnectorRuntime {
         payload_text: evt.bodyPreview || evt.subject,
         author_name: evt.organizer?.emailAddress?.name || evt.organizer?.emailAddress?.address,
         source_url: evt.webLink,
-        occurred_at: new Date(evt.start.dateTime),
+        occurred_at: graphDate(evt.start),
         origin_type: 'calendar_event',
         metadata: {
           organizer: evt.organizer?.emailAddress?.address,

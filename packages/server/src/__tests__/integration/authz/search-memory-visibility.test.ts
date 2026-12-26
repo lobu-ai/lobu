@@ -46,7 +46,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 function ctxFor(
@@ -94,7 +93,6 @@ async function bulkSeedEvents(args: {
 beforeAll(async () => {
   await initWorkspaceProvider();
   await cleanupTestDatabase();
-  await seedSystemEntityTypes();
 });
 
 describe('search_memory connection visibility', () => {
@@ -671,6 +669,10 @@ describe('search_memory content_count saturation and visibility', () => {
       // 1002 visible + 50 hidden rows would read 1052 unbounded; the LIMIT
       // 1001 probe saturates instead of scanning the full history.
       expect(match!.stats.content_count).toBe(1001);
+      // The connection rows share the bound: 1005 visible, 100 private.
+      expect(result.connections?.map((c) => Number(c.content_count)).sort((a, b) => b - a)).toEqual(
+        ctx === ownerCtx ? [1001, 100] : [1001]
+      );
     }
   });
 

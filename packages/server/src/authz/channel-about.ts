@@ -209,6 +209,10 @@ async function upsertAboutEdges(opts: {
 	});
 }
 
+export function channelAboutClaimKey(connectionId: number | string, channelKey: string): string {
+	return connectionRelationshipClaimKey(connectionId, `config:channel-about:${channelKey}`);
+}
+
 /** Replace manual `about` edges for one channel, taking ownership of desired pairs. */
 export async function setManualChannelAboutEdges(opts: {
 	organizationId: string;
@@ -251,10 +255,7 @@ export async function setManualChannelAboutEdges(opts: {
 			connection_id: connectionId,
 			channel_key: key,
 		};
-		const claimKey = connectionRelationshipClaimKey(
-			connectionId,
-			`config:channel-about:${key}`,
-		);
+		const claimKey = channelAboutClaimKey(connectionId, key);
 		const keepRelationshipIds = await upsertAboutEdges({
 			organizationId: opts.organizationId,
 			fromChannelEntityId: channelEntityId,

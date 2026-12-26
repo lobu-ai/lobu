@@ -75,8 +75,8 @@ beforeEach(() => {
   }));
 });
 
-// vitest.config.ts runs this package with `isolate: false` and a single fork,
-// so the module registry is shared by every file in the shard. Without
+// vitest.config.ts runs this package with `isolate: false`,
+// so the module registry is shared by every file in the worker. Without
 // retracting the mock here, whatever this file imported last stays cached with
 // a `getDb()` that returns `fakeSql` — and the next file to import it gets a
 // sql object with no `.begin`, failing far from the cause.

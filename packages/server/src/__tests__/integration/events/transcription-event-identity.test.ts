@@ -11,6 +11,7 @@ import * as lobuGateway from '../../../lobu/gateway';
 import {
   IDENTITY_SCOPE_BY_NAMESPACE_METADATA_KEY,
 } from '../../../identity/scope-projection';
+import { tryGetOrgId } from '../../../lobu/stores/org-context';
 import { transcribeOne } from '../../../utils/inline-attachments';
 import { insertEvent } from '../../../utils/insert-event';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
@@ -90,8 +91,12 @@ async function createRun(organizationId: string): Promise<number> {
   return Number(row!.id);
 }
 
+/** The org each transcription ran in: it selects the provider key. */
+const transcribedIn: Array<string | null> = [];
+
 describe('inline attachment transcription event identity (issue #3067)', () => {
   beforeEach(async () => {
+    transcribedIn.length = 0;
     await cleanupTestDatabase();
     delete process.env.EMBEDDINGS_SERVICE_URL;
     delete process.env.EMBEDDINGS_MODEL;
@@ -100,10 +105,10 @@ describe('inline attachment transcription event identity (issue #3067)', () => {
         read: async () => ({ bytes: Buffer.from('synthetic audio') }),
       }),
       getTranscriptionService: () => ({
-        transcribe: async () => ({
-          text: 'transcribed voice note',
-          provider: 'test-stt',
-        }),
+        transcribe: async () => {
+          transcribedIn.push(tryGetOrgId());
+          return { text: 'transcribed voice note', provider: 'test-stt' };
+        },
       }),
     } as never);
   });
@@ -160,6 +165,7 @@ describe('inline attachment transcription event identity (issue #3067)', () => {
       org.id,
       'test-agent'
     );
+    expect(transcribedIn).toEqual([org.id]);
 
     const heads = await currentHeads(org.id);
     expect(heads).toHaveLength(2);

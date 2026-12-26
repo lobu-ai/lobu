@@ -47,9 +47,8 @@ export class EphemeralAuthProfileRegistry {
  *
  *   1. Declared (SDK-embedded) agents bypass storage entirely; their settings
  *      live in `DeclaredAgentRegistry` and are never persisted.
- *   2. Ephemeral auth profiles (seeded in-memory via `provider.key`) are
- *      tracked here so every `AuthProfilesManager` agrees on which agents
- *      have credentials.
+ *   2. Ephemeral (in-memory) auth profiles are tracked here so every
+ *      `AuthProfilesManager` agrees on which agents have credentials.
  */
 export class AgentSettingsStore {
   private readonly ephemeralAuthProfiles = new EphemeralAuthProfileRegistry();
@@ -150,17 +149,6 @@ export class AgentSettingsStore {
     updates: Partial<Omit<AgentSettings, "updatedAt">>
   ): Promise<void> {
     await this.configStore.updateSettings(agentId, updates);
-  }
-
-  async deleteSettings(agentId: string): Promise<void> {
-    this.ephemeralAuthProfiles.delete(agentId);
-    await this.configStore.deleteSettings(agentId);
-    logger.info(`Deleted settings for agent ${agentId}`);
-  }
-
-  async hasSettings(agentId: string): Promise<boolean> {
-    const settings = await this.getSettings(agentId);
-    return settings !== null;
   }
 
   /** Agent metadata (name, owner, …). Declared agents have no persisted row. */

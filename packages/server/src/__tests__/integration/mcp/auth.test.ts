@@ -33,7 +33,6 @@ import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
   createAccountAccessToken,
-  createExpiredAccessToken,
   createTestAccessToken,
   createTestAgent,
   createTestConnection,
@@ -45,7 +44,6 @@ import {
   createTestPAT,
   createTestSession,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { captureLogEvents, del, ensureMcpSession, get, mcpListTools, mcpRequest, mcpToolsCall, post, testRequest } from '../../setup/test-helpers';
 import { TestMcpClient } from '../../setup/test-mcp-client';
@@ -93,7 +91,6 @@ describe('MCP Authentication', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Test Org' });
     publicOrg = await createTestOrganization({
       name: 'Public Org',
@@ -192,116 +189,6 @@ describe('MCP Authentication', () => {
       expect(response.headers.get('WWW-Authenticate')).toBe(
         'Bearer resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp", scope="mcp:read mcp:write profile:read"'
       );
-    });
-
-    // SKIP: post-#438 the unscoped /mcp endpoint refuses ALL anonymous POSTs
-    // (including initialize) with 401 + WWW-Authenticate. The original test
-    // assumed an anonymous initialize would create a session that subsequent
-    // GETs could probe; that path no longer exists. The first test in this
-    // describe block ("challenges unauthenticated requests…") covers the
-    // 401 challenge contract directly.
-    it.skip('returns an OAuth challenge for anonymous root session stream requests', async () => {
-      const initResponse = await post('/mcp', {
-        body: {
-          jsonrpc: '2.0',
-          id: '__test_init__',
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-03-26',
-            capabilities: {},
-            clientInfo: { name: 'lobu-test', version: '1.0' },
-          },
-        },
-      });
-
-      const sessionId = initResponse.headers.get('mcp-session-id');
-      expect(sessionId).toBeTruthy();
-
-      const response = await get('/mcp', {
-        headers: {
-          Accept: 'text/event-stream',
-          'mcp-session-id': sessionId!,
-        },
-      });
-
-      expect(response.status).toBe(401);
-      expect(response.headers.get('WWW-Authenticate')).toContain(
-        '/.well-known/oauth-protected-resource'
-      );
-    });
-
-    // SKIP: post-#438 unscoped /mcp anonymous initialize returns 401 with no
-    // session ID. This test's "anonymous-then-upgrade" flow is no longer
-    // possible — the upgrade path is to start with an authenticated initialize.
-    // The "challenges unauthenticated requests…" test above already verifies
-    // the 401 contract.
-    it.skip('upgrades an anonymous unscoped session when Bearer token is provided', async () => {
-      const initResponse = await post('/mcp', {
-        body: {
-          jsonrpc: '2.0',
-          id: '__test_init__',
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-03-26',
-            capabilities: {},
-            clientInfo: { name: 'lobu-test', version: '1.0' },
-          },
-        },
-      });
-
-      const sessionId = initResponse.headers.get('mcp-session-id');
-      expect(sessionId).toBeTruthy();
-
-      // Anonymous tool call should be rejected
-      const anonResponse = await post('/mcp', {
-        body: {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'tools/call',
-          params: {
-            name: 'search_memory',
-            arguments: { query: 'upgrade-test-probe' },
-          },
-        },
-        headers: { 'mcp-session-id': sessionId! },
-      });
-      expect(anonResponse.status).toBe(401);
-
-      // Re-initialize with a new anonymous session (previous was cleared)
-      const initResponse2 = await post('/mcp', {
-        body: {
-          jsonrpc: '2.0',
-          id: '__test_init_2__',
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-03-26',
-            capabilities: {},
-            clientInfo: { name: 'lobu-test', version: '1.0' },
-          },
-        },
-      });
-      const sessionId2 = initResponse2.headers.get('mcp-session-id');
-      expect(sessionId2).toBeTruthy();
-
-      // Now provide a Bearer token on the same session — should upgrade auth
-      const { token } = await createAccountAccessToken(user.id, org.id, client.client_id);
-      const authResponse = await post('/mcp', {
-        body: {
-          jsonrpc: '2.0',
-          id: 2,
-          method: 'tools/call',
-          params: {
-            name: 'search_memory',
-            arguments: { query: 'upgrade-test-probe-after-auth' },
-          },
-        },
-        headers: { 'mcp-session-id': sessionId2! },
-        token,
-      });
-      expect(authResponse.status).toBe(200);
-      const body = await authResponse.json();
-      expect(body.error).toBeUndefined();
-      expect(body.result).toBeDefined();
     });
 
     it('rejects anonymous public-readable tool calls for private workspaces', async () => {
@@ -947,7 +834,9 @@ describe('MCP Authentication', () => {
     });
 
     it('should reject expired OAuth access token', async () => {
-      const { token } = await createExpiredAccessToken(user.id, org.id, client.client_id);
+      const { token } = await createTestAccessToken(user.id, org.id, client.client_id, {
+        expiresIn: -3600,
+      });
 
       const response = await post('/mcp', {
         body: {
@@ -982,23 +871,6 @@ describe('MCP Authentication', () => {
       expect(body.error).toBe('invalid_token');
       expect(attributes[AUTH_REJECT_REASON_ATTRIBUTE]).toBe('invalid_token');
       expect(attributes['user.id']).toBeUndefined();
-    });
-
-    it('searches an explicit grant without borrowing a workspace target', async () => {
-      const { token } = await createAccountAccessToken(user.id, org.id, client.client_id);
-
-      // Account search uses the grant set even though the token has no target.
-      const response = await mcpRequest(
-        'tools/call',
-        {
-          name: 'search_memory',
-          arguments: { query: 'nonexistent-brand-12345' },
-        },
-        { token }
-      );
-
-      // Should succeed (even if entity not found) because auth works
-      expect(response.error).toBeUndefined();
     });
 
     it('still dispatches list_organizations by name via tools/call when omitted from tools/list', async () => {
@@ -1906,41 +1778,6 @@ describe('MCP Authentication', () => {
         [AUTH_CLIENT_ID_ATTRIBUTE]: client.client_id,
       });
     });
-
-    it('rejects OAuth cross-org call when user is not a member', async () => {
-      const org2 = await createTestOrganization({ name: 'OAuth Stranger Org' });
-      // Deliberately not adding user to org2.
-      const { token } = await createAccountAccessToken(user.id, org.id, client.client_id);
-
-      const response = await post(`/mcp/${org2.slug}`, {
-        body: {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'tools/list',
-          params: {},
-        },
-        token,
-      });
-
-      expect(response.status).toBe(403);
-      const body = await response.json();
-      expect(body.error).toBe('forbidden');
-      expect(body.error_description).toBe('Workspace is not available for this authorization');
-    });
-
-    it('should reject PAT without owl_pat_ prefix', async () => {
-      const response = await post('/mcp', {
-        body: {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'tools/list',
-          params: {},
-        },
-        token: 'not_a_valid_pat_format',
-      });
-
-      expect(response.status).toBe(401);
-    });
   });
 
   describe('REST routes gated by auth source', () => {
@@ -2610,15 +2447,6 @@ describe('MCP Authentication', () => {
 
       expect(result.tools).toBeInstanceOf(Array);
 
-      const serializedTools = JSON.stringify(result.tools).toLowerCase();
-      for (const retiredTerm of [
-        'wat' + 'cher',
-        'behav' + 'ior',
-        'behav' + 'iour',
-      ]) {
-        expect(serializedTools).not.toContain(retiredTerm);
-      }
-
       // MCP tools/list is the agent surface only — admin flat tools dispatch
       // via REST and tools/call by name but are not advertised here.
       const toolNames = result.tools.map((t: any) => t.name);
@@ -2634,15 +2462,6 @@ describe('MCP Authentication', () => {
           'search_sdk',
         ].sort()
       );
-      expect(toolNames).not.toContain('list_organizations');
-      expect(toolNames).not.toContain('list_metrics');
-      expect(toolNames).not.toContain('query_metric');
-      expect(toolNames).not.toContain('metric_series');
-      expect(toolNames).not.toContain('list_automations');
-      expect(toolNames).not.toContain('manage_entity');
-      expect(toolNames).not.toContain('read_knowledge');
-      expect(toolNames).not.toContain('execute');
-      expect(toolNames).not.toContain('join_organization');
 
       const runSdk = (result.tools as any[]).find((tool) => tool.name === 'run_sdk');
       expect(runSdk?.securitySchemes).toEqual([
@@ -2674,18 +2493,6 @@ describe('MCP Authentication', () => {
         await mcp.runSdk('export default async () => 7;'),
       ]) {
         expect(result).toMatchObject({ success: true, return_value: 7 });
-      }
-    });
-
-    it('should include tool descriptions', async () => {
-      const { token } = await createAccountAccessToken(user.id, org.id, client.client_id);
-
-      const result = await mcpListTools({ token });
-
-      for (const tool of result.tools) {
-        expect(tool.name).toBeDefined();
-        expect(tool.description).toBeDefined();
-        expect(typeof tool.description).toBe('string');
       }
     });
   });

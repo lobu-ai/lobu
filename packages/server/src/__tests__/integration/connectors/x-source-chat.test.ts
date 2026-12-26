@@ -14,24 +14,15 @@
  * link redemption injects the signed-in browser session.
  */
 
-import { EventEmitter } from "node:events";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
-import { CommandRegistry, verifyWorkerToken } from "@lobu/core";
 import { sessionCookieName } from "../../../auth/session-cookie-scope";
 import { createChatIdentityRoutes } from "../../../connect/chat-identity-routes";
 import { __setChatInstanceManagerForTests } from "../../../lobu/gateway";
-import { ChatInstanceManager } from "../../../gateway/connections/chat-instance-manager";
-import { ChatResponseBridge } from "../../../gateway/connections/chat-response-bridge";
-import { handleChatSourceIngress } from "../../../gateway/connections/chat-source-ingress";
-import { connectorTransportPlatforms } from "../../../gateway/connections/platforms/index";
-import { mintTurnToken } from "../../../gateway/orchestration/agent-turn-producer";
-import { RunsQueue } from "../../../gateway/infrastructure/queue/runs-queue";
-import type { QueueJob } from "../../../gateway/infrastructure/queue/types";
-import { createPostgresAgentConnectionStore } from "../../../lobu/stores/postgres-stores";
+import type { ChatInstanceManager } from "../../../gateway/connections/chat-instance-manager";
+import type { RunsQueue } from "../../../gateway/infrastructure/queue/runs-queue";
 import { resolveChatUserIdentity } from "../../../lobu/stores/chat-identity";
 import { readChatIdentityLink } from "../../../lobu/stores/chat-identity-link";
-import { CHAT_SOURCE_INGRESS_QUEUE, type ChatSourceIngressJob } from "../../../runs/chat-ingress-jobs";
 import { receiveFeedNotifications } from "../../../runs/feed-notifications";
 import { sourceFeedScopeKey } from "../../../runs/source-feed-subscriptions";
 import * as executeHandler from "../../../tools/admin/manage_operations/handlers/execute";
@@ -39,6 +30,16 @@ import { createAuthProfile } from "../../../utils/auth-profiles";
 import { upsertBundledConnectorForOrg } from "../../../utils/ensure-connector-installed";
 import { resetRateLimiterForTests } from "../../../utils/rate-limiter";
 import * as chromeDispatch from "../../../worker-api/dispatch-chrome-action";
+import {
+  buildSourceChatManager,
+  completeSourceTurns,
+  drainSourceIngress,
+  insertSourceAutomation,
+  mintedClaims,
+  replyTo,
+  sourceIngressJobs,
+  startIngressWorker,
+} from "../../setup/source-chat-harness";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
   addUserToOrganization,
@@ -113,23 +114,13 @@ function fakeXTab(params: { actionKey: string; actionInput: Record<string, unkno
   return done({ value: { rows, hasMore: false } });
 }
 
-async function insertAutomation(slug: string, ...triggers: Array<Record<string, unknown>>): Promise<number> {
-  const [{ id }] = await sql`SELECT nextval('automations_id_seq') AS id`;
-  const automationId = Number(id);
-  const configuredAt = new Date(BASE_TIME - 60_000).toISOString();
-  await sql`INSERT INTO automations (id, organization_id, slug, name, status, created_by, automation_group_id, managed_agent_id, created_at, updated_at, triggers)
-    VALUES (${automationId}, ${orgId}, ${slug}, ${slug}, 'active', ${ownerId}, ${automationId}, ${agentId},
-      ${configuredAt}::timestamptz, ${configuredAt}::timestamptz,
-      ${sql.json(triggers.map((trigger) => ({ kind: "event", connector_key: "x", connection_id: connectionId,
-        event_types: ["message.created"], execution: "turn", active_run: "queue", ...trigger })))})`;
-  const [row] = await sql`INSERT INTO automation_versions (automation_id, version, name, prompt, created_by)
-    VALUES (${automationId}, 1, ${slug}, 'Answer the sender.', ${ownerId}) RETURNING id`;
-  await sql`UPDATE automations SET current_version_id = ${row.id} WHERE id = ${automationId}`;
-  return automationId;
-}
-
-const replyTo = (match?: Record<string, unknown>) =>
-  ({ output: "reply_to_source", ...(match ? { match } : {}) });
+const insertAutomation = (slug: string, ...triggers: Array<Record<string, unknown>>) => insertSourceAutomation(
+  { orgId, ownerId, agentId, connectorKey: "x", connectionId, configuredAt: new Date(BASE_TIME - 60_000) }, slug, ...triggers);
+const ingressJobs = () => sourceIngressJobs(orgId);
+const drain = () => drainSourceIngress(orgId);
+const startWorker = async () => { queue = await startIngressWorker(() => manager); };
+const completeTurns = (text?: string) => completeSourceTurns(manager, enqueued, text);
+const buildManager = () => buildSourceChatManager((payload) => { enqueued.push(payload); }, { getPublicGatewayUrl: () => ORIGIN });
 
 /** The browser's reference delivery for messages, in source order. */
 async function deliver(messages: DeviceMessage | DeviceMessage[], notificationId = "n-1") {
@@ -149,76 +140,8 @@ async function deliver(messages: DeviceMessage | DeviceMessage[], notificationId
   expect(receipt.active).toBe(true);
 }
 
-/** The worker token the producer signs for a dispatched turn. */
-async function mintedClaims(payload: Record<string, any>) {
-  const [input] = await sql`INSERT INTO runs (organization_id, run_type, queue_name, status, action_input)
-    VALUES (${payload.organizationId}, 'chat_message', 'messages', 'claimed', ${sql.json(payload)}) RETURNING id`;
-  const claims = verifyWorkerToken(await mintTurnToken(payload as any, Number(input.id)));
-  expect(claims).toBeTruthy();
-  return claims!;
-}
-
-const ingressJobs = () => sql`SELECT id, status, attempts FROM runs
-  WHERE organization_id = ${orgId} AND queue_name = ${CHAT_SOURCE_INGRESS_QUEUE} ORDER BY id`;
-
-async function startWorker(): Promise<void> {
-  queue = new RunsQueue();
-  await queue.start();
-  await queue.work(CHAT_SOURCE_INGRESS_QUEUE, (job: QueueJob<ChatSourceIngressJob>) =>
-    handleChatSourceIngress(manager, job));
-}
-
-async function drain(): Promise<void> {
-  await expect.poll(async () => (await ingressJobs()).filter((job) =>
-    ["pending", "claimed", "running"].includes(job.status)).length, { timeout: 20_000, interval: 100 }).toBe(0);
-}
-
-/** The agent answers each dispatched turn; its completion is delivered by the chat bridge. */
-async function completeTurns(text = "Reply from the agent"): Promise<void> {
-  const bridge = new ChatResponseBridge(manager);
-  for (const payload of enqueued.splice(0)) {
-    await bridge.handleCompletion({
-      messageId: payload.messageId,
-      channelId: payload.channelId,
-      conversationId: payload.conversationId,
-      userId: payload.userId,
-      teamId: payload.teamId,
-      timestamp: Date.now(),
-      platform: payload.platform,
-      platformMetadata: payload.platformMetadata,
-      finalText: text,
-    } as any, "session");
-  }
-}
-
 /** Sends that are the agent's reply, not the reply-only access notice. */
 const replies = () => sends.filter((send) => send.input.text === "Reply from the agent");
-
-function buildManager(): ChatInstanceManager {
-  const built = new ChatInstanceManager();
-  const interactions = new EventEmitter();
-  Object.assign(built as unknown as Record<string, unknown>, {
-    connectionStore: createPostgresAgentConnectionStore({ connectorTransportPlatforms: connectorTransportPlatforms() }),
-    publicGatewayUrl: ORIGIN,
-    services: {
-      getAppInstallationStore: () => undefined,
-      getSecretStore: () => undefined,
-      getCommandRegistry: () => new CommandRegistry(),
-      getAutomationSubscriptionService: () => undefined,
-      getInteractionService: () => interactions,
-      getArtifactStore: () => null,
-      getPublicGatewayUrl: () => ORIGIN,
-      getQueueProducer: () => ({ enqueueMessage: async (payload: Record<string, any>) => {
-        enqueued.push(payload);
-      } }),
-      getUserAgentsStore: () => undefined,
-      getTranscriptionService: () => undefined,
-      getAgentSettingsStore: () => undefined,
-      getSessionManager: () => undefined,
-    },
-  });
-  return built;
-}
 
 describe("X source chat", () => {
   beforeAll(async () => {

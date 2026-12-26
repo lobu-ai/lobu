@@ -523,10 +523,9 @@ export async function heartbeat(c: Context<{ Bindings: Env }>) {
 		// independent deadlines: the run reaper reads the heartbeat column, while
 		// the marker carries its own `run_at`. Refreshing only the column let any
 		// turn outliving that marker's deadline collect a spurious
-		// WORKER_UNRESPONSIVE mid-flight, while it was still working. The
-		// subprocess lane extended the marker from `/worker/response`, a route the
-		// isolate lane does not use. `extendTurnDeadlines` never throws and skips a
-		// provider-failed turn, so a wedged run still lapses into the backstop.
+		// WORKER_UNRESPONSIVE mid-flight, while it was still working.
+		// `extendTurnDeadlines` never throws and skips a provider-failed turn, so a
+		// wedged run still lapses into the backstop.
 		if (updated.some((row) => row.run_type === 'agent_turn')) {
 			void extendHeartbeatedTurnMarker(run_id, body.turn_credential);
 			// A beat carrying neither text nor a tool trace is the SILENT case —

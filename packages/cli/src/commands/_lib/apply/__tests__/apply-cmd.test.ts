@@ -2,9 +2,7 @@ import { describe, expect, mock, spyOn, test } from "bun:test";
 import { ApiError } from "../../../memory/_lib/errors.js";
 import {
   executePlan,
-  locallyDeclaredConnectorKeys,
   pushProviderApiKeys,
-  readBoundedBody,
   validateConnectorState,
 } from "../apply-cmd.js";
 import { ApplyClient, type RemoteConnectorDefinition } from "../client.js";
@@ -19,23 +17,14 @@ import {
   validateConnectionAgainstConnector,
 } from "../desired-state.js";
 import { computeDiff, type DiffPlan, type RemoteSnapshot } from "../diff.js";
+import { locallyDeclaredConnectorKeys } from "../shared.js";
+import { emptyRemote, emptyState } from "./fixtures.js";
 
 // Minimal DesiredState with just the connectors slice populated.
 function stateWith(connectors: DesiredState["connectors"]): DesiredState {
-  return {
-    agents: [],
-    prune: false,
-    memorySchema: { entityTypes: [], relationshipTypes: [] },
-    automations: [],
+  return emptyState({
     connectors,
-    providers: [],
-    requiredSecrets: [],
-  };
-}
-
-function makeResponse(body: string): Response {
-  // Use the real Web Response so it exposes a streaming `body`.
-  return new Response(body, { headers: { "content-type": "text/plain" } });
+  });
 }
 
 describe("validateConnectionAgainstConnector — managedBy is not a connector option", () => {
@@ -235,12 +224,7 @@ describe("executePlan — BYO chat connection dependencies", () => {
       counts: { create: 2, update: 0, noop: 0, drift: 0, delete: 0 },
       notes: [],
     };
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
-      entityTypes: [],
-      relationshipTypes: [],
-      automations: [],
+    const remote = emptyRemote({
       connectorDefinitions: [
         {
           key: "slack",
@@ -253,11 +237,7 @@ describe("executePlan — BYO chat connection dependencies", () => {
           },
         },
       ],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    });
     const applyChatConnection = mock(async () => ({
       id: 91,
       created: true,
@@ -324,18 +304,9 @@ describe("executePlan — managed MCP connector install", () => {
       version: "1.0.0",
       managed_mcp_source: undefined,
     };
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
-      entityTypes: [],
-      relationshipTypes: [],
-      automations: [],
+    const remote = emptyRemote({
       connectorDefinitions: [installable],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    });
     const plan: DiffPlan = {
       rows: [
         {
@@ -436,12 +407,7 @@ describe("executePlan — connector relationship schema ordering", () => {
       counts: { create: 1, update: 0, noop: 0, drift: 0, delete: 0 },
       notes: [],
     };
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
-      entityTypes: [],
-      relationshipTypes: [],
-      automations: [],
+    const remote = emptyRemote({
       connectorDefinitions: [
         {
           key: "erp",
@@ -451,11 +417,7 @@ describe("executePlan — connector relationship schema ordering", () => {
           auth_schema: { methods: [{ type: "none" }] },
         },
       ],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    });
     const client = {
       upsertRelationshipType: mock(async () => {
         calls.push("relationship-type");
@@ -532,18 +494,7 @@ describe("executePlan — schema writes follow the plan verb", () => {
       counts: { create: 0, update: 2, noop: 0, drift: 0, delete: 0 },
       notes: [],
     };
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
-      entityTypes: [],
-      relationshipTypes: [],
-      automations: [],
-      connectorDefinitions: [],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    const remote = emptyRemote();
 
     await executePlan({ client, state, plan, remote } as never, []);
 
@@ -611,18 +562,9 @@ describe("executePlan — entity-type schema fidelity", () => {
     };
     const rowZero = plan.rows[0];
     if (rowZero?.kind === "entity-type") rowZero.remote = ownedRemote;
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
+    const remote = emptyRemote({
       entityTypes: [ownedRemote, foreignPublic],
-      relationshipTypes: [],
-      automations: [],
-      connectorDefinitions: [],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    });
     const upsertEntityType = mock(async () => ({ updated: true }));
     const client = { upsertEntityType } as unknown as ApplyClient;
 
@@ -667,18 +609,9 @@ describe("executePlan — entity-type schema fidelity", () => {
       counts: { create: 0, update: 1, noop: 0, drift: 0, delete: 0 },
       notes: [],
     };
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
+    const remote = emptyRemote({
       entityTypes: [remoteType as any],
-      relationshipTypes: [],
-      automations: [],
-      connectorDefinitions: [],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    });
     const upsertEntityType = mock(async () => ({ updated: true }));
     const client = { upsertEntityType } as unknown as ApplyClient;
 
@@ -718,11 +651,7 @@ describe("executePlan — atomic Automation triggers+prompt update", () => {
       counts: { create: 0, update: 1, noop: 0, drift: 0, delete: 0 },
       notes: [],
     };
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
-      entityTypes: [],
-      relationshipTypes: [],
+    const remote = emptyRemote({
       automations: [
         {
           slug: "digest",
@@ -739,12 +668,7 @@ describe("executePlan — atomic Automation triggers+prompt update", () => {
           ],
         },
       ],
-      connectorDefinitions: [],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    });
     const updateAutomation = mock(async () => ({}));
     const createAutomationVersion = mock(async () => ({ version: 2 }));
     const client = {
@@ -793,11 +717,7 @@ describe("executePlan — atomic Automation triggers+prompt update", () => {
       counts: { create: 0, update: 1, noop: 0, drift: 0, delete: 0 },
       notes: [],
     };
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
-      entityTypes: [],
-      relationshipTypes: [],
+    const remote = emptyRemote({
       automations: [
         {
           slug: desired.slug,
@@ -815,12 +735,7 @@ describe("executePlan — atomic Automation triggers+prompt update", () => {
           ],
         },
       ],
-      connectorDefinitions: [],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    });
     const updateAutomation = mock(async () => ({}));
     const createAutomationVersion = mock(async () => ({ version: 2 }));
     const client = {
@@ -866,11 +781,7 @@ describe("executePlan — atomic Automation triggers+prompt update", () => {
       counts: { create: 0, update: 1, noop: 0, drift: 0, delete: 0 },
       notes: [],
     };
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
-      entityTypes: [],
-      relationshipTypes: [],
+    const remote = emptyRemote({
       automations: [
         {
           slug: desired.slug,
@@ -881,12 +792,7 @@ describe("executePlan — atomic Automation triggers+prompt update", () => {
           outputs: { items: { entity: "company", key: ["name"] } },
         },
       ],
-      connectorDefinitions: [],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    });
     const createAutomationVersion = mock(async () => ({ version: 2 }));
     const client = {
       updateAutomation: mock(async () => ({})),
@@ -936,11 +842,7 @@ describe("executePlan — atomic Automation triggers+prompt update", () => {
       counts: { create: 0, update: 1, noop: 0, drift: 0, delete: 0 },
       notes: [],
     };
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
-      entityTypes: [],
-      relationshipTypes: [],
+    const remote = emptyRemote({
       automations: [
         {
           slug: desired.slug,
@@ -951,12 +853,7 @@ describe("executePlan — atomic Automation triggers+prompt update", () => {
           outputs: { items: { entity: "company", key: ["name"] } },
         },
       ],
-      connectorDefinitions: [],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    });
     const updateAutomation = mock(async () => {
       throw new ApiError("turn execution cannot retain durable outputs");
     });
@@ -1006,11 +903,7 @@ describe("executePlan — atomic Automation triggers+prompt update", () => {
       counts: { create: 0, update: 1, noop: 0, drift: 0, delete: 0 },
       notes: [],
     };
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
-      entityTypes: [],
-      relationshipTypes: [],
+    const remote = emptyRemote({
       automations: [
         {
           slug: desired.slug,
@@ -1027,12 +920,7 @@ describe("executePlan — atomic Automation triggers+prompt update", () => {
           ],
         },
       ],
-      connectorDefinitions: [],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    });
     const callOrder: string[] = [];
     const setReactionScript = mock(async () => {
       callOrder.push("setReactionScript");
@@ -1146,47 +1034,6 @@ describe("normalizeConnectionConfigScope — feed-scoped keys demote to feeds", 
     expect(demoted).toEqual([]);
     expect(connection.config).toBeUndefined();
     expect(connection.feeds[0]?.config).toEqual({ search_query: "AI agents" });
-  });
-});
-
-describe("readBoundedBody — bounded source_url fetch", () => {
-  test("reads a small body in full", async () => {
-    const text = await readBoundedBody(
-      makeResponse("hello world"),
-      1024,
-      () => {
-        throw new Error("should not overflow");
-      }
-    );
-    expect(text).toBe("hello world");
-  });
-
-  test("aborts + throws as soon as the running byte total exceeds the cap", async () => {
-    // 4 KiB body, 1 KiB cap.
-    const big = "x".repeat(4096);
-    let overflowed = false;
-    await expect(
-      readBoundedBody(makeResponse(big), 1024, () => {
-        overflowed = true;
-        throw new Error("body exceeds the 1024-byte cap");
-      })
-    ).rejects.toThrow(/exceeds the 1024-byte cap/);
-    expect(overflowed).toBe(true);
-  });
-
-  test("counts BYTES, not UTF-16 code units (multi-byte chars)", async () => {
-    // 200 "€" chars = 600 UTF-8 bytes but only 200 UTF-16 code units.
-    const euros = "€".repeat(200);
-    await expect(
-      readBoundedBody(makeResponse(euros), 400, () => {
-        throw new Error("body exceeds the 400-byte cap");
-      })
-    ).rejects.toThrow(/exceeds the 400-byte cap/);
-    // Same content fits under a 1 KiB cap.
-    const ok = await readBoundedBody(makeResponse(euros), 1024, () => {
-      throw new Error("should not overflow");
-    });
-    expect(ok).toBe(euros);
   });
 });
 
@@ -1507,49 +1354,33 @@ describe("validateConnectorState — feed-scoped key demotion is gated to the pr
 // connection settings with `{}`. Asserting on the wire payload keeps a future
 // field from reintroducing it.
 describe("executePlan — an update writes only the fields the diff flagged", () => {
-  function planFor(
-    kind: "connection" | "feed",
-    changedFields: string[]
-  ): DiffPlan {
-    const row =
-      kind === "connection"
-        ? {
-            kind: "connection" as const,
-            verb: "update" as const,
-            id: "gmail",
-            changedFields,
-          }
-        : {
-            kind: "feed" as const,
-            verb: "update" as const,
-            id: "gmail/threads",
-            connectionSlug: "gmail",
-            desired: {
-              feedKey: "threads",
-              name: "Threads",
-              config: { labels: ["INBOX"] },
-            },
-            remote: remoteWithGmail().feedsByConnectionId.get(3)![0]!,
-            changedFields,
-          };
+  function namePlan(): DiffPlan {
     return {
-      rows: [row as DiffPlan["rows"][number]],
+      rows: [
+        {
+          kind: "feed",
+          verb: "update",
+          id: "gmail/threads",
+          connectionSlug: "gmail",
+          desired: {
+            feedKey: "threads",
+            name: "Threads",
+            config: { labels: ["INBOX"] },
+          },
+          remote: remoteWithGmail().feedsByConnectionId.get(3)![0]!,
+          changedFields: ["name"],
+        },
+      ],
       counts: { create: 0, update: 1, noop: 0, drift: 0, delete: 0 },
       notes: [],
     };
   }
 
   function remoteWithGmail(): RemoteSnapshot {
-    return {
-      agents: [],
-      agentSettings: new Map(),
-      entityTypes: [],
-      relationshipTypes: [],
-      automations: [],
+    return emptyRemote({
       connectorDefinitions: [
         { key: "google.gmail", installed: true } as RemoteConnectorDefinition,
       ],
-      authProfiles: [],
       connections: [
         {
           id: 3,
@@ -1577,8 +1408,7 @@ describe("executePlan — an update writes only the fields the diff flagged", ()
           ],
         ],
       ]),
-      inferenceProviders: [],
-    };
+    });
   }
 
   const gmailConnection: DesiredConnection = {
@@ -1590,33 +1420,6 @@ describe("executePlan — an update writes only the fields the diff flagged", ()
     ],
     sourceFile: "lobu.config.ts",
   };
-
-  test("a name-only feed change never sends schedule or config", async () => {
-    const updateFeed = mock(async () => ({}) as never);
-    const client = { updateFeed } as unknown as ApplyClient;
-    const state = stateWith({
-      definitions: [],
-      authProfiles: [],
-      connections: [gmailConnection],
-    });
-
-    await executePlan(
-      {
-        client,
-        state,
-        plan: planFor("feed", ["name"]),
-        remote: remoteWithGmail(),
-      },
-      []
-    );
-
-    expect(updateFeed).toHaveBeenCalledTimes(1);
-    const payload = updateFeed.mock.calls[0]?.[1] as Record<string, unknown>;
-    expect(Object.keys(payload)).toEqual(["name"]);
-    // The cron the config never declared is not in the payload at all, so the
-    // server's tri-state leaves it alone.
-    expect("schedule" in payload).toBe(false);
-  });
 
   test.each([
     "reordered",
@@ -1651,7 +1454,7 @@ describe("executePlan — an update writes only the fields the diff flagged", ()
       authProfiles: [],
       connections: [gmailConnection],
     });
-    const plan = planFor("feed", ["name"]);
+    const plan = namePlan();
     const row = plan.rows[0]!;
     if (row.kind === "feed") delete row.remote;
 
@@ -1660,35 +1463,6 @@ describe("executePlan — an update writes only the fields the diff flagged", ()
     ).rejects.toThrow("has no planned remote target");
     expect(updateFeed).not.toHaveBeenCalled();
     expect(createFeed).not.toHaveBeenCalled();
-  });
-
-  test("a name-only connection change never sends config", async () => {
-    const updateConnection = mock(async () => ({ id: 3 }) as never);
-    const client = { updateConnection } as unknown as ApplyClient;
-    const state = stateWith({
-      definitions: [],
-      authProfiles: [],
-      connections: [gmailConnection],
-    });
-
-    await executePlan(
-      {
-        client,
-        state,
-        plan: planFor("connection", ["name"]),
-        remote: remoteWithGmail(),
-      },
-      []
-    );
-
-    expect(updateConnection).toHaveBeenCalledTimes(1);
-    const payload = updateConnection.mock.calls[0]?.[1] as Record<
-      string,
-      unknown
-    >;
-    expect(Object.keys(payload)).toEqual(["name"]);
-    // A name change must not clear settings owned by the connection UI.
-    expect("config" in payload).toBe(false);
   });
 });
 
@@ -1709,9 +1483,7 @@ describe("executePlan — entity-type properties on a no-baseline diff (rollback
     state.memorySchema.entityTypes = [
       { slug: "qa-item", name: "QA Item", properties: declared } as any,
     ];
-    const remote: RemoteSnapshot = {
-      agents: [],
-      agentSettings: new Map(),
+    const remote = emptyRemote({
       entityTypes: [
         {
           slug: "qa-item",
@@ -1720,14 +1492,7 @@ describe("executePlan — entity-type properties on a no-baseline diff (rollback
           properties: {},
         } as any,
       ],
-      relationshipTypes: [],
-      automations: [],
-      connectorDefinitions: [],
-      authProfiles: [],
-      connections: [],
-      feedsByConnectionId: new Map(),
-      inferenceProviders: [],
-    };
+    });
     const plan = computeDiff(state, remote, {});
     const row = plan.rows.find((r) => r.kind === "entity-type");
     expect(row?.verb).toBe("update");

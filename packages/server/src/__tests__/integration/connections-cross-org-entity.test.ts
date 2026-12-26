@@ -170,6 +170,25 @@ describe("manage_connections entity association", () => {
 		expect(toIds(row?.entity_ids).length).toBe(0);
 	});
 
+	it("rejects a deleted entity as a new tag, but keeps one the connection already has", async () => {
+		const sql = getTestDb();
+		const tag = async (name: string) =>
+			Number((await createTestEntity({ name, entity_type: "company", organization_id: ownerOrgId })).id);
+		const tagged = await tag("Tagged then deleted");
+		const untagged = await tag("Never tagged");
+		const update = (entity_ids: number[]) =>
+			owner.connections.update({ connection_id: taggableConnectionId, display_name: "retagged", entity_ids });
+		await update([tagged]);
+		await sql`UPDATE entities SET deleted_at = NOW() WHERE id IN (${tagged}, ${untagged})`;
+
+		await expect(update([tagged, untagged])).rejects.toThrow(`do not exist): ${untagged}`);
+		await update([tagged, inOrgEntityId]);
+		const [row] = await sql<{ entity_ids: number[] | string | null }[]>`
+      SELECT entity_ids FROM connections WHERE id = ${taggableConnectionId}
+    `;
+		expect(toIds(row?.entity_ids)).toEqual([tagged, inOrgEntityId]);
+	});
+
 	it("lists a connection under its directly-tagged entity (entity_names + filter)", async () => {
 		await owner.connections.update({
 			connection_id: taggableConnectionId,

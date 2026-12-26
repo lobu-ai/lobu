@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { describeError, initTracing, shutdownTracing } from '@lobu/core';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-node';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../index';
 import { upsertEntityApprovalPolicy } from '../../authz/entity-policy';
 import { createConnectorOperationRun, createSyncRun } from '../../runs/queue-service';
@@ -197,9 +197,7 @@ describe('manifest-backed device pin admission', () => {
     delete process.env.WORKER_API_TOKEN;
   });
 
-  afterEach(async () => {
-    await cleanupTestDatabase();
-  });
+  afterAll(cleanupTestDatabase);
 
   it('rejects unpinned browser operations despite two eligible browsers', async () => {
     const fixture = await seedFixture();
@@ -340,12 +338,9 @@ describe('manifest-backed device pin admission', () => {
       {} as Env,
       fixture.ctx,
     ) as Promise<{ success: boolean; error?: { name: string; code?: string } }>;
-    const write = vi.spyOn(process.stdout, 'write');
-    let logged: string;
-    let replay: Awaited<ReturnType<typeof manageOperations>>;
-    let result: Awaited<ReturnType<typeof execute>>;
-    try {
-      result = await execute();
+    let replay!: Awaited<ReturnType<typeof manageOperations>>;
+    const recorded = await recordedOperationFailures(async () => {
+      const result = await execute();
 
       expect(result.success).toBe(false);
       expect(result.error).toMatchObject({ name: 'ClientSdkActionError', code });
@@ -357,19 +352,12 @@ describe('manifest-backed device pin admission', () => {
         {} as Env,
         fixture.ctx,
       );
-      logged = write.mock.calls.map(([line]) => String(line)).join('');
-    } finally {
-      write.mockRestore();
-    }
+    });
 
     const [run] = await sql`SELECT id, error_message FROM runs WHERE connection_id = ${fixture.connection.id} AND run_type = 'action'`;
     if (manifestMissing !== undefined) {
       expect(run.error_message === DEVICE_CONNECTOR_MANIFEST_UNAVAILABLE).toBe(manifestMissing);
     }
-    const recorded = logged
-      .split('\n')
-      .filter((line) => line.includes('"operation_failure"'))
-      .map((line) => JSON.parse(line.slice(line.indexOf('{'))));
     if (refusal.startsWith('an offline device')) {
       expect(recorded).toEqual([]);
       expect(replay).toMatchObject({ status: 'failed' });
@@ -465,23 +453,14 @@ describe('manifest-backed device pin admission', () => {
 
   it('records a background admission refusal under the fingerprint it returns', async () => {
     const fixture = await seedFixture(manifest('0.9.0'));
-    const write = vi.spyOn(process.stdout, 'write');
-    let logged: string;
-    let result: Awaited<ReturnType<typeof manageOperations>>;
-    try {
+    let result!: Awaited<ReturnType<typeof manageOperations>>;
+    const recorded = await recordedOperationFailures(async () => {
       result = await manageOperations(
         { action: 'execute', connection_id: fixture.connection.id, operation_key: 'submit', input: {}, background: true },
         {} as Env,
         fixture.ctx,
       );
-      logged = write.mock.calls.map(([line]) => String(line)).join('');
-    } finally {
-      write.mockRestore();
-    }
-    const recorded = logged
-      .split('\n')
-      .filter((line) => line.includes('"operation_failure"'))
-      .map((line) => JSON.parse(line.slice(line.indexOf('{'))));
+    });
     // Refused before it started, so there is no write to check for.
     expect(result).toMatchObject({ status: 'failed', next_action: expect.stringContaining('did not start') });
     expect((result as { next_action: string }).next_action).not.toContain('current state');
@@ -522,9 +501,7 @@ describe('manifest-backed device pin admission', () => {
       if (runId === undefined) await new Promise((resolve) => setTimeout(resolve, 25));
     }
     expect(runId).toBeDefined();
-    const write = vi.spyOn(process.stdout, 'write');
-    let logged: string;
-    try {
+    const recorded = await recordedOperationFailures(async () => {
       const completion = await post('/api/workers/complete-action', {
         body: {
           run_id: runId,
@@ -535,10 +512,7 @@ describe('manifest-backed device pin admission', () => {
         },
       });
       expect(completion.status).toBe(200);
-      logged = write.mock.calls.map(([line]) => String(line)).join('');
-    } finally {
-      write.mockRestore();
-    }
+    });
     const result = await execution;
 
     expect(result.success).toBe(false);
@@ -546,10 +520,6 @@ describe('manifest-backed device pin admission', () => {
     expect(describeError(scriptFailureTelemetry(result.error!).error, { scope: 'tool run_sdk' }).kind).toBe(kind);
     expect((await execute()).error).toMatchObject({ name: 'ClientSdkActionError', code });
 
-    const recorded = logged
-      .split('\n')
-      .filter((line) => line.includes('"operation_failure"'))
-      .map((line) => JSON.parse(line.slice(line.indexOf('{'))));
     expect(recorded).toEqual([expect.objectContaining({ run_id: runId, error_kind: kind })]);
     const replay = await manageOperations(
       { action: 'execute', connection_id: fixture.connection.id, operation_key: 'echo', input: {}, idempotency_key: 'device-failure' },

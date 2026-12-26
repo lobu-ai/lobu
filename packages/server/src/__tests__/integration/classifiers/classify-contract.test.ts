@@ -32,7 +32,6 @@ import {
   createTestOrganization,
   createTestUser,
   ownerToolContext,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const ATTRIBUTE_VALUES = {
@@ -42,7 +41,6 @@ const ATTRIBUTE_VALUES = {
 
 async function seed(): Promise<{ orgId: string; userId: string; ctx: ToolContext }> {
   await cleanupTestDatabase();
-  await seedSystemEntityTypes();
   const org = await createTestOrganization({ name: 'Classify Contract Org' });
   const user = await createTestUser({ email: 'classify-contract@test.example.com' });
   await addUserToOrganization(user.id, org.id, 'owner');
@@ -71,6 +69,44 @@ async function labels(eventId: number): Promise<LabelRow[]> {
     FROM event_classifications WHERE event_id = ${eventId}
     ORDER BY source
   `) as unknown as LabelRow[];
+}
+
+async function seedLabeller(orgId: string, userId: string) {
+  const sql = getTestDb();
+  const { agentId } = await createTestAgent({ organizationId: orgId, ownerUserId: userId });
+  const [automation] = await sql`
+    INSERT INTO automations (organization_id, managed_agent_id, automation_group_id, name, created_by, status)
+    VALUES (${orgId}, ${agentId}, 0, 'labeller', ${userId}, 'active')
+    RETURNING id
+  `;
+  const [run] = await sql`
+    INSERT INTO runs (organization_id, run_type, automation_id, status)
+    VALUES (${orgId}, 'automation', ${automation.id}, 'running')
+    RETURNING id
+  `;
+  return { agentId, automationId: Number(automation.id), runId: Number(run.id) };
+}
+
+/** Run `body` on the production reaction path: compiled script, isolate, ClientSDK. */
+async function runScript(orgId: string, { automationId, runId }: { automationId: number; runId: number }, body: string) {
+  return executeReaction({
+    compiledScript: await compileReactionScript(`export default async (ctx, client) => {\n${body}\n};`),
+    context: {
+      extracted_data: {},
+      entities: [],
+      window: {
+        id: runId,
+        run_id: runId,
+        automation_id: automationId,
+        window_start: new Date('2026-01-01').toISOString(),
+        window_end: new Date('2026-01-02').toISOString(),
+        content_analyzed: 1,
+      },
+      automation: { id: automationId, slug: 'labeller', name: 'labeller', version: 1 },
+      organization_id: orgId,
+    } as never,
+    env: process.env as Record<string, string | undefined>,
+  });
 }
 
 describe('manage_classifiers classify contract', () => {
@@ -179,17 +215,7 @@ describe('manage_classifiers classify contract', () => {
   it('an Automation reaction records its Automation and run, and read_knowledge shows the label', async () => {
     const { orgId, userId } = await seed();
     const sql = getTestDb();
-    const agent = await createTestAgent({ organizationId: orgId, ownerUserId: userId });
-    const [automation] = (await sql`
-      INSERT INTO automations (organization_id, managed_agent_id, automation_group_id, name, created_by, status)
-      VALUES (${orgId}, ${agent.agentId}, 0, 'labeller', ${userId}, 'active')
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
-    const [run] = (await sql`
-      INSERT INTO runs (organization_id, run_type, automation_id, status)
-      VALUES (${orgId}, 'automation', ${automation.id}, 'running')
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
+    const labeller = await seedLabeller(orgId, userId);
 
     const labelled = await createTestEvent({ organization_id: orgId, content: 'this is great' });
     const overridden = await createTestEvent({ organization_id: orgId, content: 'meh' });
@@ -210,46 +236,23 @@ describe('manage_classifiers classify contract', () => {
       ctx
     );
 
-    // The production reaction path: compiled script, isolate, ClientSDK, and
-    // the ToolContext the reaction executor builds from the window.
-    const compiled = await compileReactionScript(
-      'export default async (ctx, client) => {\n' +
-        '  const r = await client.classifiers.classify({\n' +
+    const res = await runScript(orgId, labeller,
+      '  const r = await client.classifiers.classify({\n' +
         '    classifier_slug: "sentiment", source: "llm",\n' +
         `    classifications: [{ content_id: ${Number(labelled.id)}, value: "positive", confidence: 0.8 },\n` +
         `                      { content_id: ${Number(overridden.id)}, value: "positive", confidence: 0.7 },\n` +
         `                      { content_id: ${Number(shared.id)}, value: "positive" }],\n` +
         '  });\n' +
-        '  if (!r.success || r.data.failed !== 0) throw new Error(JSON.stringify(r));\n' +
-        '};'
+        '  if (!r.success || r.data.failed !== 0) throw new Error(JSON.stringify(r));'
     );
-    const res = await executeReaction({
-      compiledScript: compiled,
-      context: {
-        extracted_data: {},
-        entities: [],
-        window: {
-          id: Number(run.id),
-          run_id: Number(run.id),
-          automation_id: Number(automation.id),
-          window_start: new Date('2026-01-01').toISOString(),
-          window_end: new Date('2026-01-02').toISOString(),
-          granularity: 'day',
-          content_analyzed: 2,
-        },
-        automation: { id: Number(automation.id), slug: 'labeller', name: 'labeller', version: 1 },
-        organization_id: orgId,
-      } as never,
-      env: process.env as Record<string, string | undefined>,
-    });
     expect(res.error ?? null).toBeNull();
     expect(res.success).toBe(true);
 
     const [row] = (await labels(Number(labelled.id))) as LabelRow[];
     expect(row.source).toBe('llm');
     expect(row.is_manual).toBe(false);
-    expect(Number(row.automation_id)).toBe(Number(automation.id));
-    expect(Number(row.run_id)).toBe(Number(run.id));
+    expect(Number(row.automation_id)).toBe(labeller.automationId);
+    expect(Number(row.run_id)).toBe(labeller.runId);
     expect(row.confidences).toEqual({ positive: 0.8 });
 
     const read = await getContent(
@@ -302,7 +305,7 @@ describe('manage_classifiers classify contract', () => {
       `;
       await sql`
         UPDATE event_classifications SET created_at = ${timestamp}::timestamptz
-        WHERE event_id = ${shared.id} AND automation_id = ${automation.id}
+        WHERE event_id = ${shared.id} AND automation_id = ${labeller.automationId}
       `;
       const positive = await getContent(
         { classification_filters: { sentiment: ['positive'] }, include_classification: 'summary', limit: 50 } as never,
@@ -328,30 +331,10 @@ describe('manage_classifiers classify contract', () => {
     }
 
     // Unset from the same Automation removes only that Automation's row.
-    const unset = await executeReaction({
-      compiledScript: await compileReactionScript(
-        'export default async (ctx, client) => {\n' +
-          `  const r = await client.classifiers.classify({ classifier_slug: "sentiment", source: "llm", classifications: [{ content_id: ${Number(overridden.id)}, value: null }, { content_id: ${Number(shared.id)}, value: null }] });\n` +
-          '  if (!r.success || r.data.failed !== 0) throw new Error(JSON.stringify(r));\n' +
-          '};'
-      ),
-      context: {
-        extracted_data: {},
-        entities: [],
-        window: {
-          id: Number(run.id),
-          run_id: Number(run.id),
-          automation_id: Number(automation.id),
-          window_start: new Date('2026-01-01').toISOString(),
-          window_end: new Date('2026-01-02').toISOString(),
-          granularity: 'day',
-          content_analyzed: 1,
-        },
-        automation: { id: Number(automation.id), slug: 'labeller', name: 'labeller', version: 1 },
-        organization_id: orgId,
-      } as never,
-      env: process.env as Record<string, string | undefined>,
-    });
+    const unset = await runScript(orgId, labeller,
+      `  const r = await client.classifiers.classify({ classifier_slug: "sentiment", source: "llm", classifications: [{ content_id: ${Number(overridden.id)}, value: null }, { content_id: ${Number(shared.id)}, value: null }] });\n` +
+        '  if (!r.success || r.data.failed !== 0) throw new Error(JSON.stringify(r));'
+    );
     expect(unset.error ?? null).toBeNull();
     expect((await labels(Number(overridden.id))).map((r) => r.source)).toEqual(['user']);
     const sharedRows = await labels(Number(shared.id));
@@ -379,48 +362,14 @@ describe('manage_classifiers classify contract', () => {
 
   it('derives source from the acting principal: only a person writes user labels', async () => {
     const { orgId, userId, ctx } = await seed();
-    const sql = getTestDb();
-    const agent = await createTestAgent({ organizationId: orgId, ownerUserId: userId });
-    const [automation] = (await sql`
-      INSERT INTO automations (organization_id, managed_agent_id, automation_group_id, name, created_by, status)
-      VALUES (${orgId}, ${agent.agentId}, 0, 'labeller', ${userId}, 'active')
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
-    const [run] = (await sql`
-      INSERT INTO runs (organization_id, run_type, automation_id, status)
-      VALUES (${orgId}, 'automation', ${automation.id}, 'running')
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
+    const labeller = await seedLabeller(orgId, userId);
     const byScript = await createTestEvent({ organization_id: orgId, content: 'script' });
     const claimed = await createTestEvent({ organization_id: orgId, content: 'claimed' });
     const byAgent = await createTestEvent({ organization_id: orgId, content: 'agent' });
     const byPerson = await createTestEvent({ organization_id: orgId, content: 'person' });
 
-    const runScript = (body: string) =>
-      compileReactionScript(`export default async (ctx, client) => {\n${body}\n};`).then((compiled) =>
-        executeReaction({
-          compiledScript: compiled,
-          context: {
-            extracted_data: {},
-            entities: [],
-            window: {
-              id: Number(run.id),
-              run_id: Number(run.id),
-              automation_id: Number(automation.id),
-              window_start: new Date('2026-01-01').toISOString(),
-              window_end: new Date('2026-01-02').toISOString(),
-              granularity: 'day',
-              content_analyzed: 1,
-            },
-            automation: { id: Number(automation.id), slug: 'labeller', name: 'labeller', version: 1 },
-            organization_id: orgId,
-          } as never,
-          env: process.env as Record<string, string | undefined>,
-        })
-      );
-
     // An Automation that omits source writes a model label, not a manual one.
-    const omitted = await runScript(
+    const omitted = await runScript(orgId, labeller,
       `  const r = await client.classifiers.classify({ classifier_slug: "sentiment", content_id: ${Number(byScript.id)}, value: "positive" });\n` +
         '  if (!r.success) throw new Error(JSON.stringify(r));'
     );
@@ -428,7 +377,7 @@ describe('manage_classifiers classify contract', () => {
     expect((await labels(Number(byScript.id))).map((r) => [r.source, r.is_manual])).toEqual([['llm', false]]);
 
     // An Automation cannot pass itself off as a person; the refusal fails the script.
-    const spoofed = await runScript(
+    const spoofed = await runScript(orgId, labeller,
       `  await client.classifiers.classify({ classifier_slug: "sentiment", source: "user", content_id: ${Number(claimed.id)}, value: "positive" });`
     );
     expect(spoofed.success).toBe(false);
@@ -436,7 +385,7 @@ describe('manage_classifiers classify contract', () => {
     expect(await labels(Number(claimed.id))).toEqual([]);
 
     // Neither can an agent turn.
-    const agentCtx = { ...ctx, agentId: agent.agentId } as ToolContext;
+    const agentCtx = { ...ctx, agentId: labeller.agentId } as ToolContext;
     const agentResult = await manageClassifiers(
       { action: 'classify', classifier_slug: 'sentiment', source: 'user', content_id: Number(byAgent.id), value: 'negative' } as never,
       {} as never,
@@ -464,7 +413,6 @@ describe('classification filter resolves slugs inside the caller’s organizatio
   it('ignores another organization’s classifier with the same slug', async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const sql = getTestDb();
     const mine = await createTestOrganization({ name: 'Mine' });
     const theirs = await createTestOrganization({ name: 'Theirs' });

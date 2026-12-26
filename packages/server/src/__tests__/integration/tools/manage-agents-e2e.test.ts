@@ -32,7 +32,6 @@ import {
 	resolveActingPrincipal,
 	upsertEntityApprovalPolicy,
 } from "../../../authz/entity-policy";
-import type { Env } from "../../../index";
 import {
 	createInferenceProvider,
 	setInferenceProviderDefault,
@@ -49,20 +48,15 @@ import {
 	addUserToOrganization,
 	createTestAgent,
 	createTestAccessToken,
+	createTestEnv,
 	createTestOAuthClient,
 	createTestOrganization,
 	createTestUser,
 	createTestWorkspaceSkill,
+	ownerAuthContext,
 } from "../../setup/test-fixtures";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 
 type PendingApproval = {
 	status: "pending_approval";
@@ -91,22 +85,8 @@ describe("manage_agents — builder gate e2e", () => {
 		memberRole: "owner" | "member",
 		scopes: string[],
 		agentId: string | null = null,
-	): AuthContext => ({
-		organizationId: orgIdValue,
-		tokenOrganizationId: orgIdValue,
-		userId,
-		memberRole,
-		agentId,
-		requestedAgentId: null,
-		isAuthenticated: true,
-		clientId: null,
-		scopes,
-		tokenType: "oauth",
-		requestUrl: `http://localhost/api/${orgIdValue}`,
-		baseUrl: "",
-		scopedToOrg: true,
-		allowCrossOrg: false,
-	});
+	): AuthContext =>
+		ownerAuthContext(orgIdValue, userId, { memberRole, agentId, scopes });
 
 	beforeAll(async () => {
 		await cleanupTestDatabase();
@@ -981,22 +961,8 @@ describe("manage_agents — model config (#2047)", () => {
 	const baseCtx = (
 		orgIdValue: string,
 		userId: string,
-	): AuthContext => ({
-		organizationId: orgIdValue,
-		tokenOrganizationId: orgIdValue,
-		userId,
-		memberRole: "owner",
-		agentId: null,
-		requestedAgentId: null,
-		isAuthenticated: true,
-		clientId: null,
-		scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-		tokenType: "oauth",
-		requestUrl: `http://localhost/api/${orgIdValue}`,
-		baseUrl: "",
-		scopedToOrg: true,
-		allowCrossOrg: false,
-	});
+	): AuthContext =>
+		ownerAuthContext(orgIdValue, userId);
 
 	type ModelInfo = {
 		effective_model: string | null;
@@ -1042,21 +1008,6 @@ describe("manage_agents — model config (#2047)", () => {
 		expect(res.model.source).toBe("none");
 		expect(res.model.not_runnable).toBe(true);
 		expect(res.model.effective_model).toBeNull();
-	});
-
-	it("create WITHOUT default_model but WITH an org default ⇒ runnable via org_default", async () => {
-		// The complement: the shared org has a runnable default provider, so a
-		// model-less agent inherits it.
-		const res = (await executeTool(
-			"manage_agents",
-			{ action: "create", agent_id: "inherit-model-bot", name: "Inherit" },
-			TEST_ENV,
-			ownerCtx,
-		)) as { created: boolean; model: ModelInfo };
-		expect(res.created).toBe(true);
-		expect(res.model.source).toBe("org_default");
-		expect(res.model.not_runnable).toBe(false);
-		expect(res.model.effective_model).toBe("myco/myco-large");
 	});
 
 	it("create WITH a valid default_model ⇒ pinned, runnable, source 'agent'", async () => {

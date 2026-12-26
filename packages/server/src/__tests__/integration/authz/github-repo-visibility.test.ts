@@ -14,31 +14,10 @@
  * authz/search-memory-visibility.test.ts).
  */
 
-import {
-  type GithubRepoInput,
-  githubAclSource,
-  githubReposToResources,
-  normalizeGithubRepoFullName,
-} from '@lobu/connectors/github-identity';
+import { normalizeGithubRepoFullName } from '@lobu/connectors/github-identity';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { syncGithubConnectionAcl } from '../../../authz/github-acl-sync';
-import { buildAccessGraph } from '../../../authz/access-graph';
 
-/** Test helper mirroring the GitHub ACL sync's normalize + generic-engine call. */
-function buildGithubRepoGraph(params: {
-  organizationId: string;
-  connectionId: string;
-  repos: GithubRepoInput[];
-}) {
-  return buildAccessGraph({
-    organizationId: params.organizationId,
-    connectionId: params.connectionId,
-    connectorKey: githubAclSource.key,
-    resourceNamespace: githubAclSource.resourceNamespace,
-    memberIdentities: githubAclSource.memberIdentities,
-    resources: githubReposToResources(params.repos),
-  });
-}
 import type { ToolContext } from '../../../tools/registry';
 import { search } from '../../../tools/search';
 import {
@@ -46,6 +25,7 @@ import {
   applyEventAttributions,
 } from '../../../utils/entity-link-upsert';
 import { initWorkspaceProvider } from '../../../workspace';
+import { buildGithubRepoGraph } from '../../setup/access-graph';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -54,7 +34,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const EMBEDDING_DIM = 768;
@@ -120,7 +99,6 @@ describe('github repo visibility gate (e2e via search_memory content)', () => {
   });
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     clearEntityLinkRulesCache();
   });
 

@@ -22,6 +22,7 @@ import { AgentSettingsStore } from '../gateway/auth/settings/agent-settings-stor
 import { McpProxy } from '../gateway/auth/mcp/proxy';
 import { ApiResponseRenderer } from '../gateway/api/response-renderer';
 import { ChatResponseBridge } from '../gateway/connections/chat-response-bridge';
+import { PLATFORM_REGISTRY } from '../gateway/connections/platforms';
 import { UnifiedThreadResponseConsumer } from '../gateway/platform/unified-thread-consumer';
 import {
   flushPendingGuardrailAudits,
@@ -44,7 +45,6 @@ import {
   createTestOrganization,
   createTestUser,
   createTestLoopPolicy,
-  seedSystemEntityTypes,
 } from './setup/test-fixtures';
 import { post } from './setup/test-helpers';
 import { createAuthProfile } from '../utils/auth-profiles';
@@ -365,6 +365,98 @@ describe('ChatResponseBridge — wired output guardrail', () => {
     expect(rows[0]!.metadata.reason).toBe('secret-scan');
   });
 
+  describe.each(Object.keys(PLATFORM_REGISTRY))('streamed reply on %s', (platform) => {
+    const secret = 'sk-abcdefghij0123456789AB';
+
+    /** Every way a reply can leave through this platform lands in `sent`. */
+    function createPlatformBridge() {
+      const sent: string[] = [];
+      const send = async (content: unknown) => {
+        let text = '';
+        if (content && typeof (content as any)[Symbol.asyncIterator] === 'function') {
+          for await (const chunk of content as AsyncIterable<string>) text += chunk;
+        } else {
+          text = typeof content === 'string' ? content : JSON.stringify(content);
+        }
+        sent.push(text);
+        return { id: 'msg' };
+      };
+      const adapter = {
+        client: { chat: { postMessage: (body: { markdown_text: string }) => send(body.markdown_text) } },
+        postTerminalReply: (_threadId: string, markdown: string) => send(markdown),
+        postMessage: (_threadId: string, content: { markdown?: string } | string) =>
+          send(typeof content === 'string' ? content : content.markdown),
+      };
+      const target = { id: `${platform}:C1`, post: send, startTyping: async () => {} };
+      const bridge = new ChatResponseBridge({
+        getInstance: () => ({
+          connection: { agentId, organizationId: orgId, platform },
+          chat: { channel: () => target, getAdapter: () => adapter },
+          conversationState: undefined,
+        }),
+        has: () => true,
+        getPublicGatewayUrl: () => 'https://gateway.example.com',
+      } as any);
+      return { bridge, sent };
+    }
+
+    const row = {
+      messageId: 'm1',
+      channelId: `${platform}:C1`,
+      conversationId: `${platform}:C1`,
+      userId: 'u1',
+      teamId: 't1',
+      timestamp: 0,
+      platform,
+      platformMetadata: { connectionId: 'conn-1', chatId: `${platform}:C1` },
+    };
+
+    async function streamDeltas(bridge: ChatResponseBridge, deltas: string[]) {
+      for (const delta of deltas) await bridge.handleDelta({ ...row, delta }, 's');
+    }
+
+    it('blocks a secret split across deltas and sends only the block message', async () => {
+      const { bridge, sent } = createPlatformBridge();
+      await orgContext.run({ organizationId: orgId }, async () => {
+        await streamDeltas(bridge, ['here is sk-abcdefghij', '0123456789AB please']);
+        expect(sent).toEqual([]);
+        await bridge.handleCompletion(
+          { ...row, finalText: `here is ${secret} please`, processedMessageIds: ['m1'] },
+          's'
+        );
+      });
+      expect(sent).toEqual([expect.stringContaining('Message blocked by guardrail')]);
+    });
+
+    it('sends a clean reply once, whole, and only at completion', async () => {
+      const { bridge, sent } = createPlatformBridge();
+      await orgContext.run({ organizationId: orgId }, async () => {
+        await streamDeltas(bridge, ['a clean ', 'answer']);
+        expect(sent).toEqual([]);
+        await bridge.handleCompletion(
+          { ...row, finalText: 'a clean answer', processedMessageIds: ['m1'] },
+          's'
+        );
+      });
+      expect(sent).toEqual(['a clean answer']);
+    });
+
+    it('never sends the deltas this replica holds when the terminal row has no full text', async () => {
+      const { bridge, sent } = createPlatformBridge();
+      await orgContext.run({ organizationId: orgId }, async () => {
+        // The other half of the secret went to another replica, so a scan of
+        // this half alone would pass it.
+        await streamDeltas(bridge, ['here is sk-abcdefghij']);
+        await bridge.handleCompletion({ ...row, processedMessageIds: ['m1'] }, 's');
+        expect(sent).toEqual([]);
+
+        await bridge.handleDelta({ ...row, delta: 'here is sk-abcdefghij', isFullReplacement: true }, 's');
+        await bridge.handleError({ ...row, error: 'turn failed' }, 's');
+      });
+      expect(sent).toEqual(['Error: turn failed']);
+    });
+  });
+
   // Finding 2 (grok [medium]) — FIXED: the per-stream state machine
   // (blockedStreams/guardrailTails) that leaked across turns is gone. A turn
   // that trips a guardrail and then ERRORS leaves NO stale state, so the next
@@ -476,33 +568,13 @@ describe('MessageConsumer — wired input guardrail', () => {
         return 'job-id';
       },
       work: async () => {},
-      pauseWorker: async () => {},
-      resumeWorker: async () => {},
-      getQueueStats: async () => ({
-        waiting: 0,
-        active: 0,
-        completed: 0,
-        failed: 0,
-      }),
       isHealthy: () => true,
     };
 
-    // Stub deployment manager — happy-path branches need it for
-    // listDeployments / scaleDeployment / etc, but the trip path
-    // short-circuits before any of those are called.
-    const fakeDeployments: DeploymentManager = {
-      listDeployments: async () => [],
-      scaleDeployment: async () => {},
-      updateDeploymentActivity: async () => {},
-      createWorkerDeployment: async () => {},
+    // Stub deployment manager — the trip path short-circuits before the
+    // grant sync is called.
+    const fakeDeployments = {
       syncNetworkConfigGrants: async () => {},
-      deleteDeployment: async () => {},
-      validateWorkerImage: async () => {},
-      setSecretStore: () => {},
-      setGrantStore: () => {},
-      setProviderCatalogService: () => {},
-      setProviderModules: () => {},
-      reconcileDeployments: async () => {},
     } as unknown as DeploymentManager;
 
     const consumer = new TestableMessageConsumer(fakeDeployments);
@@ -566,19 +638,9 @@ describe('MessageConsumer — wired input guardrail', () => {
         return 'job-id';
       },
       work: async () => {},
-      pauseWorker: async () => {},
-      resumeWorker: async () => {},
-      getQueueStats: async () => ({
-        waiting: 0,
-        active: 0,
-        completed: 0,
-        failed: 0,
-      }),
       isHealthy: () => true,
     };
-    const fakeDeployments = {
-      listDeployments: async () => [],
-    } as unknown as DeploymentManager;
+    const fakeDeployments = {} as unknown as DeploymentManager;
 
     const consumer = new TestableMessageConsumer(fakeDeployments);
     (consumer as any).queue = fakeQueue;
@@ -637,29 +699,10 @@ describe('MessageConsumer — wired input guardrail', () => {
         return 'job-id';
       },
       work: async () => {},
-      pauseWorker: async () => {},
-      resumeWorker: async () => {},
-      getQueueStats: async () => ({
-        waiting: 0,
-        active: 0,
-        completed: 0,
-        failed: 0,
-      }),
       isHealthy: () => true,
     };
     const fakeDeployments = {
-      listDeployments: async () => [],
-      scaleDeployment: async () => {},
-      updateDeploymentActivity: async () => {},
-      createWorkerDeployment: async () => {},
       syncNetworkConfigGrants: async () => {},
-      deleteDeployment: async () => {},
-      validateWorkerImage: async () => {},
-      setSecretStore: () => {},
-      setGrantStore: () => {},
-      setProviderCatalogService: () => {},
-      setProviderModules: () => {},
-      reconcileDeployments: async () => {},
     } as unknown as DeploymentManager;
 
     const consumer = new TestableMessageConsumer(fakeDeployments);
@@ -1148,12 +1191,6 @@ afterEach(async () => {
 // Inbound: a connected app calling Lobu's own MCP server
 // ─────────────────────────────────────────────────────────────────────────
 
-/**
- * No built-in that accepts an app subject (only `forbidden-tools`) trips on
- * Lobu's own tools, so the inbound wiring is driven by a pre-tool check this
- * suite registers alongside the built-ins: it denies every call it sees.
- */
-
 /** A hosted web app's OAuth client, and the app key its tokens act as. */
 async function hostedApp(host: string) {
   const redirectUri = `https://${host}/oauth/callback`;
@@ -1262,7 +1299,6 @@ describe("Inbound MCP — app-targeted pre-tool guardrails on Lobu's own tools",
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     orgA = await createTestOrganization({ slug: 'inbound-guardrails-a' });
     orgB = await createTestOrganization({ slug: 'inbound-guardrails-b' });
     const user = await createTestUser({ email: 'inbound-guardrails@example.test' });

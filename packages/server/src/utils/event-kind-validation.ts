@@ -10,7 +10,7 @@
  */
 
 import { type DbClient, getDb } from '../db/client';
-import { formatAjvError, getAjv } from './ajv-singleton';
+import { compileSchema, formatAjvError } from './ajv-singleton';
 import { exceedsValidationLimits, isEmptyObject } from './metadata-limits';
 import { resolvePlatformNotificationKind } from './platform-notification-kinds';
 import { TtlCache } from './ttl-cache';
@@ -242,6 +242,7 @@ async function getConnectorEventKinds(
       FROM connector_definitions
       WHERE key = ${connectorKey}
         AND organization_id = ${orgId}
+        AND status = 'active'
       LIMIT 1
     `;
     if (rows.length > 0) {
@@ -313,8 +314,7 @@ function validateKindAgainstDefinitions(
     };
   }
 
-  const ajv = getAjv();
-  const validate = ajv.compile(metadataSchema);
+  const validate = compileSchema(metadataSchema);
   const isValid = validate(metadata);
 
   if (isValid) {

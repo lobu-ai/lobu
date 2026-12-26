@@ -481,6 +481,35 @@ export async function permissionPolicyCatalog(organizationId: string, discoveryU
 	};
 }
 
+/** Everything a permission matrix can offer as an exception: entity types, the connector catalog and agents. */
+export async function permissionMatrixOptions(organizationId: string, discoveryUserId: string | null) {
+	// Types the org can create/update entities for: its own PLUS any public-catalog
+	// org's (visibility='public') — the same local-or-public resolution entity
+	// creation uses. The write gate keys on the slug, so a catalog-backed type
+	// (e.g. `company`) must be offerable as a per-type exception. Dedupe by slug,
+	// preferring the org-owned row. `$`-prefixed types are platform-managed
+	// system types, so omit them from operator-authored entity mutation policies.
+	const entityTypes = await getDb()<{ slug: string; name: string; icon: string | null }>`
+    SELECT slug, name, icon FROM (
+      SELECT DISTINCT ON (et.slug) et.slug, et.name, et.icon
+      FROM entity_types et
+      LEFT JOIN organization o ON o.id = et.organization_id
+      WHERE et.deleted_at IS NULL
+        AND et.slug NOT LIKE '$%'
+        AND (et.organization_id = ${organizationId} OR o.visibility = 'public')
+      ORDER BY et.slug, (et.organization_id = ${organizationId}) DESC, et.id ASC
+    ) t
+    ORDER BY name ASC
+  `;
+	const catalog = await permissionPolicyCatalog(organizationId, discoveryUserId);
+	const agents = await getDb()<{ id: string; name: string }>`
+    SELECT id, name FROM agents
+    WHERE organization_id = ${organizationId}
+    ORDER BY name ASC, id ASC
+  `;
+	return { entity_types: entityTypes, ...catalog, agents };
+}
+
 /** Admin inspection resolves stored metadata; query parameters cannot relabel operations. */
 export async function explainPermissionPolicy(c: Context) {
 	const authError = await requireOrganizationSettingsAdmin(c);

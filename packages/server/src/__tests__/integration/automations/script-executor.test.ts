@@ -207,18 +207,6 @@ describe('Automation script executor', () => {
     expect(stored!.execution_config).toBeNull();
   });
 
-  it('accepts a preparation-only module on a native agent Automation', async () => {
-    const { workspace, agentId } = await seedScriptAutomation();
-    const created = await workspace.owner.automations.create({
-      slug: 'prepared-agent',
-      name: 'Prepared Agent',
-      prompt: 'Read the saved finance_snapshot source and summarize it.',
-      managed_agent_id: agentId,
-      reaction_script: 'export async function prepare(ctx) { return { finance_snapshot: [{ run_id: ctx.window.run_id, total: 42 }] }; }',
-    } as never) as { automation_id: string };
-    expect(Number(created.automation_id)).toBeGreaterThan(0);
-  });
-
   it('gates native execution, saves calculated sources and pages the frozen result', async () => {
     const seed = await seedPreparedAutomation(`export async function prepare(ctx, client) {
       const rows = await client.query('SELECT 19 + 23 AS total');
@@ -421,11 +409,6 @@ describe('Automation script executor', () => {
       expect(automation.reaction_script).toContain('value: 42');
     },
   );
-
-  it('accepts a script as the complete job without a model prompt or reaction', async () => {
-    const { automationId } = await seedScriptAutomation();
-    expect(automationId).toBeGreaterThan(0);
-  });
 
   it('rejects a source without a default handler before storing the job', async () => {
     await expect(

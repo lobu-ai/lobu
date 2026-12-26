@@ -6,6 +6,7 @@
 
 import { type EventReadScope, eventReadSql } from '../../authz/event-read-scope';
 import { type DbClient, pgBigintArray, pgTextArray } from '../../db/client';
+import { buildConnectionFilter, buildFeedFilter, buildRunFilter } from '../../utils/content-query-filters';
 import { automationNameColumn, automationNameJoin } from '../../utils/automation-attribution-sql';
 import {
   buildEntityLinkUnion,
@@ -13,7 +14,8 @@ import {
   fetchEntityIdentityScopes,
 } from '../../utils/content-search';
 import { buildClassificationOrderSql } from '../../utils/content-search/classification';
-import { buildSemanticTypeFilterSql } from '../../utils/content-search/params';
+import { buildEntityTypesFilterClause } from '../../utils/content-search/entity-types-filter';
+import { appendStandardEventFilters, buildSemanticTypeFilterSql } from '../../utils/content-search/params';
 import { buildEventResourceFilterClause } from '../../utils/content-search/resource-filter';
 import {
   INTERNAL_OPS_EXCLUSION_SQL,
@@ -722,7 +724,6 @@ export async function fetchClassificationStats(opts: {
   // Build dynamic WHERE conditions using inline SQL
   const params: unknown[] = [];
   const conditions = [eventReadSql(eventRead, 'f', params).replace(/^AND\s+/, '')];
-  let paramIndex = params.length + 1;
 
   if (args.entity_id) {
     // Use the trimmed UNION here too so the stats CTE doesn't pay for
@@ -734,33 +735,43 @@ export async function fetchClassificationStats(opts: {
       entityIdLiteral: statsValidatedId,
       scopes: statsScopes,
       alias: 'f',
-      baseParamIndex: paramIndex,
+      baseParamIndex: params.length + 1,
     });
     conditions.push(statsLink.sql);
     params.push(...statsLink.params);
-    paramIndex += statsLink.params.length;
   }
-  if (effectiveConnectionIds && effectiveConnectionIds.length > 0) {
-    // Parameterize — every other branch in this file does, and an
-    // upstream schema relaxation shouldn't be the thing that turns this
-    // into a string-concat injection sink.
-    const placeholders = effectiveConnectionIds
-      .map(() => `$${paramIndex++}`)
-      .join(',');
-    conditions.push(`f.connection_id IN (${placeholders})`);
-    params.push(...effectiveConnectionIds);
-  }
-  if (effectivePlatform) {
-    conditions.push(`COALESCE(f.connector_key, c.connector_key) = $${paramIndex++}`);
-    params.push(effectivePlatform);
-  }
-  if (sinceDate) {
-    conditions.push(`f.occurred_at >= $${paramIndex++}`);
-    params.push(sinceDate.toISOString());
-  }
-  if (untilDate) {
-    conditions.push(`f.occurred_at <= $${paramIndex++}`);
-    params.push(untilDate.toISOString());
+  // Keep the stats scope identical to the list scope: a distribution computed
+  // over a wider set than the rows it labels is simply wrong.
+  conditions.push(
+    buildConnectionFilter(effectiveConnectionIds),
+    buildFeedFilter(args.feed_ids),
+    buildRunFilter(args.run_ids)
+  );
+  appendStandardEventFilters(conditions, params, {
+    platform: effectivePlatform,
+    sinceDate,
+    untilDate,
+    run_id: args.run_id,
+    engagement_min: args.engagement_min,
+    engagement_max: args.engagement_max,
+    semantic_type: args.semantic_type,
+    interaction_status: args.interaction_status,
+    agent_id: args.agent_id,
+    client_id: args.client_ids?.length ? args.client_ids : undefined,
+    mcp_activity: mcpActivity,
+    event_category: args.event_category,
+    resource_kind: args.resource_kind,
+    resource_id: args.resource_id,
+  });
+  const entityTypes = buildEntityTypesFilterClause({
+    entity_types: args.entity_types,
+    entity_id: args.entity_id,
+    organization_id: eventRead.scope.organizationId,
+    baseParamIndex: params.length + 1,
+  });
+  if (entityTypes.predicate) {
+    conditions.push(entityTypes.predicate);
+    params.push(...entityTypes.params);
   }
   // The chronological LIST excludes not-yet-occurred events (see
   // buildFutureOccurredAtClause); a distribution over a wider set than the rows
@@ -773,21 +784,15 @@ export async function fetchClassificationStats(opts: {
       conditions.push(futureGuard.replace(/^AND\s+/, ''));
     }
   }
-  let runJoinSql = '';
-  if (args.run_id) {
-    runJoinSql = `JOIN automation_run_events iwf ON iwf.event_id = f.id AND iwf.run_id = $${paramIndex}`;
-    params.push(args.run_id);
-    paramIndex++;
-  }
   if (args.analyzed_by_automation_id !== undefined) {
     conditions.push(
-      `EXISTS (SELECT 1 FROM automation_run_events iwf WHERE iwf.event_id = f.id AND iwf.automation_id = $${paramIndex++})`
+      `EXISTS (SELECT 1 FROM automation_run_events iwf WHERE iwf.event_id = f.id AND iwf.automation_id = $${params.length + 1})`
     );
     params.push(args.analyzed_by_automation_id);
   }
   if (args.exclude_automation_id !== undefined) {
     conditions.push(
-      `NOT EXISTS (SELECT 1 FROM automation_run_events exc_iwe WHERE exc_iwe.event_id = f.id AND exc_iwe.automation_id = $${paramIndex++})`
+      `NOT EXISTS (SELECT 1 FROM automation_run_events exc_iwe WHERE exc_iwe.event_id = f.id AND exc_iwe.automation_id = $${params.length + 1})`
     );
     params.push(args.exclude_automation_id);
   }
@@ -796,30 +801,11 @@ export async function fetchClassificationStats(opts: {
   // Index: idx_events_automation_produced (organization_id, automation_id,
   // occurred_at DESC) — the org predicate and the ORDER BY are already there.
   if (args.produced_by_automation_id !== undefined) {
-    conditions.push(`f.automation_id = $${paramIndex++}`);
+    conditions.push(`f.automation_id = $${params.length + 1}`);
     params.push(
       validateNumericId(args.produced_by_automation_id, 'produced_by_automation_id')
     );
   }
-  if (args.agent_id) {
-    conditions.push(`f.metadata->>'agent_id' = $${paramIndex++}`);
-    params.push(args.agent_id);
-  }
-  // Keep the stats scope identical to the list scope — a distribution computed
-  // over a wider set than the rows it labels is simply wrong.
-  if (args.client_ids?.length) {
-    conditions.push(`f.client_id = ANY($${paramIndex++}::text[])`);
-    params.push(pgTextArray(args.client_ids));
-  }
-  if (mcpActivity) {
-    conditions.push(mcpActivityFilterSql('f', `$${paramIndex++}`));
-    params.push(mcpActivityScopeParam(mcpActivity));
-  }
-
-  const resource = buildEventResourceFilterClause(args, paramIndex);
-  conditions.push(...resource.conditions);
-  params.push(...resource.params);
-
   // Stats query WITHOUT classification filters (to show full distribution)
   const statsQueryResult = await boundedQuery(
     sql,
@@ -827,8 +813,6 @@ export async function fetchClassificationStats(opts: {
     WITH matching_content AS (
       SELECT f.id
       FROM current_event_records f
-      LEFT JOIN connections c ON c.id = f.connection_id
-      ${runJoinSql}
       WHERE ${conditions.join(' AND ')}
     ),
     ranked_classifications AS (

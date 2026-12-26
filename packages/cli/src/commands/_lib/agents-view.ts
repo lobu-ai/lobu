@@ -1,6 +1,13 @@
 import { resolveApiClient } from "../../internal/index.js";
 
 /**
+ * The server's sanitizeAgentId contract (gateway/routes/public/agents.ts):
+ * lowercase alphanumeric with hyphens, 3-60 chars, starting with a letter.
+ * Anything weaker scaffolds an agent the server refuses on first contact.
+ */
+export const AGENT_ID_PATTERN = /^[a-z][a-z0-9-]{2,59}$/;
+
+/**
  * Shape returned by `GET /api/<org>/agents`. Superset of the fields the
  * `status` and `agent list` views render — both commands fetch the same
  * endpoint, so the type and fetch live here once.

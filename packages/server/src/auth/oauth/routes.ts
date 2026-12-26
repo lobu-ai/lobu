@@ -8,7 +8,7 @@
 
 import { isAPIError } from 'better-auth/api';
 import { Hono } from 'hono';
-import { createDbClientFromEnv } from '../../db/client';
+import { type DbClient, getDb } from '../../db/client';
 import logger from '../../utils/logger';
 import type { Env } from '../../index';
 import { getClientIP, getRateLimiter, RateLimitPresets } from '../../utils/rate-limiter';
@@ -73,6 +73,15 @@ function getAuthorizationIntentSecret(env: Env): string | null {
   return typeof secret === 'string' && secret.length > 0 ? secret : null;
 }
 
+/** Read a JSON object body. Throws on any other JSON value, as it does on malformed JSON. */
+async function readJsonObject<T extends object>(req: { json: () => Promise<unknown> }): Promise<T> {
+  const parsed = await req.json();
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new TypeError('Expected a JSON object');
+  }
+  return parsed as T;
+}
+
 /**
  * Parse a request body that may be application/x-www-form-urlencoded or JSON.
  * Returns the parsed key-value pairs, or an error response.
@@ -89,7 +98,7 @@ async function parseRequestBody(c: {
     return (await c.req.parseBody()) as Record<string, unknown>;
   }
   try {
-    return (await c.req.json()) as Record<string, unknown>;
+    return await readJsonObject<Record<string, unknown>>(c.req);
   } catch {
     return new Response(
       JSON.stringify(createOAuthError('invalid_request', 'Invalid request body')),
@@ -300,7 +309,7 @@ function isBareMcpResource(resource: string | undefined | null): boolean {
 type WorkspaceAccessMode = 'all_current' | 'selected';
 
 async function resolveSubmittedWorkspaceGrant(params: {
-  sql: ReturnType<typeof createDbClientFromEnv>;
+  sql: DbClient;
   userId: string;
   organizationIds: unknown;
   workspaceAccess: unknown;
@@ -384,7 +393,7 @@ type ResolvedMcpGrant = {
  * workspace snapshot stay identical here.
  */
 async function resolveMcpGrant(params: {
-  sql: ReturnType<typeof createDbClientFromEnv>;
+  sql: DbClient;
   userId: string;
   resource: string | null | undefined;
   scope: string;
@@ -475,7 +484,7 @@ async function resolveMcpGrant(params: {
  * Helper to get OAuth provider
  */
 function getProvider(c: { env: Env; req: { url: string } }): OAuthProvider {
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
   const baseUrl = getBaseUrl(c);
   return new OAuthProvider(sql, baseUrl, isMultiWorkspaceGrantIssuanceEnabled(c.env));
 }
@@ -617,7 +626,7 @@ oauthRoutes.post('/oauth/register', async (c) => {
 
   let metadata: OAuthClientMetadata;
   try {
-    metadata = await c.req.json();
+    metadata = await readJsonObject(c.req);
   } catch {
     return c.json(createOAuthError('invalid_request', 'Invalid JSON body'), 400);
   }
@@ -926,11 +935,7 @@ oauthRoutes.post('/oauth/authorize/consent', requireAuth, async (c) => {
   };
 
   try {
-    const parsedBody: unknown = await c.req.json();
-    if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
-      return c.json(createOAuthError('invalid_request', 'Invalid JSON body'), 400);
-    }
-    body = parsedBody as typeof body;
+    body = await readJsonObject(c.req);
   } catch {
     return c.json(createOAuthError('invalid_request', 'Invalid JSON body'), 400);
   }
@@ -1082,7 +1087,7 @@ oauthRoutes.post('/oauth/authorize/consent', requireAuth, async (c) => {
     let grantedOrganizationIds: string[] = [];
 
     if (consentHasMcpScopes) {
-      const sql = createDbClientFromEnv(c.env);
+      const sql = getDb();
       const grantResult = await resolveMcpGrant({
         sql,
         userId: user.id,
@@ -1429,7 +1434,7 @@ oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
     workspace_access?: WorkspaceAccessMode;
   };
   try {
-    body = await c.req.json();
+    body = await readJsonObject(c.req);
   } catch {
     return c.json(createOAuthError('invalid_request', 'Invalid JSON body'), 400);
   }
@@ -1512,7 +1517,7 @@ oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
   let scopeOverride: string | null = approvedScope;
 
   if (isDeviceWorkerGrant) {
-    const sql = createDbClientFromEnv(c.env);
+    const sql = getDb();
     let homeOrgId: string;
     if (body.organization_id !== undefined) {
       if (typeof body.organization_id !== 'string' || body.organization_id.trim().length === 0) {
@@ -1595,7 +1600,7 @@ oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
       );
     }
   } else if (deviceHasMcpScopes) {
-    const sql = createDbClientFromEnv(c.env);
+    const sql = getDb();
     const grantResult = await resolveMcpGrant({
       sql,
       userId: user.id,

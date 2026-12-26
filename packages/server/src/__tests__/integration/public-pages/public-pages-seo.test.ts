@@ -53,7 +53,6 @@ import {
   createTestOrganization,
   createTestUser,
   ownerToolContext,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const ORIGIN = 'https://app.example.test';
@@ -67,7 +66,6 @@ describe('public pages > crawler-facing responses', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({
       name: 'Public Pages SEO Org',

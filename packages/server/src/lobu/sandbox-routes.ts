@@ -202,16 +202,19 @@ routes.post("/", async (c) => {
 	const sandbox = await createSandbox(orgId, { name, providerKind });
 
 	if (hasCredential) {
-		const result = await applyCredential(
-			sandbox.id,
-			providerKind,
-			orgId,
-			body.credential as Record<string, unknown>,
-		);
-		if (result) {
-			// Vault write failed after the row was created — roll back the row.
+		try {
+			const result = await applyCredential(
+				sandbox.id,
+				providerKind,
+				orgId,
+				body.credential as Record<string, unknown>,
+			);
+			if (result) throw new Error(result.error);
+		} catch (error) {
+			// Vault write failed after the row was created: remove the row and
+			// the fields already written.
 			await deleteSandbox(sandbox.id, orgId).catch(() => {});
-			return c.json({ error: result.error }, 400);
+			throw error;
 		}
 		sandbox.connected = true;
 	}

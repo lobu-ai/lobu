@@ -1,16 +1,8 @@
 import { type MessagePayload, normalizeDomainPattern } from "@lobu/core";
-import type { ModelProviderModule } from "../modules/module-system.js";
 import type { GrantStore } from "../permissions/grant-store.js";
-import type { WritableSecretStore } from "../secrets/index.js";
-import type { CredentialLeaseRegistry } from "../agent-tooling/credential-lease.js";
-import { resolveAgentToolingDeclaration } from "../agent-tooling/resolver.js";
-import { getInternalGatewayUrl } from "../config/index.js";
 
-export { nixPackageAttrRef } from "./worker-invocation.js";
 export {
   buildCanonicalConversationKey,
-  buildDeploymentWorkerToken,
-  detectProviderBaseUrlCollisions,
   generateDeploymentName,
   type DeploymentIdentity,
 } from "./deployment-identity.js";
@@ -32,224 +24,17 @@ const NIX_CACHE_DOMAINS = [
  */
 const NPM_REGISTRY_DOMAINS = ["registry.npmjs.org", "registry.npmmirror.com"];
 
-/** Pod-local probe for the worker's authenticated SSE registration. */
-
-// Orchestrator configuration
-export interface OrchestratorConfig {
-  queues: {
-    retryLimit: number;
-    retryDelay: number;
-    expireInSeconds: number;
-  };
-  worker: {
-    /**
-     * Absolute path to the worker TypeScript entrypoint. Callers compute
-     * this once at boot — the gateway never probes cwd or reads env at
-     * deployment time.
-     */
-    entryPoint?: string;
-    /**
-     * Extra PATH entries prepended when spawning worker processes (e.g.
-     * workspace-local `.bin` directories for `tsx`, `bun`). Callers supply
-     * absolute paths; the manager uses them verbatim.
-     */
-    binPathEntries?: string[];
-    startupTimeoutSeconds?: number;
-    idleCleanupMinutes: number;
-    maxDeployments: number;
-    env?: Record<string, string | number | boolean>;
-  };
-  cleanup: {
-    initialDelayMs: number;
-    intervalMs: number;
-    veryOldDays: number;
-  };
-}
-
-export interface DeploymentInfo {
-  deploymentName: string;
-  lastActivity: Date;
-  minutesIdle: number;
-  daysSinceActivity: number;
-  replicas: number;
-  isIdle: boolean;
-  isVeryOld: boolean;
-}
-
 /**
- * Per-agent gateway state for the isolate lane: mints the signed worker token
- * pair, syncs per-agent egress grants into the store the HTTP proxy reads at
- * request time, and tracks the connector-tooling
- * fingerprint that decides whether a warm worker must be recycled.
+ * Per-agent gateway state for dispatch: holds the provider catalog the model
+ * gate reads, and syncs per-agent egress grants into the store the HTTP proxy
+ * reads at request time.
  *
- * It no longer runs workers. A turn is claimed over HTTP by a worker the
- * gateway never spawns, so the deployment-lifecycle methods are no-ops kept
- * for their remaining callers (see the group at the bottom of the class).
+ * It runs no workers. A turn is claimed over HTTP by a worker the gateway
+ * never spawns.
  */
 export class DeploymentManager {
-  protected config: OrchestratorConfig;
-  protected providerModules: ModelProviderModule[];
   protected providerCatalogService?: import("../auth/provider-catalog.js").ProviderCatalogService;
-  /**
-   * Set by `setSecretStore` during `Orchestrator.injectCoreServices`.
-   */
-  protected secretStore?: WritableSecretStore;
   protected grantStore?: GrantStore;
-  /**
-   * Mints credential leases for connector-contributed agent tooling.
-   * Unset (tests, or a gateway with no lease providers wired) means connections
-   * contribute their packages and domains but no credentials.
-   */
-  protected leaseRegistry?: CredentialLeaseRegistry;
-  /**
-   * Earliest connector-lease expiry per deployment, recorded at env-build time.
-   *
-   * Pod-local by design, and NOT the multi-replica trap: the entry describes a
-   * worker THIS pod spawned, and dispatch to that worker happens only on this
-   * pod (its `thread_message_*` queue is registered by the pod it SSE-connects
-   * to), so the pod that reads this state is always the pod that wrote it. A
-   * different replica serving the same conversation spawns its own worker and
-   * mints its own lease — nothing here is shared state.
-   */
-  private leaseExpiryByDeployment = new Map<string, Date>();
-
-  /**
-   * How long before a lease's stated expiry the deployment stops being
-   * reusable. A turn that starts inside this window could still be running when
-   * the credential dies, so recycle early rather than hand the sandbox a token
-   * that expires mid-command.
-   */
-  private static readonly LEASE_RECYCLE_MARGIN_MS = 5 * 60 * 1000;
-
-  /**
-   * Normal minimum age for a newly built deployment. The effective floor is
-   * capped at the lease's actual expiry: a short-lived credential gets its full
-   * usable life without causing per-turn rebuilds, then renews when it expires
-   * instead of leaving the sandbox unauthenticated until this whole interval
-   * elapses.
-   */
-  private static readonly MIN_DEPLOYMENT_AGE_BEFORE_RECYCLE_MS = 10 * 60 * 1000;
-
-  /**
-   * Tooling fingerprint each deployment was BORN with, so the dispatch gate
-   * can tell that the org's connections changed underneath a warm worker.
-   */
-  private toolingFingerprintByDeployment = new Map<string, string>();
-
-  /** When each deployment's lease was minted — see the recycle age floor. */
-  private leaseMintedAtByDeployment = new Map<string, Date>();
-
-  /**
-   * True when a warm deployment holds a connector lease that has expired or is
-   * about to. The caller tears the deployment down so the normal create path
-   * re-mints — a worker reads its env once at process start, so refreshing the
-   * credential in place is not possible.
-   */
-  hasExpiringLease(deploymentName: string, now: Date = new Date()): boolean {
-    const expiresAt = this.leaseExpiryByDeployment.get(deploymentName);
-    if (!expiresAt) return false;
-
-    // A deployment built moments ago holds the freshest credential the provider
-    // will give us. If that is ALREADY inside the margin, rebuilding on every
-    // turn cannot improve it. Suppress recycling until the earlier of the
-    // normal age floor and the credential's own expiry: this prevents per-turn
-    // churn without keeping an already-expired token for the remainder of a
-    // ten-minute floor.
-    const builtAt = this.leaseMintedAtByDeployment.get(deploymentName);
-    if (
-      builtAt &&
-      now.getTime() <
-        Math.min(
-          builtAt.getTime() +
-            DeploymentManager.MIN_DEPLOYMENT_AGE_BEFORE_RECYCLE_MS,
-          expiresAt.getTime()
-        )
-    ) {
-      return false;
-    }
-
-    return (
-      expiresAt.getTime() - now.getTime() <=
-      DeploymentManager.LEASE_RECYCLE_MARGIN_MS
-    );
-  }
-
-  /**
-   * True when a job's enqueue-time fingerprint stamp differs from the one this
-   * deployment was built with. A mismatch is a SIGNAL, not a verdict: the
-   * stamp may simply predate the deployment's (re)build, so the dispatch gate
-   * confirms via {@link hasToolingDrifted} before acting on it.
-   *
-   * Same root cause as {@link hasExpiringLease}: env is read once at process
-   * start. Without this, connecting GitHub mid-conversation leaves the agent
-   * with no `gh` and no GH_TOKEN until something else recycles it, and
-   * switching installations keeps it acting as the previous identity.
-   *
-   * Unknown deployment → false. A deployment this pod did not build is not
-   * evidence of a change, and recycling on every unknown name would tear down
-   * healthy workers after a pod restart.
-   */
-  hasToolingStampMismatch(deploymentName: string, fingerprint: string): boolean {
-    const known = this.toolingFingerprintByDeployment.get(deploymentName);
-    if (known === undefined) return false;
-    return known !== fingerprint;
-  }
-
-  /**
-   * DB-truth confirmation for a stamp mismatch: has the org's tooling ACTUALLY
-   * drifted from what this deployment was built with?
-   *
-   * A mismatching stamp alone cannot be acted on, and no chronology proxy can
-   * rescue it: `runs.id` order is not processing order (message claims run
-   * concurrently across replicas), so a job with a LOWER runId can carry a
-   * NEWER observation. Instead of ordering observations, re-read the truth:
-   * resolve the org's current declaration digest — the same mint-free resolver
-   * the enqueue-side stamp uses — and compare it against the deployment's born
-   * fingerprint. current == born means the stamp is merely outdated (deliver);
-   * current != born means the worker is genuinely stale (recycle). The rebuild
-   * records the current digest as the new born value, so outdated stamps can
-   * never churn a fresh worker and a recycle loop cannot form.
-   *
-   * Resolution failures propagate (fail closed — an error is not evidence of
-   * freshness). Unknown deployment → false, mirroring the stamp check.
-   */
-  async hasToolingDrifted(
-    deploymentName: string,
-    payload: MessagePayload
-  ): Promise<boolean> {
-    const born = this.toolingFingerprintByDeployment.get(deploymentName);
-    if (born === undefined) return false;
-    const current = await resolveAgentToolingDeclaration({
-      organizationId: payload.organizationId,
-    });
-    return current.fingerprint !== born;
-  }
-
-  /** Drop connector-tooling state for a deployment that no longer exists. */
-  protected forgetDeploymentTooling(deploymentName: string): void {
-    this.leaseExpiryByDeployment.delete(deploymentName);
-    this.leaseMintedAtByDeployment.delete(deploymentName);
-    this.toolingFingerprintByDeployment.delete(deploymentName);
-  }
-
-  constructor(
-    config: OrchestratorConfig,
-    providerModules: ModelProviderModule[] = []
-  ) {
-    this.config = config;
-    this.providerModules = providerModules;
-  }
-
-  setSecretStore(secretStore: WritableSecretStore): void {
-    this.secretStore = secretStore;
-  }
-
-  /**
-   * Refresh provider modules after module registry initialization.
-   */
-  setProviderModules(providerModules: ModelProviderModule[]): void {
-    this.providerModules = providerModules;
-  }
 
   setProviderCatalogService(
     service: import("../auth/provider-catalog.js").ProviderCatalogService
@@ -260,8 +45,7 @@ export class DeploymentManager {
   /**
    * The provider-catalog service, when wired. Exposed so the message consumer
    * can enforce the exact-model allow-list at ENQUEUE time (before the payload
-   * is persisted to the queue) — the deployment-time enforcement is too late
-   * for warm/resumed workers that never re-run createWorkerDeployment.
+   * is persisted to the queue).
    */
   getProviderCatalogService():
     | import("../auth/provider-catalog.js").ProviderCatalogService
@@ -270,40 +54,15 @@ export class DeploymentManager {
   }
 
   /**
-   * Inject grant store for auto-adding domain grants at deployment time.
+   * Inject the grant store the per-message domain sync writes.
    */
   setGrantStore(store: GrantStore): void {
     this.grantStore = store;
   }
 
   /**
-   * Inject the credential-lease registry used to mint credentials for
-   * connector-contributed agent tooling.
-   */
-  setCredentialLeaseRegistry(registry: CredentialLeaseRegistry): void {
-    this.leaseRegistry = registry;
-  }
-
-
-  protected getDispatcherHost(): string {
-    // Match the systemd-run scope's IPAddressAllow=127.0.0.1 — IPv6 ::1
-    // resolution would be blocked under the hardened scope.
-    return "127.0.0.1";
-  }
-
-  /**
-   * Embedded gateway is served by `@lobu/server` at the `/lobu`
-   * mount on the configured PORT (default 8787). The worker needs the
-   * mounted URL or it would 404 on every dispatch and provider-proxy call.
-   */
-  protected getDispatcherUrl(): string {
-    return getInternalGatewayUrl();
-  }
-
-  /**
    * Sync per-agent network and Nix cache domain grants to the grant store.
-   * Called on worker create and every message so config changes pick up without
-   * redeploying.
+   * Called on every message so config changes pick up without redeploying.
    *
    * Domains reconcile against Postgres UNCONDITIONALLY — the pod-local
    * cache is never trusted for them. Non-expiring domain rows are written
@@ -364,23 +123,4 @@ export class DeploymentManager {
       }
     }
   }
-
-  /**
-   * Deployment lifecycle is a no-op in the isolate lane: a turn is claimed
-   * over HTTP by a worker the gateway never spawns, so there is no child
-   * process to track, scale down, or reap. These stay because the shutdown
-   * drain (`orchestration/index.ts`) and `worker-gateway` still call them,
-   * and "nothing running" is the correct answer.
-   */
-  async reconcileDeployments(): Promise<void> {}
-
-  async deleteDeployment(deploymentName: string): Promise<void> {
-    this.forgetDeploymentTooling(deploymentName);
-  }
-
-  async listDeployments(): Promise<DeploymentInfo[]> {
-    return [];
-  }
-
-  async updateDeploymentActivity(_deploymentName: string): Promise<void> {}
 }

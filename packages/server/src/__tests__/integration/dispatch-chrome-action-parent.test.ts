@@ -2,11 +2,12 @@ import { Hono } from 'hono';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../index';
 import { mutationPrincipalId, resolveActingPrincipal, upsertEntityApprovalPolicy } from '../../authz/entity-policy';
-import { CONNECTOR_PARENT_RUN_METADATA_KEY } from '../../authz/operation-run-policy';
+import * as operationRunPolicy from '../../authz/operation-run-policy';
 import { createAutomationRun } from '../../runs/queue-service';
 import {
   dispatchChromeAction,
   dispatchChromeActionToExtension,
+  resolveOnlineChromeConnection,
   TARGET_BROWSER_CONNECTION_INPUT_KEY,
 } from '../../worker-api/dispatch-chrome-action';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
@@ -86,6 +87,61 @@ describe('dispatchChromeAction parent run authorization', () => {
         /^\[lobu:dependency_unavailable:browser_offline\] The browser this connection uses is offline/,
       ),
     });
+  });
+
+  it.each(['chrome', 'data'])('queues nothing when the %s connection moves to another browser before the enqueue', async (moved) => {
+    const org = await createTestOrganization({ name: 'Chrome moved pin' });
+    const user = await createTestUser({ email: 'chrome-moved-pin@test.com' });
+    await addUserToOrganization(user.id, org.id);
+    await createTestConnectorDefinition({ key: 'chrome', name: 'Chrome', organization_id: org.id });
+    const [bound, other] = await sql`
+      INSERT INTO device_workers (user_id, worker_id, platform, capabilities, organization_id, last_seen_at)
+      SELECT ${user.id}, id, 'chrome-extension', '["browser.debugger"]'::jsonb, ${org.id}, NOW()
+      FROM unnest(ARRAY['ext-bound', 'ext-other']) id
+      RETURNING id`;
+    await sql`
+      INSERT INTO connections (organization_id, connector_key, slug, status, created_by, visibility, device_worker_id)
+      VALUES (${org.id}, 'chrome', 'chrome-moved-pin', 'active', ${user.id}, 'org', ${bound.id}::uuid)`;
+    const [parent] = await sql`
+      INSERT INTO runs (organization_id, run_type, action_key, status, claimed_by, claimed_at, created_by_user_id)
+      VALUES (${org.id}, 'action', 'prepare_comment', 'running', 'connector-worker-moved', NOW(), ${user.id})
+      RETURNING id`;
+    await seedParentAuthority(org.id, Number(parent.id));
+
+    // The step's conditions are evaluated between browser choice and enqueue.
+    const evaluate = operationRunPolicy.evaluateStepCodeConditions;
+    const spy = vi.spyOn(operationRunPolicy, 'evaluateStepCodeConditions').mockImplementation(async (params) => {
+      if (moved === 'chrome') {
+        // What a concurrent step of a connection bound to the other browser does.
+        await resolveOnlineChromeConnection(org.id, sql, { preferredDeviceWorkerId: other.id });
+      } else {
+        await sql`UPDATE connections SET device_worker_id = ${other.id}::uuid
+          WHERE id = (SELECT connection_id FROM runs WHERE id = ${parent.id})`;
+      }
+      return evaluate(params);
+    });
+    try {
+      const response = await app.request('/dispatch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          parent_run_id: Number(parent.id),
+          worker_id: 'connector-worker-moved',
+          action_key: 'navigate',
+          action_input: { url: 'https://example.com/' },
+        }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(spy).toHaveBeenCalled();
+      const children = await sql`SELECT target_device_worker_id FROM runs WHERE parent_run_id = ${parent.id}`;
+      expect(children).toEqual([]);
+      await expect(response.json()).resolves.toMatchObject({
+        status: 'failed',
+        error_message: expect.stringMatching(/^\[lobu:dependency_unavailable:browser_binding_mismatch\]/),
+      });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('returns the existing not-found result for an invalid parent id', async () => {
@@ -215,7 +271,7 @@ describe('dispatchChromeAction parent run authorization', () => {
         allowed_origins: ['https://example.com', 'https://www.linkedin.com', 'https://x.com'],
       });
       expect(child.run_metadata).toEqual({
-        [CONNECTOR_PARENT_RUN_METADATA_KEY]: parentRunId,
+        [operationRunPolicy.CONNECTOR_PARENT_RUN_METADATA_KEY]: parentRunId,
         // The parent was stored with the retired `id`; the child is not.
         browser_context: {
           title: 'Owletto · Automation 700',
@@ -308,12 +364,6 @@ describe('dispatchChromeAction code conditions on browser steps', () => {
 describe('dispatchChromeAction target browser routing', () => {
   beforeEach(cleanupTestDatabase);
   afterAll(cleanupTestDatabase);
-
-  it('uses the wire key a connector must stamp', () => {
-    expect(TARGET_BROWSER_CONNECTION_INPUT_KEY).toBe(
-      'target_browser_connection_id'
-    );
-  });
 
   async function seedParentRun(
     orgId: string,

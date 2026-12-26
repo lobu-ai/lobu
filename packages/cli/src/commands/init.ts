@@ -21,16 +21,19 @@ import {
 import { DEFAULT_LOBU_MCP_URL } from "../internal/context.js";
 import { agentApiBase } from "../internal/gateway-url.js";
 import { setLocalEnvValue } from "../internal/local-env.js";
-import { renderTemplate } from "../utils/template.js";
+import {
+  renderTemplate,
+  scaffoldGitignore,
+  writeNewFile,
+} from "../utils/template.js";
+import { isRecord } from "./_lib/apply/shared.js";
+import { AGENT_ID_PATTERN } from "./_lib/agents-view.js";
 import { installProjectDeps } from "./_lib/ensure-deps-installed.js";
 import { initFromOrg } from "./_lib/init-from-org/bootstrap.js";
 import { isPortFree } from "./dev.js";
 
-// Mirrors the server's sanitizeAgentId contract (gateway/routes/public/agents.ts):
-// lowercase alphanumeric with hyphens, 3-60 chars, starting with a letter.
-// The project name becomes agents/<name>, so anything weaker scaffolds a
-// project the server refuses on first contact.
-const PROJECT_NAME_PATTERN = /^[a-z][a-z0-9-]{2,59}$/;
+// The project name becomes agents/<name>.
+const PROJECT_NAME_PATTERN = AGENT_ID_PATTERN;
 /** Printed commands must work for someone who ran init without a global `lobu`. */
 const LOBU_COMMAND = "npx @lobu/cli@latest";
 const NETWORK_CHOICES = ["restricted", "open", "isolated"] as const;
@@ -120,6 +123,33 @@ function printProviderList(): void {
 }
 
 /**
+ * The directory's package.json, or null when there is none. One that exists
+ * but does not parse stops init: replacing it would lose the user's file.
+ */
+async function readPackageManifest(
+  projectDir: string
+): Promise<Record<string, unknown> | null> {
+  const path = join(projectDir, "package.json");
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  let detail = "expected a JSON object";
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (isRecord(parsed)) return parsed;
+  } catch (error) {
+    detail = error instanceof Error ? error.message : String(error);
+  }
+  throw new Error(
+    `${path} is not a valid package.json (${detail}). Fix it, then run \`lobu init\` again.`
+  );
+}
+
+/**
  * Write the project's package.json + tsconfig.json so `lobu apply` (jiti) and
  * the editor can resolve the SDK imports outside this monorepo. Shared by the
  * blank scaffold and `--from-org`. Merges into an existing package.json
@@ -130,21 +160,12 @@ async function scaffoldProjectPackaging(
   projectName: string,
   cliVersion: string
 ): Promise<void> {
-  const pkgJsonPath = join(projectDir, "package.json");
-  let pkgJson: Record<string, unknown>;
-  try {
-    pkgJson = JSON.parse(await readFile(pkgJsonPath, "utf-8")) as Record<
-      string,
-      unknown
-    >;
-  } catch {
-    pkgJson = {
-      name: projectName,
-      version: "0.0.0",
-      private: true,
-      type: "module",
-    };
-  }
+  const pkgJson = (await readPackageManifest(projectDir)) ?? {
+    name: projectName,
+    version: "0.0.0",
+    private: true,
+    type: "module",
+  };
   pkgJson.devDependencies = {
     ...((pkgJson.devDependencies as Record<string, string> | undefined) ?? {}),
     // lobu.config.ts imports @lobu/cli/config; connectors import
@@ -153,7 +174,10 @@ async function scaffoldProjectPackaging(
     "@lobu/cli": `^${cliVersion}`,
     "@lobu/connector-sdk": `^${cliVersion}`,
   };
-  await writeFile(pkgJsonPath, `${JSON.stringify(pkgJson, null, 2)}\n`);
+  await writeFile(
+    join(projectDir, "package.json"),
+    `${JSON.stringify(pkgJson, null, 2)}\n`
+  );
 
   const tsconfigPath = join(projectDir, "tsconfig.json");
   try {
@@ -242,6 +266,8 @@ export async function initCommand(
       );
       process.exit(1);
     }
+    // Checked here so a broken manifest stops init before anything is written.
+    await readPackageManifest(projectDir);
     console.log(
       chalk.dim(
         `\nScaffolding into current directory: ${chalk.cyan(projectDir)}\n`
@@ -380,18 +406,9 @@ export async function initCommand(
   // Database: local embedded Postgres (zero-config) or an existing one. The
   // chosen value is written verbatim to DATABASE_URL — `file://.` boots an
   // isolated embedded PG under ./.lobu/pgdata; a postgres:// URL connects out.
-  const databaseChoice = await promptOrDefault({
-    flag: undefined,
-    useDefaults,
-    defaultValue: "embedded",
-    validate: (v: string) =>
-      v === "embedded" ||
-      v === "external" ||
-      /^(postgres(ql)?|file):/i.test(v.trim())
-        ? true
-        : "Must be 'embedded', 'external', or a postgres:// / file:// URL",
-    prompt: () =>
-      select<string>({
+  const databaseChoice = useDefaults
+    ? "embedded"
+    : await select<string>({
         message: "Database?",
         choices: [
           {
@@ -401,8 +418,7 @@ export async function initCommand(
           { name: "Connect to an existing Postgres", value: "external" },
         ],
         default: "embedded",
-      }),
-  });
+      });
 
   let databaseUrl: string;
   if (databaseChoice === "external") {
@@ -415,9 +431,6 @@ export async function initCommand(
             : "Must be a postgres:// URL",
       })
     ).trim();
-  } else if (/^(postgres(ql)?|file):/i.test(databaseChoice.trim())) {
-    // A URL passed directly (e.g. via --yes with an explicit value).
-    databaseUrl = databaseChoice.trim();
   } else {
     // embedded → isolated per-project Postgres at ./.lobu/pgdata
     databaseUrl = "file://.";
@@ -594,13 +607,10 @@ export async function initCommand(
   }
 
   let allowedDomains: string;
-  let disallowedDomains: string;
   if (networkPolicy === "open") {
     allowedDomains = "*";
-    disallowedDomains = "";
   } else if (networkPolicy === "isolated") {
     allowedDomains = "";
-    disallowedDomains = "";
   } else {
     allowedDomains = [
       "registry.npmjs.org",
@@ -613,22 +623,16 @@ export async function initCommand(
       "pypi.org",
       "files.pythonhosted.org",
     ].join(",");
-    disallowedDomains = "";
   }
   const encryptionKey = randomBytes(32).toString("hex");
 
-  const answers = {
-    encryptionKey,
-    allowedDomains,
-    disallowedDomains,
-  };
-
   const spinner = ora("Creating Lobu project...").start();
+  const keptFiles: string[] = [];
 
   try {
     await generateLobuConfig(projectDir, {
       agentName: projectName,
-      allowedDomains: answers.allowedDomains,
+      allowedDomains,
       providerId: providerId || undefined,
       providerEnvVar: selectedProvider?.providers?.[0]?.envVarName,
       providerModel,
@@ -641,31 +645,34 @@ export async function initCommand(
     const variables = {
       PROJECT_NAME: projectName,
       CLI_VERSION: cliVersion,
-      ENCRYPTION_KEY: answers.encryptionKey,
+      ENCRYPTION_KEY: encryptionKey,
       GATEWAY_PORT: gatewayPort,
       WORKER_PROXY_PORT: workerProxyPort,
       DATABASE_URL: databaseUrl,
-      WORKER_ALLOWED_DOMAINS: answers.allowedDomains,
-      WORKER_DISALLOWED_DOMAINS: answers.disallowedDomains,
+      WORKER_ALLOWED_DOMAINS: allowedDomains,
+      WORKER_DISALLOWED_DOMAINS: "",
     };
 
     await renderTemplate(".env.tmpl", variables, join(projectDir, ".env"));
 
     // Pin Node 26 for nvm / fnm / mise / asdf / volta — Lobu's gateway and
     // worker load the Node-26-only isolated-vm native build.
-    await writeFile(join(projectDir, ".nvmrc"), "26\n");
-    await writeFile(join(projectDir, ".node-version"), "26\n");
+    for (const name of [".nvmrc", ".node-version"]) {
+      if (!(await writeNewFile(join(projectDir, name), "26\n"))) {
+        keptFiles.push(name);
+      }
+    }
     // `.env` carries ENCRYPTION_KEY + provider API keys / OAuth tokens
     // appended via setLocalEnvValue below. Tighten now so the initial
     // write isn't world-readable on multi-user hosts (default umask 022).
     await chmod(join(projectDir, ".env"), 0o600).catch(() => undefined);
 
-    const envVarsToFill = new Set<string>();
     if (selectedProvider?.providers?.[0]?.envVarName) {
-      envVarsToFill.add(selectedProvider.providers[0].envVarName);
-    }
-    for (const envVar of envVarsToFill) {
-      await setLocalEnvValue(projectDir, envVar, "");
+      await setLocalEnvValue(
+        projectDir,
+        selectedProvider.providers[0].envVarName,
+        ""
+      );
     }
 
     if (publicGatewayUrl) {
@@ -688,12 +695,18 @@ export async function initCommand(
       await setLocalEnvValue(projectDir, secret.envVar, secret.value);
     }
 
-    await renderTemplate(".gitignore.tmpl", {}, join(projectDir, ".gitignore"));
-    await renderTemplate(
-      "README.md.tmpl",
-      variables,
-      join(projectDir, "README.md")
-    );
+    await scaffoldGitignore(projectDir);
+    for (const name of ["README.md", "AGENTS.md", "TESTING.md"]) {
+      if (
+        !(await renderTemplate(
+          `${name}.tmpl`,
+          variables,
+          join(projectDir, name)
+        ))
+      ) {
+        keptFiles.push(name);
+      }
+    }
 
     const agentDir = join(projectDir, "agents", projectName);
     await mkdir(agentDir, { recursive: true });
@@ -721,23 +734,18 @@ export async function initCommand(
     // tsconfig.json — merge into package.json (preserve the user's fields, just
     // add the SDK devDependency) and never overwrite an existing tsconfig.
     await scaffoldProjectPackaging(projectDir, projectName, cliVersion);
-    await mkdir(join(projectDir, "connectors"), { recursive: true });
-    await writeFile(join(projectDir, "connectors", ".gitkeep"), "");
-
-    await renderTemplate(
-      "AGENTS.md.tmpl",
-      variables,
-      join(projectDir, "AGENTS.md")
-    );
-    await renderTemplate(
-      "TESTING.md.tmpl",
-      variables,
-      join(projectDir, "TESTING.md")
-    );
+    await writeNewFile(join(projectDir, "connectors", ".gitkeep"), "");
 
     // Keep the potentially long install visible. Hiding installer output behind
     // the scaffold spinner makes a healthy first run look wedged on small hosts.
     spinner.succeed("Project files created");
+    if (keptFiles.length > 0) {
+      console.log(
+        chalk.yellow(
+          `Kept your existing ${keptFiles.join(", ")}. Lobu did not write its own version.`
+        )
+      );
+    }
     if (selectedProvider && !providerModel) {
       console.log(
         chalk.yellow(
@@ -885,7 +893,6 @@ async function generateLobuConfig(
     includeLobuMemory?: boolean;
     lobuOrg?: string;
     lobuName?: string;
-    lobuDescription?: string;
   }
 ): Promise<void> {
   const id = options.agentName;
@@ -936,10 +943,7 @@ async function generateLobuConfig(
     const name = options.lobuName ?? humanizeSlug(options.agentName);
     configFields.push(
       `  org: ${JSON.stringify(org)},`,
-      `  orgName: ${JSON.stringify(name)},`,
-      ...(options.lobuDescription
-        ? [`  orgDescription: ${JSON.stringify(options.lobuDescription)},`]
-        : [])
+      `  orgName: ${JSON.stringify(name)},`
     );
   }
   configFields.push("  agents: [agent],");

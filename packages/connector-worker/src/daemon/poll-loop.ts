@@ -79,12 +79,6 @@ export interface WorkerPollLoopSignalOptions {
   stdinEof?: boolean;
 }
 
-export function shouldHandleWorkerPollLoopStdinEof(
-  options: WorkerPollLoopSignalOptions = {}
-): boolean {
-  return options.stdinEof === true;
-}
-
 export class WorkerPollLoop {
   private readonly client: WorkerClient;
   private readonly pollIntervalMs: number;
@@ -392,17 +386,8 @@ export function installWorkerPollLoopSignals(
   const gracefulShutdown = createWorkerPollLoopShutdownHandler(loop, onShutdown);
   process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
   process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
-  if (shouldHandleWorkerPollLoopStdinEof(options)) {
+  if (options.stdinEof === true) {
     process.stdin.once('end', () => void gracefulShutdown('EOF'));
     process.stdin.resume();
   }
-}
-
-export async function startWorkerPollLoop(
-  options: WorkerPollLoopOptions
-): Promise<WorkerPollLoop> {
-  const loop = new WorkerPollLoop(options);
-  installWorkerPollLoopSignals(loop);
-  await loop.start();
-  return loop;
 }

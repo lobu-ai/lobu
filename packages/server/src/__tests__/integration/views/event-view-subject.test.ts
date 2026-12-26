@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../../index';
 import type { ToolContext } from '../../../tools/registry';
 import type { EventViewSubject } from '../../../views/event-subject';
@@ -27,6 +27,8 @@ const VIEW_DEF = {
 
 describe('resolveEventViewSubject fast mismatch probe', () => {
   let getContentCalls = 0;
+  let cleanupTestDatabase: typeof import('../../setup/test-db').cleanupTestDatabase;
+  let initWorkspaceProvider: typeof import('../../../workspace').initWorkspaceProvider;
   let fixtures: typeof import('../../setup/test-fixtures');
   let subjectOf: (
     view: StoredView,
@@ -39,11 +41,9 @@ describe('resolveEventViewSubject fast mismatch probe', () => {
     ctx: ToolContext;
   }>;
 
-  beforeEach(async () => {
-    getContentCalls = 0;
+  beforeAll(async () => {
     vi.resetModules();
-    const { cleanupTestDatabase } = await import('../../setup/test-db');
-    await cleanupTestDatabase();
+    ({ cleanupTestDatabase } = await import('../../setup/test-db'));
     vi.doMock('../../../tools/get_content/handler', async () => {
       const actual = await vi.importActual<
         typeof import('../../../tools/get_content/handler')
@@ -57,8 +57,7 @@ describe('resolveEventViewSubject fast mismatch probe', () => {
       };
     });
 
-    const { initWorkspaceProvider } = await import('../../../workspace');
-    await initWorkspaceProvider();
+    ({ initWorkspaceProvider } = await import('../../../workspace'));
     fixtures = await import('../../setup/test-fixtures');
     const { setView, getView } = await import('../../../views/views');
     const { resolveEventViewSubject } = await import(
@@ -103,7 +102,13 @@ describe('resolveEventViewSubject fast mismatch probe', () => {
     };
   });
 
-  afterEach(async () => {
+  beforeEach(async () => {
+    getContentCalls = 0;
+    await cleanupTestDatabase();
+    await initWorkspaceProvider();
+  });
+
+  afterAll(async () => {
     // Close this registry's pools before resetting it for the next test file.
     const { closeDbSingleton } = await import('../../../db/client');
     const { closeTestDb } = await import('../../setup/test-db');

@@ -16,9 +16,6 @@
  *     `supersedes_event_id` edges. A shared `run_id` is not lineage: connector
  *     feed runs can contain many unrelated items.
  *   - Requesting two ids from the same chain does not double-return it.
- *
- * Vitest CI gap note (mirrors neighbors): runs locally / in the CI integration
- * job against the pgvector DB via DATABASE_URL.
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -31,7 +28,6 @@ import {
   addUserToOrganization,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 /**
@@ -79,7 +75,6 @@ describe('getContent > content_ids resolves the full supersede chain', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Chain Resolve Org' });
     user = await createTestUser({ email: 'chain-resolve@example.com' });

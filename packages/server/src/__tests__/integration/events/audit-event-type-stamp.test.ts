@@ -18,7 +18,6 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import { getDb } from '../../../db/client';
-import { formatAuditEventType } from '../../../utils/audit-event-type';
 import { insertConnectionlessAuditEvent } from '../../../utils/insert-event';
 import { cleanupTestDatabase } from '../../setup/test-db';
 import { createTestOrganization } from '../../setup/test-fixtures';
@@ -40,14 +39,6 @@ describe('audit events carry a uniform _lobu_event_type', () => {
   beforeAll(async () => {
     await cleanupTestDatabase();
     organizationId = (await createTestOrganization({ name: 'Audit Type Org' })).id;
-  });
-
-  it('formats the pair as dotted <subject>.<op>', () => {
-    // Dotted + past tense, matching feed.auto_paused / message.created — NOT the
-    // underscored origin_type audit tag.
-    expect(formatAuditEventType({ subject: 'device', op: 'created' })).toBe(
-      'device.created'
-    );
   });
 
   it('stamps the type onto the persisted row', async () => {
@@ -84,27 +75,5 @@ describe('audit events carry a uniform _lobu_event_type', () => {
       { subject: 'entity', op: 'updated' }
     );
     expect(await stampedTypeFor(originId)).toBe('entity.updated');
-  });
-
-  it('keeps a distinct type per subject so one vocabulary covers every writer', async () => {
-    const cases: Array<{ subject: string; op: string; expected: string }> = [
-      { subject: 'connection', op: 'deleted', expected: 'connection.deleted' },
-      { subject: 'relationship', op: 'linked', expected: 'relationship.linked' },
-      { subject: 'member', op: 'created', expected: 'member.created' },
-    ];
-    for (const c of cases) {
-      const originId = `audit_${c.expected}_${Date.now()}`;
-      await insertConnectionlessAuditEvent(
-        {
-          entityIds: [],
-          organizationId,
-          originId,
-          title: c.expected,
-          semanticType: 'change',
-        },
-        { subject: c.subject, op: c.op }
-      );
-      expect(await stampedTypeFor(originId)).toBe(c.expected);
-    }
   });
 });

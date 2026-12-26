@@ -121,6 +121,32 @@ describe("resolveApiClient", () => {
     expect(getActiveOrgSpy).toHaveBeenCalledWith("prod");
   });
 
+  test("says why the workspaces could not be listed, not that none is selected", async () => {
+    spyOn(context, "resolveContext").mockResolvedValue({
+      name: "prod",
+      url: "https://app.lobu.ai/api/v1",
+      source: "config",
+    });
+    spyOn(credentials, "getToken").mockResolvedValue("prod-token");
+    spyOn(credentials, "loadCredentials").mockResolvedValue(null);
+    spyOn(context, "getActiveOrg").mockResolvedValue(undefined);
+    const resolveWith = (status: number, error: string) =>
+      resolveApiClient({
+        fetchImpl: (async () =>
+          Response.json({ error }, { status })) as unknown as typeof fetch,
+      });
+
+    await expect(resolveWith(401, "invalid_token")).rejects.toMatchObject({
+      status: 401,
+      message: expect.stringContaining("lobu login"),
+    });
+    // The token is valid; it just may not read the workspace list.
+    await expect(resolveWith(403, "insufficient_scope")).rejects.toMatchObject({
+      status: 403,
+      message: expect.stringContaining("--org <slug>"),
+    });
+  });
+
   test("listOrganizations refuses unmatched URL overrides with stored credentials", async () => {
     spyOn(context, "resolveContext").mockResolvedValue({
       name: "default",

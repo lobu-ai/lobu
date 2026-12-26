@@ -10,7 +10,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -45,6 +45,10 @@ export interface EmbeddedBackend {
   url: string;
   stop: () => Promise<void>;
 }
+
+// Postgres refuses to run as root, the default user in cloud sessions. Only
+// root may ask for a separate user: see runningAsRoot() in embedded-runtime.ts.
+const runningAsRoot = process.getuid?.() === 0;
 
 let active: EmbeddedBackend | null = null;
 let reapedStaleClusters = false;
@@ -154,7 +158,9 @@ export async function startEmbeddedBackend(): Promise<EmbeddedBackend> {
       password: 'postgres',
       port: candidate,
       persistent: false,
-      postgresFlags,
+      // The parallel workers' pools together pass the default of 100.
+      postgresFlags: [...postgresFlags, '-c', 'max_connections=500'],
+      createPostgresUser: runningAsRoot,
       onLog: (message) => {
         log += message;
       },
@@ -195,10 +201,13 @@ export async function startEmbeddedBackend(): Promise<EmbeddedBackend> {
   const child = (pg as unknown as { process?: { spawnfile?: string } }).process;
   const pgCtl = child?.spawnfile ? join(dirname(child.spawnfile), 'pg_ctl') : null;
   activeExitStopImpl = () => {
-    if (!pgCtl) return;
+    // The library's own signal hook may already have stopped and removed it.
+    if (!pgCtl || !existsSync(dataDir)) return;
     spawnSync(pgCtl, ['stop', '-D', dataDir, '-m', 'fast', '-w'], {
       stdio: 'ignore',
       timeout: 5000,
+      // pg_ctl refuses root too, so stop the cluster as the user that owns it.
+      ...(runningAsRoot && { uid: statSync(dataDir).uid }),
     });
     rmSync(dataDir, { recursive: true, force: true });
   };

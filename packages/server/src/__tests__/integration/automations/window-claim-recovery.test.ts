@@ -20,6 +20,7 @@ import {
   createTestConnection,
   createTestEntity,
   createTestEvent,
+  settledArrival,
   seedOwnerContext,
 } from '../../setup/test-fixtures';
 import { TestApiClient } from '../../setup/test-mcp-client';
@@ -200,7 +201,7 @@ describe('Automation window claim and recovery', () => {
     const feeds = await addLiveSources();
     for (let index = 0; index < 3; index++) {
       await createTestEvent({ entity_id: entityId, organization_id: orgId,
-        content: `Mixed source ${index}`, occurred_at: dayStart(1) });
+        content: `Mixed source ${index}`, occurred_at: dayStart(1), created_at: settledArrival() });
     }
     const first = await claim({ limit: 2 });
     expect(first.context.sources?.alpha).toHaveLength(2);
@@ -654,6 +655,7 @@ describe('Automation window claim and recovery', () => {
       organization_id: orgId,
       content: 'Arrived before the source edit.',
       occurred_at: new Date(dayStart(1).getTime() + 3_600_000),
+      created_at: settledArrival(),
     });
     // The first inspection reads the old, empty source. The edit lands before
     // the claim books that window, so the empty read no longer describes it.
@@ -821,6 +823,7 @@ describe('Automation window claim and recovery', () => {
         entity_id: entityId,
         organization_id: orgId,
         content: `Partly read source ${index}`,
+        created_at: settledArrival(),
         occurred_at: new Date(start.getTime() + (index + 1) * 3_600_000),
       });
     }
@@ -1074,21 +1077,10 @@ describe('Automation window claim and recovery', () => {
     const matched = await seedRecoveryBacklog();
     const healthy = await claim();
     await sql`UPDATE runs SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${healthy.run_id}`;
-    const previousPoolMax = process.env.DB_POOL_MAX;
-    await closeDbSingleton();
-    clearAuthCacheForTests();
-    process.env.DB_POOL_MAX = '1';
-    try {
-      // The source read needs a connection of its own, so it must run before
-      // the claim's transaction takes the only one.
-      const retried = await claim();
-      expect(retried.context.window_end).toBe(matched[100].toISOString());
-    } finally {
-      await closeDbSingleton();
-      clearAuthCacheForTests();
-      if (previousPoolMax === undefined) delete process.env.DB_POOL_MAX;
-      else process.env.DB_POOL_MAX = previousPoolMax;
-    }
+    // The source read needs a connection of its own, so it must run before
+    // the claim's transaction takes the only one.
+    const retried = await withOneConnectionPool(() => claim());
+    expect(retried.context.window_end).toBe(matched[100].toISOString());
   }, 30_000);
 
   it('rechecks a newest-first limited source against the shortened recovery range', async () => {
@@ -1125,6 +1117,7 @@ describe('Automation window claim and recovery', () => {
         entity_id: entityId,
         organization_id: orgId,
         content: `Paged source ${index}`,
+        created_at: settledArrival(),
         occurred_at: new Date(start.getTime() + (index + 1) * 3_600_000),
       });
     }
