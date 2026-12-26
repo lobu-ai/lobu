@@ -136,12 +136,11 @@ const memberRoleHook = (resolveRequestSession: (headers: Headers) => Promise<Req
 
 /** Better Auth runs no organization hook when a person leaves by themselves. */
 const leaveHook = createAuthMiddleware(async (ctx) => {
-  const member = ctx.context.returned as { id: string; organizationId: string; userId: string } | undefined;
+  const member = ctx.context.returned as {
+    id: string; organizationId: string; user: { id: string; name: string | null; email: string };
+  } | undefined;
   if (!member || isAPIError(member)) return;
-  const [user] = await getDb()<{ id: string; name: string | null; email: string }>`
-    SELECT id, name, email FROM "user" WHERE id = ${member.userId}
-  `;
-  if (user) await recordMemberDeparture(member.organizationId, member.id, user);
+  await recordMemberDeparture(member.organizationId, member.id, member.user);
 });
 
 // Sibling before hooks cannot see the bearer plugin's header rewrite, so
