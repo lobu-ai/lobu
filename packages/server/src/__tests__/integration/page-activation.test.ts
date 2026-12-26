@@ -228,8 +228,9 @@ describe("page-activated operation runs", () => {
 			expect(run.status).toBe(status);
 			expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(0);
 			expect((await listNotifications({ ...inbox, attentionOnly: true })).notifications).toEqual([]);
-			expect((await listNotifications(inbox)).notifications[0]).toMatchObject({ is_read: true, browser_handoff: { state: "expired" } });
-			expect(await activityCard()).toMatchObject({ unread: false, browser_handoff: { state: "expired" } });
+			const expired = { state: "expired", error_message: expect.stringContaining("expired before the page was opened") };
+			expect((await listNotifications(inbox)).notifications[0]).toMatchObject({ is_read: true, browser_handoff: expired });
+			expect(await activityCard()).toMatchObject({ unread: false, browser_handoff: expired });
 		}
 
 		await sql`UPDATE notification_targets SET read_at = now() WHERE event_id = ${created.eventId}`;
@@ -238,8 +239,9 @@ describe("page-activated operation runs", () => {
 		expect(await activityCard()).toMatchObject({ unread: true, browser_handoff: { state: "ready" } });
 		// Opened this time, but the box could not be filled: its reader has to know.
 		expect((await request(app, "chrome-mini", recreated.browser_handoff.run_id, "https://x.com/ada/status/123")).status).toBe(200);
-		await sql`UPDATE runs SET status = 'timeout' WHERE id = ${recreated.browser_handoff.run_id}`;
+		await sql`UPDATE runs SET status = 'timeout', error_message = 'worker_heartbeat_lost' WHERE id = ${recreated.browser_handoff.run_id}`;
 		expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(1);
+		expect(await activityCard()).toMatchObject({ browser_handoff: { state: "expired", error_message: "worker_heartbeat_lost" } });
 	});
 
 	it("withdraws a waiting draft when its owner dismisses the notice, but not one already opened", async () => {

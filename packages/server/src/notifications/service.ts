@@ -1720,6 +1720,9 @@ export function unreadNotificationFilter(sql: DbClient, userId: string, restrict
 	};
 }
 
+const UNOPENED_DRAFT_EXPIRED =
+	"This draft expired before the page was opened. Recreate it to continue.";
+
 export async function listNotifications(opts: {
 	organizationId: string;
 	userId: string;
@@ -1804,6 +1807,17 @@ export async function listNotifications(opts: {
           'expires_at', NULL,
           'error_message', 'This browser handoff is no longer linked to a draft. Open the page yourself, or ask for a fresh draft.'
         )
+        -- Nobody opened the page in time. The stored reason is the sweep's own
+        -- code for an unclaimed run, which tells the reader nothing.
+        WHEN browser_run.status = 'timeout'
+          AND browser_run.activation_kind = 'page_visit'
+          AND browser_run.activated_at IS NULL THEN
+          jsonb_build_object(
+            'run_id', browser_run.id,
+            'state', 'expired',
+            'expires_at', browser_run.expires_at,
+            'error_message', ${UNOPENED_DRAFT_EXPIRED}::text
+          )
         WHEN browser_run.status IN ('failed', 'timeout', 'cancelled')
           OR browser_run.approval_status NOT IN ('auto', 'approved') THEN
           jsonb_build_object(
@@ -1857,7 +1871,7 @@ export async function listNotifications(opts: {
           'expires_at', browser_run.expires_at,
           'error_message', COALESCE(
             browser_run.error_message,
-            'This draft expired before the page was opened. Recreate it to continue.'
+            ${UNOPENED_DRAFT_EXPIRED}
           )
         )
       END AS browser_handoff,
