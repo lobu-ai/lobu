@@ -2205,8 +2205,13 @@ describe("apply diff — prune", () => {
       prune: true,
       orgId: "org_self",
       baseline: baselineForRemote(remote, [
+        // Owned, so that only the $ exemption keeps the system rows.
+        ownedKey("entity-type", 2),
+        ownedKey("entity-type", 3),
         ownedKey("entity-type", 4),
         ownedKey("entity-type", 5),
+        ownedKey("relationship-type", 6),
+        ownedKey("automation", "b-sys"),
       ]),
     });
     const verbOf = (kind: string, id: string) =>
@@ -2297,6 +2302,7 @@ describe("apply diff — prune", () => {
     });
     const plan = computeDiff(desired, remoteWithExtras(), {
       prune: true,
+      baseline: baselineOwningExtras(),
     });
     // Can't map remote connectors to the unnamed local def → never delete them.
     expect(

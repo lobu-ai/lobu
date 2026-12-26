@@ -1,4 +1,12 @@
-import { afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
+import {
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
 import { join } from "node:path";
 
 let chatCommand: typeof import("../commands/chat").chatCommand;
@@ -183,6 +191,38 @@ describe("chatCommand example integration", () => {
     expect(stderrText).toContain("Connect GitHub");
     expect(stderrText).toContain('"event":"question"');
     expect(stderrText).toContain('"event":"suggestion"');
+  });
+
+  test.each([
+    ["no platform", { user: "12345" }, "--user must be <platform>:<id>"],
+    ["no id", { user: "telegram:" }, "--user must be <platform>:<id>"],
+    ["empty", { user: "" }, "--user must be <platform>:<id>"],
+    ["--dry-run", { user: "slack:C1", dryRun: true }, "--dry-run does not"],
+    ["--new", { user: "slack:C1", new: true }, "--new does not"],
+  ])("--user sends nothing when it cannot be honored (%s)", async (_label, options, message) => {
+    process.env.LOBU_API_TOKEN = "test-token";
+    const stderr: string[] = [];
+    captureTerminal({ stdout: [], stderr });
+    const requests: string[] = [];
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      requests.push(String(input));
+      return Response.json({ success: true, messageId: "m1" });
+    }) as unknown as typeof fetch;
+    const exit = spyOn(process, "exit").mockImplementation(((code: number) => {
+      throw new Error(`exit ${code}`);
+    }) as never);
+    try {
+      await expect(
+        chatCommand(exampleDir, "hi", {
+          gateway: "http://gateway.test",
+          ...options,
+        })
+      ).rejects.toThrow("exit 1");
+    } finally {
+      exit.mockRestore();
+    }
+    expect(requests).toEqual([]);
+    expect(stderr.join("")).toContain(message);
   });
 
   test("prints structured file-uploaded events in platform mode", async () => {

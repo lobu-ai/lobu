@@ -21,7 +21,12 @@ import {
 import { DEFAULT_LOBU_MCP_URL } from "../internal/context.js";
 import { agentApiBase } from "../internal/gateway-url.js";
 import { setLocalEnvValue } from "../internal/local-env.js";
-import { renderTemplate } from "../utils/template.js";
+import {
+  renderTemplate,
+  scaffoldGitignore,
+  writeNewFile,
+} from "../utils/template.js";
+import { isRecord } from "./_lib/apply/shared.js";
 import { installProjectDeps } from "./_lib/ensure-deps-installed.js";
 import { initFromOrg } from "./_lib/init-from-org/bootstrap.js";
 import { isPortFree } from "./dev.js";
@@ -120,6 +125,33 @@ function printProviderList(): void {
 }
 
 /**
+ * The directory's package.json, or null when there is none. One that exists
+ * but does not parse stops init: replacing it would lose the user's file.
+ */
+async function readPackageManifest(
+  projectDir: string
+): Promise<Record<string, unknown> | null> {
+  const path = join(projectDir, "package.json");
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  let detail = "expected a JSON object";
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (isRecord(parsed)) return parsed;
+  } catch (error) {
+    detail = error instanceof Error ? error.message : String(error);
+  }
+  throw new Error(
+    `${path} is not a valid package.json (${detail}). Fix it, then run \`lobu init\` again.`
+  );
+}
+
+/**
  * Write the project's package.json + tsconfig.json so `lobu apply` (jiti) and
  * the editor can resolve the SDK imports outside this monorepo. Shared by the
  * blank scaffold and `--from-org`. Merges into an existing package.json
@@ -130,21 +162,12 @@ async function scaffoldProjectPackaging(
   projectName: string,
   cliVersion: string
 ): Promise<void> {
-  const pkgJsonPath = join(projectDir, "package.json");
-  let pkgJson: Record<string, unknown>;
-  try {
-    pkgJson = JSON.parse(await readFile(pkgJsonPath, "utf-8")) as Record<
-      string,
-      unknown
-    >;
-  } catch {
-    pkgJson = {
-      name: projectName,
-      version: "0.0.0",
-      private: true,
-      type: "module",
-    };
-  }
+  const pkgJson = (await readPackageManifest(projectDir)) ?? {
+    name: projectName,
+    version: "0.0.0",
+    private: true,
+    type: "module",
+  };
   pkgJson.devDependencies = {
     ...((pkgJson.devDependencies as Record<string, string> | undefined) ?? {}),
     // lobu.config.ts imports @lobu/cli/config; connectors import
@@ -153,7 +176,10 @@ async function scaffoldProjectPackaging(
     "@lobu/cli": `^${cliVersion}`,
     "@lobu/connector-sdk": `^${cliVersion}`,
   };
-  await writeFile(pkgJsonPath, `${JSON.stringify(pkgJson, null, 2)}\n`);
+  await writeFile(
+    join(projectDir, "package.json"),
+    `${JSON.stringify(pkgJson, null, 2)}\n`
+  );
 
   const tsconfigPath = join(projectDir, "tsconfig.json");
   try {
@@ -242,6 +268,8 @@ export async function initCommand(
       );
       process.exit(1);
     }
+    // Checked here so a broken manifest stops init before anything is written.
+    await readPackageManifest(projectDir);
     console.log(
       chalk.dim(
         `\nScaffolding into current directory: ${chalk.cyan(projectDir)}\n`
@@ -624,6 +652,7 @@ export async function initCommand(
   };
 
   const spinner = ora("Creating Lobu project...").start();
+  const keptFiles: string[] = [];
 
   try {
     await generateLobuConfig(projectDir, {
@@ -653,8 +682,11 @@ export async function initCommand(
 
     // Pin Node 26 for nvm / fnm / mise / asdf / volta — Lobu's gateway and
     // worker load the Node-26-only isolated-vm native build.
-    await writeFile(join(projectDir, ".nvmrc"), "26\n");
-    await writeFile(join(projectDir, ".node-version"), "26\n");
+    for (const name of [".nvmrc", ".node-version"]) {
+      if (!(await writeNewFile(join(projectDir, name), "26\n"))) {
+        keptFiles.push(name);
+      }
+    }
     // `.env` carries ENCRYPTION_KEY + provider API keys / OAuth tokens
     // appended via setLocalEnvValue below. Tighten now so the initial
     // write isn't world-readable on multi-user hosts (default umask 022).
@@ -688,12 +720,18 @@ export async function initCommand(
       await setLocalEnvValue(projectDir, secret.envVar, secret.value);
     }
 
-    await renderTemplate(".gitignore.tmpl", {}, join(projectDir, ".gitignore"));
-    await renderTemplate(
-      "README.md.tmpl",
-      variables,
-      join(projectDir, "README.md")
-    );
+    await scaffoldGitignore(projectDir);
+    for (const name of ["README.md", "AGENTS.md", "TESTING.md"]) {
+      if (
+        !(await renderTemplate(
+          `${name}.tmpl`,
+          variables,
+          join(projectDir, name)
+        ))
+      ) {
+        keptFiles.push(name);
+      }
+    }
 
     const agentDir = join(projectDir, "agents", projectName);
     await mkdir(agentDir, { recursive: true });
@@ -721,23 +759,18 @@ export async function initCommand(
     // tsconfig.json — merge into package.json (preserve the user's fields, just
     // add the SDK devDependency) and never overwrite an existing tsconfig.
     await scaffoldProjectPackaging(projectDir, projectName, cliVersion);
-    await mkdir(join(projectDir, "connectors"), { recursive: true });
-    await writeFile(join(projectDir, "connectors", ".gitkeep"), "");
-
-    await renderTemplate(
-      "AGENTS.md.tmpl",
-      variables,
-      join(projectDir, "AGENTS.md")
-    );
-    await renderTemplate(
-      "TESTING.md.tmpl",
-      variables,
-      join(projectDir, "TESTING.md")
-    );
+    await writeNewFile(join(projectDir, "connectors", ".gitkeep"), "");
 
     // Keep the potentially long install visible. Hiding installer output behind
     // the scaffold spinner makes a healthy first run look wedged on small hosts.
     spinner.succeed("Project files created");
+    if (keptFiles.length > 0) {
+      console.log(
+        chalk.yellow(
+          `Kept your existing ${keptFiles.join(", ")}. Lobu did not write its own version.`
+        )
+      );
+    }
     if (selectedProvider && !providerModel) {
       console.log(
         chalk.yellow(

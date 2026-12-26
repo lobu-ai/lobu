@@ -336,7 +336,6 @@ interface InstallConnectorResult {
 type CliInstallConnectorPayload = {
   connectorId?: InstallConnectorInput["connector_id"];
   sourceCode?: InstallConnectorInput["source_code"];
-  sourceUrl?: InstallConnectorInput["source_url"];
   sourceUri?: InstallConnectorInput["source_uri"];
   compiled?: InstallConnectorInput["compiled"];
   compiledCode?: InstallConnectorInput["compiled_code"];
@@ -1593,7 +1592,6 @@ export class ApplyClient {
                   ...artifact,
                 }
               : {}),
-            ...(payload.sourceUrl ? { source_url: payload.sourceUrl } : {}),
             ...(payload.sourceUri ? { source_uri: payload.sourceUri } : {}),
           }
     );

@@ -1573,7 +1573,10 @@ describe("mapProjectToDesiredState", () => {
   });
 
   test("--only memory validates Automation handles without reconciling connections", () => {
-    const crm = defineAgent({ id: "crm" });
+    const crm = defineAgent({
+      id: "crm",
+      providers: [{ id: "claude", model: "m", key: secret("UNSET_KEY") }],
+    });
     const github = defineConnection({
       slug: "github-main",
       connector: "github",
@@ -1606,6 +1609,10 @@ describe("mapProjectToDesiredState", () => {
       connectionSlug: "github-main",
     });
     expect(state.connectors.connections).toEqual([]);
+    // The agent stays in the deployment snapshot, but its provider key is never
+    // pushed on this path, so apply must not demand it.
+    expect(state.agents.map((a) => a.metadata.agentId)).toEqual(["crm"]);
+    expect(state.requiredSecrets).toEqual([]);
   });
 
   test("maps network allow/deny domains", () => {

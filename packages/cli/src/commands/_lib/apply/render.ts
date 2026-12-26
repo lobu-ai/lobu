@@ -87,9 +87,7 @@ function rowId(row: DiffRow): string {
     return `${row.desired.key} (from ${row.desired.sourceFile})`;
   }
   if (row.kind === "connector-definition" && row.desired) {
-    return row.desired.sourceUrl
-      ? `${row.desired.sourceFile} (${row.desired.sourceUrl})`
-      : row.desired.sourceFile;
+    return row.desired.sourceFile;
   }
   return row.id;
 }

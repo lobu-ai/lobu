@@ -1,7 +1,23 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { extractApiError, fetchWithRetry } from "../http.js";
 
 describe("fetchWithRetry", () => {
+  const originalSetTimeout = globalThis.setTimeout;
+  // Backoff waits are recorded and fire at once.
+  let delays: number[];
+
+  beforeEach(() => {
+    delays = [];
+    globalThis.setTimeout = ((handler: () => void, delay?: number) => {
+      delays.push(delay ?? 0);
+      return originalSetTimeout(handler, 0);
+    }) as typeof setTimeout;
+  });
+
+  afterEach(() => {
+    globalThis.setTimeout = originalSetTimeout;
+  });
+
   test("retries a 5xx GET up to the bound, then returns the last response", async () => {
     let calls = 0;
     const fetchImpl = (async () => {
@@ -16,6 +32,7 @@ describe("fetchWithRetry", () => {
     );
     // 1 initial + 2 retries = 3 attempts, then surfaces the 503 to the caller.
     expect(calls).toBe(3);
+    expect(delays).toEqual([250, 500]);
     expect(res.status).toBe(503);
   });
 

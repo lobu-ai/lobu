@@ -24,6 +24,10 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Debounce for the tests that wait a window out. Each asserts a count after
+// several windows, so a slow machine only makes it later, never wrong.
+const DEBOUNCE_MS = 200;
+
 describe("startViewReapply", () => {
   test("a burst of saves collapses into one re-apply", async () => {
     const dir = mkdtempSync(join(tmpdir(), "lobu-view-reapply-"));
@@ -57,11 +61,12 @@ describe("startViewReapply", () => {
     let calls = 0;
     const loop = startViewReapply(
       { configPath: join(dir, "lobu.config.ts"), files: [file] },
-      { onChange: async () => calls++ }
+      { onChange: async () => calls++ },
+      DEBOUNCE_MS
     );
     loop.close();
     writeFileSync(file, "v2");
-    await sleep(1100);
+    await sleep(3 * DEBOUNCE_MS);
     expect(calls).toBe(0);
   });
 
@@ -90,7 +95,11 @@ describe("startViewReapply", () => {
       // The dev.ts post-apply step on the same coordinator.
       loop.update({ configPath, files: [file] });
     }
-    loop = startViewReapply({ configPath, files: [file] }, { onChange });
+    loop = startViewReapply(
+      { configPath, files: [file] },
+      { onChange },
+      DEBOUNCE_MS
+    );
     try {
       text = "A";
       writeFileSync(file, "A");
@@ -133,7 +142,8 @@ describe("startViewReapply", () => {
           await sleep(300);
           applied.push(snapshot);
         },
-      }
+      },
+      DEBOUNCE_MS
     );
     try {
       text = "A";
@@ -147,10 +157,12 @@ describe("startViewReapply", () => {
       await sleep(100);
       text = "B";
       writeFileSync(file, "B");
+      // Let the file change to B arrive first, so a follow-up is due when we close.
+      await sleep(50);
       loop.close();
       // Past B's would-be timer, A's completion, and another full debounce:
       // the in-flight callback must not restart a stopped loop.
-      await sleep(1800);
+      await sleep(300 + 3 * DEBOUNCE_MS);
       expect(applied).toEqual(["A"]);
     } finally {
       loop.close();
@@ -185,9 +197,12 @@ describe("startViewReapply", () => {
         `const files = await collectViewWatchFiles(entry);`,
         `console.log("FILES:" + JSON.stringify(files));`,
         `let calls = 0;`,
-        `const loop = startViewReapply({ configPath: entry, files }, { onChange: async () => { calls++; } });`,
+        `const loop = startViewReapply({ configPath: entry, files }, { onChange: async () => { calls++; setTimeout(finish, 1200); } });`,
+        `function finish() { loop.close(); console.log("CALLS:" + calls); process.exit(0); }`,
         `console.log("READY");`,
-        `setTimeout(() => { loop.close(); console.log("CALLS:" + calls); process.exit(0); }, 6000);`,
+        // A second re-apply would come 750 ms after the first; no first one at
+        // all ends here.
+        `setTimeout(finish, 6000);`,
         ``,
       ].join("\n")
     );
@@ -246,16 +261,17 @@ describe("startViewReapply", () => {
     let calls = 0;
     const loop = startViewReapply(
       { configPath, files: [file] },
-      { onChange: async () => calls++ }
+      { onChange: async () => calls++ },
+      DEBOUNCE_MS
     );
     try {
       // Let the fresh subscription settle past one debounce window: the
       // initial file creation can coalesce into a first event on some
       // platforms. Only the update's own effect is under test.
-      await sleep(1100);
+      await sleep(3 * DEBOUNCE_MS);
       calls = 0;
       loop.update({ configPath, files: [file] });
-      await sleep(1200);
+      await sleep(3 * DEBOUNCE_MS);
       expect(calls).toBe(0);
     } finally {
       loop.close();
@@ -294,7 +310,11 @@ describe("startViewReapply", () => {
       // import joins the set after this apply.
       loop.update({ configPath, files: [entry, helper] });
     }
-    loop = startViewReapply({ configPath, files: [entry] }, { onChange });
+    loop = startViewReapply(
+      { configPath, files: [entry] },
+      { onChange },
+      DEBOUNCE_MS
+    );
     try {
       writeFileSync(entry, "entry-imports-helper-b");
       await Promise.race([
@@ -311,7 +331,7 @@ describe("startViewReapply", () => {
       expect(applied).toEqual(["A", "B"]);
       // The reconciling apply's own graph is stable: exactly one follow-up,
       // no unbounded chain.
-      await sleep(1800);
+      await sleep(300 + 3 * DEBOUNCE_MS);
       expect(applied).toEqual(["A", "B"]);
     } finally {
       loop.close();
