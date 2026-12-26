@@ -54,6 +54,7 @@ import { trackAutomationReaction } from '../utils/automation-reactions';
 import { isSystemContext, scopeRemedy, workspaceScopeDenialMessage } from './access-control';
 import { withAccessRemedy } from './access-fix';
 import { MEMBER_ENTITY_TYPE_SLUG } from './constants';
+import { governAction } from './admin/govern-action';
 import type { ToolContext } from './registry';
 import { withTurnIdempotencyKey } from './turn-write-idempotency';
 import { withValidatedArgs } from './validate-args';
@@ -268,6 +269,9 @@ async function saveContentImpl(
       );
     }
   }
+
+  // A memory rule allows or refuses a save; it never holds one.
+  await governAction('save_memory', args.supersedes_event_id == null ? 'create' : 'supersede', args, ctx);
 
   const sql = getDb();
 

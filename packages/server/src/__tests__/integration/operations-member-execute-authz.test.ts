@@ -99,7 +99,7 @@ describe("manage_operations.execute member authorization", () => {
 
 		it("member with mcp:write can execute", async () => {
 			await expect(
-				routeAction("manage_operations", "execute", memberCtx, stub),
+				routeAction("manage_operations", { action: "execute" }, memberCtx, stub),
 			).resolves.toEqual({ ok: true });
 		});
 
@@ -109,7 +109,7 @@ describe("manage_operations.execute member authorization", () => {
 			await expect(
 				routeAction(
 					"manage_operations",
-					"execute",
+					{ action: "execute" },
 					{ ...ownerCtx, scopes: ["mcp:read", "mcp:write"] },
 					stub,
 				),
@@ -118,7 +118,7 @@ describe("manage_operations.execute member authorization", () => {
 
 		it("member with only mcp:read is denied with a write-access message", async () => {
 			await expect(
-				routeAction("manage_operations", "execute", readOnlyCtx, stub),
+				routeAction("manage_operations", { action: "execute" }, readOnlyCtx, stub),
 			).rejects.toThrow(
 				/manage_operations\.execute needs write access\. .* was approved read-only.*'Read and make changes'/i,
 			);

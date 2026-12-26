@@ -116,6 +116,7 @@ describe("notify input_schema — agent asks a human", () => {
 		orgId = org.id;
 		const owner = await createTestUser({ email: "ask-owner@test.com" });
 		await addUserToOrganization(owner.id, org.id, "owner");
+		await createTestAgent({ organizationId: org.id, ownerUserId: owner.id, agentId: "asking-agent" });
 		humanCtx = baseCtx(owner.id, null);
 		agentCtx = baseCtx(owner.id, "asking-agent");
 		const sql = getTestDb();

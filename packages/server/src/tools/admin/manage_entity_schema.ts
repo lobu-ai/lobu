@@ -80,6 +80,7 @@ import type { ToolContext } from '../registry';
 import { withValidatedArgs } from '../validate-args';
 import { holdInternalApproval, resolveApprovalDelivery } from './hold-internal-approval';
 import { defineFlatActionTool, flatAction } from './action-tool';
+import type { PendingActionApproval } from './govern-action';
 
 export { ManageEntitySchemaResultSchema, ManageEntitySchemaSchema };
 
@@ -128,7 +129,7 @@ async function manageEntitySchemaImpl(
   args: ManageEntitySchemaArgs,
   env: Env,
   ctx: ToolContext
-): Promise<ManageEntitySchemaResult> {
+): Promise<ManageEntitySchemaResult | PendingActionApproval> {
   try {
     if (
       (args.action === 'create' || args.action === 'update') &&

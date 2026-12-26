@@ -486,7 +486,7 @@ describe('routeAction per-action enforcement', () => {
   it('blocks admin-only handler actions reached through execute for write-tier members', async () => {
     let called = false;
     await expect(
-      routeAction('manage_entity_schema', 'create', memberWriteCtx, {
+      routeAction('manage_entity_schema', { action: 'create' }, memberWriteCtx, {
         create: async () => {
           called = true;
           return { ok: true };
@@ -500,7 +500,7 @@ describe('routeAction per-action enforcement', () => {
     await expect(
       routeAction(
         'manage_connections',
-        'install_connector',
+        { action: 'install_connector' },
         {
           ...memberWriteCtx,
           memberRole: 'admin',
@@ -515,7 +515,7 @@ describe('routeAction per-action enforcement', () => {
   it('points an install denial at connections.connect, which bundled connectors use', async () => {
     for (const ctx of [memberWriteCtx, { ...memberWriteCtx, memberRole: 'admin' }]) {
       await expect(
-        routeAction('manage_connections', 'install_connector', ctx, {
+        routeAction('manage_connections', { action: 'install_connector' }, ctx, {
           install_connector: async () => ({ ok: true }),
         })
       ).rejects.toThrow(
@@ -526,7 +526,7 @@ describe('routeAction per-action enforcement', () => {
 
   it('adds no connector hint to other admin denials', async () => {
     await expect(
-      routeAction('manage_connections', 'uninstall_connector', memberWriteCtx, {
+      routeAction('manage_connections', { action: 'uninstall_connector' }, memberWriteCtx, {
         uninstall_connector: async () => ({ ok: true }),
       })
     ).rejects.not.toThrow(/connections\.connect/);
@@ -536,7 +536,7 @@ describe('routeAction per-action enforcement', () => {
     await expect(
       routeAction(
         'manage_operations',
-        'execute',
+        { action: 'execute' },
         {
           organizationId: 'org_123',
           userId: null,

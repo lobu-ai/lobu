@@ -29,6 +29,8 @@ import logger from '../utils/logger';
 import { assertCanRemoveGuidance } from '../utils/org-guidance';
 import { AccessDeniedError, isSystemContext, scopeRemedy, workspaceScopeDenialMessage } from './access-control';
 import { withAccessRemedy } from './access-fix';
+import { registerApprovedActionRunner } from './admin/action-tool-registry';
+import { governAction, type PendingActionApproval } from './admin/govern-action';
 import { TOMBSTONE_SEMANTIC_TYPE } from './constants';
 import type { ToolContext } from './registry';
 import { withValidatedArgs } from './validate-args';
@@ -41,33 +43,44 @@ interface DeleteContentResult {
   already_superseded_ids: number[];
 }
 
+registerApprovedActionRunner('delete_knowledge', {
+  schema: DeleteContentSchema,
+  run: withValidatedArgs('delete_knowledge', DeleteContentSchema, deleteContentImpl),
+});
+
 export const deleteContent = withValidatedArgs(
   'delete_knowledge',
   DeleteContentSchema,
-  deleteContentImpl
+  async (
+    args: DeleteContentArgs,
+    env: Env,
+    ctx: ToolContext
+  ): Promise<DeleteContentResult | PendingActionApproval> => {
+    await requireDeleteAccess(ctx);
+    requestedIds(args);
+    return (await governAction('delete_knowledge', 'delete', args, ctx)) ?? deleteContentImpl(args, env, ctx);
+  }
 );
+
+async function requireDeleteAccess(ctx: ToolContext): Promise<void> {
+  if (isSystemContext(ctx)) return;
+  if (!ctx.memberRole) {
+    throw new AccessDeniedError('delete_knowledge requires workspace membership with write access.');
+  }
+  if (!hasRequiredMcpScope('write', ctx.scopes)) {
+    throw withAccessRemedy(
+      new AccessDeniedError(await workspaceScopeDenialMessage(ctx, 'delete_knowledge', 'write')),
+      scopeRemedy(ctx, 'write')
+    );
+  }
+}
 
 async function deleteContentImpl(
   args: DeleteContentArgs,
   _env: Env,
   ctx: ToolContext
 ): Promise<DeleteContentResult> {
-  if (!isSystemContext(ctx)) {
-    if (!ctx.memberRole) {
-      throw new AccessDeniedError('delete_knowledge requires workspace membership with write access.');
-    }
-    if (!hasRequiredMcpScope('write', ctx.scopes)) {
-      throw withAccessRemedy(
-        new AccessDeniedError(await workspaceScopeDenialMessage(ctx, 'delete_knowledge', 'write')),
-        scopeRemedy(ctx, 'write')
-      );
-    }
-  }
-
-  const requested = collectIds(args);
-  if (requested.length === 0) {
-    throw new ToolUserError('Provide content_id or a non-empty content_ids array', 400, 'VALIDATION');
-  }
+  const requested = requestedIds(args);
 
   const sql = getDb();
 
@@ -146,9 +159,13 @@ async function deleteContentImpl(
   };
 }
 
-function collectIds(args: DeleteContentArgs): number[] {
+function requestedIds(args: DeleteContentArgs): number[] {
   const ids: number[] = [];
   if (typeof args.content_id === 'number') ids.push(args.content_id);
   if (Array.isArray(args.content_ids)) ids.push(...args.content_ids);
-  return Array.from(new Set(ids.filter((id) => Number.isFinite(id) && id > 0)));
+  const requested = Array.from(new Set(ids.filter((id) => Number.isFinite(id) && id > 0)));
+  if (requested.length === 0) {
+    throw new ToolUserError('Provide content_id or a non-empty content_ids array', 400, 'VALIDATION');
+  }
+  return requested;
 }
