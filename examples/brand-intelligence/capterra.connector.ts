@@ -1,7 +1,7 @@
 /**
  * Capterra Connector
  *
- * Reads software reviews through the paired Owletto Chrome extension.
+ * Reads software reviews through the paired Lobu Chrome extension.
  *
  * Capterra fronts its review pages with bot protection, and connector code runs
  * in a V8 isolate with no browser in it. `extensionDomScrape` reads the DOM in

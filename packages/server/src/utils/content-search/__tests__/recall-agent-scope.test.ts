@@ -70,7 +70,7 @@ describe('recall candidate routing', () => {
         expect(transactions.slice(1, -1).every(statements => statements.length === 2)).toBe(true);
       }
       const timeouts = transactions.map((statements) => {
-        const timeoutMs = Number(/^SET LOCAL statement_timeout = (\d+)$/.exec(statements[0])?.[1]);
+        const timeoutMs = Number(/^SET LOCAL statement_timeout = (\d+);/.exec(statements[0])?.[1]);
         expect(timeoutMs).toBeGreaterThan(0);
         expect(timeoutMs).toBeLessThanOrEqual(CANDIDATE_QUERY_TIMEOUT_MS);
         if (statements.length === 4) {

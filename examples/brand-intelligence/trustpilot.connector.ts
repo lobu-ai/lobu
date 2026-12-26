@@ -1,7 +1,7 @@
 /**
  * Trustpilot Connector (V1 runtime)
  *
- * Reads business reviews through the paired Owletto Chrome extension.
+ * Reads business reviews through the paired Lobu Chrome extension.
  *
  * Connector code runs in a V8 isolate with no browser in it, and Trustpilot
  * fronts its review pages with bot protection. `extensionDomScrape` reads the

@@ -12,7 +12,7 @@ import {
 export const MIDAS_DASHBOARD_URL = "https://atlas.getmidas.com/dashboard";
 
 /**
- * Origins the Owletto extension may touch for this connector. Forwarded on
+ * Origins the Lobu Chrome extension may touch for this connector. Forwarded on
  * every chrome action so the extension's origin gate stays locked down.
  */
 export const MIDAS_ALLOWED_ORIGINS = [
@@ -353,7 +353,7 @@ const HOLDING_ROW_LINES = 7;
  *   <section total return>
  *   per TR holding × 7 (same shape)
  *
- * Pure function so unit tests can fixture the DOM text without Owletto.
+ * Pure function so unit tests can fixture the DOM text without the extension.
  */
 export function parseMidasDashboardText(text: string): MidasDashboardSnapshot {
   const lines = text
@@ -619,7 +619,7 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
     key: "midas",
     name: "Midas",
     description:
-      "Syncs Midas portfolio holdings via the Owletto Chrome extension.",
+      "Syncs Midas portfolio holdings via the Lobu Chrome extension.",
     version: "1.1.5",
     faviconDomain: "atlas.getmidas.com",
     browser: {
@@ -710,7 +710,7 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
 
     if (typeof nav.tab_id !== "number") {
       throw new Error(
-        "Midas navigate did not return a tab_id — Owletto may have failed to open the dashboard."
+        "Midas navigate did not return a tab_id — the Lobu Chrome extension may have failed to open the dashboard."
       );
     }
 

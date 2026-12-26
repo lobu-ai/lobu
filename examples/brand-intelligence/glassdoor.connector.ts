@@ -1,7 +1,7 @@
 /**
  * Glassdoor Connector (V1 runtime)
  *
- * Reads employee reviews through the paired Owletto Chrome extension.
+ * Reads employee reviews through the paired Lobu Chrome extension.
  *
  * Glassdoor sits behind bot protection that a headless browser does not get
  * past, and connector code runs in a V8 isolate with no browser in it at all.
