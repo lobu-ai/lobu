@@ -20,7 +20,7 @@ import { initWorkspaceProvider } from '../../../workspace';
 import { requestWorkspaceDeletion } from '../../../workspace/deletion';
 import { listNotifications } from '../../../notifications/service';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestSession, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestOrganization, createTestSession, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
 
 const KEY = 'synthetic.oauth-recovery';
 const BASE = 'account.read';
@@ -1031,6 +1031,28 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     expect(await sql`SELECT * FROM feeds WHERE connection_id = ${s.connection.id} ORDER BY id`).toEqual(beforeFeeds);
   });
 
+  it("names the connector from the link's own workspace when others define the same key", async () => {
+    await createTestConnectorDefinition({ key: KEY, name: 'Foreign connector',
+      organization_id: (await createTestOrganization({ name: 'Foreign workspace' })).id });
+    const s = await seed();
+    const sql = getTestDb();
+    await sql`UPDATE connector_definitions SET name = 'Own connector' WHERE organization_id = ${s.org.id} AND key = ${KEY}`;
+    await sql`UPDATE connections SET display_name = NULL WHERE id = ${s.connection.id}`;
+    const result = await s.client.reauthenticate(s.connection.id, { requested_scopes: [EXTRA] }) as { connect_url: string };
+    const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
+    const page = await connectRoutes.request(`/${token}`, { headers: { accept: 'application/json' } }, {} as Env);
+    expect(await page.json()).toMatchObject({ connector_key: KEY, connector_name: 'Own connector' });
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-named-token', scope: [BASE, OLD, EXTRA].join(' ') });
+      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user', name: 'Synthetic user' });
+      return originalFetch(input, init);
+    }) as typeof fetch;
+    await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-code`, {}, {} as Env);
+    const [row] = await sql`SELECT display_name FROM connections WHERE id = ${s.connection.id}`;
+    expect(row.display_name).toBe('Own connector (Synthetic user)');
+  });
+
   it('cancelling an upgrade leaves credentials, capability state and feeds untouched', async () => {
     const s = await seed();
     const before = await state(s.connection.id);
@@ -1038,6 +1060,10 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
       requested_scopes: [EXTRA], reconnect: true }, {} as Env, s.ctx);
     expect(result).toHaveProperty('connect_url');
     const token = new URL((result as { connect_url: string }).connect_url).pathname.split('/').at(-3)!;
+    // The credential-form cancel clears the profile, so it must refuse an OAuth link.
+    const cancelled = await connectRoutes.request(`/${token}/cancel`, { method: 'POST' }, {} as Env);
+    expect(await state(s.connection.id)).toEqual(before);
+    expect(cancelled.status).toBe(400);
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&error=access_denied`, {}, {} as Env);
     expect(response.status).toBe(302);
     await syncOAuthConnectionsForAuthProfile(s.org.id, s.profile.id);

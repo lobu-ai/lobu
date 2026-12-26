@@ -1,10 +1,10 @@
 import { Hono } from 'hono';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { OAuthClientsStore } from '../../../auth/oauth/clients';
+import { hashClientSecret, OAuthClientsStore } from '../../../auth/oauth/clients';
 import { OAuthProvider } from '../../../auth/oauth/provider';
 import { oauthRoutes } from '../../../auth/oauth/routes';
 import { hashToken } from '../../../auth/oauth/utils';
-import { pgTextArray } from '../../../db/client';
+import { type DbClient, pgTextArray } from '../../../db/client';
 import type { Env } from '../../../index';
 import { resetRateLimiterForTests } from '../../../utils/rate-limiter';
 import { initWorkspaceProvider } from '../../../workspace';
@@ -275,6 +275,20 @@ describe('OAuth token request guards', () => {
     const valid = await post(app, TOKEN_PATHS[1],
       new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken }), headers);
     expect(valid.status).toBe(200);
+  });
+
+  it('checks a client secret without blocking other requests', async () => {
+    const stored = { client_secret: await hashClientSecret('right-secret'), client_secret_expires_at: null };
+    // Answers without I/O, so only the hash itself can let other work run.
+    const store = new OAuthClientsStore((async () => [stored]) as unknown as DbClient);
+    for (const [secret, valid] of [['right-secret', true], ['wrong-secret', false]] as const) {
+      let otherWorkRan = false;
+      setImmediate(() => { otherWorkRan = true; });
+      expect(await store.verifyClientCredentials('client', secret)).toBe(valid);
+      expect(otherWorkRan).toBe(true);
+    }
+    stored.client_secret = 'not-a-hash';
+    expect(await store.verifyClientCredentials('client', 'right-secret')).toBe(false);
   });
 
   describe('refused token requests', () => {

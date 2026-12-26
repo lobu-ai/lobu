@@ -806,11 +806,12 @@ export async function createAuth(
 					// and admitting a magic-link would let any caller who can guess
 					// the hostname mint an operator session via the email channel,
 					// bypassing the ENCRYPTION_KEY guard. See
-					// docs/plans/install-operator-bootstrap.md.
+					// docs/plans/install-operator-bootstrap.md. Better Auth passes the
+					// address as typed but resolves it lowercased when the link opens.
 					const sql = getDb();
 					const rows = (await sql`
 						SELECT principal_kind FROM "user"
-						 WHERE email = ${email} LIMIT 1
+						 WHERE email = ${email.toLowerCase()} LIMIT 1
 					`) as unknown as Array<{ principal_kind: string }>;
 					if (rows[0]?.principal_kind === "install_operator") {
 						throw new APIError("FORBIDDEN", {
