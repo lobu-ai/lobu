@@ -62,7 +62,129 @@ function flight(
   ])}\n2:T${new TextEncoder().encode(text).length.toString(16)},${text}3:${JSON.stringify(["$", "div", null, { nextPageRequest: null }])}\n`;
 }
 
+/** Cards LinkedIn streams as a template id plus positional arguments. */
+function templatedFlight(
+  cards: { headline: string | null; age: string; activity: number }[],
+) {
+  const names = (...debugNames: string[]) =>
+    debugNames.map((debugName, index) => ({
+      templateArgRef: { index, debugName },
+    }));
+  const model = (text: string | null) => ({ textModel: { text } });
+  const wrapper = (activity: number, templateId: string, content: unknown) => ({
+    templateId,
+    instanceKey: `synthetic-${templateId}-${activity}`,
+    args: [
+      { keyValue: `ncs_${activity}` },
+      {
+        payload: {
+          groupBy: `urn:li:activity:${activity}`,
+          notificationType: "REACTED_TO_YOUR_UPDATE",
+        },
+      },
+      { componentValue: ["$", "$L9", null, content] },
+    ],
+  });
+  const records = [
+    // The wrapper template keeps its argument names in a record of its own.
+    `a:${JSON.stringify([
+      ["Original", ["$", "div", null, { children: names("state", "action", "original") }]],
+      ["Deleted", "Deleted noise"],
+    ])}`,
+    `b:${JSON.stringify([
+      ["card", { type: "component", viewDefinition: "$La", metadata: {} }],
+      ["deleted", { type: "component", viewDefinition: names("state", "action", "undo"), metadata: {} }],
+      ["body", { type: "component", viewDefinition: names("header", "timestamp", "headline", "action"), metadata: {} }],
+    ])}`,
+    ...cards.map(({ headline, age, activity }, index) =>
+      `${(index + 16).toString(16)}:${JSON.stringify([
+        "$",
+        "$L8",
+        null,
+        {
+          children: [
+            wrapper(activity, "card", {
+              templateId: "body",
+              args: [
+                model("Unrelated header"),
+                model(age),
+                model(headline),
+                {
+                  actionValue: {
+                    url: `https://www.linkedin.com/feed/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A${activity}`,
+                  },
+                },
+              ],
+            }),
+            // The undo state repeats the identity but has no headline.
+            wrapper(activity, "deleted", { templateId: "body", args: [] }),
+          ],
+        },
+      ])}`
+    ),
+  ];
+  return `${records.join("\n")}\n`;
+}
+
 describe("LinkedIn source adapter", () => {
+  function templatedAdapter(stream: string) {
+    return adapter(async () => ({
+      ok: true,
+      json: async () => ({
+        miniProfile: { entityUrn: "urn:li:fs_miniProfile:synthetic-self" },
+      }),
+      text: async () =>
+        `<script>window.__como_rehydration__ = ${JSON.stringify([stream])};</script>`,
+    }));
+  }
+  const readNotifications = (api: any) =>
+    api.read({
+      expected_account: "urn:li:fs_miniProfile:synthetic-self",
+      feed: "notifications",
+    });
+
+  test("reads notification cards streamed as template arguments", async () => {
+    const { dom, api } = templatedAdapter(
+      templatedFlight([
+        { headline: "Alex reacted to your post", age: "3d", activity: 1000 },
+        { headline: "Sam commented on your post", age: "1w", activity: 1001 },
+      ]),
+    );
+    try {
+      const result = await readNotifications(api);
+      expect(result.rows).toEqual([
+        expect.objectContaining({
+          id: "FeNotificationV2Urn(groupBy=urn:li:activity:1000, notificationType=REACTED_TO_YOUR_UPDATE)",
+          text: "Alex reacted to your post",
+          url: "https://www.linkedin.com/feed/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A1000",
+          notification_type: "REACTED_TO_YOUR_UPDATE",
+          occurred_at: null,
+          source_age: "3d",
+          revision: "Alex reacted to your post",
+        }),
+        expect.objectContaining({
+          text: "Sam commented on your post",
+          source_age: "1w",
+        }),
+      ]);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  test("fails closed when a templated notification has no headline", async () => {
+    const { dom, api } = templatedAdapter(
+      templatedFlight([{ headline: null, age: "3d", activity: 1000 }]),
+    );
+    try {
+      await expect(readNotifications(api)).rejects.toThrow(
+        "Notification card identity or headline is unavailable",
+      );
+    } finally {
+      dom.window.close();
+    }
+  });
+
   test.each(["notifications", "live_messages"])("first %s subscription rejects a browser account different from the saved profile", async (feedKey) => {
     let sourceReads = 0;
     const { dom, api } = adapter(async (url) => {
