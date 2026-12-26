@@ -96,7 +96,8 @@ export async function decideAction(
   const { governance, args } = call;
   const { resourceClass } = governance;
   let strictest = await decideClass(organizationId, governance, actor);
-  if (await installsConnector(organizationId, governance, args)) {
+  // A managed connect uses the lending workspace's connector and installs none.
+  if (call.action !== 'connect_managed' && (await installsConnector(organizationId, governance, args))) {
     strictest = stricter(strictest, await decideClass(organizationId, EMBEDDED_CONNECTOR, actor));
   }
   const withCredential = resourceClass === 'connection' || resourceClass === 'connector'

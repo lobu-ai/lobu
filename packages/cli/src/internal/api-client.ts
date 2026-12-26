@@ -130,7 +130,7 @@ export class ApiClient {
     if (method !== "GET" && isPendingToolApproval(parsed)) {
       const runId = (parsed as { run_id?: number }).run_id;
       throw new ApiError(
-        `Nothing has changed yet: the workspace policy requires approval${runId == null ? "" : ` (run ${runId})`}. The change is made once an owner or admin approves it.`,
+        `This change has not been made yet: the workspace policy requires approval${runId == null ? "" : ` (run ${runId})`}. It is made once an owner or admin approves it.`,
         200,
         "approval_pending"
       );
