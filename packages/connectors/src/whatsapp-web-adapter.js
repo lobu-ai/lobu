@@ -393,12 +393,7 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     "WAWebSendReactionMsg",
     "WAWebReactionAction",
   ];
-  const REVOKE_MODULES = [
-    "WAWebChatSendMessages",
-    "WAWebRevokeMsgAction",
-    "WAWebDeleteChatAction",
-    "WAWebRevokeMessage",
-  ];
+  const REVOKE_MODULES = ["WAWebChatSendMessages"];
   const EDIT_MODULES = ["WAWebSendMessageEditAction", "WAWebEditMessage"];
   const DRAFT_MODULES = ["WAWebUpdateDraftMessageChatAction"];
 
@@ -961,7 +956,7 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
         "sendReactionToMsg",
         "sendReaction",
       ]),
-      revoke_message: hasFunction(revoke, ["sendRevokeMsgs", "revokeMessage"]),
+      revoke_message: hasFunction(revoke, ["sendRevokeMsgs"]),
     };
   }
 
@@ -1546,20 +1541,15 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
         "WhatsApp did not affirm that this message is currently revokable"
       );
     const module = requireFirst(REVOKE_MODULES);
-    const fn =
-      module?.sendRevokeMsgs ??
-      module?.sendRevoke ??
-      module?.revokeMessage ??
-      message?.sendRevoke ??
-      message?.revoke;
-    if (typeof fn !== "function")
+    const chat = requireFirst(["WAWebFrontendMsgGetters"])?.getChat?.(message);
+    if (typeof module?.sendRevokeMsgs !== "function" || !chat)
       throw new Error(
         "WhatsApp revoke capability is unavailable in this web build"
       );
     assertAccount(account);
-    if (fn === message?.sendRevoke || fn === message?.revoke)
-      await fn.call(message);
-    else await fn.call(module, [message], modelData(message).id?.remote);
+    // `sendRevokeMsgs(chat, messages, clearMedia)` keeps its in-flight promise
+    // on the chat, so anything but the chat model throws.
+    await module.sendRevokeMsgs(chat, { type: "message", list: [message] }, true);
     await waitForPostState(() => {
       const row = modelData(message);
       return Boolean(row.isRevoked || row.revoked || row.type === "revoked");
