@@ -184,10 +184,10 @@ export async function supersedeActionEvent(
 		? new Date().toISOString()
 		: ((priorMetadata.reviewed_at as string | undefined) ?? null);
 
-	// Every member may read the card, and a held change can answer with a private
-	// connection: its result stays on the run (`revealHeldActions`).
+	// Every member may read the card, and a held change can answer or fail with
+	// the name of a private connection: both stay on the run (`revealHeldActions`).
 	const cardMetadata = orig.run_action_key === HELD_ACTION_KEY
-		? { ...extraMetadata, output: undefined, action_output: undefined }
+		? { ...extraMetadata, output: undefined, action_output: undefined, error_message: undefined }
 		: extraMetadata;
 
 	const nextEvent = await insertEvent(

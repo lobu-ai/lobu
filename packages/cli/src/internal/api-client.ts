@@ -6,7 +6,11 @@ import {
   type ResolvedContext,
   validateOrgSlug as validateOrgSlugShared,
 } from "./context.js";
-import { credentialCanRefresh, credentialNeedsRefresh } from "@lobu/core";
+import {
+  credentialCanRefresh,
+  credentialNeedsRefresh,
+  isPendingToolApproval,
+} from "@lobu/core";
 import { getToken, loadCredentials } from "./credentials.js";
 import { extractApiError, fetchWithRetry, parseJsonResponse } from "./http.js";
 
@@ -122,6 +126,15 @@ export class ApiClient {
       body,
       options
     );
+    // The workspace policy can hold a write for a person: accepted, not done.
+    if (method !== "GET" && isPendingToolApproval(parsed)) {
+      const runId = (parsed as { run_id?: number }).run_id;
+      throw new ApiError(
+        `Nothing has changed yet: the workspace policy requires approval${runId == null ? "" : ` (run ${runId})`}. The change is made once an owner or admin approves it.`,
+        200,
+        "approval_pending"
+      );
+    }
     return parsed;
   }
 

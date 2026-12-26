@@ -36,6 +36,9 @@ const governed = (resourceClass: SetupResourceClass, ...actions: ChangeAction[])
 /** What a credential inside a connection or connector change answers to, on top of that change's own class. */
 export const EMBEDDED_CREDENTIAL = governed("credential", "create", "update");
 
+/** What a connection or sign-in answers to as well when it installs its built-in connector first. */
+export const EMBEDDED_CONNECTOR = governed("connector", "create");
+
 export const ACTION_GOVERNANCE: Readonly<Record<string, Readonly<Record<string, ActionGovernance>>>> = {
 	manage_connections: {
 		create: governed("connection", "create"),

@@ -117,8 +117,11 @@ function publicRunRecord(
 					: row.operation_key === HELD_ACTION_KEY && row.input !== null
 						? heldActionFor(ctx, row.input)
 						: row.input,
-		...(row.operation_key === HELD_ACTION_KEY && row.output !== null
-			? { output: heldActionResultFor(ctx, row.input, row.output) }
+		...(row.operation_key === HELD_ACTION_KEY && row.input !== null
+			? {
+				output: heldActionResultFor(ctx, row.input, row.output),
+				error_message: heldActionResultFor(ctx, row.input, row.error_message),
+			}
 			: {}),
 		initiator_ref:
 			row.initiator_kind === "automation"

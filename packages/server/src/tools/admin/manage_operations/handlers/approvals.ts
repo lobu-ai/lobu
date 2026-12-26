@@ -525,7 +525,10 @@ async function failBuilderRun(
 			organizationId,
 			"failed",
 			`${handler.nounLabel}: ${desc} — failed`,
-			`Builder action failed: ${desc} — ${errorMessage}`,
+			// The card leaves a held change's error to its readers (`revealHeldActions`).
+			handler.actionKey === HELD_ACTION_KEY
+				? `${handler.nounLabel} failed: ${desc}`
+				: `Builder action failed: ${desc} — ${errorMessage}`,
 			{ error_message: errorMessage },
 			reviewer,
 			tx,

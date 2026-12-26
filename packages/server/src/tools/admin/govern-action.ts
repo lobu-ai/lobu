@@ -9,7 +9,7 @@
 import { deepRedactSecrets, REDACTED_SENTINEL } from '@lobu/core';
 import { type Static, Type } from '@sinclair/typebox';
 import { getRequiredAccessLevel } from '../../auth/tool-access';
-import { EMBEDDED_CREDENTIAL, governanceOf } from '../../authz/action-governance';
+import { EMBEDDED_CONNECTOR, EMBEDDED_CREDENTIAL, governanceOf } from '../../authz/action-governance';
 import {
   type ActingPrincipal,
   type EntityPolicyDecision,
@@ -23,6 +23,7 @@ import {
   loadConnectorSecretKeys,
   loadFeedSecretKeys,
 } from '../../utils/connection-config-redaction';
+import { findBundledConnectorFile } from '../../utils/connector-catalog';
 import { ToolUserError } from '../../utils/errors';
 import type { ToolContext } from '../registry';
 import { holdAction, writeOnlyArgs } from './action-tool-registry';
@@ -56,25 +57,69 @@ export const ACTION_NOUNS: Record<string, string> = {
 
 const DECISION_RANK: Record<EntityPolicyDecision, number> = { allow: 0, require_approval: 1, deny: 2 };
 
-export async function decideAction(
+interface ActionDecision {
+  decision: EntityPolicyDecision;
+  resourceClass: Governed['resourceClass'];
+  action: string;
+}
+
+async function decideClass(
   organizationId: string,
-  governance: Governed,
+  { resourceClass, actions }: Governed,
   actor: ActingPrincipal
-): Promise<{ decision: EntityPolicyDecision; action: string }> {
-  let strictest: { decision: EntityPolicyDecision; action: string } = { decision: 'allow', action: governance.actions[0]! };
-  for (const action of governance.actions) {
+): Promise<ActionDecision> {
+  let strictest: ActionDecision = { decision: 'allow', resourceClass, action: actions[0]! };
+  for (const action of actions) {
     const decision = await resolveWritePolicyDecision({
       organizationId,
-      resourceClass: governance.resourceClass,
+      resourceClass,
       principalKind: actor.kind,
       principalId: actor.id,
       ownerAgentId: actor.ownerAgentId,
       ownerResolved: actor.ownerResolved,
       action,
     });
-    if (DECISION_RANK[decision] > DECISION_RANK[strictest.decision]) strictest = { decision, action };
+    strictest = stricter(strictest, { decision, resourceClass, action });
   }
   return strictest;
+}
+
+const stricter = (current: ActionDecision, next: ActionDecision): ActionDecision =>
+  DECISION_RANK[next.decision] > DECISION_RANK[current.decision] ? next : current;
+
+/** The strictest rule over everything the call would do, and whether it carries a credential when that matters. */
+export async function decideAction(
+  organizationId: string,
+  call: { tool: string; action: string; args: Record<string, unknown>; governance: Governed },
+  actor: ActingPrincipal
+): Promise<ActionDecision & { secret: boolean }> {
+  const { governance, args } = call;
+  const { resourceClass } = governance;
+  let strictest = await decideClass(organizationId, governance, actor);
+  if (await installsConnector(organizationId, governance, args)) {
+    strictest = stricter(strictest, await decideClass(organizationId, EMBEDDED_CONNECTOR, actor));
+  }
+  const withCredential = resourceClass === 'connection' || resourceClass === 'connector'
+    ? stricter(strictest, await decideClass(organizationId, EMBEDDED_CREDENTIAL, actor))
+    : strictest;
+  if (strictest.decision === 'deny' || withCredential.decision === 'allow') return { ...strictest, secret: false };
+  const secret = await carriesSecret(organizationId, call.tool, call.action, resourceClass, args);
+  return { ...(secret ? withCredential : strictest), secret };
+}
+
+/** Creating a connection or a sign-in first installs its built-in connector when the workspace has none. */
+async function installsConnector(
+  organizationId: string,
+  { resourceClass, actions }: Governed,
+  args: Record<string, unknown>
+): Promise<boolean> {
+  if ((resourceClass !== 'connection' && resourceClass !== 'credential') || !actions.includes('create')) return false;
+  const key = args.connector_key;
+  if (typeof key !== 'string' || findBundledConnectorFile(key) === null) return false;
+  const active = await getDb()`
+    SELECT 1 FROM connector_definitions
+    WHERE key = ${key} AND organization_id = ${organizationId} AND status = 'active' LIMIT 1`;
+  return active.length === 0;
 }
 
 /** Null when the call may run now; the pending approval when a person must decide first. Throws when refused. */
@@ -99,18 +144,12 @@ export async function governAction(
     sessionAutomationId: ctx.actingAutomationId ?? null,
   });
   if (actor.kind === 'user') return null;
-  let { resourceClass } = governance;
-  let { decision, action: policyAction } = await decideAction(ctx.organizationId, governance, actor);
-  const embedded = resourceClass === 'connection' || resourceClass === 'connector'
-    ? await decideAction(ctx.organizationId, EMBEDDED_CREDENTIAL, actor)
-    : null;
-  if (decision === 'allow' && (embedded === null || embedded.decision === 'allow')) return null;
   const input = args as Record<string, unknown>;
-  const secret = decision !== 'deny' && (await carriesSecret(ctx.organizationId, toolName, action, resourceClass, input));
-  if (secret && embedded && DECISION_RANK[embedded.decision] > DECISION_RANK[decision]) {
-    ({ decision, action: policyAction } = embedded);
-    ({ resourceClass } = EMBEDDED_CREDENTIAL);
-  }
+  const { decision, resourceClass, action: policyAction, secret } = await decideAction(
+    ctx.organizationId,
+    { tool: toolName, action, args: input, governance },
+    actor
+  );
   if (decision === 'allow') return null;
   const noun = ACTION_NOUNS[toolName] ?? toolName;
   if (decision === 'deny') {

@@ -54,7 +54,7 @@ const NAMING_ARGS = ['slug', 'key', 'connector_key', 'name', 'id', 'schedule_id'
  * The thing a call names, as every member may read it on the card: a private
  * connection keeps its number, and a sign-in goes unnamed.
  */
-async function describeTarget(organizationId: string, args: Record<string, unknown>): Promise<string> {
+async function describeTarget(organizationId: string, tool: string, args: Record<string, unknown>): Promise<string> {
   const connectionId = args.connection_id;
   const feedId = args.feed_id;
   if (typeof connectionId === 'number' || typeof feedId === 'number') {
@@ -68,6 +68,7 @@ async function describeTarget(organizationId: string, args: Record<string, unkno
     return name ? `"${name}"` : `#${feedId ?? connectionId}`;
   }
   for (const key of NAMING_ARGS) {
+    if (key === 'slug' && tool === 'manage_auth_profiles') continue;
     const value = args[key];
     if (typeof value === 'string' && value) return `"${value.slice(0, 80)}"`;
     if (typeof value === 'number') return `#${value}`;
@@ -90,7 +91,7 @@ async function hold(
   ctx: ToolContext
 ): Promise<PendingActionApproval> {
   const noun = ACTION_NOUNS[tool] ?? tool;
-  const target = await describeTarget(ctx.organizationId, args);
+  const target = await describeTarget(ctx.organizationId, tool, args);
   const title = noun.charAt(0).toUpperCase() + noun.slice(1);
   const named = new Set(['action', 'connection_id', 'feed_id', ...NAMING_ARGS]);
   const fields = policyAction === 'delete' ? [] : Object.keys(args).filter((key) => !named.has(key));
@@ -178,7 +179,7 @@ export async function applyHeldAction(held: HeldAction, ctx: ToolContext, env: E
     throw new ToolUserError(`${held.tool}.${held.action} can no longer be approved.`, 409);
   }
   const actor = await resolveStoredActingPrincipal(getDb(), ctx.organizationId, held.requester.kind, held.requester.id);
-  if ((await decideAction(ctx.organizationId, governance, actor)).decision === 'deny') {
+  if ((await decideAction(ctx.organizationId, { ...held, governance }, actor)).decision === 'deny') {
     throw new ToolUserError(`Policy now denies this change; the approved request was not applied.`, 403);
   }
   const requester = await requesterContext(held, ctx);
@@ -210,12 +211,12 @@ export function heldActionFor(ctx: ToolContext, input: unknown): Record<string, 
   return mayReadHeldAction(ctx, input) ? { ...publicCopy(input), args: input.args } : publicCopy(input);
 }
 
-/** A run's stored output, for the readers of its arguments: it can quote a private connection. */
-export function heldActionResultFor(ctx: ToolContext, input: unknown, output: unknown): unknown {
-  return isHeldAction(input) && mayReadHeldAction(ctx, input) ? output : null;
+/** A run's stored output or error, for the readers of its arguments: either can quote a private connection. */
+export function heldActionResultFor<T>(ctx: ToolContext, input: unknown, result: T): T | null {
+  return isHeldAction(input) && mayReadHeldAction(ctx, input) ? result : null;
 }
 
-/** Put the held arguments and the result, which the card itself never stores, on approval events for a reader allowed to see them. */
+/** Put the held arguments and the result or error, which the card itself never stores, on approval events for a reader allowed to see them. */
 export async function revealHeldActions(
   sql: DbClient,
   ctx: ToolContext,
@@ -224,13 +225,19 @@ export async function revealHeldActions(
     interaction_status?: string | null;
     interaction_input?: Record<string, unknown> | null;
     interaction_output?: Record<string, unknown> | null;
+    interaction_error?: string | null;
     run_id?: number | string | null;
   }>
 ): Promise<void> {
   const held = items.filter((item) => item.metadata?.action_key === HELD_ACTION_KEY && item.run_id != null);
   if (held.length === 0) return;
-  const rows = await sql<{ id: string; action_input: unknown; action_output: unknown }>`
-    SELECT id::text AS id, action_input, action_output FROM runs
+  const rows = await sql<{
+    id: string;
+    action_input: unknown;
+    action_output: Record<string, unknown> | null;
+    error_message: string | null;
+  }>`
+    SELECT id::text AS id, action_input, action_output, error_message FROM runs
     WHERE organization_id = ${ctx.organizationId} AND action_key = ${HELD_ACTION_KEY}
       AND id = ANY(${pgBigintArray(held.map((item) => Number(item.run_id)))}::bigint[])
   `;
@@ -242,7 +249,9 @@ export async function revealHeldActions(
     item.interaction_input = proposal;
     item.metadata = { ...item.metadata, proposal };
     if (item.interaction_status === 'completed') {
-      item.interaction_output = heldActionResultFor(ctx, run.action_input, run.action_output) as Record<string, unknown> | null;
+      item.interaction_output = heldActionResultFor(ctx, run.action_input, run.action_output);
+    } else if (item.interaction_status === 'failed') {
+      item.interaction_error = heldActionResultFor(ctx, run.action_input, run.error_message);
     }
   }
 }

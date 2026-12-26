@@ -345,6 +345,33 @@ describe('workspace policy on setup actions', () => {
     await expect(sdk(agent).connections.installConnector({ source_code: 'export default {}' })).rejects.toThrow('Policy denies');
   });
 
+  it('applies the connector rule to a built-in connector that arrives with a connection or a sign-in', async () => {
+    const client = sdk(agent);
+    const attempts = [
+      () => client.connections.connect({ connector_key: 'hackernews' }),
+      () => client.connections.create({ connector_key: 'hackernews' }),
+      () => client.authProfiles.create({ profile_kind: 'oauth_account', connector_key: 'hackernews', display_name: 'Mine' }),
+    ];
+    const installed = async () =>
+      (await getTestDb()`SELECT key FROM connector_definitions WHERE organization_id = ${orgId} AND status = 'active' ORDER BY key`).map((row) => row.key);
+    await rule('connector', { create: 'deny' });
+    for (const attempt of attempts) await expect(attempt()).rejects.toThrow('Policy denies this');
+    expect(await installed()).toEqual([CONNECTOR]);
+    // One that is installed already needs only the connection's own rules.
+    expect(await client.connections.create({ connector_key: CONNECTOR })).not.toHaveProperty('error');
+
+    await rule('connector', { create: 'approval' });
+    const pending = (await attempts[0]!()) as Pending;
+    const late = (await attempts[1]!()) as Pending;
+    expect(pending).toMatchObject({ status: 'pending_approval' });
+    expect(await installed()).toEqual([CONNECTOR]);
+    await rule('connector', { create: 'deny' });
+    expect(await approveInVain(late.run_id)).toContain('Policy now denies');
+    await rule('connector', { create: 'approval' });
+    await approve(pending.run_id);
+    expect(await installed()).toEqual(['hackernews', CONNECTOR]);
+  });
+
   it('holds a navigation change like any other', async () => {
     await rule('workspace_config', { update: 'approval' });
     expect(await sdk(agent).views.setNavigation({ expected_revision: 0, config: { schemaVersion: 1, sections: [] } }))
@@ -379,6 +406,34 @@ describe('workspace policy on setup actions', () => {
     pending.event_id = Number(card.id);
     await expectHidden();
     for (const seen of await read(owner)) expect(seen).toContain('"display_name":"Quiet rename"');
+  });
+
+  it('keeps a sign-in name, and the reason an approved change failed, from other members', async () => {
+    await rule('credential', { create: 'approval' });
+    await rule('connection', { update: 'approval' });
+    const signIn = (await sdk(agent).authProfiles.create({
+      profile_kind: 'oauth_account', connector_key: CONNECTOR, slug: 'quiet-sign-in', display_name: 'Mine',
+    })) as unknown as Pending;
+    const inbox = await connection({ visibility: 'private' });
+    const rename = (await sdk(agent).connections.update({ connection_id: inbox, slug: 'quiet-slug' })) as Pending;
+    await getTestDb()`UPDATE connections SET slug = 'quiet-slug' WHERE id = ${await connection()}`;
+    expect(await approveInVain(rename.run_id)).toContain('quiet-slug');
+
+    const read = async (ctx: AuthContext, runId: number) => {
+      const [card] = await getTestDb()`
+        SELECT id FROM current_event_records WHERE run_id = ${runId} AND interaction_type = 'approval'`;
+      return JSON.stringify([
+        await executeTool('manage_operations', { action: 'get_run', run_id: runId }, ENV, ctx),
+        await executeTool('read_knowledge', { content_ids: [Number(card.id)] }, ENV, ctx),
+      ]);
+    };
+    expect(await read(member, signIn.run_id)).not.toContain('quiet-sign-in');
+    expect(await read(member, rename.run_id)).not.toContain('quiet-slug');
+    expect(await read(owner, rename.run_id)).toContain("slug 'quiet-slug' already exists");
+    const cards = await getTestDb()`
+      SELECT title, payload_text, metadata, interaction_input, interaction_error FROM events
+      WHERE organization_id = ${orgId} AND interaction_type = 'approval'`;
+    expect(JSON.stringify(cards)).not.toContain('quiet-s');
   });
 
   it('holds the change and the notice asking for the decision together', async () => {
