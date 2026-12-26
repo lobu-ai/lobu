@@ -476,6 +476,53 @@ describe('activity feed queries stay organization-bounded', () => {
     expect((await search('xrarecorpz', rare.id)).ids).toEqual([Number(held.id)]);
   });
 
+  it('looks a phrase of common words up inside the workspace, and still finds it without that index', async () => {
+    const sql = getTestDb();
+    const org = await createTestOrganization({ name: 'Common words' });
+    // Every row of every workspace holds both words. Two rows here hold the
+    // phrase, one of them only across the ends of longer words.
+    await sql`INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, origin_id)
+      SELECT ${org.id}, 'content', 'feed plan row ' || g || ' plan-marker '
+          || CASE g WHEN 7 THEN 'a marker feed' WHEN 9 THEN 'see (Submarker feeds/notes.md)' ELSE repeat('filler ', 40) END,
+        now(), 'common-' || g
+      FROM generate_series(1, 20000) g`;
+    await sql`ANALYZE events`;
+    const captured: CapturedQuery[] = [];
+    const result = await searchContentBySingleQuery(capturingClient(sql, captured), 'marker feed', {
+      read_restrictions: [],
+      organization_id: org.id,
+      sort_by: 'score',
+      limit: 5,
+      approximate_candidate_search: true,
+      query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+    });
+    expect(result.partial_recall).not.toBe(true);
+    const lookup = captured.find((c) => isPhraseLookup(c.query))!;
+    // The planner settings hold for the lookup's own transaction only.
+    const settings = captured[captured.indexOf(lookup) - 1].query;
+    expect(settings).toContain('SET LOCAL parallel_setup_cost = 0');
+    expect(await sql`SHOW parallel_setup_cost`).toEqual([{ parallel_setup_cost: '1000' }]);
+    const expected = (await sql`SELECT id FROM events WHERE origin_id IN ('common-7', 'common-9') ORDER BY id DESC`)
+      .map((row) => String(row.id));
+
+    const run = (indexed: boolean) => sql.begin(async (tx) => {
+      if (!indexed) await tx`DROP INDEX idx_events_live_org_content_trgm`;
+      await tx.unsafe(settings);
+      const params = lookup.params as never[];
+      const ids = (await tx.unsafe(lookup.query, params)).map((row) => String(row.id));
+      const plan = JSON.stringify(await tx.unsafe(`EXPLAIN (FORMAT JSON) ${lookup.query}`, params));
+      throw Object.assign(new Error('rollback'), { ids, plan });
+    }).catch((error) => {
+      if (error.message !== 'rollback') throw error;
+      return error as { ids: string[]; plan: string };
+    });
+    const indexed = await run(true);
+    expect(indexed.plan).toContain('idx_events_live_org_content_trgm');
+    expect(indexed.ids).toEqual(expected);
+    // While the index is absent or still building, the search is only slower.
+    expect((await run(false)).ids).toEqual(expected);
+  });
+
   it('narrows a phrase by its inner words and checks the whole phrase before the candidate limit', async () => {
     const sql = getTestDb();
     const org = await createTestOrganization({ name: 'Selective phrase' });

@@ -36,6 +36,11 @@ import {
  */
 const HEAL_MIGRATIONS = [
 	{
+		files: ["20261226140000_events_live_org_content_trgm.sql"],
+		index: "idx_events_live_org_content_trgm",
+		seedSql: `CREATE INDEX IF NOT EXISTS idx_events_live_org_content_trgm ON events (id)`,
+	},
+	{
 		files: ["20261013120000_events_live_org_effective_date.sql"],
 		index: "idx_events_live_org_effective_date",
 		seedSql: `CREATE INDEX IF NOT EXISTS idx_events_live_org_effective_date ON events (id)`,
