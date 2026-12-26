@@ -43,6 +43,9 @@ export function isHeldAction(value: unknown): value is HeldAction {
   );
 }
 
+/** Arguments that name the thing a call acts on, best first. */
+const NAMING_ARGS = ['slug', 'key', 'connector_key', 'name', 'id', 'schedule_id', 'classifier_id', 'content_id'];
+
 /**
  * The thing a call names, as every member may read it on the card: a private
  * connection keeps its number, and a sign-in goes unnamed.
@@ -60,7 +63,7 @@ async function describeTarget(organizationId: string, args: Record<string, unkno
     const name = typeof feedId === 'number' ? row?.feed : row?.name;
     return name ? `"${name}"` : `#${feedId ?? connectionId}`;
   }
-  for (const key of ['slug', 'key', 'connector_key', 'name', 'id', 'schedule_id', 'classifier_id', 'content_id']) {
+  for (const key of NAMING_ARGS) {
     const value = args[key];
     if (typeof value === 'string' && value) return `"${value.slice(0, 80)}"`;
     if (typeof value === 'number') return `#${value}`;
@@ -85,7 +88,9 @@ async function hold(
   const noun = ACTION_NOUNS[tool] ?? tool;
   const target = await describeTarget(ctx.organizationId, args);
   const title = noun.charAt(0).toUpperCase() + noun.slice(1);
-  const label = `${title}: ${action.replaceAll('_', ' ')}${target && ` ${target}`}`;
+  const named = new Set(['action', 'connection_id', 'feed_id', ...NAMING_ARGS]);
+  const fields = policyAction === 'delete' ? [] : Object.keys(args).filter((key) => !named.has(key));
+  const label = `${title}: ${action.replaceAll('_', ' ')}${target && ` ${target}`}${fields.length ? ` (${fields.join(', ')})` : ''}`;
   const proposal: HeldAction = {
     tool,
     action,
