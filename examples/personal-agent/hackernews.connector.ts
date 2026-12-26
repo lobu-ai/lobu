@@ -234,7 +234,7 @@ export default class HackerNewsConnector extends ConnectorRuntime {
     name: "Hacker News",
     description:
       "Searches Hacker News stories and comments via Algolia API; prepare_comment stages a reply draft in the reply form for the human to submit.",
-    version: "1.1.2",
+    version: "1.1.3",
     faviconDomain: "news.ycombinator.com",
     browser: {
       origins: ["https://news.ycombinator.com"],

@@ -370,7 +370,7 @@ export default class SahibindenConnector extends ConnectorRuntime {
     name: "sahibinden.com",
     description:
       "Reads sahibinden.com listings through the paired Chrome and fetches their photos.",
-    version: "1.0.3",
+    version: "1.0.4",
     faviconDomain: "sahibinden.com",
     browser: {
       origins: ["https://www.sahibinden.com", "https://secure.sahibinden.com"],

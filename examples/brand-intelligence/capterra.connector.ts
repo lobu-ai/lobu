@@ -133,7 +133,7 @@ export default class CapterraConnector extends ConnectorRuntime {
   readonly definition: RuntimeConnectorDefinition = {
     key: "capterra",
     name: "Capterra",
-    version: "2.1.1",
+    version: "2.1.2",
     faviconDomain: "capterra.com",
     description:
       "Reads software reviews from Capterra through the paired Chrome extension.",

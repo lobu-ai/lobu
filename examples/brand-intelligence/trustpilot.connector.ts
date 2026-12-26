@@ -96,7 +96,7 @@ export default class TrustpilotConnector extends ConnectorRuntime {
     name: "Trustpilot",
     description:
       "Reads business reviews from Trustpilot through the paired Chrome extension.",
-    version: "2.1.1",
+    version: "2.1.2",
     faviconDomain: "trustpilot.com",
     browser: { origins: ["https://www.trustpilot.com"] },
     authSchema: {

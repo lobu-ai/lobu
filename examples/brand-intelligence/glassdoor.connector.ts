@@ -113,7 +113,7 @@ export default class GlassdoorConnector extends ConnectorRuntime {
     name: "Glassdoor",
     description:
       "Reads employee reviews from Glassdoor through the paired Chrome extension.",
-    version: "3.0.0",
+    version: "3.0.1",
     faviconDomain: "glassdoor.com",
     browser: {
       origins: GLASSDOOR_ORIGINS,

@@ -163,7 +163,7 @@ export default class G2Connector extends ConnectorRuntime {
     name: "G2",
     description:
       "Reads B2B software reviews from G2.com through the paired Chrome extension.",
-    version: "2.1.1",
+    version: "2.1.2",
     faviconDomain: "g2.com",
     browser: { origins: ["https://www.g2.com"] },
     authSchema: {
