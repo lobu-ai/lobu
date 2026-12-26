@@ -291,6 +291,20 @@ describe("memory recall", () => {
     expect(block.length).toBeLessThanOrEqual(8000);
     expect(block.length).toBeGreaterThan(7000);
   });
+  test("keeps the whole matching passage when little room is left", async () => {
+    const h = harness();
+    const passage = `MATCH_START ${filler(470)}MATCH_END`;
+    h.invoke.mockImplementation(
+      memoryTools([
+        stored(1, `START ${filler(6_708)}`),
+        { ...stored(2, `${filler(9_000)}${passage}${filler(9_000)}`), passage },
+      ])
+    );
+    const block = String((await h.recall("Explain Atlas"))?.prependContext);
+    expect(block.length).toBeLessThanOrEqual(8000);
+    expect(block).toContain("truncated");
+    expect(block).toContain(passage);
+  });
   test("historical captures keep user evidence but never replay generated answers", async () => {
     const h = harness();
     const old = stored(

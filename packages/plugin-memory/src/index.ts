@@ -89,11 +89,17 @@ function quotedExcerpt(text: string, budget: number, passage = ""): string {
   const match = passage ? text.indexOf(passage) : -1;
   let keep = budget - quoted(marker).length - 2;
   while (keep > 0) {
-    const head = Math.floor(keep / 3);
+    const third = Math.floor(keep / 3);
+    const leftOut =
+      match >= 0 &&
+      match + passage.length > third &&
+      match < text.length - (keep - third);
+    // The opening gives way when the passage needs more than its share.
+    const head = leftOut
+      ? Math.min(third, Math.max(0, keep - passage.length))
+      : third;
     const rest = keep - head;
     const ending = text.length - rest;
-    const leftOut =
-      match >= 0 && match + passage.length > head && match < ending;
     const around = match - Math.max(0, Math.floor((rest - passage.length) / 2));
     const from = leftOut ? Math.min(around, ending) : ending;
     const excerpt = quoted(
