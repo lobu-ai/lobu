@@ -1,10 +1,11 @@
 import type { ConfigActorSource } from '../utils/apply-context';
 import { ToolUserError } from '../utils/errors';
 import { APIError, type BetterAuthPlugin } from 'better-auth';
-import { createAuthMiddleware } from 'better-auth/api';
+import { createAuthMiddleware, isAPIError } from 'better-auth/api';
 import { type DbClient, getDb } from '../db/client';
-import { insertWorkspaceChangeEventInTransaction, recordLifecycleEvent } from '../utils/insert-event';
-import { updateMemberEntityAccess } from '../utils/member-entity';
+import { insertWorkspaceChangeEventInTransaction, recordLifecycleEvent, recordWorkspaceChangeEvent } from '../utils/insert-event';
+import logger from '../utils/logger';
+import { deleteMemberEntity, updateMemberEntityAccess } from '../utils/member-entity';
 import { withEntityWriteTransaction } from '../utils/entity-management';
 
 import type { RequestSession } from './organization-delete';
@@ -63,11 +64,37 @@ export async function removeMemberInTransaction(
   }, sql);
 }
 
+/**
+ * What follows once Better Auth itself has deleted a membership, by removal or
+ * because the person left: the audit entries, and the end of their `$member`
+ * record. `user` is the former member, not always the acting user.
+ */
+export async function recordMemberDeparture(
+  organizationId: string, memberId: string, user: { id: string; name: string | null; email: string },
+): Promise<void> {
+  // Audit first so the removal survives a failure to retire the record.
+  const summary = `Member "${user.name || 'a member'}" removed`;
+  recordWorkspaceChangeEvent({
+    organizationId, resourceKind: 'member', resourceId: memberId, op: 'deleted',
+    summary, state: null, actorSource: 'ui', hasLifecycleEvent: true,
+  });
+  try {
+    await deleteMemberEntity(organizationId, user);
+  } catch (err) {
+    logger.error({ err, organizationId, userId: user.id }, '[Auth] Failed to retire the $member entity of a former member');
+  }
+  recordLifecycleEvent({
+    organizationId, entityType: 'member', op: 'deleted', entityId: user.id, summary,
+    extra: { member_id: memberId }, matchFields: { actor_source: 'ui' },
+  });
+}
+
+const LEAVE_PATH = '/organization/leave';
 const UPDATE_MEMBER_ROLE_PATH = '/organization/update-member-role';
 const MEMBER_WRITE_PATHS = new Set([
   UPDATE_MEMBER_ROLE_PATH, '/organization/invite-member', '/organization/cancel-invitation',
   '/organization/remove-member', '/organization/accept-invitation',
-  '/organization/reject-invitation', '/organization/leave',
+  '/organization/reject-invitation', LEAVE_PATH,
 ]);
 
 // Preserve Better Auth's existing endpoint and session checks, while routing
@@ -107,6 +134,16 @@ const memberRoleHook = (resolveRequestSession: (headers: Headers) => Promise<Req
   }
 });
 
+/** Better Auth runs no organization hook when a person leaves by themselves. */
+const leaveHook = createAuthMiddleware(async (ctx) => {
+  const member = ctx.context.returned as { id: string; organizationId: string; userId: string } | undefined;
+  if (!member || isAPIError(member)) return;
+  const [user] = await getDb()<{ id: string; name: string | null; email: string }>`
+    SELECT id, name, email FROM "user" WHERE id = ${member.userId}
+  `;
+  if (user) await recordMemberDeparture(member.organizationId, member.id, user);
+});
+
 // Sibling before hooks cannot see the bearer plugin's header rewrite, so
 // resolve through the full getSession API even though bearer() runs first.
 // A plugin rather than a top-level hook lets the deletion guard run first.
@@ -115,6 +152,7 @@ export function memberRolePlugin(resolveRequestSession: (headers: Headers) => Pr
     id: 'member-roles',
     hooks: {
       before: [{ matcher: (ctx) => MEMBER_WRITE_PATHS.has(ctx.path ?? ""), handler: memberRoleHook(resolveRequestSession) }],
+      after: [{ matcher: (ctx) => ctx.path === LEAVE_PATH, handler: leaveHook }],
     },
   } satisfies BetterAuthPlugin;
 }
