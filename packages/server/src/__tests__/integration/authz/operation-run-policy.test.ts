@@ -1124,6 +1124,28 @@ describe('operation policy at durable dispatch', () => {
     });
   });
 
+  it('a worker poll moves past a run whose operation is gone while the connector description cannot load', async () => {
+    await sql`UPDATE connector_definitions SET openapi_config = ${sql.json({ specUrl: 'http://127.0.0.1:1/openapi.json' })}
+      WHERE organization_id = ${organizationId} AND key = ${connectorKey}`;
+    await sql`UPDATE write_policy_action_effects SET effect = 'auto' WHERE policy_id = ${askConnectorRuleId}`;
+    const gone = await run({ operation: 'renamed-away' });
+    const waiting = await run({ operation: 'scroll' });
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.set('workerAuthMode', 'trusted');
+      c.set('workerUserId', null);
+      c.set('workerOrgIds', null);
+      await next();
+    });
+    app.post('/poll', pollWorkerJob);
+    const polled = await app.request('/poll', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ worker_id: 'policy-dispatch-worker', capabilities: {}, wait_seconds: 0 }),
+    }, {} as Env);
+    expect(await polled.json()).toMatchObject({ run_id: waiting });
+    expect(await state(gone)).toMatchObject({ status: 'cancelled' });
+  });
+
   it('returns pending approval to the device waiter even after its caller aborts', async () => {
     const id = await run({ approval: 'pending' });
     const controller = new AbortController();

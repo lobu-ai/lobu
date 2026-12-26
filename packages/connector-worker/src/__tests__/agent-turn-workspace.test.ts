@@ -69,6 +69,8 @@ describe("createWorkspace tools", () => {
       'out="$(cd app && npm install left-pad 2>&1)"; echo done',
       'out="$( (cd app; ls); echo "$(true)"; npm install left-pad)"',
       'out="`cd app; npm install left-pad`"',
+      'out="`echo \\`npm install left-pad\\``"',
+      'out="`echo \\$(npm install left-pad)`"',
     ]) {
       await expect(run(t.bash, { command })).rejects.toThrow("DIRECT PACKAGE INSTALL BLOCKED");
     }

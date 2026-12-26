@@ -290,6 +290,20 @@ export function splitShellCommands(command: string): string[] {
       continue;
     }
 
+    // Backticks strip one level of escaping before running their body, so an
+    // escaped `$` or backtick inside them opens a nested substitution.
+    if (
+      ch === "\\" &&
+      substitution?.close === "`" &&
+      (next === "$" || next === "`")
+    ) {
+      if (next === "`") {
+        push();
+        i++;
+      }
+      continue;
+    }
+
     // Any other outside-quote backslash escapes the next character, making an
     // escaped metacharacter literal data — `echo foo\; nix run` is ONE `echo`,
     // not two commands. Consume both so the escaped `;`/`|`/`&` is not read as
