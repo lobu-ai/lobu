@@ -48,10 +48,10 @@ const HEAL_MIGRATIONS = [
 	},
 	{
 		// The newest concurrent-index migration.
-		files: ["20261222060001_events_automation_version_id.sql"],
-		index: "idx_events_automation_version_id",
+		files: ["20261226140000_events_live_org_content_trgm.sql"],
+		index: "idx_events_live_org_content_trgm",
 		seedSql: `
-      CREATE INDEX IF NOT EXISTS idx_events_automation_version_id
+      CREATE INDEX IF NOT EXISTS idx_events_live_org_content_trgm
         ON events (id)
     `,
 	},

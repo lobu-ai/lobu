@@ -1487,6 +1487,8 @@ export async function createAuthRun(params: {
   connectorKey: string;
   authProfileId: number;
   createdByUserId: string;
+  /** The device the connection is pinned to, which is then where its sign-in may run. */
+  deviceWorkerId: string | null;
 }, db: DbClient = getDb()): Promise<number> {
   const sql = db;
 
@@ -1515,10 +1517,10 @@ export async function createAuthRun(params: {
     const inserted = await sql`
       INSERT INTO runs (
         organization_id, run_type, connector_key, connector_version, connector_artifact_hash,
-        auth_profile_id, created_by_user_id, approval_status, status, created_at
+        auth_profile_id, created_by_user_id, target_device_worker_id, approval_status, status, created_at
       ) VALUES (
         ${params.organizationId}, 'auth', ${params.connectorKey}, ${connectorVersion}, ${resolved.manifestHash},
-        ${params.authProfileId}, ${params.createdByUserId}, 'auto', 'pending', current_timestamp
+        ${params.authProfileId}, ${params.createdByUserId}, ${params.deviceWorkerId}::uuid, 'auto', 'pending', current_timestamp
       )
       RETURNING id
     `;

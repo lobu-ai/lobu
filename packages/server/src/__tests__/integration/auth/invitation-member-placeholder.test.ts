@@ -314,4 +314,45 @@ describe("a $member record that shows another person's email", () => {
 		expect(await holderState()).toEqual(before);
 		expect(await otherRecords()).toEqual([]);
 	});
+
+	it.each(["remove-member", "leave"])("retires the record of a person who goes through %s, whatever address it shows", async (path) => {
+		const sql = getTestDb();
+		const [holder] = await sql<{ id: string }>`SELECT id FROM "user" WHERE email = 'moved@test.example.com'`;
+		const joined = await post(`/api/${org.slug}/join`, { cookie: newcomer.cookie, body: {} });
+		expect(joined.status).toBe(200);
+		const newcomerRecord = await otherRecords();
+
+		const response = await post(`/api/auth/organization/${path}`, {
+			cookie: path === "leave" ? (await createTestSession(holder.id)).cookieHeader : ownerCookie,
+			body: { organizationId: org.id, memberIdOrEmail: "moved@test.example.com" },
+		});
+
+		expect(response.status).toBe(200);
+		const { record, claims } = await holderState();
+		expect(record[0].deleted_at).not.toBeNull();
+		expect(claims.every((claim) => claim.deleted_at !== null)).toBe(true);
+		// The person who has the address now keeps theirs.
+		expect(newcomerRecord).toHaveLength(1);
+		expect(await otherRecords()).toEqual(newcomerRecord);
+		const audit = await sql`
+      SELECT origin_type FROM events WHERE organization_id = ${org.id} AND origin_type = 'workspace_member_deleted'
+    `;
+		expect(audit).toHaveLength(1);
+	});
+
+	it.each(["reject", "cancel"])("keeps the record of a person who joined on their own before the %s of their invitation", async (action) => {
+		const invitationId = await invite();
+		const joined = await post(`/api/${org.slug}/join`, { cookie: newcomer.cookie, body: {} });
+		expect(joined.status).toBe(200);
+		const before = await otherRecords();
+		expect(before).toMatchObject([{ user_ids: [newcomer.id] }]);
+
+		const response = await post(`/api/auth/organization/${action}-invitation`, {
+			cookie: action === "reject" ? newcomer.cookie : ownerCookie,
+			body: { invitationId },
+		});
+
+		expect(response.status).toBe(200);
+		expect(await otherRecords()).toEqual(before);
+	});
 });

@@ -231,8 +231,10 @@ function buildContentQuery(opts: {
  * key: a connector feed sync writes many unrelated source items under one run,
  * so expanding by run would make a permalink for one item return the whole
  * batch. Operation lifecycle rows already carry explicit supersede edges.
- * Chains are bounded (normally 2–3 hops; the forward edge is uniquely indexed),
- * so the recursion terminates cheaply.
+ * Most chains are 2–3 hops, but a source item that keeps being re-synced collects
+ * thousands of versions, so the walk carries only the requested id: each event is
+ * then visited once per request. Carrying a value that changes along the way (the
+ * lowest id so far) re-walks the whole chain for every version.
  *
  * `$1` must be a bigint[] bind param of the requested ids. Emits a CTE named
  * `resolved_ids(id, chain_key)` — `id` is an event id in a resolved chain and
@@ -248,23 +250,23 @@ const RESOLVED_IDS_CTE = `
     -- chain shares regardless of which id the caller entered from.
     SELECT walked.id, 'ev:' || walked.root AS chain_key
     FROM (
-      WITH RECURSIVE lineage(id, root) AS (
-        -- Seed each requested id with itself as the provisional root; MIN()
-        -- over the connected component finalizes the oldest ancestor below.
-        SELECT s.id, s.id AS root
+      WITH RECURSIVE lineage(id, seed) AS (
+        SELECT s.id, s.id AS seed
         FROM events s
         WHERE s.id = ANY($1::bigint[])
         UNION
-        SELECT nxt.id, LEAST(l.root, nxt.id)
+        SELECT nxt.id, l.seed
         FROM lineage l
         JOIN events cur ON cur.id = l.id
         JOIN events nxt
           ON nxt.id = cur.superseded_by        -- forward: newer
           OR nxt.id = cur.supersedes_event_id  -- backward: older
       )
-      -- A component can be reached from multiple seeds / hop orders; collapse to
-      -- one row per event with the smallest root so the chain key is stable.
-      SELECT id, MIN(root) AS root FROM lineage GROUP BY id
+      -- The oldest event a seed reaches is its chain's root. Several seeds can
+      -- share a chain; collapse to one row per event so the chain key is stable.
+      SELECT id, MIN(root) AS root
+      FROM (SELECT id, MIN(id) OVER (PARTITION BY seed) AS root FROM lineage) rooted
+      GROUP BY id
     ) walked
   )
 `;

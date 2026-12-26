@@ -30,7 +30,7 @@ import { notifyInvitationReceived } from "../notifications/triggers";
 import { recordLifecycleEvent, recordWorkspaceChangeEvent } from "../utils/insert-event";
 import logger from "../utils/logger";
 import {
-	deleteMemberEntity,
+	deleteInviteeEntity,
 	ensureMemberEntity,
 	updateMemberEntityStatus,
 } from "../utils/member-entity";
@@ -54,7 +54,7 @@ import {
 	withAuthRequestScope,
 } from "./endpoint-error-log";
 import { withGenericOAuthRoutes } from "./generic-oauth-routes";
-import { memberRolePlugin } from "./member-roles";
+import { memberRolePlugin, recordMemberDeparture } from "./member-roles";
 import { bindOAuthOrganization } from "./oauth-organization-context";
 import { workspaceDeletionPlugin } from "./organization-delete";
 import { findExistingPersonalOrg } from "./personal-org-provisioning";
@@ -605,37 +605,7 @@ export async function createAuth(
 						}
 					},
 					afterRemoveMember: async ({ member, user, organization: org }) => {
-						// The member row is already deleted when this hook fires. Audit
-						// first so the removal survives projection drift. `user` is the
-						// removed member (subject), not the acting session user.
-						recordWorkspaceChangeEvent({
-							organizationId: org.id,
-							resourceKind: "member",
-							resourceId: member.id,
-							op: "deleted",
-							summary: `Member "${user.name || 'a member'}" removed`,
-							state: null,
-							actorSource: "ui",
-							hasLifecycleEvent: true,
-						});
-						try {
-							await deleteMemberEntity(org.id, user.email);
-						} catch (err) {
-							console.error(
-								"[Auth] Failed to clean up $member entity after removeMember:",
-								err,
-							);
-						}
-						// Outside the try for the same reason as in afterAddMember.
-						recordLifecycleEvent({
-							organizationId: org.id,
-							entityType: "member",
-							op: "deleted",
-							entityId: user.id,
-							summary: `Member "${user.name || 'a member'}" removed`,
-							extra: { member_id: member.id },
-							matchFields: { actor_source: "ui" },
-						});
+						await recordMemberDeparture(org.id, member.id, user);
 					},
 					afterCreateInvitation: async ({
 						invitation,
@@ -710,7 +680,7 @@ export async function createAuth(
 							createdBy: cancelledBy.id,
 						});
 						try {
-							await deleteMemberEntity(org.id, invitation.email);
+							await deleteInviteeEntity(org.id, invitation.email);
 						} catch (err) {
 							console.error(
 								"[Auth] Failed to delete $member entity after cancelInvitation:",
@@ -738,7 +708,7 @@ export async function createAuth(
 							createdBy: user.id,
 						});
 						try {
-							await deleteMemberEntity(org.id, invitation.email);
+							await deleteInviteeEntity(org.id, invitation.email);
 						} catch (err) {
 							console.error(
 								"[Auth] Failed to delete $member entity after rejectInvitation:",

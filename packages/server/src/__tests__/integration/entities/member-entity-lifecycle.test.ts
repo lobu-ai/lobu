@@ -85,7 +85,7 @@ describe('$member entity lifecycle projections', () => {
       });
     }
 
-    await deleteMemberEntity(first.id, user.email);
+    await deleteMemberEntity(first.id, user);
 
     expect((await memberRow(first.id, user.email)).deleted_at).not.toBeNull();
     expect((await memberRow(second.id, user.email)).deleted_at).toBeNull();
@@ -106,7 +106,7 @@ describe('$member entity lifecycle projections', () => {
     const subject = { userId: user.id, email: user.email, name: 'Returning Member', role: 'member' };
     const first = await provisionMemberAndCoreIdentities(organization.id, subject);
 
-    await deleteMemberEntity(organization.id, user.email);
+    await deleteMemberEntity(organization.id, user);
 
     const sql = getTestDb();
     const retired = await sql<{ namespace: string; deleted_at: Date | null }>`

@@ -3026,8 +3026,8 @@ async function queryEntities(
       // content-search/search-path.ts: `packages/server` runs `fetch_types:
       // false`, so an uncast placeholder leaves postgres.js without a type to
       // infer. `similarity()` returns `real`; `real > numeric` resolves fine.
-      // No index is lost by parameterizing: the only trigram index in the
-      // schema is `idx_events_raw_content_trgm` on `events.payload_text`, and
+      // No index is lost by parameterizing: the only trigram indexes in the
+      // schema are on `events.payload_text`, and
       // the sole index on this column, `idx_entities_name`, is a BTREE over
       // `lower(name)` — a btree can never serve `similarity()` at any
       // threshold, literal or bound. It still serves the `LOWER(e.name) =

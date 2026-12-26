@@ -393,18 +393,9 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     "WAWebSendReactionMsg",
     "WAWebReactionAction",
   ];
-  const REVOKE_MODULES = [
-    "WAWebChatSendMessages",
-    "WAWebRevokeMsgAction",
-    "WAWebDeleteChatAction",
-    "WAWebRevokeMessage",
-  ];
+  const REVOKE_MODULES = ["WAWebChatSendMessages"];
   const EDIT_MODULES = ["WAWebSendMessageEditAction", "WAWebEditMessage"];
-  const DRAFT_MODULES = [
-    "WAWebChatDraftUtils",
-    "WAWebSetDraft",
-    "WAWebComposeBoxActions",
-  ];
+  const DRAFT_MODULES = ["WAWebUpdateDraftMessageChatAction"];
 
   function modelData(model) {
     return model?.attributes ?? model?._data ?? model ?? {};
@@ -789,6 +780,10 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
         reason: "whatsapp_runtime_unavailable",
       };
     }
+    // A signed-out visitor is sent to /login/, which never loads the stores.
+    if (location.pathname.startsWith("/login")) {
+      return { ready: false, state: "logged_out", reason: "login_page" };
+    }
     const collections = requireFirst(["WAWebCollections"]);
     if (!collections?.Msg || !collections?.Chat) {
       return {
@@ -806,6 +801,12 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     if (!me && qrVisible) {
       return { ready: false, state: "logged_out", reason: "qr_code_visible" };
     }
+    // A phone sees "Continue to WhatsApp Web" before any QR code, so read
+    // WhatsApp's own verdict: a page that is still starting says UNLAUNCHED.
+    const socket = requireFirst(["WAWebSocketModel"])?.Socket;
+    if (!me && socket?.state === "UNPAIRED") {
+      return { ready: false, state: "logged_out", reason: "device_unpaired" };
+    }
     if (!me) {
       return {
         ready: false,
@@ -818,7 +819,6 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     // Current WhatsApp exposes account and transport state separately. An
     // authenticated account can retain hydrated stores while its stream is
     // disconnected; those cached messages are not a successful live read.
-    const socket = requireFirst(["WAWebSocketModel"])?.Socket;
     const connection =
       socket ??
       requireFirst(["WAWebSocketState", "WAWebConn", "WAWebConnectionState"]);
@@ -942,11 +942,7 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
       search_messages:
         hasFunction(search, ["searchMessages", "searchMsgs", "search"]) ||
         Boolean(requireFirst(["WAWebCollections"])?.Msg),
-      draft_message: hasFunction(draft, [
-        "setDraft",
-        "setChatDraft",
-        "saveDraft",
-      ]),
+      draft_message: hasFunction(draft, ["updateDraftMessageChat"]),
       // `addAndSendTextMsg` is the two-step API's delivery half; a build that
       // offers only that pair can still send, so probing for the one-shot
       // names alone would report the capability unavailable while it works.
@@ -960,7 +956,7 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
         "sendReactionToMsg",
         "sendReaction",
       ]),
-      revoke_message: hasFunction(revoke, ["sendRevokeMsgs", "revokeMessage"]),
+      revoke_message: hasFunction(revoke, ["sendRevokeMsgs"]),
     };
   }
 
@@ -1301,49 +1297,11 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     const chat = await resolveChat(collections, input);
     const text = String(input?.text ?? "");
     if (!text.trim()) throw new RequestError("invalid_request", "text is required");
-    const draft = {
-      body: text,
-      timestamp: Math.floor(Date.now() / 1_000),
-      type: "chat",
-      mentionedJidList: [],
-      quotedMsg: null,
-    };
-    const module = requireFirst(DRAFT_MODULES);
-    let applied = false;
-    for (const fn of [
-      module?.setDraft,
-      module?.setChatDraft,
-      module?.saveDraft,
-    ]) {
-      if (typeof fn !== "function") continue;
-      try {
-        assertAccount(account);
-        await fn.call(module, chat, draft);
-        applied = true;
-        break;
-      } catch {
-        try {
-          assertAccount(account);
-          await fn.call(module, draft, chat);
-          applied = true;
-          break;
-        } catch {
-          /* WhatsApp's private module graph throws freely; a miss is not fatal. */
-        }
-      }
-    }
-    if (!applied && typeof chat?.setDraft === "function") {
-      assertAccount(account);
-      await chat.setDraft(draft);
-      applied = true;
-    }
-    if (!applied)
-      throw new Error(
-        "WhatsApp draft capability is unavailable in this web build"
-      );
-    const stored = modelData(chat).draft ?? chat.get?.("draft") ?? null;
-    if (!stored || typeof stored !== "object" || stored.body !== text) {
-      throw new Error("WhatsApp rejected the persistent draft shape");
+    const draft = { text, timestamp: Math.floor(Date.now() / 1_000) };
+    assertAccount(account);
+    await requireFirst(DRAFT_MODULES).updateDraftMessageChat(chat.id, draft);
+    if (chat.draftMessage?.text !== text) {
+      throw new Error("WhatsApp did not keep the draft");
     }
     return {
       drafted: true,
@@ -1583,20 +1541,15 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
         "WhatsApp did not affirm that this message is currently revokable"
       );
     const module = requireFirst(REVOKE_MODULES);
-    const fn =
-      module?.sendRevokeMsgs ??
-      module?.sendRevoke ??
-      module?.revokeMessage ??
-      message?.sendRevoke ??
-      message?.revoke;
-    if (typeof fn !== "function")
+    const chat = requireFirst(["WAWebFrontendMsgGetters"])?.getChat?.(message);
+    if (typeof module?.sendRevokeMsgs !== "function" || !chat)
       throw new Error(
         "WhatsApp revoke capability is unavailable in this web build"
       );
     assertAccount(account);
-    if (fn === message?.sendRevoke || fn === message?.revoke)
-      await fn.call(message);
-    else await fn.call(module, [message], modelData(message).id?.remote);
+    // `sendRevokeMsgs(chat, messages, clearMedia)` keeps its in-flight promise
+    // on the chat, so anything but the chat model throws.
+    await module.sendRevokeMsgs(chat, { type: "message", list: [message] }, true);
     await waitForPostState(() => {
       const row = modelData(message);
       return Boolean(row.isRevoked || row.revoked || row.type === "revoked");

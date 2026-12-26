@@ -290,6 +290,43 @@ describe('getContent > content_ids resolves the full supersede chain', () => {
     expect(result.chain_total).toBe(1);
   });
 
+  // A source item the connector re-reads for months collects thousands of
+  // versions. The walk must stay proportional to the chain: one that re-visits
+  // it for every version ran past the read's statement timeout.
+  it('reads a page of a chain with thousands of versions, from any version', { timeout: 15_000 }, async () => {
+    const sql = getTestDb();
+    const versions = 3000;
+    const inserted = await sql<{ id: number }[]>`
+      INSERT INTO events (
+        organization_id, origin_id, title, payload_type, payload_text,
+        semantic_type, occurred_at, created_at
+      )
+      SELECT ${org.id}, 'long-chain', 'long chain v' || n, 'text', 'version ' || n,
+             'content', TIMESTAMPTZ '2026-07-06T00:00:00Z' + n * INTERVAL '1 second', NOW()
+      FROM generate_series(1, ${versions}::int) AS n
+      ORDER BY n
+      RETURNING id`;
+    const ids = inserted.map((row) => Number(row.id)).sort((a, b) => a - b);
+    await sql`
+      UPDATE events e
+      SET supersedes_event_id = linked.previous, superseded_by = linked.next
+      FROM (
+        SELECT id, LAG(id) OVER (ORDER BY id) AS previous, LEAD(id) OVER (ORDER BY id) AS next
+        FROM events WHERE organization_id = ${org.id} AND origin_id = 'long-chain'
+      ) linked
+      WHERE e.id = linked.id`;
+
+    const result = await getContent(
+      { content_ids: [ids[0], ids[1500], ids[versions - 1]], limit: 100, offset: 2900 } as never,
+      {} as never,
+      ctx
+    );
+
+    expect(result.content.map((c) => c.id)).toEqual(ids.slice(2900));
+    expect(result.total).toBe(versions);
+    expect(result.chain_total).toBe(1);
+  });
+
   // #2050: a manual `classifiers.classify` writes to event_classifications, but
   // the exact content_ids read hard-coded `'{}'::jsonb as classifications`, so
   // the applied classification was invisible on read-back. It must now surface.
