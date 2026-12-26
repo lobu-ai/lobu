@@ -1164,6 +1164,8 @@ describe("executeAgentTurnRun streaming", () => {
    */
   test("fails honestly when tool traces exceed the retained receipt capacity instead of dropping them", async () => {
     const reported: Reported = { calls: [] };
+    const beats: HeartbeatCall[] = [];
+    let beatsDuringTurn = 0;
     const executor: SyncExecutor = {
       execute: async (_code, _job, hooks) => {
         for (let i = 0; i < TURN_TOOL_EVENT_QUEUE_MAX + 5; i += 1) {
@@ -1181,6 +1183,7 @@ describe("executeAgentTurnRun streaming", () => {
             output: `out-${i}`,
           });
         }
+        beatsDuringTurn = beats.length;
         return {
           mode: "agent_turn",
           turn: { text: "done", stopReason: "stop", usage: null, consumedInputs: [], sessionJsonl: SESSION_JSONL },
@@ -1190,12 +1193,15 @@ describe("executeAgentTurnRun streaming", () => {
 
     // Silent beats, so nothing drains: the queue itself must hold the line.
     const outcome = await executeAgentTurnRun(
-      fakeClient(reported, undefined, "silent") as never,
+      fakeClient(reported, beats, "silent") as never,
       turnJob(),
       {},
       cfgWith(executor)
     );
 
+    // One drain beat that retires nothing is enough: each more would hold the
+    // completion for up to another heartbeat timeout.
+    expect(beats.length - beatsDuringTurn).toBe(1);
     expect(outcome.error).toMatch(/retained tool receipt capacity/);
     expect(reported.calls).toHaveLength(1);
     const completion = reported.calls[0]!;
@@ -1360,6 +1366,17 @@ describe("executeAgentTurnRun streaming", () => {
  * discards a finished answer, and 409s if the first attempt had landed.
  */
 describe("executeAgentTurnRun completion delivery", () => {
+  let timer: { mockRestore: () => void };
+
+  // The 1s, 2s and 4s pauses between delivery attempts fire at once.
+  beforeEach(() => {
+    const realSetTimeout = globalThis.setTimeout;
+    timer = spyOn(globalThis, "setTimeout").mockImplementation(((handler, delay, ...args) =>
+      realSetTimeout(handler, [1000, 2000, 4000].includes(delay ?? 0) ? 0 : delay, ...args)) as typeof setTimeout);
+  });
+
+  afterEach(() => timer.mockRestore());
+
   const finished = () =>
     executorReturning({
       mode: "agent_turn",
@@ -1450,7 +1467,7 @@ describe("executeAgentTurnRun completion delivery", () => {
     expect(outcome.error).toBeDefined();
     expect(reported.calls.map((call) => call.status)).toEqual(Array(4).fill(status));
     for (const call of reported.calls) expect(call).toEqual(reported.calls[0]);
-  }, 15_000);
+  });
 });
 
 describe("agent turn tracing outcomes", () => {

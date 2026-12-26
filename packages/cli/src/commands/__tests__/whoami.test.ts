@@ -55,6 +55,17 @@ describe("whoamiCommand --json", () => {
     expect(result.hasWorkerToken).toBe(false);
   });
 
+  test("an IPv6 loopback context is local", async () => {
+    spyOn(internal, "resolveContext").mockResolvedValue({
+      name: "local",
+      url: "http://[::1]:8787",
+      source: "config",
+    });
+    await whoamiCommand({ json: true });
+
+    expect(parseJsonOutput().local).toBe(true);
+  });
+
   test("emits session fields after refresh", async () => {
     spyOn(internal, "refreshCredentials").mockResolvedValue({
       accessToken: "session-token",

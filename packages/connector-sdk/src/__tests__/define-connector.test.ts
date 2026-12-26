@@ -63,6 +63,22 @@ describe("defineConnector", () => {
 		});
 	});
 
+	test("keeps every metadata field and drops only the handlers", () => {
+		const agentTooling = { nix: { packages: ["gh"] } };
+		const Tooling = defineConnector({
+			key: "test_tooling", name: "Test tooling", version: "1.0.0",
+			kind: "integration",
+			agentTooling,
+			authenticate: async () => ({ credentials: {} }),
+			query: async () => ({ rows: [] }),
+		});
+		expect(new Tooling().definition).toEqual({
+			key: "test_tooling", name: "Test tooling", version: "1.0.0",
+			kind: "integration",
+			agentTooling,
+		});
+	});
+
 	test("returns a ConnectorRuntime subclass the worker can detect", () => {
 		expect(isConnectorRuntimeClass(Github)).toBe(true);
 		expect(new Github()).toBeInstanceOf(ConnectorRuntime);

@@ -1,5 +1,5 @@
-import { apiBaseFromContextUrl } from "../../../internal/api-client.js";
 import {
+  apiUrlToGatewayOrigin,
   DEFAULT_CONTEXT_NAME,
   loadContextConfig,
 } from "../../../internal/context.js";
@@ -7,6 +7,7 @@ import { loadCredentials } from "../../../internal/credentials.js";
 import { ValidationError } from "../../memory/_lib/errors.js";
 import { ApplyClient, type RemoteConnectorDefinition } from "./client.js";
 import type { DesiredState } from "./desired-state.js";
+import { locallyDeclaredConnectorKeys } from "./shared.js";
 
 type CatalogLoader = (
   organizationSlug: string
@@ -84,13 +85,7 @@ export async function hydrateManagedConnectorCatalog(
   const localByKey = new Map(
     localCatalog.map((definition) => [definition.key, definition])
   );
-  const locallyDeclared = new Set<string>();
-  for (const definition of state.connectors.definitions) {
-    if (definition.key) locallyDeclared.add(definition.key);
-    if (definition.declaredKeyHint) {
-      locallyDeclared.add(definition.declaredKeyHint);
-    }
-  }
+  const locallyDeclared = locallyDeclaredConnectorKeys(state);
 
   const requested = new Map<string, Map<string, string[]>>();
   for (const connection of state.connectors.connections) {
@@ -207,7 +202,7 @@ export async function loadManagedCloudConnectorCatalog(
   }
   return new ApplyClient(
     {
-      apiBaseUrl: apiBaseFromContextUrl(cloudUrl),
+      apiBaseUrl: apiUrlToGatewayOrigin(cloudUrl),
       orgSlug: organizationSlug,
       token: null,
     },
@@ -227,17 +222,8 @@ export async function isManagedCloudTarget(
   const envUrl = process.env.LOBU_CLOUD_URL?.trim();
   if (envUrl) candidates.push(envUrl);
 
-  let target: string;
-  try {
-    target = apiBaseFromContextUrl(apiBaseUrl);
-  } catch {
-    return false;
-  }
-  return candidates.some((candidate) => {
-    try {
-      return apiBaseFromContextUrl(candidate) === target;
-    } catch {
-      return false;
-    }
-  });
+  const target = apiUrlToGatewayOrigin(apiBaseUrl);
+  return candidates.some(
+    (candidate) => apiUrlToGatewayOrigin(candidate) === target
+  );
 }

@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -350,6 +350,24 @@ describe('dispatchAutomationResumeLoop (ported DispatcherResumeTests)', () => {
 });
 
 describe('deliverExitReport (delivery retry + classification)', () => {
+  const pauses = [2000, 4000, 8000, 16000, 32000];
+  let delays: number[];
+  let timer: { mockRestore: () => void };
+
+  // The pauses between delivery attempts fire at once; each attempt's own
+  // timeout keeps its length.
+  beforeEach(() => {
+    delays = [];
+    const realSetTimeout = globalThis.setTimeout;
+    timer = spyOn(globalThis, 'setTimeout').mockImplementation(((handler, delay, ...args) => {
+      const pause = pauses.includes(delay ?? 0);
+      if (pause) delays.push(delay ?? 0);
+      return realSetTimeout(handler, pause ? 0 : delay, ...args);
+    }) as typeof setTimeout);
+  });
+
+  afterEach(() => timer.mockRestore());
+
   function fakeClient(script: (Error | CompleteAutomationResponse)[]) {
     const calls: number[] = [];
     const client = {
@@ -403,23 +421,10 @@ describe('deliverExitReport (delivery retry + classification)', () => {
       ...Array.from({ length: 5 }, () => new WorkerHttpError(503, '/x', 'upstream')),
       lastResponse,
     ]);
-    const delays: number[] = [];
-    const realSetTimeout = globalThis.setTimeout;
-    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((handler, delay, ...args) => {
-      delays.push(delay ?? 0);
-      return realSetTimeout(handler, 0, ...args);
-    }) as typeof setTimeout);
-
-    try {
-      const report = await deliverExitReport(client, 7, okResult(), 3);
-      expect(report).toEqual(lastResponse instanceof Error ? null : lastResponse);
-      expect(calls).toEqual([3, 3, 3, 3, 3, 3]);
-      // The rest are each attempt's own timeout.
-      const pauses = [2000, 4000, 8000, 16000, 32000];
-      expect(delays.filter((delay) => pauses.includes(delay))).toEqual(pauses);
-    } finally {
-      timer.mockRestore();
-    }
+    const report = await deliverExitReport(client, 7, okResult(), 3);
+    expect(report).toEqual(lastResponse instanceof Error ? null : lastResponse);
+    expect(calls).toEqual([3, 3, 3, 3, 3, 3]);
+    expect(delays).toEqual(pauses);
   });
 });
 

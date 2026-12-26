@@ -15,7 +15,7 @@
 
 import type { NavigationConfig } from "@lobu/core/contracts/tools/navigation";
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import type { AgentSettings } from "@lobu/core";
 import { RECORD_KEY_ANNOTATION } from "@lobu/core/contracts/entity-reference";
@@ -28,7 +28,11 @@ import { Value } from "@sinclair/typebox/value";
 import chalk from "chalk";
 import { UNRESOLVED_MODEL_SUFFIX } from "../../../config/index.js";
 import { printText } from "../../../internal/output.js";
-import { renderTemplate } from "../../../utils/template.js";
+import {
+  renderTemplate,
+  scaffoldGitignore,
+  writeNewFile,
+} from "../../../utils/template.js";
 import type {
   ApplyClient,
   RemoteAgent,
@@ -620,7 +624,6 @@ function emitAutomation(
 function emitAuthProfile(
   p: RemoteAuthProfile,
   secrets: SecretCollector,
-  connectorHandles: Map<string, string>,
   authSchemas: Map<string, Record<string, unknown> | null | undefined>,
   imports: ImportTracker,
   minter: IdentMinter,
@@ -633,11 +636,9 @@ function emitAuthProfile(
   imports.use("defineAuthProfile");
   const interactive =
     p.profile_kind === "oauth_account" || p.profile_kind === "browser_session";
-  const connectorRef =
-    connectorHandles.get(p.connector_key) ?? str(p.connector_key);
   const fields: string[] = [
     `slug: ${str(p.slug)}`,
-    `connector: ${connectorRef}`,
+    `connector: ${str(p.connector_key)}`,
     `authKind: ${str(p.profile_kind)}`,
   ];
   if (p.display_name) fields.push(`name: ${str(p.display_name)}`);
@@ -693,7 +694,6 @@ function emitConnection(
   c: RemoteConnection,
   feeds: RemoteFeed[],
   authHandles: Map<string, string>,
-  connectorHandles: Map<string, string>,
   imports: ImportTracker,
   secrets: SecretCollector,
   minter: IdentMinter,
@@ -705,11 +705,9 @@ function emitConnection(
   // `secret("<CONN>_<KEY>")` placeholder so the generated config is applicable
   // (the real value goes in .env), mirroring the auth-profile credential path.
   const isByoChat = c.credential_mode === "byo";
-  const connectorRef =
-    connectorHandles.get(c.connector_key) ?? str(c.connector_key);
   const fields: string[] = [
     `slug: ${str(c.slug)}`,
-    `connector: ${connectorRef}`,
+    `connector: ${str(c.connector_key)}`,
   ];
   if (isByoChat) fields.push(`credentialMode: "byo"`);
   if (c.display_name) fields.push(`name: ${str(c.display_name)}`);
@@ -872,20 +870,41 @@ async function fetchOrgState(
       error: error instanceof Error ? error.message : String(error),
     }));
 
+  // The entity/relationship-type `list` endpoints also return *public* types
+  // from OTHER orgs (`o.visibility = 'public'`) so the UI can reference them —
+  // but a generated config must only DECLARE the types this org owns, or it
+  // emits dozens of foreign `defineEntityType()` blocks with colliding keys
+  // (e.g. `product` from several public orgs) that won't apply. Mirror apply's
+  // `ownsDefinition` guard. `$`-prefixed types (e.g. `$member`) are server-
+  // provisioned system types that reject create — never declare them either.
+  // Rules that reference a non-owned type still render as a string ref
+  // (see `emitRelationshipType`), so cross-org bindings survive.
+  const ownsDefinition = (definitionOrgId: string | undefined): boolean =>
+    orgId === undefined ||
+    definitionOrgId === undefined ||
+    definitionOrgId === orgId;
+  const isOwnDeclarable = (d: {
+    slug: string;
+    organization_id?: string;
+  }): boolean => ownsDefinition(d.organization_id) && !d.slug.startsWith("$");
+
   // The relationship-type `list` action omits rules, so hydrate each type's
   // rules (list_rules) before emitting — otherwise the generated config drops
   // every `rules: [...]` binding and the round-trip is lossy. Best-effort per
   // type so one failure doesn't abort the whole bootstrap.
-  for (const rt of relationshipTypes) {
-    try {
-      const rules = await client.listRelationshipTypeRules(rt.slug);
-      if (rules.length > 0) {
-        rt.rules = rules.map((r) => ({ source: r.source, target: r.target }));
+  const ownRelationshipTypes = relationshipTypes.filter(isOwnDeclarable);
+  await Promise.all(
+    ownRelationshipTypes.map(async (rt) => {
+      try {
+        const rules = await client.listRelationshipTypeRules(rt.slug);
+        if (rules.length > 0) {
+          rt.rules = rules.map((r) => ({ source: r.source, target: r.target }));
+        }
+      } catch {
+        // leave rules undefined — emitRelationshipType simply omits the block
       }
-    } catch {
-      // leave rules undefined — emitRelationshipType simply omits the block
-    }
-  }
+    })
+  );
 
   const agents = await Promise.all(
     agentList
@@ -927,32 +946,14 @@ async function fetchOrgState(
       }))
   );
 
-  // The entity/relationship-type `list` endpoints also return *public* types
-  // from OTHER orgs (`o.visibility = 'public'`) so the UI can reference them —
-  // but a generated config must only DECLARE the types this org owns, or it
-  // emits dozens of foreign `defineEntityType()` blocks with colliding keys
-  // (e.g. `product` from several public orgs) that won't apply. Mirror apply's
-  // `ownsDefinition` guard. `$`-prefixed types (e.g. `$member`) are server-
-  // provisioned system types that reject create — never declare them either.
-  // Rules that reference a non-owned type still render as a string ref
-  // (see `emitRelationshipType`), so cross-org bindings survive.
-  const ownsDefinition = (definitionOrgId: string | undefined): boolean =>
-    orgId === undefined ||
-    definitionOrgId === undefined ||
-    definitionOrgId === orgId;
-  const isOwnDeclarable = (d: {
-    slug: string;
-    organization_id?: string;
-  }): boolean => ownsDefinition(d.organization_id) && !d.slug.startsWith("$");
-
   return {
     agents,
     entityTypes: entityTypes
       .filter(isOwnDeclarable)
       .sort((a, b) => a.slug.localeCompare(b.slug)),
-    relationshipTypes: relationshipTypes
-      .filter(isOwnDeclarable)
-      .sort((a, b) => a.slug.localeCompare(b.slug)),
+    relationshipTypes: ownRelationshipTypes.sort((a, b) =>
+      a.slug.localeCompare(b.slug)
+    ),
     automations,
     authProfiles: authProfiles
       .slice()
@@ -1067,7 +1068,6 @@ function generateProject(
 
   // Auth profiles + connections (connector key referenced by string — no local
   // connector source is exported, so connectors stay bare string refs).
-  const connectorHandles = new Map<string, string>();
   // connector_key → auth_schema, so auth profiles emit credentials keyed by the
   // connector's real schema fields (validated by `lobu apply`).
   const authSchemas = new Map<
@@ -1085,7 +1085,6 @@ function generateProject(
     const h = emitAuthProfile(
       p,
       secrets,
-      connectorHandles,
       authSchemas,
       imports,
       minter,
@@ -1111,7 +1110,6 @@ function generateProject(
       connection,
       feeds,
       authHandles,
-      connectorHandles,
       imports,
       secrets,
       minter,
@@ -1233,6 +1231,11 @@ export async function initFromOrg(opts: InitFromOrgOptions): Promise<void> {
   const state = await fetchOrgState(client, targetOrg?.id);
   const project = generateProject(orgSlug, orgName, state);
 
+  const wrote = ["lobu.config.ts"];
+  const kept: string[] = [];
+  const report = (name: string, written: boolean) =>
+    (written ? wrote : kept).push(name);
+
   // Write lobu.config.ts.
   await writeFile(
     join(targetDir, "lobu.config.ts"),
@@ -1242,9 +1245,10 @@ export async function initFromOrg(opts: InitFromOrgOptions): Promise<void> {
 
   // Write file-convention artifacts (agent dirs, skills, reactions).
   for (const file of project.files) {
-    const abs = join(targetDir, file.relPath);
-    await mkdir(resolve(abs, ".."), { recursive: true });
-    await writeFile(abs, file.body, "utf-8");
+    report(
+      file.relPath,
+      await writeNewFile(join(targetDir, file.relPath), file.body)
+    );
   }
 
   // Give coding agents the same config and verification contract as a blank
@@ -1254,17 +1258,18 @@ export async function initFromOrg(opts: InitFromOrgOptions): Promise<void> {
     PROJECT_NAME: projectName,
     GATEWAY_PORT: gatewayPort,
   };
-  await renderTemplate(
-    "AGENTS.md.tmpl",
-    templateVariables,
-    join(targetDir, "AGENTS.md")
-  );
-  await renderTemplate(
-    "TESTING.md.tmpl",
-    templateVariables,
-    join(targetDir, "TESTING.md")
-  );
-  await renderTemplate(".gitignore.tmpl", {}, join(targetDir, ".gitignore"));
+  for (const name of ["AGENTS.md", "TESTING.md"]) {
+    report(
+      name,
+      await renderTemplate(
+        `${name}.tmpl`,
+        templateVariables,
+        join(targetDir, name)
+      )
+    );
+  }
+  await scaffoldGitignore(targetDir);
+  wrote.push(".gitignore");
 
   // Unlike cloud, the embedded runtime needs a stable local encryption key.
   // Make the inverse-apply scaffold bootable without asking the user to invent
@@ -1284,6 +1289,7 @@ export async function initFromOrg(opts: InitFromOrgOptions): Promise<void> {
   const envPath = join(targetDir, ".env");
   await writeFile(envPath, localEnv, { encoding: "utf-8", mode: 0o600 });
   await chmod(envPath, 0o600).catch(() => undefined);
+  wrote.push(".env");
 
   // .env.example listing the write-only secret var names.
   if (project.envVars.length > 0) {
@@ -1294,21 +1300,23 @@ export async function initFromOrg(opts: InitFromOrgOptions): Promise<void> {
       ...project.envVars.map((v) => `${v}=`),
       "",
     ].join("\n")}`;
-    await writeFile(join(targetDir, ".env.example"), body, "utf-8");
+    report(
+      ".env.example",
+      await writeNewFile(join(targetDir, ".env.example"), body)
+    );
   }
 
   // ── Report ──────────────────────────────────────────────────────────────
   printText(chalk.bold("\nWrote:"));
-  printText(`  ${chalk.green("+")} lobu.config.ts`);
-  printText(`  ${chalk.green("+")} AGENTS.md`);
-  printText(`  ${chalk.green("+")} TESTING.md`);
-  printText(`  ${chalk.green("+")} .env`);
-  printText(`  ${chalk.green("+")} .gitignore`);
-  for (const file of project.files) {
-    printText(`  ${chalk.green("+")} ${file.relPath}`);
+  for (const name of wrote) printText(`  ${chalk.green("+")} ${name}`);
+  if (kept.length > 0) {
+    printText(
+      chalk.yellow(
+        `\nKept your existing ${kept.join(", ")}. Lobu did not write its own version.`
+      )
+    );
   }
   if (project.envVars.length > 0) {
-    printText(`  ${chalk.green("+")} .env.example`);
     printText(
       chalk.bold(
         "\nWrite-only secrets to fill into .env before running or applying:"

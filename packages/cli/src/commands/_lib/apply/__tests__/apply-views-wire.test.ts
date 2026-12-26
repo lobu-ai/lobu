@@ -6,22 +6,13 @@
  * Fixtures live next to this test so the view bundle's `@lobu/views` +
  * `react` imports resolve from the worktree's node_modules.
  */
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  spyOn,
-  test,
-} from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readViewDefinition } from "@lobu/core/contracts/tools/view-definition";
 import { transform } from "esbuild";
-import * as context from "../../../../internal/context.js";
-import * as credentials from "../../../../internal/credentials.js";
 import { applyCommand } from "../apply-cmd.js";
+import { stubCliContext } from "./fixtures.js";
 
 const tempDirs: string[] = [];
 const originalWrite = process.stdout.write.bind(process.stdout);
@@ -203,18 +194,7 @@ async function runApply(dir: string, fetchImpl: typeof fetch) {
 
 describe("apply views over the wire", () => {
   beforeEach(() => {
-    spyOn(process.stdout, "write").mockImplementation(() => true);
-    spyOn(context, "resolveContext").mockResolvedValue({
-      name: "prod",
-      url: "https://app.lobu.ai/api/v1",
-      source: "config",
-    });
-    spyOn(credentials, "getToken").mockResolvedValue("tok");
-    spyOn(context, "getActiveOrg").mockResolvedValue("acme");
-    spyOn(context, "loadContextConfig").mockResolvedValue({
-      currentContext: "prod",
-      contexts: { prod: { url: "https://app.lobu.ai/api/v1" } },
-    });
+    stubCliContext("acme");
   });
 
   test("a new view ships its module and bundle, never a separate declaration", async () => {
@@ -254,18 +234,7 @@ const NAVIGATION = `{
 
 describe("apply navigation over the wire", () => {
   beforeEach(() => {
-    spyOn(process.stdout, "write").mockImplementation(() => true);
-    spyOn(context, "resolveContext").mockResolvedValue({
-      name: "prod",
-      url: "https://app.lobu.ai/api/v1",
-      source: "config",
-    });
-    spyOn(credentials, "getToken").mockResolvedValue("tok");
-    spyOn(context, "getActiveOrg").mockResolvedValue("acme");
-    spyOn(context, "loadContextConfig").mockResolvedValue({
-      currentContext: "prod",
-      contexts: { prod: { url: "https://app.lobu.ai/api/v1" } },
-    });
+    stubCliContext("acme");
   });
 
   const actions = (calls: WireCall[]) =>

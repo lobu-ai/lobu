@@ -205,14 +205,14 @@ jobs:
         # so those run. embeddings must build before connector-worker —
         # connector-worker's src/embeddings.ts imports from @lobu/embeddings
         # and resolves it via the workspace symlink → dist.
-        # cli must build too: the cli-ux unit test spawns `packages/cli/bin/lobu.js`,
+        # cli must build too: several cli unit tests spawn `packages/cli/bin/lobu.js`,
         # whose shim resolves `../dist/index.js` at runtime. The cli's build
         # script vendors @lobu/pgvector-embedded's dist+prebuilt into its
         # tarball, so pgvector-embedded must build first.
         # Reuse the dependency-layered builder so independent packages build in
         # parallel and new workspace packages cannot drift from an inline list.
         # Owletto's application bundle is not used by the unit suites; the CLI
-        # distribution remains included for cli-ux runtime tests. The server
+        # distribution remains included for its spawned-CLI tests. The server
         # bundle IS used by one suite (the runtime-artifact test under
         # scripts/__tests__) and is built in the next step.
         run: node scripts/build-packages.mjs --skip-applications

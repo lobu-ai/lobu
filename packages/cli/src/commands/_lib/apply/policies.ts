@@ -974,10 +974,6 @@ function keepStoredModels(
     ]);
   }
   const conditions = wire.when as unknown[];
-  const isClassify = (
-    condition: unknown
-  ): condition is Record<string, unknown> =>
-    isRecord(condition) && typeof condition.classify === "string";
   for (const condition of conditions) {
     if (!isClassify(condition) || condition.model === undefined) continue;
     const pin = pins

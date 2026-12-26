@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -14,7 +15,7 @@ import { join } from "node:path";
 import { loadDesiredStateFromConfig } from "../commands/_lib/apply/desired-state";
 import { agentScaffoldCommand } from "../commands/agent";
 import { isPortFree } from "../commands/dev";
-import { checkPortAvailability } from "../commands/doctor";
+import { checkPortAvailability, doctorCommand } from "../commands/doctor";
 import { initCommand } from "../commands/init";
 import { loadProjectLink, saveProjectLink } from "../internal/project-link";
 
@@ -81,6 +82,59 @@ describe("doctor port check", () => {
     expect(await statusAgainst(JSON.stringify({ status: "ok" }))).toBe("fail");
     expect(await statusAgainst("not json")).toBe("fail");
   });
+});
+
+describe("doctor environment", () => {
+  test("checks the values `lobu run` would use: the shell wins over .env", async () => {
+    const keys = [
+      "DATABASE_URL",
+      "GATEWAY_PORT",
+      "ANTHROPIC_API_KEY",
+      "LOBU_MEMORY_URL",
+    ] as const;
+    const before = keys.map((key) => [key, process.env[key]] as const);
+    // Inside the package tree so the config can import @lobu/cli/config.
+    const cwd = mkdtempSync(join(import.meta.dir, "doctor-env-"));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((...args) => {
+      lines.push(args.join(" "));
+    });
+    const server = createHttpServer((_req, res) => res.end("other"));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("no port");
+      writeFileSync(
+        join(cwd, "lobu.config.ts"),
+        `import { defineAgent, defineConfig } from "@lobu/cli/config";
+export default defineConfig({ agents: [defineAgent({ id: "demo", providers: [{ id: "claude", model: "m" }] })] });
+`
+      );
+      writeFileSync(
+        join(cwd, ".env"),
+        "DATABASE_URL=postgres://127.0.0.1:1/from-env-file\nGATEWAY_PORT=65535\nANTHROPIC_API_KEY=\n"
+      );
+      process.env.DATABASE_URL = `file://${cwd}`;
+      process.env.GATEWAY_PORT = String(address.port);
+      process.env.ANTHROPIC_API_KEY = "synthetic-key";
+      process.env.LOBU_MEMORY_URL = "http://127.0.0.1:1/mcp";
+      await doctorCommand({ cwd });
+
+      const output = lines.join("\n");
+      expect(output).toContain("local embedded Postgres");
+      expect(output).toContain(`port:${address.port}`);
+      expect(output).toContain("ANTHROPIC_API_KEY set");
+    } finally {
+      log.mockRestore();
+      process.exitCode = 0;
+      for (const [key, value] of before) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(cwd, { recursive: true, force: true });
+      await new Promise((r) => server.close(r));
+    }
+  }, 30_000);
 });
 
 describe("project-link round-trip", () => {
@@ -250,6 +304,53 @@ describe("lobu init --yes", () => {
     INIT_TIMEOUT
   );
 
+  test("--here keeps the files an existing repo already has", async () => {
+    const own = {
+      "README.md": "# My project\n",
+      "AGENTS.md": "# My agent rules\n",
+      "TESTING.md": "# My tests\n",
+      ".nvmrc": "26.1.0\n",
+      ".node-version": "26.1.0\n",
+      "tsconfig.json": "{}\n",
+    };
+    for (const [name, body] of Object.entries(own)) {
+      writeFileSync(join(cwd, name), body);
+    }
+    writeFileSync(join(cwd, ".gitignore"), "dist\nnode_modules/");
+    writeFileSync(
+      join(cwd, "package.json"),
+      '{"name":"mine","scripts":{"build":"make"}}'
+    );
+
+    await initCommand(cwd, undefined, {
+      yes: true,
+      here: true,
+      skipInstall: true,
+    });
+
+    for (const [name, body] of Object.entries(own)) {
+      expect(readFileSync(join(cwd, name), "utf-8")).toBe(body);
+    }
+    // `.env` now holds secrets, so the repo must ignore it.
+    expect(readFileSync(join(cwd, ".gitignore"), "utf-8")).toBe(
+      "dist\nnode_modules/\n.env\n.lobu/\n"
+    );
+    expect(
+      JSON.parse(readFileSync(join(cwd, "package.json"), "utf-8"))
+    ).toMatchObject({ name: "mine", scripts: { build: "make" } });
+    expect(existsSync(join(cwd, "lobu.config.ts"))).toBe(true);
+  });
+
+  test("--here stops before writing when package.json does not parse", async () => {
+    const broken = '{"name":"mine","scripts":{"build":"make"},}';
+    writeFileSync(join(cwd, "package.json"), broken);
+    await expect(
+      initCommand(cwd, undefined, { yes: true, here: true, skipInstall: true })
+    ).rejects.toThrow(/package\.json is not a valid package\.json/);
+    expect(readFileSync(join(cwd, "package.json"), "utf-8")).toBe(broken);
+    expect(readdirSync(cwd)).toEqual(["package.json"]);
+  });
+
   test(
     "--hosted-slack writes a hosted (no-token) slack connection",
     async () => {
@@ -314,6 +415,37 @@ describe("agent scaffold", () => {
     expect(existsSync(join(cwd, "agents", "second", "USER.md"))).toBe(true);
   });
 
+  test.each([
+    ["sales--bot-", "const salesBot = defineAgent({"],
+    ["2nd-bot", undefined],
+    ["ab", undefined],
+  ])("agent id %s", async (agentId, snippet) => {
+    writeFileSync(join(cwd, "lobu.config.ts"), "export default {};\n");
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line) => {
+      lines.push(String(line));
+    });
+    const error = spyOn(console, "error").mockImplementation(() => undefined);
+    const exit = spyOn(process, "exit").mockImplementation(() => {
+      throw new Error("exit");
+    });
+    try {
+      const run = agentScaffoldCommand(agentId, { cwd });
+      if (snippet) {
+        await run;
+        expect(lines.join("\n")).toContain(snippet);
+      } else {
+        // The server would refuse this id.
+        await expect(run).rejects.toThrow("exit");
+        expect(existsSync(join(cwd, "agents"))).toBe(false);
+      }
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+      exit.mockRestore();
+    }
+  });
+
   test("escapes quotes in --name so the printed snippet stays valid TS", async () => {
     writeFileSync(
       join(cwd, "lobu.config.ts"),
@@ -330,23 +462,5 @@ describe("agent scaffold", () => {
       console.log = original;
     }
     expect(logs.join("\n")).toContain('name: "Sales \\"Bot\\" v2"');
-  });
-});
-
-describe("retired browser commands", () => {
-  test("help exposes the supported commands without CDP capture or local execution", () => {
-    const cliEntry = join(import.meta.dir, "..", "..", "bin", "lobu.js");
-    for (const command of ["memory", "connector"]) {
-      const result = Bun.spawnSync({
-        cmd: [process.execPath, cliEntry, command, "--help"],
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      expect(result.exitCode).toBe(0);
-      const output = new TextDecoder().decode(result.stdout);
-      expect(output).not.toContain("browser-auth");
-      expect(output).not.toContain("remote-debug");
-      expect(output).not.toContain("run [connector_key]");
-    }
   });
 });
