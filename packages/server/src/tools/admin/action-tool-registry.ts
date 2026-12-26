@@ -10,6 +10,9 @@ import type { Env } from '../../index';
 import type { ToolContext } from '../registry';
 import type { PendingActionApproval } from './govern-action';
 
+/** `runs.action_key` of a tool action held for approval. */
+export const HELD_ACTION_KEY = 'workspace_action';
+
 /**
  * How to run a tool call once a person approved it: arguments are validated
  * again, but the access tier and the policy that held it are not re-entered.

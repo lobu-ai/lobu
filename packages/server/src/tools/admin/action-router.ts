@@ -4,7 +4,7 @@ import logger from '../../utils/logger';
 import { enforceAdminToolAllowlist, enforceRoleScopeAccess, isSystemContext } from '../access-control';
 import type { ToolContext } from '../registry';
 import { getErrorMessage } from "@lobu/core";
-import { governAction } from './govern-action';
+import { governAction, type PendingActionApproval } from './govern-action';
 
 /**
  * Routes admin tool actions to handler functions with standardized error wrapping.
@@ -56,7 +56,7 @@ export async function routeAction<TResult>(
   args: { action: string },
   ctx: ToolContext,
   handlers: Record<string, () => Promise<TResult>>
-): Promise<TResult> {
+): Promise<TResult | PendingActionApproval> {
   const { action } = args;
   const handler = handlers[action];
   if (!handler) {
@@ -66,8 +66,7 @@ export async function routeAction<TResult>(
 
   await enforceActionAccess(toolName, action, ctx);
   const held = await governAction(toolName, action, args, ctx);
-  // The tool's result schema carries this shape (`tools/admin/index.ts`).
-  if (held) return held as TResult;
+  if (held) return held;
 
   try {
     return await handler();

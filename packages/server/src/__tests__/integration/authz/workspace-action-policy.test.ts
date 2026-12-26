@@ -26,6 +26,8 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
+  insertChatConnectionRow,
+  linkChatIdentityInGraph,
   seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
@@ -322,6 +324,33 @@ describe('workspace policy on setup actions', () => {
       .toMatchObject({ status: 'pending_approval' });
   });
 
+  it('applies the credential rules to a credential that arrives with a connector or connection change', async () => {
+    const client = sdk(agent);
+    const attempts = [
+      () => client.connections.updateConnectorAuth({ connector_key: CONNECTOR, auth_values: { PLAIN: 'value' } }),
+      () => client.connections.create({ connector_key: CONNECTOR, config: { pass_phrase: 'value' } }),
+    ];
+    const outcomes = () =>
+      Promise.all(attempts.map((attempt) => attempt().then((result) => JSON.stringify(result), (error: Error) => error.message)));
+    await rule('credential', { create: 'deny', update: 'deny' });
+    for (const outcome of await outcomes()) expect(outcome).toContain('Policy denies');
+    await rule('credential', { create: 'approval', update: 'approval' });
+    for (const outcome of await outcomes()) expect(outcome).toContain('carries a credential');
+    // Without a credential only the connection's own rules apply.
+    expect(await client.connections.create({ connector_key: CONNECTOR, config: { region: 'eu' } })).not.toHaveProperty('error');
+  });
+
+  it('needs the update rule to replace an installed connector', async () => {
+    await rule('connector', { update: 'deny' });
+    await expect(sdk(agent).connections.installConnector({ source_code: 'export default {}' })).rejects.toThrow('Policy denies');
+  });
+
+  it('holds a navigation change like any other', async () => {
+    await rule('workspace_config', { update: 'approval' });
+    expect(await sdk(agent).views.setNavigation({ expected_revision: 0, config: { schemaVersion: 1, sections: [] } }))
+      .toMatchObject({ status: 'pending_approval' });
+  });
+
   it('shows the held arguments to admins and keeps a private connection from other members', async () => {
     await rule('connection', { update: 'approval' });
     const inbox = await connection({ visibility: 'private', name: 'Personal mailbox' });
@@ -332,16 +361,59 @@ describe('workspace policy on setup actions', () => {
       return [JSON.stringify(run), JSON.stringify(card)];
     };
     for (const seen of await read(owner)) expect(seen).toContain('Quiet rename');
-    for (const seen of await read(member)) {
-      expect(seen).not.toContain('Quiet rename');
-      expect(seen).not.toContain('Personal mailbox');
-    }
+    const expectHidden = async () => {
+      for (const seen of await read(member)) {
+        expect(seen).not.toContain('Quiet rename');
+        expect(seen).not.toContain('Personal mailbox');
+      }
+    };
+    await expectHidden();
+
+    // Its result is the renamed connection, for the same readers only.
+    await approve(pending.run_id);
+    const [card] = await getTestDb()`
+      SELECT id, interaction_output, metadata FROM current_event_records
+      WHERE run_id = ${pending.run_id} AND interaction_type = 'approval'`;
+    // Member SQL reads the card row itself.
+    expect(JSON.stringify(card)).not.toContain('Quiet rename');
+    pending.event_id = Number(card.id);
+    await expectHidden();
+    for (const seen of await read(owner)) expect(seen).toContain('"display_name":"Quiet rename"');
   });
 
   it('holds the change and the notice asking for the decision together', async () => {
     await rule('connection', { delete: 'approval' });
     const inbox = await connection();
     await expectHeldWithItsNotification(orgId, () => sdk(agent).connections.delete(inbox));
+  });
+
+  it('runs an approved change with the private notes and the conversation of the call that asked', async () => {
+    const connectionId = 'policy-chat';
+    await insertChatConnectionRow({ id: connectionId, organizationId: orgId, agentId: agent.agentId!, platform: 'slack' });
+    await linkChatIdentityInGraph({ organizationId: orgId, userId: ownerId, platform: 'slack', teamId: 'T1', platformUserId: 'U1' });
+    const inChat: ToolContext = {
+      ...toToolContext(agent),
+      personalMemoryPrincipal: ownerId,
+      sourceContext: {
+        platform: 'slack', connectionId, channelId: 'slack:D1', conversationId: 'slack:D1:1700000000.000100', chatAccess: 'member',
+      },
+    };
+    const note = (await sdk(inChat).knowledge.save({ content: 'Only mine' })) as { id: number };
+    await rule('memory', { delete: 'approval' });
+    const deletion = (await sdk(inChat).knowledge.delete({ content_id: note.id })) as Pending;
+    await approve(deletion.run_id);
+    const [run] = await getTestDb()`SELECT action_output FROM runs WHERE id = ${deletion.run_id}`;
+    expect(run.action_output).toMatchObject({ deleted_ids: [note.id], not_found_ids: [] });
+
+    await rule('workspace_config', { create: 'approval' });
+    const followup = (await sdk(inChat).schedules.create({
+      description: 'Follow up',
+      run_at: new Date(Date.now() + 3_600_000).toISOString(),
+      payload: { type: 'wake_agent', agent_id: agent.agentId!, prompt: 'Check again' },
+    })) as unknown as Pending;
+    await approve(followup.run_id);
+    const [schedule] = await getTestDb()`SELECT delivery_context FROM scheduled_jobs WHERE organization_id = ${orgId}`;
+    expect(schedule.delivery_context).toMatchObject({ connectionId, conversationId: 'slack:D1:1700000000.000100' });
   });
 
   it('asks before a saved note is deleted, and refuses a rule that would hold private text', async () => {

@@ -33,6 +33,9 @@ const governed = (resourceClass: SetupResourceClass, ...actions: ChangeAction[])
 	actions,
 });
 
+/** What a credential inside a connection or connector change answers to, on top of that change's own class. */
+export const EMBEDDED_CREDENTIAL = governed("credential", "create", "update");
+
 export const ACTION_GOVERNANCE: Readonly<Record<string, Readonly<Record<string, ActionGovernance>>>> = {
 	manage_connections: {
 		create: governed("connection", "create"),
@@ -44,7 +47,8 @@ export const ACTION_GOVERNANCE: Readonly<Record<string, Readonly<Record<string, 
 		set_channel_about: governed("connection", "update"),
 		delete: governed("connection", "delete"),
 		test: "not_a_change",
-		install_connector: governed("connector", "create"),
+		// Installing over an existing connector replaces its code.
+		install_connector: governed("connector", "create", "update"),
 		update_connector_source: governed("connector", "update"),
 		rollback_connector_version: governed("connector", "update"),
 		toggle_connector_login: governed("connector", "update"),

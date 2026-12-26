@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createLogger, isPendingToolApproval, type WorkerTokenData } from "@lobu/core";
+import { createLogger, type WorkerTokenData } from "@lobu/core";
 import { TURN_INPUT_RUN_HEADER } from "@lobu/core/agent-tooling";
 import { Hono, type Context } from "hono";
 import { getDb } from "../../../db/client.js";
@@ -631,10 +631,10 @@ export function createConversationsRoutes(): Hono<WorkerContext> {
         {} as never,
         workerToolContext({ ...worker, organizationId: worker.organizationId, agentId: worker.agentId })
       );
+      if ("status" in schedule) return c.json({ scheduled: false, ...schedule });
       if (schedule.error) {
         return errorResponse(c, schedule.error, 422);
       }
-      if (isPendingToolApproval(schedule)) return c.json({ scheduled: false, ...schedule });
       return c.json({ scheduled: true, schedule: schedule.schedule });
     } catch (error) {
       if (error instanceof ToolUserError) return errorResponse(c, error.message, 403);

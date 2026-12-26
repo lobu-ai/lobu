@@ -9,7 +9,7 @@
 import { deepRedactSecrets, REDACTED_SENTINEL } from '@lobu/core';
 import { type Static, Type } from '@sinclair/typebox';
 import { getRequiredAccessLevel } from '../../auth/tool-access';
-import { governanceOf } from '../../authz/action-governance';
+import { EMBEDDED_CREDENTIAL, governanceOf } from '../../authz/action-governance';
 import {
   type ActingPrincipal,
   type EntityPolicyDecision,
@@ -99,17 +99,27 @@ export async function governAction(
     sessionAutomationId: ctx.actingAutomationId ?? null,
   });
   if (actor.kind === 'user') return null;
-  const { decision, action: policyAction } = await decideAction(ctx.organizationId, governance, actor);
+  let { resourceClass } = governance;
+  let { decision, action: policyAction } = await decideAction(ctx.organizationId, governance, actor);
+  const embedded = resourceClass === 'connection' || resourceClass === 'connector'
+    ? await decideAction(ctx.organizationId, EMBEDDED_CREDENTIAL, actor)
+    : null;
+  if (decision === 'allow' && (embedded === null || embedded.decision === 'allow')) return null;
+  const input = args as Record<string, unknown>;
+  const secret = decision !== 'deny' && (await carriesSecret(ctx.organizationId, toolName, action, resourceClass, input));
+  if (secret && embedded && DECISION_RANK[embedded.decision] > DECISION_RANK[decision]) {
+    ({ decision, action: policyAction } = embedded);
+    ({ resourceClass } = EMBEDDED_CREDENTIAL);
+  }
   if (decision === 'allow') return null;
   const noun = ACTION_NOUNS[toolName] ?? toolName;
   if (decision === 'deny') {
     throw new ToolUserError(
-      `Policy denies this ${noun} change (${governance.resourceClass}: ${policyAction}) for this principal.`,
+      `Policy denies this ${noun} change (${resourceClass}: ${policyAction}) for this principal.`,
       403
     );
   }
-  const input = args as Record<string, unknown>;
-  if (await carriesSecret(ctx.organizationId, toolName, action, input)) {
+  if (secret) {
     throw new ToolUserError(
       `Policy asks a person to approve this ${noun} change, but the request carries a credential, and a pending request never stores one. Ask an owner or admin to do it in the web app.`,
       403
@@ -122,16 +132,18 @@ export async function governAction(
  * Whether the arguments hold a credential: declared by the tool's contract,
  * recognizable by name, or declared by the connector being configured. A
  * connector whose declaration cannot be read counts as one, because its secret
- * fields are unknown.
+ * fields are unknown; other areas' `config` arguments configure no connector.
  */
 async function carriesSecret(
   organizationId: string,
   toolName: string,
   action: string,
+  resourceClass: Governed['resourceClass'],
   args: Record<string, unknown>
 ): Promise<boolean> {
   if (writeOnlyArgs(toolName, action).some((key) => args[key] != null)) return true;
   if (JSON.stringify(deepRedactSecrets(args)).includes(REDACTED_SENTINEL)) return true;
+  if (!['connection', 'connector', 'credential'].includes(resourceClass)) return false;
   const configs = Object.entries(args)
     .filter(([key, value]) => key.endsWith('config') && value !== null && typeof value === 'object')
     .map(([, value]) => value as Record<string, unknown>)

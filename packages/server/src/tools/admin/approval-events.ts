@@ -2,6 +2,7 @@ import { type DbClient, getDb, parsePgNumberArray } from "../../db/client";
 import { queueOperationOutcomeFollowup } from "../../operations/operation-outcome-followup";
 import { runOwnerFence } from "../../runs/run-lease";
 import { insertEvent } from "../../utils/insert-event";
+import { HELD_ACTION_KEY } from "./action-tool-registry";
 
 /**
  * The human who decided an approval. Threaded from the approve/reject handler
@@ -183,6 +184,12 @@ export async function supersedeActionEvent(
 		? new Date().toISOString()
 		: ((priorMetadata.reviewed_at as string | undefined) ?? null);
 
+	// Every member may read the card, and a held change can answer with a private
+	// connection: its result stays on the run (`revealHeldActions`).
+	const cardMetadata = orig.run_action_key === HELD_ACTION_KEY
+		? { ...extraMetadata, output: undefined, action_output: undefined }
+		: extraMetadata;
+
 	const nextEvent = await insertEvent(
 		{
 			entityIds: parsePgNumberArray(orig.entity_ids),
@@ -202,11 +209,11 @@ export async function supersedeActionEvent(
 					? ((orig.interaction_input as Record<string, unknown> | null) ?? null)
 					: interactionInput,
 			interactionOutput:
-				((extraMetadata.output ?? extraMetadata.action_output) as
+				((cardMetadata.output ?? cardMetadata.action_output) as
 					| Record<string, unknown>
 					| undefined) ?? null,
 			interactionError:
-				(extraMetadata.error_message as string | undefined) ?? null,
+				(cardMetadata.error_message as string | undefined) ?? null,
 			supersedesEventId: Number(orig.id),
 			createdBy: reviewedById,
 			metadata: {
@@ -215,13 +222,13 @@ export async function supersedeActionEvent(
 				...(reviewedById ? { reviewed_by_id: reviewedById } : {}),
 				...(reviewedByName ? { reviewed_by_name: reviewedByName } : {}),
 				...(reviewedAt ? { reviewed_at: reviewedAt } : {}),
-				...(extraMetadata.output
-					? { action_output: extraMetadata.output }
+				...(cardMetadata.output
+					? { action_output: cardMetadata.output }
 					: {}),
-				...(extraMetadata.error_message
-					? { error_message: extraMetadata.error_message }
+				...(cardMetadata.error_message
+					? { error_message: cardMetadata.error_message }
 					: {}),
-				...extraMetadata,
+				...cardMetadata,
 			},
 			authorName: orig.author_name ?? null,
 		},

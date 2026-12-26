@@ -35,7 +35,8 @@ import {
 import { withAccessRemedy } from "../../../access-fix";
 import { ENTITY_CHANGE_ACTION_KEYS, runDeciderUserIdSql } from "../../run-decider";
 import type { ToolContext } from "../../../registry";
-import { applyHeldAction, describeHeldAction, HELD_ACTION_KEY, isHeldAction } from "../../held-actions";
+import { HELD_ACTION_KEY } from "../../action-tool-registry";
+import { applyHeldAction, describeHeldAction, isHeldAction } from "../../held-actions";
 import {
 	type ApprovalReviewer,
 	requireApprovalCard,

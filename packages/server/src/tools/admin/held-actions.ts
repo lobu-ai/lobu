@@ -12,14 +12,11 @@ import type { Env } from '../../index';
 import { ApprovalKind, approvalContext, highApprovalImpact, normalApprovalImpact } from '../../utils/approval-context';
 import { ToolUserError } from '../../utils/errors';
 import { isAdminOrOwnerRole } from '../access-control';
-import type { ToolContext } from '../registry';
+import type { ToolContext, ToolSourceContext } from '../registry';
 import { enforceActionAccess } from './action-router';
-import { type ActionHold, approvedActionRunner, registerActionHolder } from './action-tool-registry';
+import { type ActionHold, approvedActionRunner, HELD_ACTION_KEY, registerActionHolder } from './action-tool-registry';
 import { ACTION_NOUNS, decideAction, type PendingActionApproval } from './govern-action';
 import { holdInternalApproval, resolveApprovalDelivery } from './hold-internal-approval';
-
-/** `runs.action_key` of a tool action held for approval. */
-export const HELD_ACTION_KEY = 'workspace_action';
 
 /** A held call (`runs.action_input`), checked again when a person approves it. */
 interface HeldAction {
@@ -27,7 +24,14 @@ interface HeldAction {
   action: string;
   args: Record<string, unknown>;
   label: string;
-  requester: { kind: ActingPrincipal['kind']; id: string | null; user_id: string | null };
+  requester: {
+    kind: ActingPrincipal['kind'];
+    id: string | null;
+    user_id: string | null;
+    /** The verified conversation and private-notes reader of the call, so the approved one keeps both. */
+    source_context?: ToolSourceContext | null;
+    personal_memory_principal?: string | null;
+  };
 }
 
 export function isHeldAction(value: unknown): value is HeldAction {
@@ -96,7 +100,13 @@ async function hold(
     action,
     args,
     label,
-    requester: { kind: actor.kind, id: actor.id, user_id: ctx.userId },
+    requester: {
+      kind: actor.kind,
+      id: actor.id,
+      user_id: ctx.userId,
+      source_context: ctx.sourceContext,
+      personal_memory_principal: ctx.personalMemoryPrincipal ?? null,
+    },
   };
   const delivery = await resolveApprovalDelivery(ctx);
   const { runId, eventId } = await getDb().begin((tx) =>
@@ -146,7 +156,8 @@ async function requesterContext(held: HeldAction, ctx: ToolContext): Promise<Too
     tokenType: kind === 'automation' ? 'session' : 'pat',
     tokenDerivedSession: kind === 'app',
     scopes: [...SCOPE_CHECK_NOT_APPLICABLE],
-    sourceContext: null,
+    sourceContext: held.requester.source_context ?? null,
+    personalMemoryPrincipal: held.requester.personal_memory_principal ?? null,
     scopedToOrg: true,
     allowCrossOrg: false,
     grantedOrganizationIds: null,
@@ -178,7 +189,7 @@ export async function applyHeldAction(held: HeldAction, ctx: ToolContext, env: E
   const result = await runner.run(held.args as never, env, requester);
   const failure = getToolResultFailure(held.action, result);
   if (failure) throw new ToolUserError(failure.message, 422);
-  // The output is stored where the workspace can read it; a sign-in or setup link is for the requester alone.
+  // Admins read this output too (`heldActionResultFor`); a sign-in or setup link is for the requester alone.
   return JSON.parse(
     JSON.stringify(deepRedactSecrets(result ?? {}), (key, value) => (/_url$/.test(key) && key !== 'view_url' ? undefined : value))
   );
@@ -188,31 +199,50 @@ export function describeHeldAction(proposal: unknown): string {
   return isHeldAction(proposal) ? proposal.label : HELD_ACTION_KEY;
 }
 
-/** A run's stored input as this reader may see it: admins, who decide it, and the member who asked see the arguments. */
-export function heldActionFor(ctx: ToolContext, input: unknown): unknown {
-  if (!isHeldAction(input)) return null;
-  const own = ctx.userId !== null && ctx.userId === input.requester.user_id;
-  return isAdminOrOwnerRole(ctx.memberRole) || own ? input : publicCopy(input);
+/** Admins, who decide a held call, and the member who asked see its arguments and its result. */
+function mayReadHeldAction(ctx: ToolContext, held: HeldAction): boolean {
+  return isAdminOrOwnerRole(ctx.memberRole) || (ctx.userId !== null && ctx.userId === held.requester.user_id);
 }
 
-/** Put the held arguments on approval events for a reader allowed to see them. */
+/** A run's stored input as this reader may see it. */
+export function heldActionFor(ctx: ToolContext, input: unknown): Record<string, unknown> | null {
+  if (!isHeldAction(input)) return null;
+  return mayReadHeldAction(ctx, input) ? { ...publicCopy(input), args: input.args } : publicCopy(input);
+}
+
+/** A run's stored output, for the readers of its arguments: it can quote a private connection. */
+export function heldActionResultFor(ctx: ToolContext, input: unknown, output: unknown): unknown {
+  return isHeldAction(input) && mayReadHeldAction(ctx, input) ? output : null;
+}
+
+/** Put the held arguments and the result, which the card itself never stores, on approval events for a reader allowed to see them. */
 export async function revealHeldActions(
   sql: DbClient,
   ctx: ToolContext,
-  items: Array<{ metadata: Record<string, unknown> | null; interaction_input?: Record<string, unknown> | null; run_id?: number | string | null }>
+  items: Array<{
+    metadata: Record<string, unknown> | null;
+    interaction_status?: string | null;
+    interaction_input?: Record<string, unknown> | null;
+    interaction_output?: Record<string, unknown> | null;
+    run_id?: number | string | null;
+  }>
 ): Promise<void> {
   const held = items.filter((item) => item.metadata?.action_key === HELD_ACTION_KEY && item.run_id != null);
   if (held.length === 0) return;
-  const rows = await sql<{ id: string; action_input: unknown }>`
-    SELECT id::text AS id, action_input FROM runs
+  const rows = await sql<{ id: string; action_input: unknown; action_output: unknown }>`
+    SELECT id::text AS id, action_input, action_output FROM runs
     WHERE organization_id = ${ctx.organizationId} AND action_key = ${HELD_ACTION_KEY}
       AND id = ANY(${pgBigintArray(held.map((item) => Number(item.run_id)))}::bigint[])
   `;
-  const inputs = new Map(rows.map((row) => [row.id, row.action_input]));
+  const runs = new Map(rows.map((row) => [row.id, row]));
   for (const item of held) {
-    const proposal = heldActionFor(ctx, inputs.get(String(item.run_id)));
-    if (!proposal) continue;
-    item.interaction_input = proposal as Record<string, unknown>;
+    const run = runs.get(String(item.run_id));
+    const proposal = heldActionFor(ctx, run?.action_input);
+    if (!run || !proposal) continue;
+    item.interaction_input = proposal;
     item.metadata = { ...item.metadata, proposal };
+    if (item.interaction_status === 'completed') {
+      item.interaction_output = heldActionResultFor(ctx, run.action_input, run.action_output) as Record<string, unknown> | null;
+    }
   }
 }

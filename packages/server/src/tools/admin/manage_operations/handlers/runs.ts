@@ -28,7 +28,8 @@ import { compileProposedChangeVisibility, compileRunConnectionVisibility } from 
 import { type EventReadScope, eventReadScopeFromToolContext } from "../../../../authz/event-read-scope";
 import { listOrgActivity } from "../activity-feed";
 import { ENTITY_CHANGE_ACTION_KEYS } from "../../run-decider";
-import { HELD_ACTION_KEY, heldActionFor } from "../../held-actions";
+import { HELD_ACTION_KEY } from "../../action-tool-registry";
+import { heldActionFor, heldActionResultFor } from "../../held-actions";
 import {
 	MANAGE_SKILLS_ACTION_KEY,
 	mayReadSkillBodies,
@@ -116,6 +117,9 @@ function publicRunRecord(
 					: row.operation_key === HELD_ACTION_KEY && row.input !== null
 						? heldActionFor(ctx, row.input)
 						: row.input,
+		...(row.operation_key === HELD_ACTION_KEY && row.output !== null
+			? { output: heldActionResultFor(ctx, row.input, row.output) }
+			: {}),
 		initiator_ref:
 			row.initiator_kind === "automation"
 				? publicAutomationFields(row.initiator_ref)
