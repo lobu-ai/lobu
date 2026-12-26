@@ -5,7 +5,7 @@
  * This is the full built-in connector (Algolia feeds: stories, front_page,
  * comments) moved into the personal-agent project and extended with one
  * capability the built-in lacks: `prepare_comment`, which stages a reply draft
- * in the paired Owletto Chrome where the human is signed into HN.
+ * in the paired Lobu Chrome where the human is signed into HN.
  *
  * Write handoff: `prepare_comment` waits for the user to open the exact HN item
  * (`news.ycombinator.com/item?id=<id>`), then fills that page's comment box
@@ -234,7 +234,7 @@ export default class HackerNewsConnector extends ConnectorRuntime {
     name: "Hacker News",
     description:
       "Searches Hacker News stories and comments via Algolia API; prepare_comment stages a reply draft in the reply form for the human to submit.",
-    version: "1.1.2",
+    version: "1.1.3",
     faviconDomain: "news.ycombinator.com",
     browser: {
       origins: ["https://news.ycombinator.com"],
