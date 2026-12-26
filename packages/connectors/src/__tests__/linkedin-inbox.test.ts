@@ -172,6 +172,62 @@ describe("LinkedIn source adapter", () => {
     }
   });
 
+  // Moves one part of the stream into a record of its own, as LinkedIn does.
+  function byReference(stream: string, part: (record: any) => [any, string]) {
+    const lines = stream.trimEnd().split("\n");
+    for (const [index, line] of lines.entries()) {
+      const at = line.indexOf(":");
+      const record = JSON.parse(line.slice(at + 1));
+      const [holder, name] = part(record) ?? [];
+      if (!holder) continue;
+      lines[index] =
+        `f:${JSON.stringify(holder[name])}\n${line.slice(0, at)}:` +
+        JSON.stringify(Object.assign(holder, { [name]: "$f" }) && record);
+      return `${lines.join("\n")}\n`;
+    }
+    throw new Error("The part is not in the stream");
+  }
+  const cardOf = (record: any) => record[3]?.children?.[0];
+  test.each([
+    ["the card's arguments", (record: any) => [cardOf(record), "args"]],
+    ["the card's action", (record: any) => [cardOf(record)?.args[1], "payload"]],
+    ["the card's content", (record: any) => [cardOf(record)?.args, "2"]],
+    ["the body's arguments", (record: any) => [cardOf(record)?.args[2].componentValue[3], "args"]],
+    ["the template", (record: any) => [record[0]?.[1]?.viewDefinition && record[0], "1"]],
+    ["the template's entry", (record: any) => [record[0]?.[1]?.viewDefinition && record, "0"]],
+  ] as [string, (record: any) => [any, string]][])("reads a templated notification when %s is a reference", async (_name, part) => {
+    const { dom, api } = templatedAdapter(
+      byReference(
+        templatedFlight([
+          { headline: "Alex reacted to your post", age: "3d", activity: 1000 },
+        ]),
+        part,
+      ),
+    );
+    try {
+      const result = await readNotifications(api);
+      expect(result.rows.map((row: any) => row.text)).toEqual([
+        "Alex reacted to your post",
+      ]);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  test("fails closed when a notification's template is unknown", async () => {
+    const stream = templatedFlight([
+      { headline: "Alex reacted to your post", age: "3d", activity: 1000 },
+    ]).replace(`["card",`, `["renamed",`);
+    const { dom, api } = templatedAdapter(stream);
+    try {
+      await expect(readNotifications(api)).rejects.toThrow(
+        "Notification card identity or headline is unavailable",
+      );
+    } finally {
+      dom.window.close();
+    }
+  });
+
   test("fails closed when a templated notification has no headline", async () => {
     const { dom, api } = templatedAdapter(
       templatedFlight([{ headline: null, age: "3d", activity: 1000 }]),
