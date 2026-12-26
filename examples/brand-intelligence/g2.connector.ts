@@ -1,7 +1,7 @@
 /**
  * G2 Connector (V1 runtime)
  *
- * Reads B2B software reviews through the paired Owletto Chrome extension.
+ * Reads B2B software reviews through the paired Lobu Chrome extension.
  *
  * Connector code runs in a V8 isolate with no browser in it, and G2 fronts its
  * review pages with bot protection. `extensionDomScrape` reads the DOM in the

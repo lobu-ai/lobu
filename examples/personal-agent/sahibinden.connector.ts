@@ -7,7 +7,7 @@ import {
   requireBrowser,
 } from "@lobu/connector-sdk";
 
-/** Origins the Owletto extension may touch for listing reads. */
+/** Origins the Lobu Chrome extension may touch for listing reads. */
 const SAHIBINDEN_ALLOWED_ORIGINS = [
   "sahibinden.com",
   "*.sahibinden.com",
