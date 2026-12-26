@@ -312,13 +312,6 @@ export class ProviderCatalogService {
   }
 
   /**
-   * List all catalog-visible providers from the module registry.
-   */
-  listCatalogProviders(): ModelProviderModule[] {
-    return getModelProviderModules().filter((m) => m.catalogVisible !== false);
-  }
-
-  /**
    * Resolve an agent's model policy: the routable provider modules PLUS the
    * exact-ref allow-list that gates which `<slug>/<model>` refs may run.
    *

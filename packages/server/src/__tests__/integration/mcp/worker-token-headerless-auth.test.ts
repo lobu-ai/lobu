@@ -11,7 +11,6 @@
 import { generateWorkerToken, verifyWorkerToken } from '@lobu/core';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { getRevokedTokenStore } from '../../../gateway/auth/revoked-token-store';
-import { buildDeploymentWorkerToken } from '../../../gateway/orchestration/deployment-identity';
 import { buildAutomationRunWorkerAccess } from '../../../gateway/services/run-worker-access';
 import { cleanupTestDatabase } from '../../setup/test-db';
 import {
@@ -157,11 +156,8 @@ describe('worker-token MCP auth without the direct-auth header', () => {
     expect(body.error).toBe('invalid_token');
   });
 
-  it('refuses a chat deployment token with or without the request-controlled direct-auth header', async () => {
-    const deploymentToken = buildDeploymentWorkerToken({
-      userId: 'api-user',
-      conversationId: 'interactive-conversation',
-      deploymentName: 'api-headerless-agent',
+  it('refuses a chat token that names no run, with or without the request-controlled direct-auth header', async () => {
+    const runlessToken = generateWorkerToken('api-user', 'interactive-conversation', 'api-headerless-agent', {
       channelId: 'api-user',
       agentId: AGENT_ID,
       organizationId: org.id,
@@ -170,14 +166,14 @@ describe('worker-token MCP auth without the direct-auth header', () => {
 
     const headerlessResponse = await post(`/mcp/${org.slug}`, {
       body: INITIALIZE_BODY,
-      token: deploymentToken,
+      token: runlessToken,
     });
     expect(headerlessResponse.status).toBe(403);
     expect(await headerlessResponse.json()).toMatchObject({ error: 'insufficient_scope' });
 
     const explicitHeaderResponse = await post(`/mcp/${org.slug}`, {
       body: INITIALIZE_BODY,
-      token: deploymentToken,
+      token: runlessToken,
       headers: { 'X-Lobu-Memory-Direct-Auth': '1' },
     });
     expect(explicitHeaderResponse.status).toBe(403);

@@ -2768,12 +2768,11 @@ describe('agent turn producer', () => {
     const replies = await sql`SELECT action_input FROM runs WHERE queue_name = 'thread_response' AND action_input->>'messageId' = 'msg-turn'`;
     expect(replies).toHaveLength(1);
     expect(replies[0].action_input.processedMessageIds).toEqual(['msg-turn', 'input-0', 'input-1']);
-    // This scenario arms no marker and queues no pending input, so these two
-    // assert that completion INVENTS neither — not that discharge works. Real
-    // discharge (arm, extend, discharge) is proven in the dedicated
-    // `agent-turn-marker-discharge` suite, which calls `armTurnTimeout`.
+    // This scenario arms no marker, so this asserts that completion INVENTS
+    // none — not that discharge works. Real discharge (arm, extend, discharge)
+    // is proven in the dedicated `agent-turn-marker-discharge` suite, which
+    // calls `armTurnTimeout`.
     expect(await sql`SELECT id FROM runs WHERE queue_name = 'internal:turn_timeout'`).toHaveLength(0);
-    expect(await sql`SELECT message_id FROM agent_run_input`).toHaveLength(0);
   });
 
   it.each(['missing', 'duplicate-run', 'duplicate-entry', 'wrong-run', 'wrong-entry', 'wrong-text', 'out-of-order', 'initial-entry', 'abandoned-branch'])(
@@ -3224,7 +3223,7 @@ describe('agent turn producer', () => {
     expect((run.action_input.turn as { tools?: { remote_runtime?: unknown } }).tools?.remote_runtime).toBeUndefined();
   });
 
-  it('arms no turn marker and journals no run input', async () => {
+  it('arms no turn marker', async () => {
     const org = await createTestOrganization();
     await enqueueMessage(messageFor(org.id), {
       agentSettings: settingsStore,
@@ -3233,18 +3232,13 @@ describe('agent turn producer', () => {
     });
 
     const sql = getTestDb();
-    // The PRODUCER writes neither. Both are keyed (deploymentName, messageId)
-    // and first-writer-wins, and `handleMessage` already armed the marker and
-    // journaled the input before calling the producer — a second write here
-    // would let one turn terminate or replay another.
+    // The marker is keyed (deploymentName, messageId) and first-writer-wins,
+    // and `handleMessage` already armed it before calling the producer — a
+    // second write here would let one turn terminate another.
     const [markers] = (await sql`
       SELECT count(*)::int AS n FROM runs WHERE queue_name = 'internal:turn_timeout'
     `) as unknown as Array<{ n: number }>;
     expect(markers.n).toBe(0);
-    const [journal] = (await sql`
-      SELECT count(*)::int AS n FROM agent_run_input WHERE message_id = 'msg-turn'
-    `) as unknown as Array<{ n: number }>;
-    expect(journal.n).toBe(0);
   });
 
   it('serializes concurrent fleet claims for one conversation until completion', async () => {

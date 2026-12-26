@@ -1,9 +1,7 @@
 /**
  * AgentStore — unified interface for agent configuration storage.
  *
- * Implementations:
- *   - InMemoryAgentStore (SDK-embedded mode, populated from `GatewayConfig.agents`)
- *   - Host-provided store (embedded backend, e.g. PostgresAgentStore in Lobu)
+ * The host provides the implementations (Postgres-backed in Lobu).
  */
 
 import type { AgentSettingsStored } from "./contracts/agent-settings";
@@ -175,8 +173,7 @@ export interface AgentAccessStore {
 
 /**
  * Full storage interface — intersection of all sub-stores.
- * Implementations (InMemoryAgentStore, etc.) satisfy all 3.
- * Hosts can provide individual sub-stores via GatewayOptions instead.
+ * The gateway takes the individual sub-stores through GatewayOptions.
  */
 export type AgentStore = AgentConfigStore &
   AgentConnectionStore &

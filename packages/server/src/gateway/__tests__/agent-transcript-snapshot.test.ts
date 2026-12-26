@@ -2,10 +2,8 @@
  * Integration tests for the per-run agent_transcript_snapshot path.
  *
  * Backed by the embedded Postgres gateway harness (`ensureDbForGatewayTests`).
- * Covers the gateway-side surface: HTTP snapshot routes, advisory lock,
- * /agent-history fallback resolver, and schema constraints. The worker-side
- * helpers (hydrate / writeSnapshot) are tested in
- * `packages/agent-worker/src/runtime/__tests__/transcript-snapshot.test.ts`.
+ * Covers the snapshot write route, the /agent-history fallback resolver, and
+ * schema constraints.
  */
 
 import {
@@ -97,21 +95,14 @@ function mintWorkerToken(opts: {
   );
 }
 
-async function callRoute(
-  method: "GET" | "POST" | "DELETE",
-  path: string,
-  token: string,
-  body?: unknown
-): Promise<Response> {
-  const app = createTranscriptRoutes();
-  const headers: Record<string, string> = {
-    authorization: `Bearer ${token}`,
-  };
-  if (body !== undefined) headers["content-type"] = "application/json";
-  return app.request(path, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
+async function postSnapshot(token: string, body: unknown): Promise<Response> {
+  return createTranscriptRoutes().request("/snapshot", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
   });
 }
 
@@ -162,7 +153,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
       `${JSON.stringify({ type: "message", id: "u1", parentId: null, timestamp: new Date().toISOString(), message: { role: "user", content: [{ type: "text", text: "Run the Automation" }] } })}\n` +
       `${JSON.stringify({ type: "message", id: "a1", parentId: "u1", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: "ACP trace is durable" }] } })}\n`;
 
-    const response = await callRoute("POST", "/snapshot", token, {
+    const response = await postSnapshot(token, {
       terminalStatus: "completed",
       snapshotJsonl: transcript,
       runId,
@@ -204,7 +195,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
       `{"type":"session","version":3,"id":"s1","timestamp":"2026-05-18T10:00:00Z","cwd":"/w"}\n` +
       `{"type":"message","id":"u1","parentId":null,"timestamp":"2026-05-18T10:00:01Z","message":{"role":"user","content":[{"type":"text","text":"turn 1 user"}]}}\n` +
       `{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-05-18T10:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"turn 1 assistant"}]}}\n`;
-    let res = await callRoute("POST", "/snapshot", token1, {
+    let res = await postSnapshot(token1, {
       terminalStatus: "completed",
       snapshotJsonl: turn1,
       runId: run1,
@@ -227,7 +218,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
       turn1 +
       `{"type":"message","id":"u2","parentId":"a1","timestamp":"2026-05-18T10:01:00Z","message":{"role":"user","content":[{"type":"text","text":"turn 2 user"}]}}\n` +
       `{"type":"message","id":"a2","parentId":"u2","timestamp":"2026-05-18T10:01:01Z","message":{"role":"assistant","content":[{"type":"text","text":"turn 2 assistant"}]}}\n`;
-    res = await callRoute("POST", "/snapshot", token2, {
+    res = await postSnapshot(token2, {
       terminalStatus: "completed",
       snapshotJsonl: turn2,
       runId: run2,
@@ -258,11 +249,8 @@ describe("agent_transcript_snapshot — snapshot route", () => {
       byte_size: Buffer.byteLength(turn2, "utf-8"),
     });
 
-    // Hydrate returns the latest (turn 2 bytes verbatim). GET doesn't
-    // require a per-run binding — read scope is (org, agent, conv).
-    res = await callRoute("GET", "/snapshot", token2);
-    expect(res.status).toBe(200);
-    expect(await res.text()).toBe(turn2);
+    // Hydrate returns the latest (turn 2 bytes verbatim).
+    expect(await readSnapshotJsonl({ agentId, organizationId: orgId, conversationId })).toBe(turn2);
   });
 
   test("large-snapshot-roundtrip: ~600 KB session survives PG TOAST", async () => {
@@ -292,7 +280,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
       `{"type":"session","version":3,"id":"big","timestamp":"2026-05-18T10:00:00Z","cwd":"/w"}\n` +
       `{"type":"message","id":"big1","parentId":null,"timestamp":"2026-05-18T10:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"${padding}"}]}}\n`;
 
-    let res = await callRoute("POST", "/snapshot", token, {
+    const res = await postSnapshot(token, {
       terminalStatus: "completed",
       snapshotJsonl: big,
       runId: bigRunId,
@@ -300,11 +288,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
     expect(res.status).toBe(200);
 
     // Round-trip is byte-identical.
-    res = await callRoute("GET", "/snapshot", token);
-    expect(res.status).toBe(200);
-    const out = await res.text();
-    expect(out.length).toBe(big.length);
-    expect(out).toBe(big);
+    expect(await readSnapshotJsonl({ agentId, organizationId: orgId, conversationId })).toBe(big);
   });
 
   test("failed-run-not-replayed: hydrate skips failed snapshots and uses latest completed", async () => {
@@ -321,9 +305,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
       conversationId,
     });
     const completedJsonl = `{"type":"session","id":"good"}\n{"type":"message","id":"ok"}\n`;
-    let res = await callRoute(
-      "POST",
-      "/snapshot",
+    let res = await postSnapshot(
       mintWorkerToken({
         organizationId: orgId,
         agentId,
@@ -345,9 +327,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
       conversationId,
     });
     const failedJsonl = `{"type":"session","id":"bad"}\n{"type":"message","id":"dangling","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"x","input":{}}]}}\n`;
-    res = await callRoute(
-      "POST",
-      "/snapshot",
+    res = await postSnapshot(
       mintWorkerToken({
         organizationId: orgId,
         agentId,
@@ -363,17 +343,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
     expect(res.status).toBe(200);
 
     // Hydrate skips the failed row.
-    res = await callRoute(
-      "GET",
-      "/snapshot",
-      mintWorkerToken({
-        organizationId: orgId,
-        agentId,
-        conversationId,
-      })
-    );
-    expect(res.status).toBe(200);
-    expect(await res.text()).toBe(completedJsonl);
+    expect(await readSnapshotJsonl({ agentId, organizationId: orgId, conversationId })).toBe(completedJsonl);
 
     // Sanity: both rows persisted; admin queries can still inspect failures.
     const sql = getDb();
@@ -387,7 +357,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
     expect(both[1]).toEqual({ run_id: failedRun, terminal_status: "failed" });
   });
 
-  test("failed-run-not-replayed (empty-history variant): no completed rows → hydrate 404s", async () => {
+  test("failed-run-not-replayed (empty-history variant): no completed rows → nothing to hydrate", async () => {
     const orgId = await seedAgentRow("agent-only-fail", {
       organizationId: "org_only_fail",
     });
@@ -405,16 +375,15 @@ describe("agent_transcript_snapshot — snapshot route", () => {
       runId: onlyFailRunId,
     });
 
-    let res = await callRoute("POST", "/snapshot", token, {
+    const res = await postSnapshot(token, {
       terminalStatus: "failed",
       snapshotJsonl: `{"type":"session","id":"only-bad"}\n`,
       runId: onlyFailRunId,
     });
     expect(res.status).toBe(200);
 
-    // Hydrate must 404 — the only snapshot is failed.
-    res = await callRoute("GET", "/snapshot", token);
-    expect(res.status).toBe(404);
+    // The only snapshot is failed.
+    expect(await readSnapshotJsonl({ agentId, organizationId: orgId, conversationId })).toBeNull();
   });
 
   test("mid-run-loss: crash before cleanup leaves no snapshot; hydrate falls back to previous completed run", async () => {
@@ -435,9 +404,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
       conversationId,
     });
     const prior = `{"type":"session","id":"prior"}\n{"type":"message","id":"p1"}\n`;
-    let res = await callRoute(
-      "POST",
-      "/snapshot",
+    const res = await postSnapshot(
       mintWorkerToken({
         organizationId: orgId,
         agentId,
@@ -457,17 +424,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
 
     // Hydrate returns the prior run's bytes verbatim — that's the resume
     // point for the next worker boot.
-    res = await callRoute(
-      "GET",
-      "/snapshot",
-      mintWorkerToken({
-        organizationId: orgId,
-        agentId,
-        conversationId,
-      })
-    );
-    expect(res.status).toBe(200);
-    expect(await res.text()).toBe(prior);
+    expect(await readSnapshotJsonl({ agentId, organizationId: orgId, conversationId })).toBe(prior);
   });
 
   test("same-run retries extend monotonically and reject divergent snapshots", async () => {
@@ -489,7 +446,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
     });
 
     const baseJsonl = `{"type":"session","id":"base"}\n`;
-    const first = await callRoute("POST", "/snapshot", token, {
+    const first = await postSnapshot(token, {
       terminalStatus: "completed",
       snapshotJsonl: baseJsonl,
       runId: raceRunId,
@@ -497,14 +454,14 @@ describe("agent_transcript_snapshot — snapshot route", () => {
     expect(first.status).toBe(200);
 
     const extendedJsonl = `${baseJsonl}{"type":"message","id":"continued"}\n`;
-    const second = await callRoute("POST", "/snapshot", token, {
+    const second = await postSnapshot(token, {
       terminalStatus: "completed",
       snapshotJsonl: extendedJsonl,
       runId: raceRunId,
     });
     expect(second.status).toBe(200);
 
-    const divergent = await callRoute("POST", "/snapshot", token, {
+    const divergent = await postSnapshot(token, {
       terminalStatus: "completed",
       snapshotJsonl: `${baseJsonl}{"type":"message","id":"divergent"}\n`,
       runId: raceRunId,
@@ -512,9 +469,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
     expect(divergent.status).toBe(409);
 
     // The monotonic extension survives; the divergent branch cannot replace it.
-    const get = await callRoute("GET", "/snapshot", token);
-    expect(get.status).toBe(200);
-    expect(await get.text()).toBe(extendedJsonl);
+    expect(await readSnapshotJsonl({ agentId, organizationId: orgId, conversationId })).toBe(extendedJsonl);
   });
 
   test("rejects token without (org, agent, conv) scope", async () => {
@@ -523,7 +478,11 @@ describe("agent_transcript_snapshot — snapshot route", () => {
       channelId: "chan-x",
       agentId: "agent-x",
     });
-    const res = await callRoute("GET", "/snapshot", token);
+    const res = await postSnapshot(token, {
+      terminalStatus: "completed",
+      snapshotJsonl: `{"type":"session","id":"x"}\n`,
+      runId: 1,
+    });
     expect(res.status).toBe(400);
   });
 
@@ -583,9 +542,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
     expect(byId.get(objectRunId)).toBe("object");
 
     // Verifier accepts the legacy `string`-shape row.
-    let res = await callRoute(
-      "POST",
-      "/snapshot",
+    let res = await postSnapshot(
       mintWorkerToken({
         organizationId: orgId,
         agentId,
@@ -601,9 +558,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
     expect(res.status).toBe(200);
 
     // Verifier accepts the `object`-shape row.
-    res = await callRoute(
-      "POST",
-      "/snapshot",
+    res = await postSnapshot(
       mintWorkerToken({
         organizationId: orgId,
         agentId,
@@ -619,9 +574,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
     expect(res.status).toBe(200);
 
     // Verifier REJECTS when scope mismatches, regardless of row shape.
-    res = await callRoute(
-      "POST",
-      "/snapshot",
+    res = await postSnapshot(
       mintWorkerToken({
         organizationId: orgId,
         agentId: "wrong-agent",
@@ -636,9 +589,7 @@ describe("agent_transcript_snapshot — snapshot route", () => {
     );
     expect(res.status).toBe(403);
 
-    res = await callRoute(
-      "POST",
-      "/snapshot",
+    res = await postSnapshot(
       mintWorkerToken({
         organizationId: orgId,
         agentId,
@@ -1040,7 +991,7 @@ describe("agent_transcript_snapshot — codex P1/P2 regressions", () => {
       runId: run100,
     });
     const aJsonl = `{"type":"session","id":"worker-A"}\n`;
-    const res = await callRoute("POST", "/snapshot", tokenA, {
+    const res = await postSnapshot(tokenA, {
       terminalStatus: "completed",
       snapshotJsonl: aJsonl,
       // Worker A's claimed runId — even though run 101 is now the
@@ -1068,7 +1019,7 @@ describe("agent_transcript_snapshot — codex P1/P2 regressions", () => {
       runId: run101,
     });
     const bJsonl = `{"type":"session","id":"worker-B"}\n`;
-    const res2 = await callRoute("POST", "/snapshot", tokenB, {
+    const res2 = await postSnapshot(tokenB, {
       terminalStatus: "completed",
       snapshotJsonl: bJsonl,
       runId: run101,
@@ -1110,7 +1061,7 @@ describe("agent_transcript_snapshot — codex P1/P2 regressions", () => {
       conversationId: "conv-scope",
       runId: runInB,
     });
-    const res = await callRoute("POST", "/snapshot", tokenA, {
+    const res = await postSnapshot(tokenA, {
       terminalStatus: "completed",
       snapshotJsonl: `{"type":"session","id":"forged"}\n`,
       // Forged: belongs to org B, not the JWT's scope.
@@ -1320,7 +1271,7 @@ describe("agent_transcript_snapshot — codex P1/P2 regressions", () => {
       // WORKER_TOKEN is minted at deployment time.
     });
     const aJsonl = `{"type":"session","id":"impersonator"}\n`;
-    const resDep = await callRoute("POST", "/snapshot", deploymentToken, {
+    const resDep = await postSnapshot(deploymentToken, {
       terminalStatus: "completed",
       snapshotJsonl: aJsonl,
       runId: claimedByB,
@@ -1335,7 +1286,7 @@ describe("agent_transcript_snapshot — codex P1/P2 regressions", () => {
       conversationId,
       runId: claimedByA,
     });
-    const resCross = await callRoute("POST", "/snapshot", tokenForA, {
+    const resCross = await postSnapshot(tokenForA, {
       terminalStatus: "completed",
       snapshotJsonl: aJsonl,
       runId: claimedByB,
@@ -1344,7 +1295,7 @@ describe("agent_transcript_snapshot — codex P1/P2 regressions", () => {
 
     // 3) Per-run token bound to claimedByA POSTing under claimedByA
     //    is the green case. Both fields match.
-    const resGreen = await callRoute("POST", "/snapshot", tokenForA, {
+    const resGreen = await postSnapshot(tokenForA, {
       terminalStatus: "completed",
       snapshotJsonl: `{"type":"session","id":"legit-A"}\n`,
       runId: claimedByA,
@@ -1360,102 +1311,6 @@ describe("agent_transcript_snapshot — codex P1/P2 regressions", () => {
     `) as Array<{ run_id: number }>;
     expect(rows).toHaveLength(1);
     expect(rows[0]!.run_id).toBe(claimedByA);
-  });
-
-  test("session-reset purges all snapshot rows for this conversation only", async () => {
-    // Phase 5: workers (and the gateway-side bridge) must purge PG
-    // snapshots on /new, otherwise the next pod boot rehydrates the
-    // flushed conversation and the user-visible "Starting fresh" is a
-    // lie. This test exercises the worker-side DELETE endpoint.
-    const orgId = await seedAgentRow("agent-reset", {
-      organizationId: "org_reset",
-    });
-    const agentId = "agent-reset";
-    const conversationId = "conv-reset";
-
-    // Seed 3 completed snapshots for this (org, agent, conv).
-    for (let i = 0; i < 3; i++) {
-      const runId = await insertRun({
-        organizationId: orgId,
-        agentId,
-        conversationId,
-      });
-      const token = mintWorkerToken({
-        organizationId: orgId,
-        agentId,
-        conversationId,
-        runId,
-      });
-      const jsonl = `{"type":"message","id":"m${i}"}\n`;
-      const res = await callRoute("POST", "/snapshot", token, {
-        terminalStatus: "completed",
-        snapshotJsonl: jsonl,
-        runId,
-      });
-      expect(res.status).toBe(200);
-    }
-
-    // Seed an unrelated row in a SIBLING conversation that must NOT be
-    // touched by the reset.
-    const siblingConv = "conv-sibling";
-    const siblingRun = await insertRun({
-      organizationId: orgId,
-      agentId,
-      conversationId: siblingConv,
-    });
-    const siblingToken = mintWorkerToken({
-      organizationId: orgId,
-      agentId,
-      conversationId: siblingConv,
-      runId: siblingRun,
-    });
-    let res = await callRoute("POST", "/snapshot", siblingToken, {
-      terminalStatus: "completed",
-      snapshotJsonl: `{"type":"sibling"}\n`,
-      runId: siblingRun,
-    });
-    expect(res.status).toBe(200);
-
-    // DELETE under a per-run token for the reset conversation.
-    const resetRunId = await insertRun({
-      organizationId: orgId,
-      agentId,
-      conversationId,
-    });
-    const resetToken = mintWorkerToken({
-      organizationId: orgId,
-      agentId,
-      conversationId,
-      runId: resetRunId,
-    });
-    res = await callRoute("DELETE", "/snapshot", resetToken);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { deleted: number };
-    expect(body.deleted).toBe(3);
-
-    // Sibling conversation row survives; reset conversation has zero rows.
-    const sql = getDb();
-    const resetRows = (await sql`
-      SELECT id FROM public.agent_transcript_snapshot
-      WHERE organization_id = ${orgId}
-        AND agent_id = ${agentId}
-        AND conversation_id = ${conversationId}
-    `) as Array<{ id: number }>;
-    expect(resetRows).toHaveLength(0);
-
-    const siblingRows = (await sql`
-      SELECT id FROM public.agent_transcript_snapshot
-      WHERE organization_id = ${orgId}
-        AND agent_id = ${agentId}
-        AND conversation_id = ${siblingConv}
-    `) as Array<{ id: number }>;
-    expect(siblingRows).toHaveLength(1);
-
-    // Second DELETE is idempotent — returns 200 with deleted=0.
-    res = await callRoute("DELETE", "/snapshot", resetToken);
-    expect(res.status).toBe(200);
-    const body2 = (await res.json()) as { deleted: number };
-    expect(body2.deleted).toBe(0);
   });
 });
 

@@ -68,17 +68,4 @@ export interface ResponseRenderer {
    * @param payload - The thread response payload with ephemeral content
    */
   handleEphemeral?(payload: ThreadResponsePayload): Promise<void>;
-
-  /**
-   * Stop any active streams for a conversation.
-   * Called when an interaction is created to prevent messages appearing
-   * after the interaction prompt.
-   *
-   * @param userId - User ID
-   * @param conversationId - Conversation identifier
-   */
-  stopStreamForConversation?(
-    userId: string,
-    conversationId: string
-  ): Promise<void>;
 }

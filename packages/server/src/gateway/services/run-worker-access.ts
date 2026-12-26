@@ -45,7 +45,7 @@ export function buildAutomationRunWorkerAccess(args: {
 			`api-${args.agentId.slice(0, 8)}`,
 			{
 				// One place for the routing claims, so this mint cannot diverge
-				// from the per-run and deployment mints (#1274).
+				// from the agent turn's (#1274).
 				...buildWorkerTokenClaims({
 					channelId: `api_${userId}`,
 					agentId: args.agentId,

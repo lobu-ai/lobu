@@ -189,13 +189,7 @@ describe("file routes", () => {
     expect(seen?.threadTs).not.toBe("victim-conv");
   });
 
-  test.each([
-    { path: "/internal/files/upload", field: "file" },
-    { path: "/internal/files/upload-batch", field: "files" },
-  ])("rejects an oversized $path request before parsing multipart data", async ({
-    path,
-    field,
-  }) => {
+  test("rejects an oversized upload request before parsing multipart data", async () => {
     const app = buildApp();
     const token = generateWorkerToken("user-1", "conv-1", "worker-1", {
       channelId: "channel-1",
@@ -204,9 +198,9 @@ describe("file routes", () => {
       actorUserId: "user-1",
     });
     const form = new FormData();
-    form.set(field, new File(["small"], "oversized.bin"));
+    form.set("file", new File(["small"], "oversized.bin"));
 
-    const response = await app.request(path, {
+    const response = await app.request("/internal/files/upload", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -287,31 +281,6 @@ describe("file routes", () => {
     });
 
     expect(response.status).toBe(413);
-  });
-
-  test("rejects a batch whose aggregate decoded size exceeds the limit", async () => {
-    const app = buildApp();
-    const token = generateWorkerToken("user-1", "conv-1", "worker-1", {
-      channelId: "channel-1",
-      platform: "telegram",
-      chatAccess: "member",
-      actorUserId: "user-1",
-    });
-    const form = new FormData();
-    const halfLimit = Math.floor(MAX_ARTIFACT_BYTES / 2);
-    form.append("files", new File([new Uint8Array(halfLimit + 1)], "a.bin"));
-    form.append("files", new File([new Uint8Array(halfLimit + 1)], "b.bin"));
-
-    const response = await app.request("/internal/files/upload-batch", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-      body: form,
-    });
-
-    expect(response.status).toBe(413);
-    expect(await response.json()).toEqual({
-      error: "Batch exceeds the artifact storage limit",
-    });
   });
 
   test("refuses a bound download URL pointed at another resource's artifact", async () => {

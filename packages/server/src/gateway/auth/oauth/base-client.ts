@@ -1,8 +1,5 @@
 import { createLogger, type Logger } from "@lobu/core";
-import {
-  generateCodeChallenge as pkceCodeChallenge,
-  generateCodeVerifier as pkceCodeVerifier,
-} from "../../../utils/pkce.js";
+import { generateCodeChallenge as pkceCodeChallenge } from "../../../utils/pkce.js";
 
 /**
  * Structured OAuth token-endpoint failure. Carries the HTTP status plus the
@@ -53,62 +50,11 @@ export abstract class BaseOAuth2Client {
   // ============================================================================
 
   /**
-   * Generate PKCE code verifier (43-128 characters, base64url encoded)
-   * Used for public OAuth clients (mobile apps, CLIs, SPAs)
-   */
-  generateCodeVerifier(): string {
-    return pkceCodeVerifier();
-  }
-
-  /**
    * Generate PKCE code challenge from verifier using SHA256
    * The challenge is sent in authorization request, verifier in token exchange
    */
   generateCodeChallenge(codeVerifier: string): string {
     return pkceCodeChallenge(codeVerifier);
-  }
-
-  // ============================================================================
-  // Generic OAuth Token Operations
-  // ============================================================================
-
-  /**
-   * Generic refresh token method using provider configuration
-   * Supports both public clients (PKCE) and confidential clients (with secret)
-   *
-   * @param tokenUrl - Token endpoint URL
-   * @param clientId - OAuth client ID
-   * @param refreshToken - Refresh token from initial authorization
-   * @param options - Optional parameters (client secret, custom headers, content type)
-   */
-  async refreshTokenWithConfig<T>(
-    tokenUrl: string,
-    clientId: string,
-    refreshToken: string,
-    options?: {
-      clientSecret?: string;
-      customHeaders?: Record<string, string>;
-      contentType?: "json" | "form";
-      tokenEndpointAuthMethod?: string;
-    }
-  ): Promise<T> {
-    const body: Record<string, string> = {
-      grant_type: "refresh_token",
-      refresh_token: refreshToken,
-      client_id: clientId,
-    };
-
-    // Add client_secret if not using PKCE (tokenEndpointAuthMethod !== "none")
-    if (options?.clientSecret && options?.tokenEndpointAuthMethod !== "none") {
-      body.client_secret = options.clientSecret;
-    }
-
-    return this.refreshAccessToken<T>(
-      tokenUrl,
-      body,
-      options?.contentType || "json",
-      options?.customHeaders
-    );
   }
 
   // ============================================================================

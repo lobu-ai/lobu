@@ -15,7 +15,6 @@ export { MockMessageQueue } from "@lobu/core/testing";
 
 /** Env vars every gateway test expects to be present. */
 const mockEnvVars = {
-  WORKER_STALE_TIMEOUT_MINUTES: "10",
   PUBLIC_GATEWAY_URL: "https://test-gateway.example.com",
 };
 

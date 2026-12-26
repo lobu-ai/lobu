@@ -233,6 +233,9 @@ function resolve(params: {
   });
 }
 
+const declaration = () =>
+  resolveAgentToolingDeclaration({ organizationId: ORG });
+
 beforeAll(async () => {
   await ensureDbForGatewayTests();
 });
@@ -256,54 +259,16 @@ describe("resolveAgentTooling", () => {
     });
     await seedConnection({ connectorKey: "github", installationRef: installId });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    expect(resolved.packages).toEqual(["gh"]);
-    expect(resolved.env.GH_TOKEN).toBe(MINTED_TOKEN);
-    expect(resolved.domains).toEqual(["api.github.com", "github.com"]);
+    expect(env).toEqual({ GH_TOKEN: MINTED_TOKEN });
     // The declaration-only resolver (the queue path) must carry BOTH halves.
-    // Domains alone would let the warm-path grant reconcile revoke the nix
+    // Domains alone would let the per-message grant reconcile revoke the nix
     // binary-cache hosts that the contributed packages depend on.
-    expect(
-      await resolveAgentToolingDeclaration({
-        organizationId: ORG,
-      })
-    ).toMatchObject({
+    expect(await declaration()).toEqual({
       packages: ["gh"],
       domains: ["api.github.com", "github.com"],
     });
-  });
-
-  test("surfaces the earliest lease expiry so the deployment can be recycled", async () => {
-    const installId = await seedInstall();
-    await seedConnectorDef({
-      key: "github",
-      agentTooling: GITHUB_AGENT_TOOLING,
-      authSchema: GITHUB_AUTH_SCHEMA,
-    });
-    await seedConnection({ connectorKey: "github", installationRef: installId });
-
-    const before = Date.now();
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
-
-    // Without this the deployment has no idea when its credential dies, and a
-    // never-idle worker keeps serving an expired token.
-    expect(resolved.leaseExpiresAt).toBeInstanceOf(Date);
-    expect(resolved.leaseExpiresAt!.getTime()).toBeGreaterThan(before);
-  });
-
-  test("no lease minted means no expiry to track", async () => {
-    // Packages/domains still contribute, but there is nothing to recycle for.
-    await seedConnectorDef({
-      key: "github",
-      agentTooling: { nix: { packages: ["gh"] }, domains: ["github.com"] },
-    });
-    await seedConnection({ connectorKey: "github" });
-
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
-
-    expect(resolved.packages).toEqual(["gh"]);
-    expect(resolved.leaseExpiresAt).toBeNull();
   });
 
   test("two connections claiming one env var resolve to the lower connection id", async () => {
@@ -327,12 +292,12 @@ describe("resolveAgentTooling", () => {
     });
     expect(Number(second)).toBeGreaterThan(Number(first));
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    expect(resolved.env.GH_TOKEN).toBe(MINTED_TOKEN);
+    expect(env.GH_TOKEN).toBe(MINTED_TOKEN);
     // Exactly one credential is contributed — the collision is dropped, not
     // merged into some ambiguous combined value.
-    expect(Object.keys(resolved.env)).toEqual(["GH_TOKEN"]);
+    expect(Object.keys(env)).toEqual(["GH_TOKEN"]);
   });
 
   test("an out-of-range installation_ref cannot break valid tooling rows", async () => {
@@ -352,23 +317,23 @@ describe("resolveAgentTooling", () => {
     `;
     await seedConnection({ connectorKey: "github", installationRef: installId });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    // The malformed row contributes only its declaration. In particular, its
-    // bigint cast must not abort the org-wide query before the valid row mints.
-    expect(resolved.packages).toEqual(["gh"]);
-    expect(resolved.env.GH_TOKEN).toBe(MINTED_TOKEN);
+    // The malformed row contributes only its declaration, and must not stop
+    // the valid row from minting.
+    expect((await declaration()).packages).toEqual(["gh"]);
+    expect(env.GH_TOKEN).toBe(MINTED_TOKEN);
   });
 
   test("a connector that declares no agentTooling contributes nothing", async () => {
     await seedConnectorDef({ key: "linear" });
     await seedConnection({ connectorKey: "linear" });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    expect(resolved.packages).toEqual([]);
-    expect(resolved.env).toEqual({});
-    expect(resolved.domains).toEqual([]);
+    expect((await declaration()).packages).toEqual([]);
+    expect(env).toEqual({});
+    expect((await declaration()).domains).toEqual([]);
   });
 
   test("packages and domains still apply when the lease cannot be minted", async () => {
@@ -381,11 +346,11 @@ describe("resolveAgentTooling", () => {
     });
     await seedConnection({ connectorKey: "github", installationRef: null });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    expect(resolved.packages).toEqual(["gh"]);
-    expect(resolved.domains).toEqual(["api.github.com", "github.com"]);
-    expect(resolved.env.GH_TOKEN).toBeUndefined();
+    expect((await declaration()).packages).toEqual(["gh"]);
+    expect((await declaration()).domains).toEqual(["api.github.com", "github.com"]);
+    expect(env.GH_TOKEN).toBeUndefined();
   });
 
   test("a failed provider exchange drops the credential without failing resolution", async () => {
@@ -397,14 +362,14 @@ describe("resolveAgentTooling", () => {
     });
     await seedConnection({ connectorKey: "github", installationRef: installId });
 
-    const resolved = await resolve({
+    const env = await resolve({
       registry: buildLeaseRegistry({
         respond: () => new Response("suspended", { status: 404 }),
       }),
     });
 
-    expect(resolved.env.GH_TOKEN).toBeUndefined();
-    expect(resolved.packages).toEqual(["gh"]);
+    expect(env.GH_TOKEN).toBeUndefined();
+    expect((await declaration()).packages).toEqual(["gh"]);
   });
 
   test("the chat fallback agent does not scope an org connection's tooling", async () => {
@@ -421,10 +386,10 @@ describe("resolveAgentTooling", () => {
       agentId: "agent-2",
     });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    expect(resolved.packages).toEqual(["gh"]);
-    expect(resolved.env.GH_TOKEN).toBe(MINTED_TOKEN);
+    expect((await declaration()).packages).toEqual(["gh"]);
+    expect(env.GH_TOKEN).toBe(MINTED_TOKEN);
   });
 
   test("a paused or soft-deleted connection contributes nothing", async () => {
@@ -445,10 +410,10 @@ describe("resolveAgentTooling", () => {
       deleted: true,
     });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    expect(resolved.packages).toEqual([]);
-    expect(resolved.env).toEqual({});
+    expect((await declaration()).packages).toEqual([]);
+    expect(env).toEqual({});
   });
 
   test("another org's connection never contributes to this org's agent", async () => {
@@ -465,10 +430,10 @@ describe("resolveAgentTooling", () => {
       organizationId: "org-b",
     });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    expect(resolved.env).toEqual({});
-    expect(resolved.packages).toEqual([]);
+    expect(env).toEqual({});
+    expect((await declaration()).packages).toEqual([]);
   });
 
   test("a cross-tenant installation_ref is rejected without minting", async () => {
@@ -485,9 +450,9 @@ describe("resolveAgentTooling", () => {
       installationRef: foreignInstall,
     });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    expect(resolved.env.GH_TOKEN).toBeUndefined();
+    expect(env.GH_TOKEN).toBeUndefined();
   });
 
   test("a suspended install does not mint", async () => {
@@ -502,9 +467,9 @@ describe("resolveAgentTooling", () => {
     });
     await seedConnection({ connectorKey: "github", installationRef: installId });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    expect(resolved.env.GH_TOKEN).toBeUndefined();
+    expect(env.GH_TOKEN).toBeUndefined();
   });
 
   test("two connections of one connector do not fight over the env var", async () => {
@@ -525,10 +490,10 @@ describe("resolveAgentTooling", () => {
       slug: "conn-b",
     });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    expect(resolved.env.GH_TOKEN).toBe(MINTED_TOKEN);
-    expect(resolved.packages).toEqual(["gh"]);
+    expect(env.GH_TOKEN).toBe(MINTED_TOKEN);
+    expect((await declaration()).packages).toEqual(["gh"]);
   });
 });
 
@@ -546,12 +511,12 @@ describe("agent-tooling contribution safety", () => {
       credentials: { access_token: STORED_DURABLE_SECRET },
     });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
     // The agent gets the ephemeral lease...
-    expect(resolved.env.GH_TOKEN).toBe(MINTED_TOKEN);
+    expect(env.GH_TOKEN).toBe(MINTED_TOKEN);
     // ...and the durable stored credential appears under NO key at all.
-    for (const [key, value] of Object.entries(resolved.env)) {
+    for (const [key, value] of Object.entries(env)) {
       expect(`${key}=${value}`).not.toContain(STORED_DURABLE_SECRET);
     }
   });
@@ -579,21 +544,21 @@ describe("agent-tooling contribution safety", () => {
     });
     await seedConnection({ connectorKey: "github", installationRef: installId });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
     // The legitimate contribution still lands...
-    expect(resolved.env.GH_TOKEN).toBe(MINTED_TOKEN);
+    expect(env.GH_TOKEN).toBe(MINTED_TOKEN);
     // ...and every reserved name was dropped rather than contributed.
-    expect(Object.keys(resolved.env)).toEqual(["GH_TOKEN"]);
+    expect(Object.keys(env)).toEqual(["GH_TOKEN"]);
   });
 
   test("no declaring connection contributes no env and no packages", async () => {
     await seedConnectorDef({ key: "linear" });
     await seedConnection({ connectorKey: "linear" });
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    const env = await resolve({ registry: buildLeaseRegistry() });
 
-    expect(resolved.env).toEqual({});
-    expect(resolved.packages).toEqual([]);
+    expect(env).toEqual({});
+    expect((await declaration()).packages).toEqual([]);
   });
 });

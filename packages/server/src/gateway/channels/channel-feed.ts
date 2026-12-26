@@ -116,21 +116,16 @@ export async function resolveChannelFeedId(opts: {
 	}
 }
 
-/**
- * Soft-delete the feed for an unbound channel. Best-effort: an unbind
- * already removed the binding (the routing contract); a lingering feed row is
- * cosmetic, so a failure here never fails the unbind.
- */
+/** Soft-delete the feed for an unbound channel, in the caller's transaction. */
 export async function softDeleteChannelFeed(opts: {
 	connectionId: string | number;
 	channelKey: string;
 	/** The workspace whose feed for this channel is retired. */
 	organizationId: string;
-	sql?: DbClient;
+	sql: DbClient;
 }): Promise<void> {
-	const sql = opts.sql ?? getDb();
-	if (opts.sql) {
-		await sql`
+	const { sql } = opts;
+	await sql`
       UPDATE feeds
       SET deleted_at = now(), status = 'paused', updated_at = now()
       WHERE connection_id = ${opts.connectionId}::bigint
@@ -139,26 +134,4 @@ export async function softDeleteChannelFeed(opts: {
         AND deleted_at IS NULL
         AND organization_id = ${opts.organizationId}
     `;
-		return;
-	}
-	try {
-		await sql`
-      UPDATE feeds
-      SET deleted_at = now(), status = 'paused', updated_at = now()
-      WHERE connection_id = ${opts.connectionId}::bigint
-        AND feed_key = ${opts.channelKey}
-        AND config @> ${sql.json({ store: CHANNEL_FEED_STORE })}::jsonb
-        AND deleted_at IS NULL
-        AND organization_id = ${opts.organizationId}
-    `;
-	} catch (err) {
-		logger.warn(
-			{
-				connectionId: opts.connectionId,
-				channelKey: opts.channelKey,
-				err: String(err),
-			},
-			"soft-delete channel feed failed (non-fatal)",
-		);
-	}
 }

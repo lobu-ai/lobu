@@ -19,13 +19,10 @@ export interface ThreadSession {
   channelId: string;
   userId: string;
   threadCreator?: string; // Track the original thread creator
-  jobName?: string;
   lastActivity: number;
   createdAt: number;
-  botResponseId?: string; // Bot's response message ID for updates
   status?: string; // Session status (created, active, completed, error)
   // API session parameters
-  workingDirectory?: string;
   provider?: string;
   /** Model to use for the agent (e.g., claude-sonnet-4-20250514) */
   model?: string;
@@ -96,12 +93,6 @@ export interface SessionStore {
   get(sessionKey: string): Promise<ThreadSession | null>;
   set(sessionKey: string, session: ThreadSession): Promise<void>;
   delete(sessionKey: string): Promise<void>;
-  getByThread(
-    channelId: string,
-    threadTs: string
-  ): Promise<ThreadSession | null>;
-  /** Optional cleanup; only needed for stores without intrinsic TTL. */
-  cleanup?(ttl: number): Promise<number>;
 }
 
 /**
@@ -109,28 +100,8 @@ export interface SessionStore {
  * Provides high-level session management operations
  */
 export interface ISessionManager {
-  createSession(
-    channelId: string,
-    userId: string,
-    conversationId?: string,
-    threadCreator?: string
-  ): Promise<ThreadSession>;
   getSession(sessionKey: string): Promise<ThreadSession | null>;
-  findSessionByThread(
-    channelId: string,
-    threadTs: string
-  ): Promise<ThreadSession | null>;
-  updateSession(
-    sessionKey: string,
-    updates: Partial<ThreadSession>
-  ): Promise<void>;
   setSession(session: ThreadSession): Promise<void>;
   deleteSession(sessionKey: string): Promise<void>;
-  validateThreadOwnership(
-    channelId: string,
-    threadTs: string,
-    userId: string
-  ): Promise<{ allowed: boolean; owner?: string }>;
   touchSession(sessionKey: string): Promise<void>;
-  cleanupExpired(ttl: number): Promise<number>;
 }

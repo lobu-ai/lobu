@@ -499,11 +499,15 @@ describe("tool registry collision — same tool name on two MCPs", () => {
     const { toolsA, toolsB } = orgContext.run(
       { organizationId: "test-org" },
       () => {
-        toolCache.set("mcp-a", [{ name: "send_message", annotations: { readOnlyHint: true } }], "agent1");
-        toolCache.set("mcp-b", [{ name: "send_message" }], "agent1");
+        toolCache.setServerInfo(
+          "mcp-a",
+          { tools: [{ name: "send_message", annotations: { readOnlyHint: true } }] },
+          "agent1"
+        );
+        toolCache.setServerInfo("mcp-b", { tools: [{ name: "send_message" }] }, "agent1");
         return {
-          toolsA: toolCache.get("mcp-a", "agent1"),
-          toolsB: toolCache.get("mcp-b", "agent1"),
+          toolsA: toolCache.getServerInfo("mcp-a", "agent1")?.tools,
+          toolsB: toolCache.getServerInfo("mcp-b", "agent1")?.tools,
         };
       }
     );
@@ -697,39 +701,17 @@ describe("upstream HTTP refusal on the REST tool route", () => {
 });
 
 // ---------------------------------------------------------------------------
-// In-memory session TTL eviction
+// Tool cache isolation between agents
 // ---------------------------------------------------------------------------
 
-describe("in-memory session TTL", () => {
-  test("McpToolCache returns null after TTL expires", () => {
-    const cache = new McpToolCache();
-    // Cache reads/writes derive the org from context.
-    orgContext.run({ organizationId: "test-org" }, () => {
-      cache.set("mcp-x", [{ name: "tool1" }], "agent1");
-
-      // Check hit immediately
-      const hit = cache.get("mcp-x", "agent1");
-      expect(hit).not.toBeNull();
-      expect(hit![0].name).toBe("tool1");
-
-      // Manually expire by probing the expiry logic via a never-set key
-      const miss = cache.get("mcp-x-nonexistent", "agent1");
-      expect(miss).toBeNull();
-    });
-  });
-
+describe("tool cache isolation between agents", () => {
   test("McpToolCache per-agent isolation — agent2 cache miss for agent1 entry", () => {
     const cache = new McpToolCache();
     orgContext.run({ organizationId: "test-org" }, () => {
-      cache.set("mcp-iso", [{ name: "private_tool" }], "agent1");
+      cache.setServerInfo("mcp-iso", { tools: [{ name: "private_tool" }] }, "agent1");
 
-      const forAgent1 = cache.get("mcp-iso", "agent1");
-      const forAgent2 = cache.get("mcp-iso", "agent2");
-      const noAgent = cache.get("mcp-iso");
-
-      expect(forAgent1).not.toBeNull();
-      expect(forAgent2).toBeNull();
-      expect(noAgent).toBeNull();
+      expect(cache.getServerInfo("mcp-iso", "agent1")).not.toBeNull();
+      expect(cache.getServerInfo("mcp-iso", "agent2")).toBeNull();
     });
   });
 });
