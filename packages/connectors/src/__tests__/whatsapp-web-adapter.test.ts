@@ -262,15 +262,15 @@ describe("whatsAppWebAdapterProgram send_message", () => {
     expect(sent).toEqual([]);
   });
 
-  it("does not try a draft fallback after the account changes", async () => {
+  it("does not report a draft as saved after the account changes", async () => {
     let account = "15550000001@c.us";
     let calls = 0;
     const chat = { id: { _serialized: account } };
     const modules: Record<string, any> = {
       WAWebUserPrefsMeUser: { getMaybeMePnUser: () => account },
       WAWebCollections: { Chat: { _models: [chat] }, Msg: { _models: [] } },
-      WAWebChatDraftUtils: {
-        setDraft: async () => {
+      WAWebUpdateDraftMessageChatAction: {
+        updateDraftMessageChat: async () => {
           calls++;
           account = "15550000002@c.us";
           throw new Error("uncertain provider result");
@@ -291,6 +291,65 @@ describe("whatsAppWebAdapterProgram send_message", () => {
     });
     expect(result.ok).toBe(false);
     expect(calls).toBe(1);
+  });
+
+  function installDraftAdapter(updateDraftMessageChat?: unknown) {
+    const account = "15550000001@c.us";
+    const chat: Record<string, any> = { id: { _serialized: account } };
+    const modules: Record<string, any> = {
+      WAWebUserPrefsMeUser: { getMaybeMePnUser: () => account },
+      WAWebCollections: { Chat: { _models: [chat] }, Msg: { _models: [] } },
+      ...(updateDraftMessageChat
+        ? { WAWebUpdateDraftMessageChatAction: { updateDraftMessageChat } }
+        : {}),
+    };
+    const globals: Record<string, any> = {};
+    new Function(
+      "globalThis",
+      "window",
+      `${WHATSAPP_ADAPTER_INSTALL};`,
+    )(globals, { require: (name: string) => modules[name] });
+    const draft = () =>
+      globals.__owlettoWhatsAppAdapterV1.invoke({
+        op: "draft_message",
+        adapter_version: WHATSAPP_ADAPTER_VERSION,
+        account_id: account,
+        input: { chat_jid: account, text: "synthetic draft" },
+      });
+    return { chat, draft };
+  }
+
+  it("saves a draft on the chat through WhatsApp's own action", async () => {
+    // The live build takes the chat's id, not its model, and keeps the draft
+    // as `{ text, timestamp }` on `chat.draftMessage`.
+    const calls: unknown[][] = [];
+    const { chat, draft } = installDraftAdapter(
+      async (id: unknown, value: unknown) => {
+        calls.push([id, value]);
+        chat.draftMessage = value;
+      },
+    );
+    expect(await draft()).toMatchObject({
+      ok: true,
+      drafted: true,
+      sent: false,
+      draft: { text: "synthetic draft", timestamp: expect.any(Number) },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[0]).toBe(chat.id);
+  });
+
+  it("fails when WhatsApp does not keep the draft", async () => {
+    const { draft } = installDraftAdapter(async () => {});
+    expect(await draft()).toMatchObject({ ok: false });
+  });
+
+  it("refuses to draft in a build without the draft action", async () => {
+    const { draft } = installDraftAdapter();
+    expect(await draft()).toMatchObject({
+      ok: false,
+      error: { state: "capability_unavailable" },
+    });
   });
 
   it("returns the id WhatsApp assigned, not one read off the ack", async () => {
