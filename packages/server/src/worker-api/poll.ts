@@ -70,7 +70,7 @@ import { resolveAuthCredentials } from '../utils/auth-credential-secrets';
 import { mergeExecutionConfig, resolveExecutionAuth } from '../utils/execution-context';
 import { stripServerOnlyExecutionConfig } from '../tools/admin/automation-execution-config';
 import { supersedeActionEvent } from '../tools/admin/approval-events';
-import { ADMISSION_RETRY_METADATA_KEY } from '../scheduled/task-definitions';
+import { ADMISSION_RETRY_METADATA_KEY, STANDARD_WEBHOOK_DELIVERY_METADATA_KEY } from '../scheduled/task-definitions';
 import logger from '../utils/logger';
 import { selectedConnectorVersionArtifactSql } from '../utils/connector-execution-placement';
 import { recordLifecycleEvent } from '../utils/insert-event';
@@ -1018,6 +1018,9 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
           -- An approved gateway run parked for re-admission belongs to its
           -- retry task, never to a worker.
           AND NOT COALESCE(r.run_metadata ? ${ADMISSION_RETRY_METADATA_KEY}::text, false)
+          -- A Standard Webhooks delivery is sent only by the gateway, which alone
+          -- resolves its destination URL and signing secret.
+          AND NOT COALESCE(r.run_metadata ? ${STANDARD_WEBHOOK_DELIVERY_METADATA_KEY}::text, false)
           AND (
             -- (1) Connector-worker lanes: sync / action / auth.
             (

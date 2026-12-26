@@ -42,6 +42,21 @@ export interface AdmissionRetryTaskPayload {
   runId: number;
   attempt: number;
 }
+/**
+ * `run_metadata` key on an action run whose Standard Webhooks delivery the
+ * gateway sender owns (operations/standard-webhook-delivery.ts). Between
+ * attempts the run is pending but belongs to its attempt task, so worker polls
+ * never claim it: only the gateway may resolve the destination's credentials.
+ */
+export const STANDARD_WEBHOOK_DELIVERY_METADATA_KEY = 'standard_webhook_delivery';
+/** One HTTP attempt of one Standard Webhooks delivery. */
+export const STANDARD_WEBHOOK_DELIVERY_TASK = 'standard-webhook-delivery';
+const STANDARD_WEBHOOK_DELIVERY_TASK_QUEUE = `task:${STANDARD_WEBHOOK_DELIVERY_TASK}`;
+export interface StandardWebhookDeliveryTaskPayload {
+  organizationId: string;
+  runId: number;
+  attempt: number;
+}
 /** Anonymous daily install ping (telemetry/install-ping.ts). */
 export const INSTALL_PING_TASK = 'install-telemetry-ping';
 const INSTALL_PING_TASK_QUEUE = `task:${INSTALL_PING_TASK}`;
@@ -90,6 +105,9 @@ export function taskQueueName(name: string): string {
   if (name === OPERATION_ADMISSION_RETRY_TASK) {
     return OPERATION_ADMISSION_RETRY_TASK_QUEUE;
   }
+  if (name === STANDARD_WEBHOOK_DELIVERY_TASK) {
+    return STANDARD_WEBHOOK_DELIVERY_TASK_QUEUE;
+  }
   return name === AUTOMATION_REACTION_TASK
     ? AUTOMATION_REACTION_TASK_QUEUE
     : 'task';
@@ -108,6 +126,7 @@ export function isTransactionalTaskName(name: string): boolean {
     name === SOURCE_FEED_LISTENER_TASK ||
     name === WORKSPACE_PURGE_TASK ||
     name === WAKE_AGENT_TASK ||
-    name === OPERATION_ADMISSION_RETRY_TASK
+    name === OPERATION_ADMISSION_RETRY_TASK ||
+    name === STANDARD_WEBHOOK_DELIVERY_TASK
   );
 }
