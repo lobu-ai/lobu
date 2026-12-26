@@ -216,10 +216,109 @@ export function linkedInInboxProgram() {
         return text(value[3]?.textProps?.children ?? value[3]?.children);
       return value.map(text).join("");
     }
+    // LinkedIn also streams a card as a template id plus positional arguments.
+    // Only the template says which position holds the headline.
+    // Any part of either can be a reference to a record of its own.
+    function follow(value) {
+      for (let hops = 0; hops < 120; hops++) {
+        const id =
+          typeof value === "string" && /^\$(?:L|Q)?([0-9a-f]+)$/.exec(value)?.[1];
+        if (!id) return value;
+        value = records.get(id);
+      }
+      fail("Notification structure exceeds the read budget");
+    }
+    const templates = new Map();
+    for (const raw of records.values()) {
+      const entries = follow(raw);
+      if (!Array.isArray(entries)) continue;
+      for (const reference of entries) {
+        const entry = follow(reference);
+        if (!Array.isArray(entry)) continue;
+        const template = follow(entry[1]);
+        if (template?.viewDefinition) templates.set(follow(entry[0]), template);
+      }
+    }
+    const argumentNames = new Map();
+    function namedArguments(component) {
+      const id = component?.templateId;
+      if (!argumentNames.has(id)) {
+        const names = new Map();
+        const seen = new Set();
+        const pending = [templates.get(id)];
+        while (pending.length)
+          walk(pending.pop(), (node) => {
+            const ref = node.templateArgRef;
+            if (typeof ref?.debugName === "string" && !names.has(ref.debugName))
+              names.set(ref.debugName, ref.index);
+            for (const child of Object.values(node)) {
+              const record =
+                typeof child === "string" &&
+                /^\$(?:L|Q)?([0-9a-f]+)$/.exec(child)?.[1];
+              if (!record || seen.has(record)) continue;
+              seen.add(record);
+              pending.push(records.get(record));
+            }
+          });
+        argumentNames.set(id, names);
+      }
+      return (name) => component?.args?.[argumentNames.get(id).get(name)];
+    }
+    const announced = new Set();
+    function templatedCard(node) {
+      const templateId = follow(node.templateId);
+      const args = follow(node.args);
+      if (typeof templateId !== "string" || !Array.isArray(args)) return;
+      const payload = args
+        .map((arg) => follow(follow(arg)?.payload))
+        .find((value) => value?.notificationType);
+      if (!payload) return;
+      recognized = true;
+      visits = 0;
+      const { groupBy, notificationType } = resolve(payload);
+      const id = `FeNotificationV2Urn(groupBy=${groupBy}, notificationType=${notificationType})`;
+      announced.add(id);
+      const original = namedArguments({ templateId, args })("original");
+      // The card's undo state repeats its identity without the card.
+      if (!original) return;
+      const card = resolve(original).componentValue?.[3];
+      const argument = namedArguments(card);
+      const headline = clean(text(argument("headline")?.textModel?.text));
+      if (typeof groupBy !== "string" || !headline)
+        fail("Notification card identity or headline is unavailable");
+      const age = clean(text(argument("timestamp")?.textModel?.text));
+      let url = null;
+      walk(card.args, (child) => {
+        if (
+          typeof child.url === "string" &&
+          child.url.startsWith("https://www.linkedin.com/")
+        )
+          url ||= child.url;
+      });
+      addRow(
+        id,
+        headline,
+        url,
+        /^\d+\s*(m|h|d|w|mo|yr)$/.test(age) ? age : null
+      );
+    }
     const rows = new Map();
     let next = null;
     let recognized = false;
+    // Unread state, relative age, and per-render tracking IDs are not content changes.
+    function addRow(id, headline, url, age) {
+      rows.set(id, {
+        id,
+        text: headline,
+        url: url ?? "https://www.linkedin.com/notifications/",
+        notification_type: /notificationType=([^)]*)\)$/.exec(id)?.[1] ?? null,
+        occurred_at: null,
+        source_age: age,
+        revision: headline,
+      });
+    }
     for (const raw of records.values()) {
+      walk(raw, templatedCard);
       if (
         typeof raw === "string" &&
         raw.startsWith(
@@ -237,9 +336,15 @@ export function linkedInInboxProgram() {
         recognized = true;
       }
       if (!Array.isArray(raw) || raw[0]?.[0] !== "Original") continue;
-      recognized = true;
       visits = 0;
       const card = resolve(raw[0][1]);
+      let isTemplate = false;
+      walk(card, (node) => {
+        isTemplate ||= Boolean(node.templateArgRef);
+      });
+      // The card's own template, whose content arrives as arguments.
+      if (isTemplate) continue;
+      recognized = true;
       let id = null;
       let headline = "";
       const accessibleHeadlines = new Set();
@@ -297,17 +402,11 @@ export function linkedInInboxProgram() {
       }
       if (!id || !headline)
         fail("Notification card identity or headline is unavailable");
-      // Unread state, relative age, and per-render tracking IDs are not content changes.
-      rows.set(id, {
-        id,
-        text: headline,
-        url: url ?? "https://www.linkedin.com/notifications/",
-        notification_type: /notificationType=([^)]*)\)$/.exec(id)?.[1] ?? null,
-        occurred_at: null,
-        source_age: age,
-        revision: headline,
-      });
+      addRow(id, headline, url, age);
     }
+    for (const id of announced)
+      if (!rows.has(id))
+        fail("Notification card identity or headline is unavailable");
     // A continuation can end with the provider's empty partial-page envelope,
     // without the full page's empty-state component. Accept that exact shape
     // only after pagination; unknown content must still fail closed.
