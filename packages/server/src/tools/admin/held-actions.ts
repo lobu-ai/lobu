@@ -200,9 +200,14 @@ export function describeHeldAction(proposal: unknown): string {
   return isHeldAction(proposal) ? proposal.label : HELD_ACTION_KEY;
 }
 
-/** Admins, who decide a held call, and the member who asked see its arguments and its result. */
+/** Admins, who decide a held call, and the member or Automation that asked see its arguments and its result. */
 function mayReadHeldAction(ctx: ToolContext, held: HeldAction): boolean {
-  return isAdminOrOwnerRole(ctx.memberRole) || (ctx.userId !== null && ctx.userId === held.requester.user_id);
+  const { kind, id, user_id: userId } = held.requester;
+  return (
+    isAdminOrOwnerRole(ctx.memberRole) ||
+    (ctx.userId !== null && ctx.userId === userId) ||
+    (kind === 'automation' && ctx.actingAutomationId != null && ctx.actingAutomationId === automationIdFromPrincipalId(id))
+  );
 }
 
 /** A run's stored input as this reader may see it. */

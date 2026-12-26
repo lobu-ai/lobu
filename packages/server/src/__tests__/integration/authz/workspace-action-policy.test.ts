@@ -408,6 +408,19 @@ describe('workspace policy on setup actions', () => {
     for (const seen of await read(owner)) expect(seen).toContain('"display_name":"Quiet rename"');
   });
 
+  it('shows the Automation that asked its result, and another Automation nothing', async () => {
+    await rule('connection', { update: 'approval' });
+    const inbox = await connection({ visibility: 'private' });
+    const pending = (await sdk(automation).connections.update({ connection_id: inbox, display_name: 'Quiet rename' })) as Pending;
+    await approve(pending.run_id);
+    const [other] = await getTestDb()`
+      INSERT INTO automations (organization_id, managed_agent_id, automation_group_id, name, created_by, status)
+      VALUES (${orgId}, ${agent.agentId}, 0, 'Another', ${ownerId}, 'active') RETURNING id`;
+    const read = async (ctx: ToolContext) => JSON.stringify(await sdk(ctx).operations.getRun(pending.run_id));
+    expect(await read(automation)).toContain('"display_name":"Quiet rename"');
+    expect(await read({ ...automation, actingAutomationId: Number(other.id) })).not.toContain('Quiet rename');
+  });
+
   it('keeps a sign-in name, and the reason an approved change failed, from other members', async () => {
     await rule('credential', { create: 'approval' });
     await rule('connection', { update: 'approval' });
