@@ -500,6 +500,19 @@ describe('external Automation activity', () => {
   const waiting = (automations_due: number, unread_notifications: number) =>
     ({ workspace: orgSlug, automations_due, unread_notifications });
 
+  it('gives a text-only MCP client the fields manage_automations returns', async () => {
+    const id = await createExternal();
+    const session = await mcpSession(ctx.userId!);
+    for (const [args, key] of [[{ action: 'list' }, 'automations'], [{ action: 'list_due' }, 'due']] as const) {
+      const response = await mcpRequest('tools/call', { name: 'manage_automations', arguments: args }, session);
+      expect(response.result.isError).not.toBe(true);
+      const text = resultText(response);
+      const json = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+      expect(json[key]).toEqual([expect.objectContaining({ name: expect.any(String) })]);
+      expect(String(json[key][0].automation_id)).toBe(id);
+    }
+  });
+
   it('tells a direct MCP client what is waiting, once per interval per session', async () => {
     // Each fresh session checks right away; a session that just checked waits.
     const fresh = () => mcpSession(ctx.userId!);

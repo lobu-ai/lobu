@@ -62,7 +62,7 @@ const OWNED_ROW = {
 
 function mockDeps(opts: MockOpts = {}) {
 	enqueued.length = 0;
-	// The agent-exists probe runs getDb()/createDbClientFromEnv `...` — return a
+	// The agent-exists probe runs getDb() `...` — return a
 	// truthy agent row so assertAgentInOrg passes.
 	// Spread the real module: vi.doMock is not hoisted or file-scoped, so a
 	// hand-listed shape leaks into later files in the same vitest worker and
@@ -72,7 +72,6 @@ function mockDeps(opts: MockOpts = {}) {
 		return {
 			...((await importOriginal()) as Record<string, unknown>),
 			getDb: () => tag,
-			createDbClientFromEnv: () => tag,
 		};
 	});
 	vi.doMock("../../gateway/services/platform-helpers.js", async () => {

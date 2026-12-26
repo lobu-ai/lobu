@@ -300,7 +300,7 @@ describe('content search ranking scale', () => {
     expect(answers).toContain(ids.answer);
     expect(answers).toContain(submit.id);
     expect(answers).not.toContain(typed.id);
-    const markdown = formatToolResult('search_memory', result, { includeRawJson: false });
+    const markdown = formatToolResult('search_memory', result);
     const answer = result.content!.find(hit => hit.id === ids.answer)!;
     expect(markdown).toContain(answer.match_score.toFixed(3));
     // General knowledge reads can still find the event, but copying the

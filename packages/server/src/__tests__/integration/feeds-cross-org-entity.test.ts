@@ -202,4 +202,13 @@ describe("manage_feeds cross-org entity_ids", () => {
 			: [];
 		expect(ids).not.toContain(foreignEntityId);
 	});
+
+	it("lists no feeds for another org's connection", async () => {
+		await getTestDb()`
+      INSERT INTO feeds (organization_id, connection_id, feed_key, status)
+      SELECT organization_id, id, 'default', 'active' FROM connections WHERE id = ${foreignConnectionId}
+    `;
+		const listed = await owner.feeds.list({ connection_id: foreignConnectionId });
+		expect(listed).toMatchObject({ feeds: [], total: 0 });
+	});
 });

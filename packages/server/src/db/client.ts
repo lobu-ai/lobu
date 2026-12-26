@@ -7,7 +7,6 @@
 
 import { PostgresJSDialect } from 'kysely-postgres-js';
 import postgres, { type Sql } from 'postgres';
-import type { Env } from '../index';
 import logger from '../utils/logger';
 
 /**
@@ -164,14 +163,6 @@ const PG_OID_JSONB = 3802;
 // PostgreSQL client factory
 // =========================================================
 
-interface CreatedDbClient {
-  /** Client used by application code. */
-  wrapped: DbClient;
-  /** Raw postgres.js Sql client (same instance as `wrapped`); named for the
-   *  call sites that need the full Sql surface, e.g. Kysely via reserve(). */
-  raw: Sql;
-}
-
 /**
  * postgres.js options that control how VALUES are (de)serialized — as opposed
  * to pool/connection knobs. These MUST be shared verbatim by every client that
@@ -221,10 +212,14 @@ export const PROD_PG_VALUE_OPTIONS = {
   },
 };
 
-function createDbClient(connectionString: string, maxConnections?: number): CreatedDbClient {
+function createDbClient(connectionString: string, maxConnections?: number): Sql {
   const poolMax = maxConnections ?? parseInt(process.env.DB_POOL_MAX || '20', 10);
 
-  const rawClient = postgres(connectionString, {
+  // Hand back the raw postgres.js client directly. An earlier serialization
+  // wrapper broke postgres.js fragment nesting (`sql`${query} AND …``) by
+  // returning a Promise instead of a PendingQuery, which surfaced as
+  // "syntax error at or near \"$1\"" from tools like manage_connections.
+  return postgres(connectionString, {
     max: poolMax,
     // Keep connections forever client-side. Postgres handles eviction via its
     // own idle/lifetime settings; recycling every 20s on the client side
@@ -241,29 +236,13 @@ function createDbClient(connectionString: string, maxConnections?: number): Crea
     },
     ...PROD_PG_VALUE_OPTIONS,
   });
-
-  // Hand back the raw postgres.js client directly. An earlier serialization
-  // wrapper broke postgres.js fragment nesting (`sql`${query} AND …``) by
-  // returning a Promise instead of a PendingQuery, which surfaced as
-  // "syntax error at or near \"$1\"" from tools like manage_connections.
-  const dbClient = rawClient as unknown as DbClient;
-  return { wrapped: dbClient, raw: rawClient };
-}
-
-/**
- * Create a database client from environment.
- * Reuses the singleton pool — kept for call-site compatibility.
- */
-export function createDbClientFromEnv(_env: Env): DbClient {
-  return getDb();
 }
 
 // =========================================================
 // Singleton pool
 // =========================================================
 
-let dbSingleton: DbClient | null = null;
-let rawDbSingleton: Sql | null = null;
+let dbSingleton: Sql | null = null;
 
 /**
  * Set by `shutdownDb()`. Server shutdown closes the pools while stragglers --
@@ -290,17 +269,16 @@ function assertDbOpen(): void {
   if (dbShutDown) throw new DbClosedError();
 }
 
-function ensureSingleton(): void {
+function ensureSingleton(): Sql {
   assertDbOpen();
-  if (dbSingleton) return;
+  if (dbSingleton) return dbSingleton;
   const url = process.env.DATABASE_URL;
   if (!url) {
     throw new Error('DATABASE_URL is required');
   }
-  const created = createDbClient(url);
-  dbSingleton = created.wrapped;
-  rawDbSingleton = created.raw;
+  dbSingleton = createDbClient(url);
   logger.info('[DB] PostgreSQL singleton pool created');
+  return dbSingleton;
 }
 
 /**
@@ -308,8 +286,7 @@ function ensureSingleton(): void {
  * Lazily created from DATABASE_URL on first call.
  */
 export function getDb(): DbClient {
-  ensureSingleton();
-  return dbSingleton as DbClient;
+  return ensureSingleton() as unknown as DbClient;
 }
 
 /**
@@ -332,13 +309,10 @@ export async function closeDbSingleton(): Promise<void> {
 }
 
 async function endDbPools(): Promise<void> {
-  if (rawDbSingleton?.end) {
-    await rawDbSingleton.end();
-  } else if (dbSingleton?.end) {
+  if (dbSingleton) {
     await dbSingleton.end();
+    dbSingleton = null;
   }
-  dbSingleton = null;
-  rawDbSingleton = null;
   if (lockDbSingleton) {
     await lockDbSingleton.end();
     lockDbSingleton = null;
@@ -570,11 +544,7 @@ export async function withSessionAdvisoryLock<T>(
  * PostgresJSDialect calls sql.reserve() to acquire a dedicated connection.
  */
 export function getAuthDialect(): PostgresJSDialect {
-  ensureSingleton();
-  if (!rawDbSingleton) {
-    throw new Error('rawDbSingleton was not initialized');
-  }
-  return new PostgresJSDialect({ postgres: rawDbSingleton });
+  return new PostgresJSDialect({ postgres: ensureSingleton() });
 }
 
 /**
@@ -587,11 +557,7 @@ export function getAuthDialect(): PostgresJSDialect {
  * caches + the runs queue all share one LISTEN socket via this entry point.
  */
 function getRawDb(): Sql {
-  ensureSingleton();
-  if (!rawDbSingleton) {
-    throw new Error('rawDbSingleton was not initialized');
-  }
-  return rawDbSingleton;
+  return ensureSingleton();
 }
 
 /**

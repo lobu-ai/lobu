@@ -8,7 +8,7 @@
 
 import { isAPIError } from 'better-auth/api';
 import { Hono } from 'hono';
-import { createDbClientFromEnv } from '../../db/client';
+import { type DbClient, getDb } from '../../db/client';
 import logger from '../../utils/logger';
 import type { Env } from '../../index';
 import { getClientIP, getRateLimiter, RateLimitPresets } from '../../utils/rate-limiter';
@@ -300,7 +300,7 @@ function isBareMcpResource(resource: string | undefined | null): boolean {
 type WorkspaceAccessMode = 'all_current' | 'selected';
 
 async function resolveSubmittedWorkspaceGrant(params: {
-  sql: ReturnType<typeof createDbClientFromEnv>;
+  sql: DbClient;
   userId: string;
   organizationIds: unknown;
   workspaceAccess: unknown;
@@ -384,7 +384,7 @@ type ResolvedMcpGrant = {
  * workspace snapshot stay identical here.
  */
 async function resolveMcpGrant(params: {
-  sql: ReturnType<typeof createDbClientFromEnv>;
+  sql: DbClient;
   userId: string;
   resource: string | null | undefined;
   scope: string;
@@ -475,7 +475,7 @@ async function resolveMcpGrant(params: {
  * Helper to get OAuth provider
  */
 function getProvider(c: { env: Env; req: { url: string } }): OAuthProvider {
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
   const baseUrl = getBaseUrl(c);
   return new OAuthProvider(sql, baseUrl, isMultiWorkspaceGrantIssuanceEnabled(c.env));
 }
@@ -1082,7 +1082,7 @@ oauthRoutes.post('/oauth/authorize/consent', requireAuth, async (c) => {
     let grantedOrganizationIds: string[] = [];
 
     if (consentHasMcpScopes) {
-      const sql = createDbClientFromEnv(c.env);
+      const sql = getDb();
       const grantResult = await resolveMcpGrant({
         sql,
         userId: user.id,
@@ -1512,7 +1512,7 @@ oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
   let scopeOverride: string | null = approvedScope;
 
   if (isDeviceWorkerGrant) {
-    const sql = createDbClientFromEnv(c.env);
+    const sql = getDb();
     let homeOrgId: string;
     if (body.organization_id !== undefined) {
       if (typeof body.organization_id !== 'string' || body.organization_id.trim().length === 0) {
@@ -1595,7 +1595,7 @@ oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
       );
     }
   } else if (deviceHasMcpScopes) {
-    const sql = createDbClientFromEnv(c.env);
+    const sql = getDb();
     const grantResult = await resolveMcpGrant({
       sql,
       userId: user.id,

@@ -760,7 +760,7 @@ describe('activity feed queries stay organization-bounded', () => {
         // Never the last page while an arm is missing.
         expect(partial.page.has_more).toBe(true);
         expect(partial.hints?.some((hint) => hint.startsWith('Search was partial'))).toBe(true);
-        const markdown = formatToolResult('read_knowledge', partial, { includeRawJson: false });
+        const markdown = formatToolResult('read_knowledge', partial);
         for (const hint of partial.hints ?? []) expect(markdown).toContain(hint);
       });
       const recovered = await read({ query: 'corp', limit: 500, include_total: false });
