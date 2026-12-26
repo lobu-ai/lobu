@@ -14,6 +14,7 @@ import type { WorkerContext } from "./types.js";
 import { captureSideEffect } from "./capture-mode.js";
 import { sendOncePerTurnInput } from "./turn-write-once.js";
 import { routeFailure } from "../../../diagnostics.js";
+import { runInKnownOrg } from "../../../lobu/stores/org-context.js";
 
 const logger = createLogger("internal-audio-routes");
 
@@ -65,10 +66,9 @@ export function createAudioRoutes(
           voice,
         });
 
-        const result = await transcriptionService.synthesize(text, agentId, {
-          voice,
-          speed,
-        });
+        const result = await runInKnownOrg(worker.organizationId, () =>
+          transcriptionService.synthesize(text, agentId, { voice, speed })
+        );
 
         if ("error" in result) {
           logger.warn("Audio synthesis failed", { error: result.error });
@@ -109,7 +109,7 @@ export function createAudioRoutes(
    *
    * Response: {
    *   available: boolean,
-   *   provider?: string,
+   *   provider?: string, // the synthesis provider, or the transcription one if only that works
    *   features: { transcription: boolean, synthesis: boolean }
    * }
    */
@@ -122,7 +122,15 @@ export function createAudioRoutes(
         return errorResponse(c, "Missing agentId in worker context", 400);
       }
 
-      const config = await transcriptionService.getConfig(agentId);
+      const [transcription, synthesis] = await runInKnownOrg(
+        worker.organizationId,
+        () =>
+          Promise.all([
+            transcriptionService.getConfig(agentId),
+            transcriptionService.getSynthesisConfig(agentId),
+          ])
+      );
+      const config = synthesis ?? transcription;
 
       if (!config) {
         return c.json({
@@ -135,7 +143,10 @@ export function createAudioRoutes(
       return c.json({
         available: true,
         provider: config.provider,
-        features: { transcription: true, synthesis: true },
+        features: {
+          transcription: transcription !== null,
+          synthesis: synthesis !== null,
+        },
       });
     } catch (error) {
       throw routeFailure(c, errorResponse(c, "Failed to check capabilities", 500), error,

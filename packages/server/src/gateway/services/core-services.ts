@@ -14,6 +14,7 @@ import {
 	type AppInstallationStore,
 	createPostgresAppInstallationStore,
 } from "../../lobu/stores/app-installation-store.js";
+import { tryGetOrgId } from "../../lobu/stores/org-context.js";
 import { PostgresSecretStore } from "../../lobu/stores/postgres-secret-store.js";
 // inference_providers row access (per-modality custom upstreams) — the store
 // owns the SQL + api_key_ref decrypt; core-services owns org resolution.
@@ -888,18 +889,21 @@ export class CoreServices {
 	}
 
 	/**
-	 * Resolve an agent's owning organization id from `public.agents`. Used by
-	 * the secret proxy to compute the `expectedOrganizationId` it hands to
-	 * placeholder lookups. No cache — the SecretProxy is called once per
-	 * upstream request, and a SELECT by primary key on `agents.id` is cheap
-	 * enough that we'd rather avoid the staleness window of a TTL cache.
+	 * Resolve an agent's owning organization id. The ambient org wins; without
+	 * one the id is looked up in `public.agents`, and an id that several orgs own
+	 * (`lobu-builder` exists in every org) resolves to null rather than to an
+	 * arbitrary tenant. No cache — the SecretProxy is called once per upstream
+	 * request, and this SELECT is cheap enough that we'd rather avoid the
+	 * staleness window of a TTL cache.
 	 */
 	private async resolveAgentOrgId(agentId: string): Promise<string | null> {
+		const ambient = tryGetOrgId();
+		if (ambient) return ambient;
 		const sql = getDb();
 		const rows = (await sql`
-      SELECT organization_id FROM agents WHERE id = ${agentId} LIMIT 1
+      SELECT organization_id FROM agents WHERE id = ${agentId} LIMIT 2
     `) as Array<{ organization_id?: string }>;
-		return rows[0]?.organization_id ?? null;
+		return rows.length === 1 ? (rows[0]?.organization_id ?? null) : null;
 	}
 
 	/**

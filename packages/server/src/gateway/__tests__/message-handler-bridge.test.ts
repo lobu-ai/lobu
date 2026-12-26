@@ -13,6 +13,7 @@ import {
   planAutomationActivations,
 } from "../../automations/activation.js";
 import { matchingAutomationTriggers } from "../../automations/event-trigger.js";
+import { orgContext, tryGetOrgId } from "../../lobu/stores/org-context.js";
 import { normalizeStatefulChatCommand } from "../commands/command-spelling.js";
 import * as channelTranscript from "../connections/channel-transcript.js";
 import { ConversationStateStore } from "../connections/conversation-state-store.js";
@@ -581,6 +582,7 @@ describe("MessageHandlerBridge.handleMessage — routing and unlinked chats", ()
     agentModel?: string;
     automations?: MatchingAutomationActivation[];
     provideSubscriptionService?: boolean;
+    transcriptionService?: unknown;
   }) {
     const state = new InMemoryStateAdapter();
     const conversationState = new ConversationStateStore(state);
@@ -663,7 +665,7 @@ describe("MessageHandlerBridge.handleMessage — routing and unlinked chats", ()
       getAutomationSubscriptionService: () => automationSubscriptionService,
       getAgentMetadataStore: () => undefined,
       getUserAgentsStore: () => undefined,
-      getTranscriptionService: () => undefined,
+      getTranscriptionService: () => opts.transcriptionService,
       getAgentSettingsStore: () => opts.agentModel
         ? { getSettings: async () => ({ models: [opts.agentModel] }) }
         : undefined,
@@ -808,6 +810,28 @@ describe("MessageHandlerBridge.handleMessage — routing and unlinked chats", ()
         automationDeliveryId: `chat:${CONN_ID}:spaces/AAAA/messages/vote-typed-1`,
       },
     });
+  });
+
+  test("transcribes a voice message in the org that owns the routed agent", async () => {
+    const transcribedIn: Array<string | null> = [];
+    const { bridge, enqueueMessage } = makePreviewHarness({
+      linkedAutomation: { agentId: "lobu-builder", organizationId: "org-bound" },
+      transcriptionService: {
+        transcribe: async () => {
+          transcribedIn.push(tryGetOrgId());
+          return { text: "spoken words" };
+        },
+      },
+    });
+    const voice = { data: Buffer.from("audio"), mimeType: "audio/ogg", type: "audio" };
+
+    // Webhook delivery runs in the connection's org, not the agent's.
+    await orgContext.run({ organizationId: "org-connection" }, () =>
+      bridge.handleMessage(makeThread(undefined), makeMessage({ attachments: [voice] }), "mention"),
+    );
+
+    expect(transcribedIn).toEqual(["org-bound"]);
+    expect((enqueueMessage.mock.calls[0]?.[0] as any).messageText).toContain("spoken words");
   });
 
   test("stamps directness from the SDK thread's isDM on messages and clicks alike", async () => {
