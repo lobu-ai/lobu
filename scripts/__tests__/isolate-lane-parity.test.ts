@@ -7,7 +7,7 @@
  * and never declared. This reads the lists the lane is BUILT from, not a
  * fixture, so a drift fails here rather than in front of a customer.
  *
- * Runs in CI's format-lint job beside the other source-scanning gates.
+ * Runs in CI's `unit` job with the rest of scripts/.
  */
 
 import { existsSync, readFileSync } from "node:fs";

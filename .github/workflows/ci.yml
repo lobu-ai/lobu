@@ -247,7 +247,7 @@ jobs:
       # `bun test` steps.
       - name: core / cli (bun:test)
         run: |
-          bun test packages/core packages/cli --coverage --timeout 30000
+          bun test packages/core packages/cli --coverage --parallel --timeout 30000
           mv coverage/lcov.info coverage/core-cli.lcov.info
 
       - name: views guest runtime (bun:test)
@@ -296,7 +296,7 @@ jobs:
 
       - name: connector-worker (bun:test)
         run: |
-          bun test packages/connector-worker --coverage --timeout 30000
+          bun test packages/connector-worker --coverage --parallel --timeout 30000
           mv coverage/lcov.info coverage/connector-worker.lcov.info
 
       - name: client / promptfoo-provider (bun:test)
@@ -315,7 +315,7 @@ jobs:
 
       - name: connectors (bun:test)
         run: |
-          bun test packages/connectors --coverage --timeout 30000
+          bun test packages/connectors --coverage --parallel --timeout 30000
           mv coverage/lcov.info coverage/connectors.lcov.info
 
       - name: embeddings (bun:test)
@@ -728,15 +728,13 @@ jobs:
         if: steps.submodule.outputs.stubbed != 'true'
         run: bun scripts/view-native-smoke.ts
 
-  # Backend integration tests need a real Postgres + pgvector. The Vitest
-  # files share a module graph and database within one process, so each shard
-  # remains single-forked; the shards themselves get isolated runners and
-  # databases. This preserves the hermeticity constraints in vitest.config.ts
-  # while removing the old 5-7 minute serial Vitest step from CI's critical
-  # path. `integration` below remains the stable required check and fails
-  # closed unless every shard and Bun/Postgres suite succeeds.
+  # Backend integration tests need a real Postgres + pgvector. Each shard runs
+  # several Vitest workers, and each worker owns a copy of the migrated
+  # database (vitest.config.ts). `integration` below remains the
+  # stable required check and fails closed unless every shard and Bun/Postgres
+  # suite succeeds.
   server-integration-vitest:
-    name: integration-vitest (${{ matrix.shard }}/5)
+    name: integration-vitest (${{ matrix.shard }}/3)
     needs: [check-author, paths]
     if: needs.paths.outputs.packages == 'true'
     runs-on: ${{ needs.check-author.outputs.runner }}
@@ -744,7 +742,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3]
     services:
       postgres:
         # PostgreSQL 18.6, pinned: a floating pg18 tag moved CI to 18.7 unannounced and changed query plans. Bump deliberately.
@@ -763,17 +761,6 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/lobu_test
-      # The integration suite runs all 70+ test files in a single forked
-      # process (vitest.config.ts: pool:'forks', maxWorkers:1). With the
-      # production default of `DB_POOL_MAX=20` plus the test pool's `max:5`
-      # the suite has ~26 sockets to play with — fine on its own, but
-      # `idle_timeout:0` in db/client.ts keeps every connection forever, so
-      # any transient burst across 750+ tests accumulates and the singleton
-      # pgvector image (max_connections=100) starts rejecting with
-      # "sorry, too many clients already" deep into the run.
-      # Capping the app pool to 5 keeps the worst-case socket count at
-      # 5 (app) + 5 (test) + 3 (advisory-lock pool, db/client.ts getLockDb)
-      # + 1 (LISTEN) = 14, well below the CI budget.
       DB_POOL_MAX: '5'
     steps:
       - uses: actions/checkout@v7
@@ -862,6 +849,12 @@ jobs:
         working-directory: packages/owletto
         run: MCP_APP=view-native bunx vite build --config vite.config.mcp.ts
 
+      - name: Build the connector catalog
+        # Without the manifest every test worker, and every server a test spawns,
+        # compiles all connectors to list them: about 7s each, inside the
+        # deadline of whichever request comes first.
+        run: bun packages/server/scripts/build-catalog-manifests.ts
+
       - name: Verify Postgres health (fail fast if pgvector setup is broken)
         run: |
           for _ in {1..20}; do
@@ -870,15 +863,22 @@ jobs:
           done
           PGPASSWORD=postgres psql -h 127.0.0.1 -p 5433 -U postgres -d lobu_test \
             -c "CREATE EXTENSION IF NOT EXISTS vector"
-      - name: Raise maintenance_work_mem for ivfflat index builds
+      - name: Size Postgres for the suite
         # The baseline idx_events_embedding ivfflat index (lists=1000) needs
         # ~150MB to build; the default 64MB fails with "memory required is
-        # 150 MB". Service containers can't override the postgres command, so
-        # set it at the system level + reload (reload-context GUC, so fresh
-        # sessions pick it up).
+        # 150 MB". The workers' pools together pass the default 100
+        # connections. Production runs with JIT off; with it on, one large
+        # search query can spend 6s compiling. Service containers can't override
+        # the postgres command, so set these at the system level and restart.
         run: |
           PGPASSWORD=postgres psql -h 127.0.0.1 -p 5433 -U postgres \
-            -c "ALTER SYSTEM SET maintenance_work_mem='256MB'" -c "SELECT pg_reload_conf()"
+            -c "ALTER SYSTEM SET maintenance_work_mem='256MB'" -c "ALTER SYSTEM SET max_connections=500" \
+            -c "ALTER SYSTEM SET jit=off"
+          docker restart ${{ job.services.postgres.id }}
+          for _ in {1..20}; do
+            if pg_isready -h 127.0.0.1 -p 5433 -U postgres; then break; fi
+            sleep 1
+          done
 
       # The gateway integration suite includes real extension profiles talking
       # to the production HTTP handlers and Postgres. Vitest owns sharding, so
@@ -906,7 +906,7 @@ jobs:
             "$profile" "$browser_cache" > "$RUNNER_TEMP/$profile"
           sudo apparmor_parser -r "$RUNNER_TEMP/$profile"
 
-      - name: server integration suite shard ${{ matrix.shard }}/5 (vitest under Node)
+      - name: server integration suite shard ${{ matrix.shard }}/3 (vitest under Node)
         working-directory: packages/server
         # Fail-closed double gate (#1216): vitest's exit code alone went green
         # on a run with 8 failed tests (a `beforeExit` hook from a transitive
@@ -916,14 +916,14 @@ jobs:
         # report (crashed run) also fails.
         run: |
           bun run test -- run --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/vitest-report.json" \
-            --shard=${{ matrix.shard }}/5 \
+            --shard=${{ matrix.shard }}/3 \
             --coverage.enabled --coverage.provider=v8 --coverage.reporter=lcov --coverage.reportsDirectory=coverage
           mv coverage/lcov.info coverage/vitest-shard-${{ matrix.shard }}.lcov.info
           node ../../scripts/assert-vitest-report-clean.mjs "$RUNNER_TEMP/vitest-report.json"
 
       # Per-file durations feed packages/server/scripts/update-shard-timings.mjs,
       # which refreshes the table the shard sequencer balances on.
-      - name: Upload vitest report shard ${{ matrix.shard }}/5
+      - name: Upload vitest report shard ${{ matrix.shard }}/3
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -932,7 +932,7 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-      - name: Upload server integration coverage shard ${{ matrix.shard }}/5
+      - name: Upload server integration coverage shard ${{ matrix.shard }}/3
         if: always()
         uses: codecov/codecov-action@v7
         with:
@@ -1047,6 +1047,10 @@ jobs:
         working-directory: packages/owletto
         run: MCP_APP=view-native bunx vite build --config vite.config.mcp.ts
 
+      - name: Build the connector catalog
+        # See the Vitest job: tests otherwise compile every connector on demand.
+        run: bun packages/server/scripts/build-catalog-manifests.ts
+
       - name: Verify Postgres health (fail fast if pgvector setup is broken)
         run: |
           for _ in {1..20}; do
@@ -1056,10 +1060,11 @@ jobs:
           PGPASSWORD=postgres psql -h 127.0.0.1 -p 5433 -U postgres -d lobu_test \
             -c "CREATE EXTENSION IF NOT EXISTS vector"
 
-      - name: Raise maintenance_work_mem for ivfflat index builds
+      - name: Size Postgres for the suite
         run: |
           PGPASSWORD=postgres psql -h 127.0.0.1 -p 5433 -U postgres \
-            -c "ALTER SYSTEM SET maintenance_work_mem='256MB'" -c "SELECT pg_reload_conf()"
+            -c "ALTER SYSTEM SET maintenance_work_mem='256MB'" -c "ALTER SYSTEM SET jit=off" \
+            -c "SELECT pg_reload_conf()"
 
       - name: server root gateway suites (two Bun lanes, isolated Postgres)
         working-directory: packages/server
@@ -1081,8 +1086,7 @@ jobs:
         # gateway suites are not mutually hermetic — co-running the whole tree in
         # one process leaks DB rows and module singletons across files (org rows,
         # service registries) and fails. A process per dir gives each dir a clean
-        # module registry, matching Vitest's single fork worker here. `find`
-        # auto-discovers every nested directory, including
+        # module registry. `find` auto-discovers every nested directory, including
         # src/gateway/infrastructure/queue (#1238). Run all dirs and fail at the
         # end so one run reports every failing dir, not just the first.
         # The root __tests__ tree (including its ordinary child directories)
@@ -1215,6 +1219,7 @@ jobs:
       - name: Run biome lint check
         run: bun run lint
 
+      # Gate scripts only: their own tests run in `unit` with the rest of scripts/.
       - name: Static security guards
         # The former security-tests workflow duplicated unit/integration test
         # execution in three extra jobs on every revision. Its one unique gate
@@ -1236,19 +1241,6 @@ jobs:
         # aligned so a partial vocabulary cutover cannot reach production.
         run: bun scripts/check-exposed-surface-naming.ts
 
-      - name: Exposed-surface naming gate fixtures
-        # The guard itself is the thing most likely to rot silently: four earlier
-        # revisions PASSED CLEAN on violations they were written to catch. These
-        # fixtures mutate the real scanned files and assert the exit code, so a
-        # guard that stops catching regressions fails here instead of going quiet.
-        run: bun test scripts/__tests__/check-exposed-surface-naming.test.ts --timeout 30000
-
-      - name: Isolate lane parity gate
-        # The isolate agent lane must offer every tool the subprocess lane does,
-        # read from the lists both lanes are built from. A tool added to one
-        # lane fails here until it reaches the other.
-        run: bun test scripts/__tests__/isolate-lane-parity.test.ts --timeout 30000
-
       - name: Gateway LLM client gate
         # packages/server speaks to model providers through ONE client
         # (gateway/inference/gateway-completion.ts). A new per-feature
@@ -1256,25 +1248,6 @@ jobs:
         # suggest-followups and the query rewriter ended up reading env vars no
         # environment set — dead on every request since launch.
         run: node scripts/check-gateway-llm-calls.mjs
-
-      - name: Gateway LLM client gate fixtures
-        # Same reasoning as the naming-gate fixtures above: a guard that stops
-        # catching its violations is worse than no guard, because it reads as
-        # proof. These seed real violations and assert the exit code.
-        run: bun test scripts/__tests__/check-gateway-llm-calls.test.ts --timeout 30000
-
-      - name: Publish manifest gate fixtures
-        # @lobu/worker@14.3.0 shipped five private workspace dependencies at
-        # their `0.0.0` placeholder versions, so external installs failed
-        # (#2186). These fixtures exercise the publish transform's guard.
-        run: bun test scripts/__tests__/publish-packages-guard.test.ts --timeout 30000
-
-      - name: Image tag derivation
-        # Decides which docker tags a build publishes. `latest` used to follow
-        # every main commit (#2184); the logic that stopped that lives in a
-        # script precisely so it is testable — as embedded workflow shell it
-        # could only be exercised by cutting a real release.
-        run: bun test scripts/__tests__/derive-image-tags.test.ts --timeout 30000
 
       - name: Release publish ordering
         # 14.9.0 and 14.10.0 never reached npm: release-please dispatched
@@ -1293,13 +1266,6 @@ jobs:
           OWLETTO_SUBMODULE_STUBBED: ${{ steps.submodule.outputs.stubbed }}
         run: bun test scripts/__tests__/sparkle-appcast-order.test.ts --timeout 30000
 
-      - name: Release image audit decision table
-        # The scheduled audit (release-image-audit.yml) is the only thing that
-        # notices a release which published no image — a run evicted from its
-        # concurrency queue fails nothing. A wrong decision table here silently
-        # disables that alarm, so it is pinned by tests like the tag logic above.
-        run: bun test scripts/__tests__/audit-release-images.test.ts --timeout 30000
-
       - name: Mac bundle-identity gate
         # The Release bundle id keys the URL scheme, the Keychain service name,
         # and the Sparkle update path, so drift there stops every installed app
@@ -1312,14 +1278,6 @@ jobs:
           OWLETTO_SUBMODULE_STUBBED: ${{ steps.submodule.outputs.stubbed }}
         run: bun test scripts/__tests__/check-mac-bundle-ids.test.ts --timeout 30000
 
-      - name: Merge integrity decision table
-        # #2273 was based on another feature branch; squashing that base away
-        # left GitHub reporting it MERGED with its fix absent from main, while
-        # #2279 stayed open describing that exact bug. Every required check was
-        # green. Same reasoning as the gates above — the guard is pinned here so
-        # it cannot quietly stop catching the thing it exists for.
-        run: bun test scripts/__tests__/check-merge-integrity.test.ts --timeout 30000
-
       - name: Review output schema dialect
         # prompts/review-output-schema.json is handed to BOTH reviewer CLIs —
         # `claude --json-schema` and `codex exec --output-schema` — and the
@@ -1330,24 +1288,10 @@ jobs:
         # schema to the reference-free shape both CLIs load.
         run: bun test scripts/__tests__/review-output-schema.test.ts --timeout 30000
 
-      - name: Migration runner guards
-        # migrate-up.mjs --check-pending exit status 3 (nothing pending) and
-        # 4 (every pending migration marked -- lobu:no-quiesce) are the ONLY
-        # statuses that let the chart's pre-upgrade hook skip its
-        # scale-to-zero quiesce (charts/lobu/files/migrate-upgrade.sh). These
-        # pin the fail-closed paths: an unreachable ledger, a missing
-        # DATABASE_URL, or a duplicate migration version must never read as
-        # "nothing pending", or an incompatible migration applies while the
-        # old pods are still serving.
-        run: |
-          bun test scripts/__tests__/migrate-up-check-pending.test.ts --timeout 30000
-
       - name: Migration deploy-window declaration
         # Require an explicit choice before the pre-upgrade hook decides
         # whether to stop old replicas (docs/MIGRATIONS.md).
-        run: |
-          node scripts/check-migration-quiesce.mjs
-          bun test scripts/__tests__/check-migration-quiesce.test.ts --timeout 30000
+        run: node scripts/check-migration-quiesce.mjs
 
       - name: Raw-array SQL-param gate
         # packages/server's postgres.js client runs fetch_types:false, where a raw
@@ -1360,9 +1304,7 @@ jobs:
         # Production entity-row writes must converge on entity-management.ts.
         # Historical bypasses are fingerprinted as a shrinking allowlist; both a
         # new literal write and a dynamic table target fail this required lane.
-        run: |
-          bun scripts/check-entity-write-funnel.mjs
-          bun test scripts/__tests__/check-entity-write-funnel.test.ts --timeout 30000
+        run: bun scripts/check-entity-write-funnel.mjs
 
       - name: Connection-visibility compiler gate
         # The per-user connection-visibility READ-SEAM gate (connection_id IN
@@ -1382,9 +1324,6 @@ jobs:
         # lines over 4,229), and manage_operations.ts sat at 3,488 over 627 —
         # an abandoned extraction, shape-identical to the finished ones.
         run: bun scripts/check-directory-structure.mjs
-
-      - name: Directory-structure gate tests
-        run: bun test scripts/__tests__/check-directory-structure.test.ts --timeout 30000
 
       - name: Review tooling shell tests
         # These previously ran inside scripts/review.sh's local unit stage; the

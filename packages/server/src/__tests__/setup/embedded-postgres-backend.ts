@@ -154,7 +154,8 @@ export async function startEmbeddedBackend(): Promise<EmbeddedBackend> {
       password: 'postgres',
       port: candidate,
       persistent: false,
-      postgresFlags,
+      // The parallel workers' pools together pass the default of 100.
+      postgresFlags: [...postgresFlags, '-c', 'max_connections=500'],
       onLog: (message) => {
         log += message;
       },

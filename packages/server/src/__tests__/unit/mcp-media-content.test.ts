@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
 import { syntheticImage } from '../../../../../scripts/__tests__/fixtures/synthetic-image';
 import { MAX_TOOL_IMAGE_BYTES, MAX_TOOL_IMAGES } from '@lobu/plugin-toolkit';
-import { mcpImagesForResourceLinks, mcpResourceLinksForSdkReturnValue } from '../../mcp-media-resources';
+import { mcpImagesForResourceLinks } from '../../mcp-media-resources';
+import { mcpResourceLinksForSdkReturnValue } from '../../mcp-resource-links';
 import { describeAttention } from '../../mcp-attention-notice';
 import { withAttachedTextAndAttention } from '../../mcp-handler';
 

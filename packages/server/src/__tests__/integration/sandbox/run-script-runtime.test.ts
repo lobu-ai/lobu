@@ -1250,17 +1250,17 @@ describe("sandbox runtime", () => {
   it("enforces wall-clock timeout while awaiting SDK calls", async () => {
     const stubSdk = {
       entities: {
-        list: async () =>
-          new Promise((resolve) => setTimeout(() => resolve([]), 200)),
+        list: () => new Promise(() => undefined),
       },
       log: () => undefined,
     } as unknown as ClientSDK;
 
+    // The budget covers loading and compiling, so leave room to reach the call.
     const result = await runScript({
       source:
         "export default async (_ctx, client) => client.entities.list({ limit: 1 });",
       sdk: stubSdk,
-      limits: { timeoutMs: 25 },
+      limits: { timeoutMs: 1_000 },
     });
 
     expect(result.success).toBe(false);
