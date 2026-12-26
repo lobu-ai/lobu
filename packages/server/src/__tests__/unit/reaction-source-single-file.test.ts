@@ -1,24 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { mergeSourceImports } from "../../../../cli/src/commands/_lib/source-bundler";
 import { compileReactionScript } from "../../automations/reaction-executor";
 
-/**
- * Automation reactions are uploaded as ONE source file. Bun resolves a local
- * import in the example's own tests, but the server compiler rejects it at
- * apply time — a modular helper module therefore has to be inlined before the
- * reaction ships.
- */
+const project = fileURLToPath(
+  new URL("../../../../../examples/lobu-team/", import.meta.url)
+);
+
+/** The server compiles one source file, so `lobu apply` merges local imports. */
 describe("example reaction sources", () => {
   test.each(["issue-tracker.reaction.ts", "issue-triage.reaction.ts", "work-reconciler.reaction.ts"])(
-    "%s compiles as a single-file reaction",
+    "%s compiles as `lobu apply` ships it",
     async (name) => {
-      const source = await readFile(
-        new URL(
-          `../../../../../examples/lobu-team/${name}`,
-          import.meta.url
-        ),
-        "utf8"
-      );
+      const entry = `${project}${name}`;
+      const source = (await mergeSourceImports(entry, project)) ?? (await readFile(entry, "utf8"));
       await expect(compileReactionScript(source)).resolves.toBeString();
     }
   );
