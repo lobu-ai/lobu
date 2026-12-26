@@ -68,16 +68,11 @@ describe("Automation schedule auto-pause notifications", () => {
 			await createScheduledAutomation("Notification pause");
 		const sql = getTestDb();
 		const firstPause = new Date("2026-08-27T12:00:00.000Z");
-		// The admin should see why the schedule paused without opening the run:
-		// the latest failure's error is quoted, bounded, and an older one is not.
-		const quotaError = `429 Weekly/Monthly Limit Exhausted. ${"Your plan quota is spent. ".repeat(20)}`;
+		// The run's error can quote what the run read, which not every admin may.
 		await sql`
 			INSERT INTO runs (organization_id, run_type, automation_id, status, completed_at, error_message)
-			VALUES
-				(${workspace.org.id}, 'automation', ${automationId}, 'failed',
-				 '2026-08-27T11:00:00.000Z'::timestamptz, 'executor timed out'),
-				(${workspace.org.id}, 'automation', ${automationId}, 'failed',
-				 '2026-08-27T11:59:59.000Z'::timestamptz, ${quotaError})
+			VALUES (${workspace.org.id}, 'automation', ${automationId}, 'failed',
+				'2026-08-27T11:59:59.000Z'::timestamptz, 'Could not summarize "a private message"')
 		`;
 		await sql`
 			UPDATE automations
@@ -120,12 +115,10 @@ describe("Automation schedule auto-pause notifications", () => {
 		expect(firstEvents[0]?.title).toBe(
 			'Automation "Notification pause" was auto-paused',
 		);
-		const body = String(firstEvents[0]?.payload_text);
-		expect(body).toContain(
-			`${Array.from(quotaError).slice(0, 300).join("").trimEnd()}…`,
+		expect(firstEvents[0]?.payload_text).toBe(
+			"Lobu paused this Automation after 5 consecutive failed runs. " +
+				"Review the latest run, then use Run now or change its schedule to resume it.",
 		);
-		expect(body).not.toContain(quotaError);
-		expect(body).not.toContain("executor timed out");
 		expect(
 			[...(firstEvents[0]?.target_user_ids as string[])].sort(),
 		).toEqual(
