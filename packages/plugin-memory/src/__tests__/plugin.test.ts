@@ -49,7 +49,13 @@ function harness(
   };
 }
 
-type StoredRecord = { id: number; text: string; occurred_at: string };
+type StoredRecord = {
+  id: number;
+  text: string;
+  occurred_at: string;
+  /** What the search matched, when that is not the record's opening. */
+  passage?: string;
+};
 const stored = (id: number, text: string): StoredRecord => ({
   id,
   text,
@@ -75,7 +81,9 @@ function memoryTools(
           content: ranked.map((record) => ({
             id: record.id,
             workspace_slug: "synthetic-workspace",
-            text_content: `${record.text.slice(0, 40)}\u2026`,
+            text_content: record.passage
+              ? `\u2026${record.passage}\u2026`
+              : `${record.text.slice(0, 40)}\u2026`,
             occurred_at: record.occurred_at,
             match_score: 1,
           })),
@@ -257,6 +265,45 @@ describe("memory recall", () => {
     expect(block).not.toContain("START_5");
     expect(block.startsWith("<lobu-memory>")).toBe(true);
     expect(block.endsWith("</lobu-memory>")).toBe(true);
+  });
+  test.each([
+    ["near the opening", 3_000],
+    ["in the middle", 16_000],
+    ["near the ending", 26_500],
+  ])("cuts an oversized record around a match %s", async (_where, before) => {
+    const h = harness();
+    const passage = "the turbine serial is QX-88214, fitted by Marlowe";
+    h.invoke.mockImplementation(
+      memoryTools([
+        {
+          ...stored(
+            1,
+            `START ${filler(before)}${passage} ${filler(32_000 - before)}END`
+          ),
+          passage,
+        },
+      ])
+    );
+    const block = String((await h.recall("Turbine serial?"))?.prependContext);
+    expect(block).toContain(passage);
+    expect(block).toContain("START");
+    expect(block).toContain("truncated");
+    expect(block.length).toBeLessThanOrEqual(8000);
+    expect(block.length).toBeGreaterThan(7000);
+  });
+  test("keeps the whole matching passage when little room is left", async () => {
+    const h = harness();
+    const passage = `MATCH_START ${filler(470)}MATCH_END`;
+    h.invoke.mockImplementation(
+      memoryTools([
+        stored(1, `START ${filler(6_708)}`),
+        { ...stored(2, `${filler(9_000)}${passage}${filler(9_000)}`), passage },
+      ])
+    );
+    const block = String((await h.recall("Explain Atlas"))?.prependContext);
+    expect(block.length).toBeLessThanOrEqual(8000);
+    expect(block).toContain("truncated");
+    expect(block).toContain(passage);
   });
   test("historical captures keep user evidence but never replay generated answers", async () => {
     const h = harness();
