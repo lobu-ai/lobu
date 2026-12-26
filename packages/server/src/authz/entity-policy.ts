@@ -73,7 +73,12 @@ export type EntityMutationAction = "read" | "create" | "update" | "delete";
  * Which class of write a policy row governs. `entity` is the original class;
  * `agent_config` gates manage_agents read/list/get + create/update/delete;
  * `connector_action` gates connector operation execution; `skill_config` gates
- * the workspace skill library (manage_skills). All share this
+ * the workspace skill library (manage_skills). The setup classes are mapped to
+ * tool actions in `action-governance.ts`: `connection` (connections and feeds),
+ * `connector` (installed connector code), `credential` (sign-ins and model
+ * provider keys), `workspace_config` (schedules, views, navigation,
+ * classifiers), `relationship` (record links), `memory` (saved notes) and
+ * `message` (notifications and messages sent). All share this
  * table + resolver so a new class is a value, not a schema change (see
  * docs/plans/write-gate-generalization.md).
  */
@@ -82,18 +87,19 @@ export type WriteResourceClass =
 	| "agent_config"
 	| "connector_action"
 	| "entity_schema"
-	| "skill_config";
+	| "skill_config"
+	| "connection"
+	| "connector"
+	| "credential"
+	| "workspace_config"
+	| "relationship"
+	| "memory"
+	| "message";
 
 export function isWriteResourceClass(
 	value: unknown,
 ): value is WriteResourceClass {
-	return (
-		value === "entity" ||
-		value === "agent_config" ||
-		value === "connector_action" ||
-		value === "entity_schema" ||
-		value === "skill_config"
-	);
+	return typeof value === "string" && Object.hasOwn(WRITE_ACTION_MANIFEST, value);
 }
 
 /**
@@ -767,6 +773,7 @@ function foldEffectForDecision(
  * A connected app starts from its user's baseline (everything allowed). Unlike the
  * class defaults that bind agents and Automations, only rows naming apps and storing
  * this action can tighten it, so an app with no app rules behaves exactly as today.
+ * A `bindsApps` class does not come here: its workspace rules reach apps too.
  */
 function foldAppEffect(
 	candidates: EntityApprovalPolicyRow[],
@@ -1103,7 +1110,7 @@ export async function resolveWriteEffect(args: {
 		targetAgentId: args.targetAgentId ?? null,
 		sql: args.sql,
 	});
-	return args.principalKind === "app"
+	return args.principalKind === "app" && !WRITE_ACTION_MANIFEST[args.resourceClass].bindsApps
 		? foldAppEffect(candidates, args.action)
 		: foldEffectForDecision(candidates, args.resourceClass, args.action);
 }

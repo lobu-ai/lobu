@@ -35,6 +35,7 @@ import {
 import { withAccessRemedy } from "../../../access-fix";
 import { ENTITY_CHANGE_ACTION_KEYS, runDeciderUserIdSql } from "../../run-decider";
 import type { ToolContext } from "../../../registry";
+import { applyHeldAction, describeHeldAction, HELD_ACTION_KEY, isHeldAction } from "../../held-actions";
 import {
 	type ApprovalReviewer,
 	requireApprovalCard,
@@ -373,6 +374,15 @@ function getBuilderApprovalHandlers(): BuilderApprovalHandler[] {
 				applyManageSkillsProposal(p as ManageSkillsProposal, ctx, owner, db),
 			describe: (p) =>
 				isManageSkillsProposal(p) ? describeManageSkillsProposal(p) : MANAGE_SKILLS_ACTION_KEY,
+		},
+		{
+			// Any other tool action the workspace policy held before it ran.
+			actionKey: HELD_ACTION_KEY,
+			nounLabel: "Request",
+			isValidProposal: isHeldAction,
+			apply: (p, ctx, env) =>
+				applyHeldAction(p as Parameters<typeof applyHeldAction>[0], ctx, env),
+			describe: describeHeldAction,
 		},
 		{
 			// An agent-authored ask. Unlike the builder families there is no held

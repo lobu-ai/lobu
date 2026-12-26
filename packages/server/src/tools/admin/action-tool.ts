@@ -34,6 +34,7 @@ import type { Env } from '../../index';
 import type { ToolContext } from '../registry';
 import { withValidatedArgs } from '../validate-args';
 import { requireField, routeAction } from './action-router';
+import { registerApprovedActionRunner } from './action-tool-registry';
 
 interface ActionDefinition<S extends TObject = TObject, R = unknown> {
   /** TypeBox variant for this action (must carry the `action` literal). */
@@ -66,7 +67,7 @@ function runActions<T extends AnyActions>(
   for (const [name, def] of Object.entries(actions)) {
     handlers[name] = () => def.handler(args, ctx, env);
   }
-  return routeAction<ResultOf<T>>(toolName, record.action, ctx, handlers);
+  return routeAction<ResultOf<T>>(toolName, record, ctx, handlers);
 }
 
 /**
@@ -87,6 +88,16 @@ export function defineActionTool<T extends AnyActions>(
   const schema = Type.Union(Object.values(actions).map((def) => def.schema)) as TUnion<
     Array<T[keyof T]['schema']>
   >;
+  registerApprovedActionRunner(toolName, {
+    schema,
+    run: withValidatedArgs(
+      toolName,
+      schema,
+      (args: ArgsOf<T>, env: Env, ctx: ToolContext) =>
+        actions[(args as { action: string }).action]!.handler(args, ctx, env),
+      options?.beforeValidate
+    ),
+  });
   return {
     schema,
     run: withValidatedArgs(
@@ -125,7 +136,7 @@ export function defineFlatActionTool<TArgs extends { action: string }, R>(
         return def.handler(args, ctx, env);
       };
     }
-    return routeAction<R>(toolName, args.action, ctx, handlers);
+    return routeAction<R>(toolName, args, ctx, handlers);
   };
 }
 

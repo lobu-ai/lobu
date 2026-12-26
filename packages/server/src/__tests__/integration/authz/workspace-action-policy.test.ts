@@ -1,0 +1,361 @@
+/**
+ * Workspace policy on setup actions, driven through the tool boundary and the
+ * run_sdk client: a rule blocks or holds an agent, an Automation and a
+ * connected app wherever the call comes from, a held call runs as its requester
+ * once a person approves it, and people are never stopped.
+ */
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { getRequiredAccessLevel } from '../../../auth/tool-access';
+import { ACTION_GOVERNANCE, governanceOf } from '../../../authz/action-governance';
+import { upsertEntityApprovalPolicy, type WriteResourceClass } from '../../../authz/entity-policy';
+import { isLegalActionEffect } from '../../../authz/write-action-manifest';
+import type { Env } from '../../../index';
+import { buildClientSDK } from '../../../sandbox/client-sdk';
+import { ADMIN_TOOLS } from '../../../tools/admin';
+import { approvedActionRunner } from '../../../tools/admin/action-tool-registry';
+import { type AuthContext, executeTool, toToolContext } from '../../../tools/execute';
+import type { ToolContext } from '../../../tools/registry';
+import { initWorkspaceProvider } from '../../../workspace';
+import { expectHeldWithItsNotification } from '../../setup/held-approval';
+import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
+import {
+  addUserToOrganization,
+  createTestAgent,
+  createTestConnection,
+  createTestConnectorDefinition,
+  createTestEntity,
+  createTestOrganization,
+  createTestUser,
+  seedSystemEntityTypes,
+} from '../../setup/test-fixtures';
+
+const ENV = {
+  ENVIRONMENT: 'test',
+  DATABASE_URL: process.env.DATABASE_URL,
+  JWT_SECRET: 'test-jwt-secret-for-testing-only',
+  BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
+  RATE_LIMIT_ENABLED: 'false',
+} as Env;
+
+const CONNECTOR = 'policy.demo';
+const APP_KEY = 'pat:policy-app';
+const CHANGE = ['create', 'update', 'delete'] as const;
+type Effect = 'auto' | 'approval' | 'deny';
+
+interface Pending {
+  status: string;
+  run_id: number;
+}
+
+function actionsOf(schema: any): string[] {
+  const variants = schema.anyOf ?? [schema];
+  return variants.flatMap((variant: any) => {
+    const action = variant.properties?.action;
+    if (!action) return [];
+    return action.const !== undefined ? [action.const] : (action.enum ?? action.anyOf.map((entry: any) => entry.const));
+  });
+}
+
+describe('policy table', () => {
+  it('has a decision for every tool action that is not a read, and none for an action that is gone', () => {
+    const declared = new Map(ADMIN_TOOLS.map((tool) => [tool.name, actionsOf(tool.inputSchema)]));
+    const ungoverned = [...declared].flatMap(([tool, actions]) =>
+      actions
+        .filter((action) => getRequiredAccessLevel(tool, { action }, false) !== 'read' && governanceOf(tool, action) === undefined)
+        .map((action) => `${tool}.${action}`)
+    );
+    expect(ungoverned).toEqual([]);
+    const stale = Object.entries(ACTION_GOVERNANCE)
+      .filter(([tool]) => declared.has(tool))
+      .flatMap(([tool, actions]) =>
+        Object.keys(actions).filter((action) => !declared.get(tool)!.includes(action)).map((action) => `${tool}.${action}`)
+      );
+    expect(stale).toEqual([]);
+    const cannotApply = Object.entries(ACTION_GOVERNANCE)
+      .filter(([tool, actions]) =>
+        Object.values(actions).some((entry) => typeof entry === 'object' &&
+          entry.actions.some((action) => isLegalActionEffect(entry.resourceClass, action, 'approval'))) &&
+        !approvedActionRunner(tool)
+      )
+      .map(([tool]) => tool);
+    expect(cannotApply).toEqual([]);
+  });
+});
+
+describe('workspace policy on setup actions', () => {
+  let orgId: string;
+  let ownerId: string;
+  let owner: AuthContext;
+  let member: AuthContext;
+  let agent: AuthContext;
+  let app: AuthContext;
+  let automation: ToolContext;
+
+  const sdk = (ctx: AuthContext | ToolContext) =>
+    buildClientSDK('tokenOrganizationId' in ctx ? toToolContext(ctx) : ctx, ENV);
+
+  const rule = (resourceClass: WriteResourceClass, effects: Partial<Record<(typeof CHANGE)[number], Effect>>) =>
+    upsertEntityApprovalPolicy(orgId, { resourceClass, effects });
+
+  const connection = async (options: { visibility?: 'org' | 'private'; name?: string } = {}) =>
+    (await createTestConnection({
+      organization_id: orgId,
+      connector_key: CONNECTOR,
+      created_by: ownerId,
+      display_name: options.name ?? 'Team inbox',
+      visibility: options.visibility,
+      createDefaultFeed: false,
+    })).id;
+
+  const isLive = async (connectionId: number) => {
+    const [row] = await getTestDb()`SELECT deleted_at FROM connections WHERE id = ${connectionId}`;
+    return row.deleted_at === null;
+  };
+
+  const heldRuns = async () =>
+    (await getTestDb()`SELECT id, action_input FROM runs WHERE organization_id = ${orgId} AND action_key = 'workspace_action' ORDER BY id`);
+
+  const approve = (runId: number) =>
+    executeTool('manage_operations', { action: 'approve', run_id: runId }, ENV, owner) as Promise<Record<string, unknown>>;
+
+  /** Approve a held change that can no longer apply; returns why its run failed. */
+  const approveInVain = async (runId: number) => {
+    await approve(runId);
+    const [run] = await getTestDb()`SELECT status, error_message FROM runs WHERE id = ${runId}`;
+    expect(run.status).toBe('failed');
+    return String(run.error_message);
+  };
+
+  beforeAll(async () => {
+    await cleanupTestDatabase();
+    await seedSystemEntityTypes();
+    await initWorkspaceProvider();
+  });
+
+  beforeEach(async () => {
+    const org = await createTestOrganization({ name: 'Setup policy' });
+    orgId = org.id;
+    const ownerUser = await createTestUser({});
+    const memberUser = await createTestUser({});
+    ownerId = ownerUser.id;
+    await addUserToOrganization(ownerUser.id, orgId, 'owner');
+    await addUserToOrganization(memberUser.id, orgId, 'member');
+    const created = await createTestAgent({ organizationId: orgId, ownerUserId: ownerUser.id });
+    await createTestConnectorDefinition({
+      organization_id: orgId,
+      key: CONNECTOR,
+      name: 'Policy demo',
+    });
+    await getTestDb()`UPDATE connector_definitions SET options_schema = ${getTestDb().json({
+      type: 'object',
+      properties: { region: { type: 'string' }, pass_phrase: { type: 'string', format: 'password' } },
+    })} WHERE organization_id = ${orgId} AND key = ${CONNECTOR}`;
+    const base: AuthContext = {
+      organizationId: orgId,
+      tokenOrganizationId: orgId,
+      userId: ownerUser.id,
+      memberRole: 'owner',
+      agentId: null,
+      requestedAgentId: null,
+      isAuthenticated: true,
+      clientId: null,
+      scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
+      tokenType: 'oauth',
+      requestUrl: `http://localhost/api/${orgId}`,
+      baseUrl: '',
+      scopedToOrg: true,
+      allowCrossOrg: false,
+    };
+    owner = base;
+    member = { ...base, userId: memberUser.id, memberRole: 'member' };
+    agent = { ...base, agentId: created.agentId, requestedAgentId: created.agentId };
+    app = { ...base, appPrincipalId: APP_KEY };
+    const [row] = await getTestDb()`
+      INSERT INTO automations (organization_id, managed_agent_id, automation_group_id, name, created_by, status)
+      VALUES (${orgId}, ${created.agentId}, 0, 'Setup policy', ${ownerUser.id}, 'active') RETURNING id`;
+    automation = {
+      ...toToolContext(base),
+      userId: null,
+      memberRole: null,
+      agentId: null,
+      tokenType: 'session',
+      actingAutomationId: Number(row.id),
+    };
+  });
+
+  it('blocks every setup area for an agent, an Automation and an app, and changes nothing', async () => {
+    const inbox = await connection();
+    const record = (name: string) => createTestEntity({ name, entity_type: 'person', organization_id: orgId, created_by: ownerId });
+    const left = await record('Left');
+    const right = await record('Right');
+    const people = sdk(owner);
+    await people.entitySchema.createRelType({ slug: 'knows', name: 'Knows' });
+    await people.entitySchema.addRule({ slug: 'knows', source_entity_type_slug: 'person', target_entity_type_slug: 'person' });
+    const note = (await people.knowledge.save({ content: 'Written by a person' })) as { id: number };
+
+    await rule('connection', { create: 'deny', update: 'deny', delete: 'deny' });
+    await rule('connector', { create: 'deny', update: 'deny', delete: 'deny' });
+    await rule('credential', { create: 'deny', update: 'deny', delete: 'deny' });
+    await rule('workspace_config', { create: 'deny', update: 'deny', delete: 'deny' });
+    await rule('relationship', { create: 'deny', update: 'deny', delete: 'deny' });
+    await rule('memory', { create: 'deny', update: 'deny', delete: 'deny' });
+    await rule('message', { create: 'deny' });
+
+    const count = async () =>
+      (await getTestDb()`SELECT
+        (SELECT count(*)::int FROM connections WHERE organization_id = ${orgId} AND deleted_at IS NULL) AS connections,
+        (SELECT count(*)::int FROM connector_definitions WHERE organization_id = ${orgId} AND status = 'active') AS connectors,
+        (SELECT count(*)::int FROM auth_profiles WHERE organization_id = ${orgId}) AS profiles,
+        (SELECT count(*)::int FROM scheduled_jobs WHERE organization_id = ${orgId}) AS schedules,
+        (SELECT count(*)::int FROM classify_facet WHERE organization_id = ${orgId}) AS classifiers,
+        (SELECT count(*)::int FROM entity_relationships WHERE organization_id = ${orgId}) AS links,
+        (SELECT count(*)::int FROM events WHERE organization_id = ${orgId} AND semantic_type <> 'audit') AS events,
+        (SELECT count(*)::int FROM runs WHERE organization_id = ${orgId}) AS runs`)[0];
+    const before = await count();
+
+    for (const caller of [agent, app, automation]) {
+      const client = sdk(caller);
+      const calls: Record<string, () => Promise<unknown>> = {
+        'connections.create': () => client.connections.create({ connector_key: CONNECTOR }),
+        'connections.update': () => client.connections.update({ connection_id: inbox, display_name: 'Renamed' }),
+        'connections.delete': () => client.connections.delete(inbox),
+        'connections.uninstallConnector': () => client.connections.uninstallConnector(CONNECTOR),
+        'connections.updateConnectorDefaultConfig': () =>
+          client.connections.updateConnectorDefaultConfig({ connector_key: CONNECTOR, default_connection_config: { region: 'eu' } }),
+        'feeds.create': () => client.feeds.create({ connection_id: inbox, feed_key: 'default' }),
+        'authProfiles.create': () =>
+          client.authProfiles.create({ profile_kind: 'env', connector_key: CONNECTOR, display_name: 'Key', credentials: { A: 'b' } }),
+        'inferenceProviders.create': () => client.inferenceProviders.create({ slug: 'model-one', kind: 'openrouter', apiKey: 'k' }),
+        'schedules.create': () =>
+          client.schedules.create({
+            description: 'Later',
+            run_at: new Date(Date.now() + 3_600_000).toISOString(),
+            payload: { type: 'send_notification', title: 'Hi', body: 'There' },
+          } as never),
+        'classifiers.create': () =>
+          client.classifiers.create({ slug: 'mood', name: 'Mood', attribute_key: 'mood', attribute_values: { good: { description: 'Good' } } }),
+        'views.setNavigation': () => client.views.setNavigation({ expected_revision: 0, config: null }),
+        'entities.link': () =>
+          client.entities.link({ from_entity_id: left.id, to_entity_id: right.id, relationship_type_slug: 'knows' }),
+        'knowledge.save': () => client.knowledge.save({ content: 'From a machine' }),
+        'knowledge.save (replace)': () => client.knowledge.save({ content: 'Rewritten', supersedes_event_id: note.id }),
+        'knowledge.delete': () => client.knowledge.delete({ content_id: note.id }),
+        'notifications.send': () => client.notifications.send({ title: 'Hi', body: 'There' }),
+      };
+      for (const [name, call] of Object.entries(calls)) {
+        const failure = await call().then(() => null, (error: Error) => error);
+        expect(failure?.message ?? 'went through', name).toContain('Policy denies');
+      }
+    }
+    // The direct tool call meets the same rule as the script.
+    await expect(
+      executeTool('manage_connections', { action: 'delete', connection_id: inbox }, ENV, agent)
+    ).rejects.toMatchObject({ httpStatus: 403 });
+    expect(await count()).toEqual(before);
+
+    // The same rules never stop a person.
+    await executeTool('manage_connections', { action: 'delete', connection_id: inbox }, ENV, owner);
+    expect(await isLive(inbox)).toBe(false);
+  });
+
+  it('holds a deletion for a person, then runs it as the one who asked', async () => {
+    await rule('connection', { delete: 'approval' });
+    for (const [caller, kind] of [[agent, 'agent'], [app, 'app'], [automation, 'automation']] as const) {
+      const inbox = await connection();
+      const pending = (await sdk(caller).connections.delete(inbox)) as Pending;
+      expect(pending, kind).toMatchObject({ status: 'pending_approval', run_id: expect.any(Number) });
+      expect(await isLive(inbox)).toBe(true);
+      const [run] = await getTestDb()`SELECT policy_principal_kind FROM runs WHERE id = ${pending.run_id}`;
+      expect(run.policy_principal_kind).toBe(kind);
+
+      expect(await approve(pending.run_id)).toMatchObject({ approved: true });
+      expect(await isLive(inbox)).toBe(false);
+    }
+    // Other actions of the class keep running without a rule.
+    const inbox = await connection();
+    expect(await sdk(agent).connections.update({ connection_id: inbox, display_name: 'Renamed' })).not.toHaveProperty('run_id');
+  });
+
+  it('keeps the change out when a person rejects it, or a rule blocks it while it waits', async () => {
+    await rule('connection', { delete: 'approval' });
+    const inbox = await connection();
+    const rejected = (await sdk(agent).connections.delete(inbox)) as Pending;
+    await executeTool('manage_operations', { action: 'reject', run_id: rejected.run_id }, ENV, owner);
+    expect(await isLive(inbox)).toBe(true);
+
+    const waiting = (await sdk(agent).connections.delete(inbox)) as Pending;
+    await rule('connection', { delete: 'deny' });
+    expect(await approveInVain(waiting.run_id)).toContain('Policy now denies');
+    expect(await isLive(inbox)).toBe(true);
+  });
+
+  it('does not run a held change for a requester who lost the access it needs', async () => {
+    await rule('connection', { delete: 'approval' });
+    const inbox = await connection();
+    const admin = await createTestUser({});
+    await addUserToOrganization(admin.id, orgId, 'admin');
+    const pending = (await sdk({ ...agent, userId: admin.id, memberRole: 'admin' }).connections.delete(inbox)) as Pending;
+    await getTestDb()`UPDATE "member" SET role = 'member' WHERE "organizationId" = ${orgId} AND "userId" = ${admin.id}`;
+    expect(await approveInVain(pending.run_id)).toMatch(/owner|admin/i);
+    expect(await isLive(inbox)).toBe(true);
+  });
+
+  it('refuses to hold a request that carries a credential, and stores nothing', async () => {
+    await rule('connection', { create: 'approval' });
+    await rule('credential', { create: 'approval', update: 'approval' });
+    const client = sdk(agent);
+    const attempts = [
+      () => client.connections.create({ connector_key: CONNECTOR, config: { apiToken: 'secret-by-name' } }),
+      // Only the connector's own schema says this field is a password.
+      () => client.connections.create({ connector_key: CONNECTOR, config: { pass_phrase: 'secret-by-schema' } }),
+      () => client.connections.create({ connector_key: 'not.installed', config: { region: 'eu' } }),
+      () => client.authProfiles.create({ profile_kind: 'env', connector_key: CONNECTOR, display_name: 'Key', credentials: { PLAIN: 'secret-in-credentials' } }),
+      () => client.inferenceProviders.rotateKey({ slug: 'model-one', value: 'secret-key' }),
+    ];
+    for (const [index, attempt] of attempts.entries()) {
+      const outcome = await attempt().then((result) => JSON.stringify(result), (error: Error) => error.message);
+      expect(outcome, `attempt ${index}`).toContain('carries a credential');
+    }
+    expect(await heldRuns()).toEqual([]);
+
+    expect(await client.connections.create({ connector_key: CONNECTOR, config: { region: 'eu' } }))
+      .toMatchObject({ status: 'pending_approval' });
+  });
+
+  it('shows the held arguments to admins and keeps a private connection from other members', async () => {
+    await rule('connection', { update: 'approval' });
+    const inbox = await connection({ visibility: 'private', name: 'Personal mailbox' });
+    const pending = (await sdk(agent).connections.update({ connection_id: inbox, display_name: 'Quiet rename' })) as Pending & { event_id: number };
+    const read = async (ctx: AuthContext) => {
+      const run = await executeTool('manage_operations', { action: 'get_run', run_id: pending.run_id }, ENV, ctx);
+      const card = await executeTool('read_knowledge', { content_ids: [pending.event_id] }, ENV, ctx);
+      return [JSON.stringify(run), JSON.stringify(card)];
+    };
+    for (const seen of await read(owner)) expect(seen).toContain('Quiet rename');
+    for (const seen of await read(member)) {
+      expect(seen).not.toContain('Quiet rename');
+      expect(seen).not.toContain('Personal mailbox');
+    }
+  });
+
+  it('holds the change and the notice asking for the decision together', async () => {
+    await rule('connection', { delete: 'approval' });
+    const inbox = await connection();
+    await expectHeldWithItsNotification(orgId, () => sdk(agent).connections.delete(inbox));
+  });
+
+  it('asks before a saved note is deleted, and refuses a rule that would hold private text', async () => {
+    const note = (await sdk(owner).knowledge.save({ content: 'Keep me' })) as { id: number };
+    await rule('memory', { delete: 'approval' });
+    const pending = (await sdk(agent).knowledge.delete({ content_id: note.id })) as Pending;
+    const superseded = async () =>
+      (await getTestDb()`SELECT 1 FROM events WHERE supersedes_event_id = ${note.id}`).length > 0;
+    expect(await superseded()).toBe(false);
+    expect(await approve(pending.run_id)).toMatchObject({ approved: true });
+    expect(await superseded()).toBe(true);
+    // The approval card cannot scope new private text to its readers, so asking is refused, never held.
+    await rule('memory', { create: 'approval' });
+    await expect(sdk(agent).knowledge.save({ content: 'Private' })).rejects.toThrow('Policy denies');
+    expect(await heldRuns()).toHaveLength(1);
+  });
+});

@@ -234,7 +234,10 @@ export async function scheduleFollowup(
         "Error: run_at, prompt, and idempotency_key are required."
       );
     }
-    const { error } = await gatewayFetch<{ scheduled: boolean }>(
+    const { data, error } = await gatewayFetch<{
+      scheduled: boolean;
+      message?: string;
+    }>(
       gateway,
       "/internal/conversations/schedule-followup",
       {
@@ -248,6 +251,8 @@ export async function scheduleFollowup(
       "Failed to schedule follow-up"
     );
     if (error) return error;
+    if (!data?.scheduled)
+      return textResult(data?.message ?? "The follow-up was not scheduled.");
     return textResult(
       `Follow-up scheduled for ${args.run_at}. It will wake you in this conversation.`
     );

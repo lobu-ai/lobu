@@ -28,7 +28,7 @@ import {
 	writesConfigKeys,
 } from "../authz/policy-config-key";
 import { appKeyProblem } from "../authz/policy-principal";
-import { defaultEffectFor, isLegalActionEffect, isWriteEffect, type WriteAction, type WriteEffect } from "../authz/write-action-manifest";
+import { defaultEffectFor, isLegalActionEffect, isWriteEffect, WRITE_ACTION_MANIFEST, type WriteAction, type WriteEffect } from "../authz/write-action-manifest";
 import { getDb } from "../db/client";
 import * as invalidationEmitter from "../events/emitter";
 import { getOperationForConnection, listOperations } from "../operations/connector-operations";
@@ -194,7 +194,7 @@ export function parsePolicy(input: Record<string, unknown>, deleting: boolean): 
 			: input.resource_class;
 	if (!isWriteResourceClass(resourceClass))
 		throw new Error(
-			"resource_class must be entity, agent_config, connector_action, entity_schema, or skill_config.",
+			`resource_class must be one of ${Object.keys(WRITE_ACTION_MANIFEST).join(", ")}.`,
 		);
 	const policy: EntityApprovalPolicyInput = {
 		resourceClass,

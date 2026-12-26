@@ -54,6 +54,7 @@ import { trackAutomationReaction } from '../utils/automation-reactions';
 import { isSystemContext, scopeRemedy, workspaceScopeDenialMessage } from './access-control';
 import { withAccessRemedy } from './access-fix';
 import { MEMBER_ENTITY_TYPE_SLUG } from './constants';
+import { governAction } from './admin/govern-action';
 import type { ToolContext } from './registry';
 import { withTurnIdempotencyKey } from './turn-write-idempotency';
 import { withValidatedArgs } from './validate-args';
@@ -244,7 +245,15 @@ function unlinkedFromMetadata(metadata: Record<string, unknown>): UnlinkedEntity
 // Handler
 // ============================================
 
-export const saveContent = withValidatedArgs('save_memory', SaveContentSchema, saveContentImpl);
+export const saveContent = withValidatedArgs(
+  'save_memory',
+  SaveContentSchema,
+  async (args: SaveContentArgs, env: Env, ctx: ToolContext) => {
+    // A memory rule allows or refuses a save; it never holds one.
+    await governAction('save_memory', args.supersedes_event_id == null ? 'create' : 'supersede', args, ctx);
+    return saveContentImpl(args, env, ctx);
+  }
+);
 
 async function saveContentImpl(
   input: SaveContentArgs,
