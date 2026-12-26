@@ -5,7 +5,7 @@
  * model handles best, this eval measures whether a model can DISCOVER how to
  * perform an operation across the FULL Lobu MCP surface starting from bare
  * natural-language intent — with NO skill scaffolding. The agent gets ONLY the
- * default cloud MCP tools (the ~6 first-class AGENT_TOOLS: `search_memory`,
+ * default cloud MCP tools it can act with (`search_memory`,
  * `save_memory`, `search_sdk`, `query_sdk`, `query_sql`, `run_sdk`) and must
  * find the right SDK method via `search_sdk` + the MCP tool descriptions, then
  * execute it via `run_sdk` / `query_sdk` / `query_sql`.
@@ -67,49 +67,43 @@ export async function ensureMigrated(): Promise<void> {
   await initWorkspaceProvider();
 }
 
+/** Every tool the discovery agent gets, with its REAL server handler. */
+const HANDLERS: Record<
+  string,
+  (args: never, env: Env, ctx: ToolContext) => Promise<unknown>
+> = {
+  search_memory: search,
+  save_memory: saveContent,
+  search_sdk: sdkSearch,
+  query_sdk: querySdkScript,
+  query_sql: querySql,
+  run_sdk: runSdkScript,
+};
+
 /**
- * The default cloud MCP surface: the tools advertised on MCP `tools/list`.
- * These are the ONLY tools the discovery agent gets — the ~6 first-class
- * AGENT_TOOLS. Admin/dispatch tools are intentionally NOT included: the whole
- * point is that the agent must discover every capability through `search_sdk`
- * and reach it via `query_sdk` / `run_sdk` / `query_sql`, exactly as a fresh
- * agent on the production cloud gateway would.
+ * The tools a plain MCP client sees on `tools/list`, minus the view, approval
+ * and feedback tools: those serve hosts that render MCP Apps, and no task here
+ * needs them. Admin/dispatch tools are never listed: the agent must discover
+ * every capability through `search_sdk` and reach it via `query_sdk` /
+ * `run_sdk` / `query_sql`, as a fresh agent on the cloud gateway would.
  */
 export function defaultMcpToolDefs() {
-  return getMcpTools();
+  return getMcpTools().filter((tool) => tool.name in HANDLERS);
 }
 
 /**
  * The single dispatcher the discovery agent routes every tool call through.
- * Maps a tool name to its REAL handler — including the sandbox tools
- * (`query_sdk` / `run_sdk`), which run the model's TypeScript in isolated-vm
- * against the live SDK. This is the crucial difference from tool-surface, which
- * stubbed these out.
+ * The sandbox tools (`query_sdk` / `run_sdk`) run the model's TypeScript in
+ * isolated-vm against the live SDK; tool-surface stubs those out.
  */
 export async function dispatchTool(
   ctx: ToolContext,
   toolName: string,
   args: Record<string, unknown>
 ): Promise<unknown> {
-  switch (toolName) {
-    case "search_memory":
-      return search(args as never, ENV, ctx);
-    case "save_memory":
-      return saveContent(args as never, ENV, ctx);
-    case "search_sdk":
-      return sdkSearch(args as never, ENV, ctx);
-    case "query_sql":
-      return querySql(args as never, ENV, ctx);
-    case "query_sdk":
-      return querySdkScript(args as never, ENV, ctx);
-    case "run_sdk":
-      return runSdkScript(args as never, ENV, ctx);
-    default:
-      throw new Error(
-        `Tool "${toolName}" is not part of the default MCP surface. ` +
-          `Available: search_memory, save_memory, search_sdk, query_sdk, query_sql, run_sdk.`
-      );
-  }
+  const handler = HANDLERS[toolName];
+  if (!handler) throw new Error(`Tool "${toolName}" is not part of this eval.`);
+  return handler(args as never, ENV, ctx);
 }
 
 /**

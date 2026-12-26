@@ -9,6 +9,7 @@
  * the previous in-page extract used.
  */
 
+import { createHash } from "node:crypto";
 import {
   requireBrowser,
   type RuntimeConnectorDefinition,
@@ -79,41 +80,58 @@ interface CapterraRow {
   helpful?: string;
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The start of the current `unitMs` period, `count` periods back. */
+function periodsAgo(unitMs: number, count: number): Date {
+  return new Date((Math.floor(Date.now() / unitMs) - count) * unitMs);
+}
+
 /**
  * Capterra dates are frequently relative ("2 weeks ago"). Absolute first, then
- * the relative forms the page uses, then now.
+ * the relative forms the page uses, then today. Derived dates are rounded to
+ * their own unit: the server stores a new version whenever `occurred_at`
+ * changes, so a date that moved with the clock would do that on every sync.
  */
 function parseReviewDate(dateAttr?: string, dateText?: string): Date {
   const absolute = dateAttr ? new Date(dateAttr) : null;
   if (absolute && !Number.isNaN(absolute.getTime())) return absolute;
 
   const text = (dateText ?? "").trim();
-  if (!text) return new Date();
+  if (!text) return periodsAgo(DAY_MS, 0);
   const relative: [RegExp, number][] = [
-    [/(\d+)\s+days?\s+ago/i, 24 * 60 * 60 * 1000],
-    [/(\d+)\s+weeks?\s+ago/i, 7 * 24 * 60 * 60 * 1000],
-    [/(\d+)\s+months?\s+ago/i, 30 * 24 * 60 * 60 * 1000],
+    [/(\d+)\s+days?\s+ago/i, DAY_MS],
+    [/(\d+)\s+weeks?\s+ago/i, 7 * DAY_MS],
+    [/(\d+)\s+months?\s+ago/i, 30 * DAY_MS],
   ];
   for (const [pattern, unitMs] of relative) {
     const match = text.match(pattern);
-    if (match)
-      return new Date(Date.now() - Number.parseInt(match[1], 10) * unitMs);
+    if (match) return periodsAgo(unitMs, Number.parseInt(match[1], 10));
   }
   const parsed = new Date(text);
-  return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+  return Number.isNaN(parsed.getTime()) ? periodsAgo(DAY_MS, 0) : parsed;
 }
 
-function normalizeReview(row: CapterraRow, index: number): CapterraReview {
+function normalizeReview(row: CapterraRow, productUrl: string): CapterraReview {
+  const title = row.title?.trim() ?? "";
+  const text = row.text?.trim() ?? "";
+  const author = row.author?.trim() || "Anonymous";
   const date = parseReviewDate(row.dateAttr, row.dateText);
   const ratingMatch = (row.ratingLabel ?? "").match(/(\d+(?:\.\d+)?)/);
   return {
+    // A card without its own id is identified by what it says, never by the
+    // clock or its place on the page: both differ on the next sync.
     id:
-      row.id || `${date.toISOString()}_${index}`.replace(/[^a-zA-Z0-9]/g, "_"),
+      row.id ||
+      `capterra-${createHash("sha256")
+        .update([productUrl, author, title, text.slice(0, 80)].join("|"))
+        .digest("hex")
+        .slice(0, 12)}`,
     rating: ratingMatch ? Number.parseFloat(ratingMatch[1]) : 0,
-    title: row.title?.trim() ?? "",
-    text: row.text?.trim() ?? "",
+    title,
+    text,
     date: date.toISOString(),
-    author: row.author?.trim() || "Anonymous",
+    author,
     helpfulCount:
       Number.parseInt((row.helpful ?? "").replace(/\D/g, ""), 10) || 0,
   };
@@ -133,7 +151,7 @@ export default class CapterraConnector extends ConnectorRuntime {
   readonly definition: RuntimeConnectorDefinition = {
     key: "capterra",
     name: "Capterra",
-    version: "2.1.1",
+    version: "2.1.2",
     faviconDomain: "capterra.com",
     description:
       "Reads software reviews from Capterra through the paired Chrome extension.",
@@ -169,14 +187,6 @@ export default class CapterraConnector extends ConnectorRuntime {
               description:
                 'Vendor/company name (e.g., "Spotify AB"). Optional but recommended for disambiguation.',
               minLength: 1,
-            },
-            lookback_days: {
-              type: "integer",
-              description:
-                "Number of days to look back for historical data. Default: 365 (1 year). Maximum: 730 (2 years).",
-              minimum: 1,
-              maximum: 730,
-              default: 365,
             },
           },
         },
@@ -217,7 +227,7 @@ export default class CapterraConnector extends ConnectorRuntime {
     });
 
     const reviews = rows
-      .map((row, index) => normalizeReview(row, index))
+      .map((row) => normalizeReview(row, baseUrl))
       .filter((review) => review.text.length > 0);
 
     const events: EventEnvelope[] = reviews.map((review) => {

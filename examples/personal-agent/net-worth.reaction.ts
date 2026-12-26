@@ -12,10 +12,11 @@ import type {
   ReactionClient,
 } from "@lobu/connector-sdk";
 
+// A notification body holds 1,000 characters: the review plus one headline.
 export const input = {
   type: "object",
   properties: {
-    weekly_review: { type: "string", minLength: 1, maxLength: 4_000 },
+    weekly_review: { type: "string", minLength: 1, maxLength: 800 },
   },
   required: ["weekly_review"],
 };
@@ -33,7 +34,7 @@ const COMPONENT_SCHEMA = "net-worth-component/v1";
 // prior version's key returns that version's persisted metadata as the
 // snapshot, so the notification would be built from a stale-schema payload.
 const IDEMPOTENCY_PREFIX = "net-worth:v4";
-const SOURCE_FRESH_MS = 7 * 24 * 60 * 60 * 1_000;
+const SOURCE_FRESH_DAYS = 7;
 
 export interface FinancialEventRow {
   id: number;
@@ -262,17 +263,10 @@ function pence(amount: number): number {
   return Math.round(amount * 100);
 }
 
-function sourceIsStale(sourceAsOf: string, calculatedAt: string): boolean {
-  return (
-    new Date(calculatedAt).getTime() - new Date(sourceAsOf).getTime() >
-    SOURCE_FRESH_MS
-  );
-}
-
-function observationIsStale(
+function sourceIsStale(
   sourceAsOf: string,
   calculatedAt: string,
-  freshnessDays: number
+  freshnessDays = SOURCE_FRESH_DAYS
 ): boolean {
   return (
     new Date(calculatedAt).getTime() - new Date(sourceAsOf).getTime() >
@@ -412,9 +406,8 @@ function normalizeMidasPosition(
   quoteMap: Map<string, QuoteRow>,
   fx: FxMark,
   calculatedAt: string
-): FinancialPosition | null {
+): FinancialPosition {
   const metadata = objectValue(row.metadata);
-  if (metadata.status !== "active") return null;
   const market = upper(metadata.type);
   const symbol = upper(metadata.symbol);
   const currency = upper(metadata.currency);
@@ -490,9 +483,8 @@ function normalizeRevolutPosition(
   row: FinancialEventRow,
   fx: FxMark,
   calculatedAt: string
-): FinancialPosition | null {
+): FinancialPosition {
   const metadata = objectValue(row.metadata);
-  if (metadata.closed === true) return null;
   const portfolioId = String(metadata.portfolio_id ?? "").trim();
   const ref = String(metadata.ref ?? "").trim();
   const symbol = upper(metadata.ticker ?? ref);
@@ -553,7 +545,6 @@ function normalizeRevolutCash(
   calculatedAt: string
 ): FinancialPosition | null {
   const metadata = objectValue(row.metadata);
-  if (metadata.closed === true) return null;
   const portfolioId = String(metadata.portfolio_id ?? "").trim();
   const currency = upper(metadata.currency);
   const cash = requiredNumber(
@@ -627,7 +618,6 @@ function normalizeComponent(
 ): FinancialPosition | null {
   const metadata = objectValue(row.metadata);
   if (metadata.schema !== COMPONENT_SCHEMA) return null;
-  if (metadata.status === "inactive") return null;
   const key = componentKey(row);
   const source = String(metadata.source ?? "").trim();
   const institution = String(metadata.institution ?? "").trim();
@@ -658,7 +648,7 @@ function normalizeComponent(
     );
   }
   const sourceAsOf = isoTimestamp(row.occurred_at, `${key} occurred_at`);
-  const stale = observationIsStale(sourceAsOf, calculatedAt, freshnessDays);
+  const stale = sourceIsStale(sourceAsOf, calculatedAt, freshnessDays);
   const valuePence = pence(nativeValue * fx.rate);
   return {
     position_key: `component:${key}`,
@@ -873,22 +863,24 @@ export function buildFinancialSnapshot(args: {
   const positions: FinancialPosition[] = [];
   for (const row of midasRows) {
     const currency = upper(objectValue(row.metadata).currency);
-    const position = normalizeMidasPosition(
-      row,
-      quoteMap,
-      requiredFxMark(fxByCurrency, currency),
-      calculatedAt
+    positions.push(
+      normalizeMidasPosition(
+        row,
+        quoteMap,
+        requiredFxMark(fxByCurrency, currency),
+        calculatedAt
+      )
     );
-    if (position) positions.push(position);
   }
   for (const row of revolutPositionRows) {
     const currency = upper(objectValue(row.metadata).value_currency);
-    const position = normalizeRevolutPosition(
-      row,
-      requiredFxMark(fxByCurrency, currency),
-      calculatedAt
+    positions.push(
+      normalizeRevolutPosition(
+        row,
+        requiredFxMark(fxByCurrency, currency),
+        calculatedAt
+      )
     );
-    if (position) positions.push(position);
   }
   for (const row of revolutBalanceRows) {
     const currency = upper(objectValue(row.metadata).currency);
@@ -1099,31 +1091,16 @@ function quoteRows(value: unknown): QuoteRow[] {
   return Array.isArray(object.quotes) ? (object.quotes as QuoteRow[]) : [];
 }
 
-async function readPages(
+async function readPages<Row>(
   client: ReactionClient,
+  dedupe: (rows: Row[]) => Row[],
   query: (offset: number) => string
-): Promise<FinancialEventRow[]> {
-  const rows: FinancialEventRow[] = [];
+): Promise<Row[]> {
+  const rows: Row[] = [];
   while (true) {
-    const page = (await client.query(
-      query(rows.length)
-    )) as FinancialEventRow[];
+    const page = (await client.query(query(rows.length))) as Row[];
     rows.push(...page);
-    if (page.length < PAGE_SIZE) return dedupeFinancialRows(rows);
-  }
-}
-
-async function readComponentPages(
-  client: ReactionClient,
-  query: (offset: number) => string
-): Promise<ComponentEventRow[]> {
-  const rows: ComponentEventRow[] = [];
-  while (true) {
-    const page = (await client.query(
-      query(rows.length)
-    )) as ComponentEventRow[];
-    rows.push(...page);
-    if (page.length < PAGE_SIZE) return dedupeComponentRows(rows);
+    if (page.length < PAGE_SIZE) return dedupe(rows);
   }
 }
 
@@ -1215,28 +1192,10 @@ async function ownerRecipients(
   return [owner];
 }
 
-async function notifyNeedsAttention(
-  ctx: FinanceContext,
-  client: ReactionClient,
-  reason: string
-): Promise<void> {
-  await client.notifications.send({
-    recipients: await ownerRecipients(ctx, client),
-    title: "Net worth needs attention",
-    body: reason,
-    idempotency_key: `${IDEMPOTENCY_PREFIX}:needs-attention:week:${isoWeekInTimeZone(ctx.window.window_end, "Europe/London")}`,
-    automation_source: {
-      automation_id: ctx.automation.id,
-      run_id: ctx.window.run_id,
-    },
-  });
-}
-
 async function calculateAndSaveSnapshot(
-  ctx: FinanceContext,
-  client: ReactionClient,
-  notifyFailures: boolean
-): Promise<{ event_id: number; snapshot: FinancialSnapshot } | undefined> {
+  ctx: AutomationScriptContext,
+  client: ReactionClient
+): Promise<{ event_id: number; snapshot: FinancialSnapshot }> {
   const calculatedAt = isoTimestamp(ctx.window.window_end, "window_end");
   const week = isoWeekInTimeZone(calculatedAt, "Europe/London");
   const eventColumns =
@@ -1247,6 +1206,7 @@ async function calculateAndSaveSnapshot(
   // row. Fetch every current row, dedupe by stable identity, then filter.
   const midasRows = await readPages(
     client,
+    dedupeFinancialRows,
     (offset) => `SELECT ${eventColumns}
        FROM events
        JOIN connections ON connections.id = events.connection_id
@@ -1259,6 +1219,7 @@ async function calculateAndSaveSnapshot(
   );
   const revolutPositionRows = await readPages(
     client,
+    dedupeFinancialRows,
     (offset) => `SELECT ${eventColumns}
        FROM events
        JOIN connections ON connections.id = events.connection_id
@@ -1271,6 +1232,7 @@ async function calculateAndSaveSnapshot(
   );
   const revolutBalanceRows = await readPages(
     client,
+    dedupeFinancialRows,
     (offset) => `SELECT ${eventColumns}
        FROM events
        JOIN connections ON connections.id = events.connection_id
@@ -1281,8 +1243,9 @@ async function calculateAndSaveSnapshot(
        ORDER BY events.origin_id, events.id
        LIMIT ${PAGE_SIZE} OFFSET ${offset}`
   );
-  const componentRows = await readComponentPages(
+  const componentRows = await readPages(
     client,
+    dedupeComponentRows,
     (
       offset
     ) => `SELECT events.id, events.origin_id, events.occurred_at, events.metadata
@@ -1298,13 +1261,9 @@ async function calculateAndSaveSnapshot(
     revolutBalanceRows.length === 0 &&
     componentRows.length === 0
   ) {
-    const reason =
-      "No current balance-sheet data is available. Sync connectors or record a net-worth component and retry.";
-    if (notifyFailures) {
-      await notifyNeedsAttention(ctx, client, reason);
-      return;
-    }
-    throw new Error(reason);
+    throw new Error(
+      "No current balance-sheet data is available. Sync connectors or record a net-worth component and retry."
+    );
   }
 
   const previousRows = (await client.query(
@@ -1384,27 +1343,15 @@ async function calculateAndSaveSnapshot(
     }
   }
 
-  let snapshot: FinancialSnapshot;
-  try {
-    snapshot = buildFinancialSnapshot({
-      midasRows,
-      revolutPositionRows,
-      revolutBalanceRows,
-      componentRows,
-      quoteRows: allQuotes,
-      previous,
-      calculatedAt,
-    });
-  } catch (error) {
-    if (notifyFailures) {
-      await notifyNeedsAttention(
-        ctx,
-        client,
-        error instanceof Error ? error.message : String(error)
-      );
-    }
-    throw error;
-  }
+  const snapshot = buildFinancialSnapshot({
+    midasRows,
+    revolutPositionRows,
+    revolutBalanceRows,
+    componentRows,
+    quoteRows: allQuotes,
+    previous,
+    calculatedAt,
+  });
   const saved = await client.knowledge.save({
     content: snapshotDigest(snapshot),
     semantic_type: "summary",
@@ -1429,13 +1376,11 @@ export async function prepare(
   ctx: AutomationScriptContext,
   client: ReactionClient
 ): Promise<Record<string, Record<string, unknown>[]>> {
-  const saved = await calculateAndSaveSnapshot(ctx, client, false);
-  if (!saved) throw new Error("Net worth preparation produced no snapshot.");
-  const snapshot = saved.snapshot;
+  const { event_id, snapshot } = await calculateAndSaveSnapshot(ctx, client);
   return {
     net_worth: [
       {
-        snapshot_event_id: saved.event_id,
+        snapshot_event_id: event_id,
         week: snapshot.week,
         calculated_at: snapshot.calculated_at,
         base_currency: snapshot.base_currency,
@@ -1450,41 +1395,31 @@ export async function prepare(
   };
 }
 
-/** Native completion uses its saved preparation; old script jobs remain replayable. */
-export default async function runNetWorthSnapshot(
+/** Sends the completed review under the headline of its saved preparation. */
+export default async function sendWeeklyBriefing(
   ctx: FinanceContext,
   client: ReactionClient
 ): Promise<void> {
-  let week: string;
-  let body: string;
-  if (ctx.sources !== undefined) {
-    const saved = ctx.sources.net_worth?.[0] as
-      | Record<string, unknown>
-      | undefined;
-    const review = ctx.extracted_data?.weekly_review;
-    if (
-      typeof saved?.week !== "string" ||
-      typeof saved.summary !== "string" ||
-      typeof review !== "string" ||
-      !review.trim()
-    ) {
-      throw new Error(
-        "Weekly finances require the saved net_worth source and completed review."
-      );
-    }
-    week = saved.week;
-    body = `${saved.summary}\n\n${review}`;
-  } else {
-    const saved = await calculateAndSaveSnapshot(ctx, client, true);
-    if (!saved) return;
-    week = saved.snapshot.week;
-    body = snapshotDigest(saved.snapshot);
+  const saved = ctx.sources?.net_worth?.[0] as
+    | Pick<
+        FinancialSnapshot,
+        "week" | "net_worth_gbp" | "previous" | "attribution"
+      >
+    | undefined;
+  const review = ctx.extracted_data?.weekly_review;
+  if (!saved || typeof review !== "string" || !review.trim()) {
+    throw new Error(
+      "Weekly finances require the saved net_worth source and completed review."
+    );
   }
+  const change = saved.previous
+    ? ` Weekly change: ${formatGbp(saved.attribution.total_gbp)}.`
+    : "";
   await client.notifications.send({
     recipients: await ownerRecipients(ctx, client),
     title: "Net worth updated",
-    body: body.slice(0, 1_000),
-    idempotency_key: `${IDEMPOTENCY_PREFIX}:notification:week:${week}`,
+    body: `Net worth: ${formatGbp(saved.net_worth_gbp)} (${saved.week}).${change}\n\n${review}`,
+    idempotency_key: `${IDEMPOTENCY_PREFIX}:notification:week:${saved.week}`,
     automation_source: {
       automation_id: ctx.automation.id,
       run_id: ctx.window.run_id,

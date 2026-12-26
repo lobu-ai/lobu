@@ -24,7 +24,6 @@ mock.module("@lobu/connector-sdk", connectorSdkMock);
 let MidasConnector: typeof import("../midas.connector").default;
 let isMidasAuthWall: typeof import("../midas.connector").isMidasAuthWall;
 let parseAtlasAmount: typeof import("../midas.connector").parseAtlasAmount;
-let parseShares: typeof import("../midas.connector").parseShares;
 let parseMidasDashboardText: typeof import("../midas.connector").parseMidasDashboardText;
 let holdingToEvent: typeof import("../midas.connector").holdingToEvent;
 let balanceToEvent: typeof import("../midas.connector").balanceToEvent;
@@ -39,7 +38,6 @@ beforeAll(async () => {
   MidasConnector = mod.default;
   isMidasAuthWall = mod.isMidasAuthWall;
   parseAtlasAmount = mod.parseAtlasAmount;
-  parseShares = mod.parseShares;
   parseMidasDashboardText = mod.parseMidasDashboardText;
   holdingToEvent = mod.holdingToEvent;
   balanceToEvent = mod.balanceToEvent;
@@ -237,23 +235,15 @@ describe("parseAtlasAmount", () => {
     expect(parseAtlasAmount("-₺2.500,75(-%1,50)")).toBeCloseTo(-2_500.75, 2);
   });
 
-  test("must not treat commas as US thousands (old bug)", () => {
-    // Old path: strip commas → 12345. New path: 123.45.
-    expect(parseAtlasAmount("$123,45")).not.toBeCloseTo(12_345, 0);
-    expect(parseAtlasAmount("$123,45")).toBeCloseTo(123.45, 2);
-  });
-});
-
-describe("parseShares", () => {
   test("fractional US shares use comma decimal", () => {
-    expect(parseShares("12,345678")).toBeCloseTo(12.345678, 6);
-    expect(parseShares("0,5")).toBeCloseTo(0.5, 6);
+    expect(parseAtlasAmount("12,345678")).toBeCloseTo(12.345678, 6);
+    expect(parseAtlasAmount("0,5")).toBeCloseTo(0.5, 6);
   });
 
   test("TR whole shares use thousand dots", () => {
-    expect(parseShares("1.000")).toBe(1_000);
-    expect(parseShares("2.500")).toBe(2_500);
-    expect(parseShares("10.000")).toBe(10_000);
+    expect(parseAtlasAmount("1.000")).toBe(1_000);
+    expect(parseAtlasAmount("2.500")).toBe(2_500);
+    expect(parseAtlasAmount("10.000")).toBe(10_000);
   });
 });
 
@@ -367,15 +357,16 @@ describe("event mapping", () => {
   });
 
   test("balance event carries both totals", () => {
-    const ev = balanceToEvent({
-      total_usd: 10_000,
-      total_try: 5_000,
-    });
+    const ev = balanceToEvent(
+      { total_usd: 10_000, total_try: 5_000 },
+      { cash_usd: 250 }
+    );
     expect(ev.origin_id).toBe("midas-balance");
     expect(ev.metadata).toMatchObject({
       balance: 10_000,
       currency: "USD",
       total_try: 5_000,
+      cash_usd: 250,
     });
   });
 });

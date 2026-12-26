@@ -104,7 +104,6 @@ interface GlassdoorReview {
 
 interface GlassdoorConfig {
   reviews_url: string;
-  lookback_days?: number;
 }
 
 export default class GlassdoorConnector extends ConnectorRuntime {
@@ -113,7 +112,7 @@ export default class GlassdoorConnector extends ConnectorRuntime {
     name: "Glassdoor",
     description:
       "Reads employee reviews from Glassdoor through the paired Chrome extension.",
-    version: "3.0.0",
+    version: "3.0.1",
     faviconDomain: "glassdoor.com",
     browser: {
       origins: GLASSDOOR_ORIGINS,
@@ -136,14 +135,6 @@ export default class GlassdoorConnector extends ConnectorRuntime {
               format: "uri",
               description:
                 "The company's Glassdoor reviews page, e.g. https://www.glassdoor.com/Reviews/Acme-Reviews-E1234.htm",
-            },
-            lookback_days: {
-              type: "integer",
-              minimum: 1,
-              maximum: 730,
-              default: 365,
-              description:
-                "Number of days to look back for historical data. Default: 365 (1 year). Maximum: 730 (2 years).",
             },
           },
         },

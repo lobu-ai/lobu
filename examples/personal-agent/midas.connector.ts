@@ -295,11 +295,6 @@ export function parseAtlasAmount(raw: string | null | undefined): number {
   return Number.isFinite(n) ? sign * n : 0;
 }
 
-/** Share quantity — same European rendering as money on Atlas TR. */
-export function parseShares(raw: string | null | undefined): number {
-  return parseAtlasAmount(raw);
-}
-
 /**
  * A holding-row cell (shares / price / value) is structurally valid only if it
  * carries at least one digit. This distinguishes a genuine zero value (`$0,00`,
@@ -441,7 +436,7 @@ export function parseMidasDashboardText(text: string): MidasDashboardSnapshot {
       ) {
         break;
       }
-      const shares = parseShares(lines[currentIdx]);
+      const shares = parseAtlasAmount(lines[currentIdx]);
       const price = parseAtlasAmount(lines[currentIdx + 1]);
       const avgCost = parseAtlasAmount(lines[currentIdx + 2]);
       const value = parseAtlasAmount(lines[currentIdx + 3]);
@@ -565,22 +560,9 @@ function checkpointHoldings(
   return [...byOrigin.values()];
 }
 
-function validMidasAccountFields(
-  value: MidasAccountFields
-): MidasAccountFields {
-  const fields: MidasAccountFields = {};
-  for (const key of ["cash_usd", "cash_try", "account_total_usd"] as const) {
-    const amount = value[key];
-    if (typeof amount === "number" && Number.isFinite(amount) && amount >= 0) {
-      fields[key] = amount;
-    }
-  }
-  return fields;
-}
-
 export function balanceToEvent(
-  snapshot: Pick<MidasDashboardSnapshot, "total_usd" | "total_try"> &
-    MidasAccountFields,
+  snapshot: Pick<MidasDashboardSnapshot, "total_usd" | "total_try">,
+  accountFields: MidasAccountFields,
   occurredAt: Date = new Date()
 ): EventEnvelope {
   return {
@@ -594,7 +576,7 @@ export function balanceToEvent(
       balance: snapshot.total_usd,
       currency: "USD",
       total_try: snapshot.total_try,
-      ...validMidasAccountFields(snapshot),
+      ...accountFields,
     },
   };
 }
@@ -638,7 +620,7 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
     name: "Midas",
     description:
       "Syncs Midas portfolio holdings via the Owletto Chrome extension.",
-    version: "1.1.4",
+    version: "1.1.5",
     faviconDomain: "atlas.getmidas.com",
     browser: {
       origins: ["https://atlas.getmidas.com", "https://sso.getmidas.com"],
@@ -868,7 +850,7 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
     const events: EventEnvelope[] = [
       ...snapshot.holdings.map((h) => holdingToEvent(h, occurredAt)),
       ...closedEvents,
-      balanceToEvent({ ...snapshot, ...accountFields }, occurredAt),
+      balanceToEvent(snapshot, accountFields, occurredAt),
     ];
 
     const checkpoint: MidasCheckpoint = {

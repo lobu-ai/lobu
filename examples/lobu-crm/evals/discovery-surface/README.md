@@ -14,8 +14,8 @@ the tool descriptions, then execute it via `run_sdk` / `query_sdk` / `query_sql`
   via pi-ai. The model object is pi-ai's registry entry for provider `google`
   (api `google-generative-ai`), with `GEMINI_API_KEY` injected at runtime — the
   same way the worker's `model-resolver.ts` routes the `gemini` gateway slug.
-- **Tools:** the REAL default cloud MCP surface — the ~6 first-class
-  `AGENT_TOOLS` from `getAllTools({ includeInternalTools: false })`:
+- **Tools:** the REAL definitions from the default cloud MCP surface
+  (`getMcpTools()`), limited to the six this eval has handlers for:
   `search_memory`, `save_memory`, `search_sdk`, `query_sql`, `query_sdk`,
   `run_sdk`. No admin/dispatch tools: the agent must discover every capability
   through `search_sdk` and reach it via the sandbox tools, exactly as a fresh
@@ -85,7 +85,7 @@ Bare-intent discovery tasks spanning the MCP surface — see `tasks.ts`:
 
 - `scenario.ts` — DB setup (shared with tool-surface), org fixtures, connector /
   entity-type seeding, the default-MCP dispatcher (real handlers incl. sandbox).
-- `driver.ts` — builds the Gemini discovery session (the ~6 MCP tools as pi tools).
+- `driver.ts` — builds the Gemini discovery session (the MCP tools as pi tools).
 - `tasks.ts` — the discovery tasks + seeds + state/reply checks.
 - `run.ts` — the runner; collects metrics, prints the tables.
 - `run.sh` — launcher (sources `.env`, invokes node@26 + tsx).

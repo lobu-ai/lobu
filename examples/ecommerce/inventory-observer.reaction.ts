@@ -138,11 +138,12 @@ async function readAll(
 }
 
 async function shopifyConnectionIds(client: ReactionClient): Promise<number[]> {
-  const listed = (await client.connections.list({})) as
-    | { connections?: Array<{ id: number; connector_key: string }> }
-    | Array<{ id: number; connector_key: string }>;
-  const rows = Array.isArray(listed) ? listed : (listed.connections ?? []);
-  return rows.filter((c) => c.connector_key === CONNECTOR).map((c) => c.id);
+  const { connections } = (await client.connections.list({})) as {
+    connections: Array<{ id: number; connector_key: string }>;
+  };
+  return connections
+    .filter((c) => c.connector_key === CONNECTOR)
+    .map((c) => c.id);
 }
 
 export default async function observeInventory(
