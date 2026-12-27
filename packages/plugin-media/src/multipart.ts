@@ -56,7 +56,6 @@ export async function uploadMultipart(
     file: MultipartFile;
     fields?: Record<string, string | undefined>;
     extraHeaders?: Record<string, string>;
-    timeoutMs?: number;
   }
 ): Promise<MultipartUploadResult> {
   const form = new FormData();
@@ -83,7 +82,7 @@ export async function uploadMultipart(
         ...options.extraHeaders,
       },
       body: form,
-      signal: AbortSignal.timeout(options.timeoutMs ?? UPLOAD_TIMEOUT_MS),
+      signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
     });
     return { ok: true, response };
   } catch (err) {
