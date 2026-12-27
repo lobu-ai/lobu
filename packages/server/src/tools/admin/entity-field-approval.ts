@@ -512,6 +512,21 @@ export async function proposeEntityChange(
 				: `Create ${formatLabel(entityType ?? "entity").toLowerCase()}`;
 
 	const cardTarget = webChatCardTarget(ctx, { resource_kind: null, tool: actionKey });
+	const proposalView = identityProposal
+		? {
+				from_entity_id: identityProposal.entity_id,
+				to_entity_id: identityProposal.to_entity_id,
+				relationship_type: identityProposal.relationship_type_slug,
+				records: identityProposal.current,
+			}
+		: deleteProposal
+			? {
+					entity_id: deleteProposal.entity_id,
+					entity_type: entity?.entity_type ?? deleteProposal.current.entity_type,
+					name: entity?.name ?? deleteProposal.current.name,
+					force_delete_tree: deleteProposal.force_delete_tree ?? false,
+				}
+			: (createProposal?.proposal ?? null);
 	const insertApprovalEvent = (runId: number, db: DbClient) =>
 		insertEvent(
 			{
@@ -563,18 +578,7 @@ export async function proposeEntityChange(
 						: deleteProposal
 							? deleteProposal.current
 							: null,
-					proposal: identityProposal ? { from_entity_id: identityProposal.entity_id, to_entity_id: identityProposal.to_entity_id, relationship_type: identityProposal.relationship_type_slug, records: identityProposal.current } : createProposal
-						? createProposal.proposal
-						: deleteProposal
-								? {
-										entity_id: deleteProposal.entity_id,
-										entity_type:
-											entity?.entity_type ?? deleteProposal.current.entity_type,
-										name: entity?.name ?? deleteProposal.current.name,
-										force_delete_tree:
-											deleteProposal.force_delete_tree ?? false,
-									}
-								: null,
+					proposal: proposalView,
 					automation_id: proposal.automation_id ?? null,
 					automation_name: automationName,
 					automation_agent_id: automationAgentId,
@@ -785,16 +789,7 @@ export async function proposeEntityChange(
 							entityType: entityType ?? null,
 							entityName: entityName ?? null,
 							entityUrl,
-							proposal: identityProposal ? { from_entity_id: identityProposal.entity_id, to_entity_id: identityProposal.to_entity_id, relationship_type: identityProposal.relationship_type_slug, records: identityProposal.current } : deleteProposal
-									? {
-											entity_id: deleteProposal.entity_id,
-											entity_type:
-												entity?.entity_type ?? deleteProposal.current.entity_type,
-											name: entity?.name ?? deleteProposal.current.name,
-											force_delete_tree:
-												deleteProposal.force_delete_tree ?? false,
-										}
-									: (createProposal?.proposal ?? null),
+							proposal: proposalView,
 							current: deleteProposal?.current ?? null,
 							reason: proposal.reason ?? null,
 						},

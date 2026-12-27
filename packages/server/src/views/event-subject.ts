@@ -49,16 +49,7 @@ export async function resolveEventViewSubject(
     );
     const head = probe[0] ?? null;
     if (head && head.superseded_by == null) {
-      const kinds = eventAttachmentsFor(view.attach, head.semantic_type);
-      if (kinds.length === 0) {
-        throw new ToolUserError(`View '${view.key}' is not attached to '${head.semantic_type}' events`, 400);
-      }
-      if (kinds.every((attachment) => attachment.type !== undefined)) {
-        const types = new Set((await fetchLinkedTypeSlugs(head.entity_ids, ctx.organizationId)).map((row) => row.slug));
-        if (!kinds.some((attachment) => attachment.type !== undefined && types.has(attachment.type))) {
-          throw new ToolUserError(`View '${view.key}' renders '${head.semantic_type}' events linked to ${kinds.map((a) => `a ${a.type}`).join(' or ')}; event ${validatedEventId} links none`, 400);
-        }
-      }
+      await assertViewAttachedToEvent(view, head, validatedEventId, ctx.organizationId);
     }
   }
   let current: EventViewSubject | null = null;
@@ -68,16 +59,26 @@ export async function resolveEventViewSubject(
     if (!read.page?.has_more) break;
   }
   if (!current) throw new ToolUserError(`Event ${eventId} not found`, 404);
-  const kinds = eventAttachmentsFor(view.attach, current.semantic_type);
-  if (kinds.length === 0) {
-    throw new ToolUserError(`View '${view.key}' is not attached to '${current.semantic_type}' events`, 400);
-  }
-  if (kinds.some((attachment) => attachment.type === undefined)) return current;
-  const types = new Set((await fetchLinkedTypeSlugs(current.entity_ids, ctx.organizationId)).map((row) => row.slug));
-  if (!kinds.some((attachment) => attachment.type !== undefined && types.has(attachment.type))) {
-    throw new ToolUserError(`View '${view.key}' renders '${current.semantic_type}' events linked to ${kinds.map((a) => `a ${a.type}`).join(' or ')}; event ${eventId} links none`, 400);
-  }
+  await assertViewAttachedToEvent(view, current, eventId, ctx.organizationId);
   return current;
+}
+
+/** Refuse an event whose kind or linked entity types the view is not attached to. */
+async function assertViewAttachedToEvent(
+  view: StoredView,
+  event: Pick<EventViewSubject, 'semantic_type' | 'entity_ids'>,
+  eventId: number,
+  organizationId: string
+): Promise<void> {
+  const kinds = eventAttachmentsFor(view.attach, event.semantic_type);
+  if (kinds.length === 0) {
+    throw new ToolUserError(`View '${view.key}' is not attached to '${event.semantic_type}' events`, 400);
+  }
+  if (kinds.some((attachment) => attachment.type === undefined)) return;
+  const types = new Set((await fetchLinkedTypeSlugs(event.entity_ids, organizationId)).map((row) => row.slug));
+  if (!kinds.some((attachment) => attachment.type !== undefined && types.has(attachment.type))) {
+    throw new ToolUserError(`View '${view.key}' renders '${event.semantic_type}' events linked to ${kinds.map((a) => `a ${a.type}`).join(' or ')}; event ${eventId} links none`, 400);
+  }
 }
 
 /** Slugs of the entity types linked from an event, for the attachment check. */

@@ -252,16 +252,10 @@ async function handleList(
     return { action: "list", agents };
   }
   // Per-target read: drop peers the agent_config envelope denies (blacklist via
-  // default auto + target_agent_id deny). Cache by agent id.
+  // default auto + target_agent_id deny).
   const allowed: AgentRecord[] = [];
-  const cache = new Map<string, boolean>();
   for (const agent of agents) {
-    let ok = cache.get(agent.id);
-    if (ok === undefined) {
-      ok = await agentConfigReadAllowed(ctx, agent.id, actor);
-      cache.set(agent.id, ok);
-    }
-    if (ok) allowed.push(agent);
+    if (await agentConfigReadAllowed(ctx, agent.id, actor)) allowed.push(agent);
   }
   return { action: "list", agents: allowed };
 }
