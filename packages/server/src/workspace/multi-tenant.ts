@@ -3,7 +3,6 @@ import {
   verifyGatewayMcpToken,
   verifyWorkerToken,
 } from '@lobu/core';
-import { getAuthConfig as getAuthConfigFromEnv } from '../auth/config';
 import { createAuth } from '../auth/index';
 import { OAuthProvider } from '../auth/oauth/provider';
 import { formatUngrantedMemberMessage } from '../auth/oauth/workspace-grants';
@@ -26,13 +25,11 @@ import {
   chatTurnReachesSenderWorkspaces,
 } from '../gateway/orchestration/chat-turn-actor';
 import { resolveRestToolGetRoute } from '../http/rest-tool-routes';
-import type { Env } from '../index';
 import { agentTurnIdentityFromClaims } from '../tools/turn-write-idempotency';
 import { checkApplyPause } from '../utils/deployment-pause';
 import logger from '../utils/logger';
 import { getConfiguredPublicOrigin } from '../utils/public-origin';
 import type {
-  AuthConfigData,
   HonoContext,
   OrgInfo,
   ResolveAuthNext,
@@ -102,10 +99,6 @@ export async function getOrgBySlug(
   };
 }
 
-/// Bootstrap identity constants — must match the constants in
-/// `packages/server/src/embedded-runtime.ts` (BOOTSTRAP_USER_ID + BOOTSTRAP_ORG_ID).
-
-
 export class MultiTenantProvider implements WorkspaceProvider {
   async init(): Promise<void> {
     if (!process.env.DATABASE_URL) {
@@ -168,18 +161,10 @@ export class MultiTenantProvider implements WorkspaceProvider {
     let requestedOrgVisibility: string | null = null;
     let requestedOrgMissing = false;
     if (requestedOrgSlug) {
-      const orgResult = await sql`
-        SELECT o.id, o.visibility FROM "organization" o
-        WHERE o.slug = ${requestedOrgSlug}
-          AND ${sql.unsafe(organizationLiveSql('o'))}
-        LIMIT 1
-      `;
-      if (orgResult.length === 0) {
-        requestedOrgMissing = true;
-      } else {
-        requestedOrgId = orgResult[0].id as string;
-        requestedOrgVisibility = (orgResult[0].visibility as string) ?? 'private';
-      }
+      const org = await getOrgBySlug(requestedOrgSlug);
+      requestedOrgId = org?.id ?? null;
+      requestedOrgVisibility = org?.visibility ?? null;
+      requestedOrgMissing = !org;
     }
 
     // Preserve the existing named 404 for anonymous, session, PAT, and worker
@@ -923,10 +908,6 @@ export class MultiTenantProvider implements WorkspaceProvider {
         },
       };
     });
-  }
-
-  async getAuthConfig(env: Env): Promise<AuthConfigData> {
-    return getAuthConfigFromEnv(env);
   }
 
   async getOrgSlug(orgId: string): Promise<string | null> {

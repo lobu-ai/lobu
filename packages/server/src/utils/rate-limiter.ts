@@ -427,13 +427,6 @@ export const RateLimitPresets = {
       'Public read limit reached: 1200 requests per minute. Join the workspace to lift it.',
   } as RateLimitConfig,
 
-  /** Discovery: 5/hour per IP (expensive operation) */
-  DISCOVERY_PER_IP_HOUR: {
-    limit: 5,
-    windowSeconds: 3600,
-    errorMessage: 'Discovery rate limit exceeded. Maximum 5 discoveries per hour.',
-  } as RateLimitConfig,
-
   /** OAuth client registration: 10/hour per IP */
   OAUTH_REGISTER_PER_IP_HOUR: {
     limit: 10,
@@ -473,13 +466,6 @@ export const RateLimitPresets = {
     limit: 10,
     windowSeconds: 3600,
     errorMessage: 'Join rate limit exceeded. Maximum 10 join attempts per hour.',
-  } as RateLimitConfig,
-
-  /** Public template-agent install: 20/hour per user */
-  INSTALL_AGENT_PER_USER_HOUR: {
-    limit: 20,
-    windowSeconds: 3600,
-    errorMessage: 'Install rate limit exceeded. Maximum 20 installs per hour.',
   } as RateLimitConfig,
 };
 

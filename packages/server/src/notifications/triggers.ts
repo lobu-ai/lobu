@@ -141,10 +141,7 @@ function compactDiffValues(
 function formatWhyApprovalNeeded(reason: string | null | undefined): string {
 	// Neutral fallback: this card also fires for org-policy gates (admin said
 	// "updates need approval"), not only the human-owned-field guard.
-	const fallback =
-		"This change needs a human approval before it is applied.";
-	if (!reason) return fallback;
-	return reason.replace(/^Automation proposes updating /i, "Field is protected: ");
+	return reason || "This change needs a human approval before it is applied.";
 }
 
 /**
@@ -681,7 +678,6 @@ export async function notifyConnectionPermissionRequest(params: {
 		}
 		return;
 	}
-	const orgSlug = await getOrgSlug(params.orgId);
 	await sendNotification(params.orgId, [connection.created_by], {
 		type: "connection_permission_request",
 		title: `Connection "${connection.display_name ?? params.connectorKey}" needs authorization`,
@@ -699,7 +695,7 @@ export async function notifyConnectionPermissionRequest(params: {
 		resourceType: "connection",
 		resourceId: String(params.connectionId),
 		resourceUrl: connectionDetailUrl(
-			orgSlug,
+			connection.org_slug,
 			params.connectorKey,
 			params.connectionId,
 		),

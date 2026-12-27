@@ -1791,12 +1791,14 @@ export function createAppInstallRoutes(deps: AppInstallRouterDeps): Hono {
 					: {}),
 				// Record the ownership-verified account (GitHub omits it from the
 				// redirect query) so the install row carries the org login/type/id the
-				// team-graph build and UI rely on, falling back to any query value.
+				// team-graph build and UI rely on.
 				// Also stamp the declared credential env-var NAMES (appIdKey/
 				// privateKeyKey) so later token minting (registry.mintFor) reads the
 				// right gateway env vars from the row instead of a hardcoded literal.
 				metadata: {
-					...buildInstallMetadata(c),
+					...(c.req.query("setup_action")
+						? { setup_action: c.req.query("setup_action") }
+						: {}),
 					account_login: ownerAccount.login,
 					account_type: ownerAccount.type,
 					...(typeof ownerAccount.id === "number"
@@ -1928,18 +1930,6 @@ export function createAppInstallRoutes(deps: AppInstallRouterDeps): Hono {
 	});
 
 	return router;
-}
-
-/** Pull the account login GitHub passes (when present) into install metadata. */
-function buildInstallMetadata(c: import("hono").Context): Record<string, unknown> {
-	const metadata: Record<string, unknown> = {};
-	// GitHub doesn't pass the account login on the install redirect, but a
-	// future state-bound flow / the owletto UI can; accept it if present.
-	const accountLogin = c.req.query("account_login") || c.req.query("login");
-	if (accountLogin) metadata.account_login = accountLogin;
-	const setupAction = c.req.query("setup_action");
-	if (setupAction) metadata.setup_action = setupAction;
-	return metadata;
 }
 
 // ---------------------------------------------------------------------------

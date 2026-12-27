@@ -29,7 +29,7 @@ import {
 } from './content-search/sql-fragments';
 import type { DbClient } from '../db/client';
 import logger from './logger';
-import { getScoringFormulaSql, resolveStoredScoringProfile } from './scoring-profiles';
+import { getDefaultScoringProfileForConnectorKey, getScoringFormulaSql } from './scoring-profiles';
 import { validateAndFormatIds, validateNumericId } from './sql-validation';
 import { boundedQuery } from './bounded-read';
 import {
@@ -424,8 +424,7 @@ export async function getNormalizedScoreContent(
     `
     SELECT DISTINCT
       s.id,
-      s.connector_key as type,
-      NULL::text as scoring_formula
+      s.connector_key as type
     FROM current_event_records f
     LEFT JOIN connections s ON f.connection_id = s.id
     WHERE ${conditions.join(' AND ')}
@@ -444,8 +443,7 @@ export async function getNormalizedScoreContent(
   for (const source of sources) {
     // Validate source.id is a valid integer (defense in depth)
     const sourceId = validateNumericId(Number(source.id), 'source.id');
-    const scoringProfile = resolveStoredScoringProfile(
-      source.scoring_formula as string | null | undefined,
+    const scoringProfile = getDefaultScoringProfileForConnectorKey(
       source.type as string | null | undefined
     );
     const formula = getScoringFormulaSql(scoringProfile);

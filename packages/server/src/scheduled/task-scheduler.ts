@@ -352,10 +352,6 @@ export class TaskScheduler {
     this.localTimers.clear();
   }
 
-  hasHandler(name: string): boolean {
-    return this.handlers.has(name);
-  }
-
   // ── internals ──────────────────────────────────────────────────────────
 
   private async dispatch(job: QueueJob<TaskJobData>): Promise<void> {
