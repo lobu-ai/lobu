@@ -38,6 +38,75 @@ export default class EchoClient extends ConnectorRuntime {
 }
 `;
 
+const STREAM_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Reads one chunk, stops reading for a while, tells the server so, then reads
+ * the rest and reports what arrived.
+ */
+const SLOW_READER_CONNECTOR = `
+import { ConnectorRuntime } from '@lobu/connector-sdk';
+
+export default class SlowReader extends ConnectorRuntime {
+  definition = {
+    key: 'slow_reader',
+    name: 'Slow reader',
+    version: '1.0.0',
+    authSchema: { methods: [{ type: 'none' }] },
+    feeds: {},
+  };
+
+  async query(ctx) {
+    const socket = globalThis.connect(ctx.config.HOST + ':' + ctx.config.PORT);
+    const reader = socket.readable.getReader();
+    let bytes = 0;
+    let intact = true;
+    let first = true;
+    while (bytes < ${STREAM_BYTES}) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      intact = intact && value[0] === bytes % 251 && value[value.length - 1] === (bytes + value.length - 1) % 251;
+      bytes += value.length;
+      if (first) {
+        first = false;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        await socket.writable.getWriter().write(new Uint8Array([1]));
+      }
+    }
+    await socket.close();
+    return { rows: [{ bytes, intact }] };
+  }
+}
+`;
+
+it("stops receiving while the guest is not reading, and then delivers every byte", async () => {
+	let unsentWhileIdle = -1;
+	const server = createServer((sock) => {
+		sock.on("data", () => {
+			unsentWhileIdle = sock.writableLength;
+		});
+		sock.write(Buffer.from(Uint8Array.from({ length: STREAM_BYTES }, (_, i) => i % 251)));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	try {
+		const code = await createIsolateConnectorCompiler().compileConnectorForIsolateFromSource(SLOW_READER_CONNECTOR);
+		const result = (await new IsolateExecutor({ timeoutMs: 30_000 }).execute(code, {
+			mode: "query" as const,
+			query: "read",
+			config: { HOST: "127.0.0.1", PORT: String((server.address() as AddressInfo).port) },
+			checkpoint: null,
+			credentials: null,
+			sessionState: null,
+			env: { LOBU_DB_EGRESS_POLICY: "allow-private" },
+		})) as { rows: Array<{ bytes: number; intact: boolean }> };
+		expect(result.rows).toEqual([{ bytes: STREAM_BYTES, intact: true }]);
+		// One buffer was written, so the part still in user space counts as all of it.
+		expect(unsentWhileIdle).toBe(STREAM_BYTES);
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+}, 40_000);
+
 describe("socketOpen dials every validated address in resolver order", () => {
 	let server: Server;
 	let port: number;

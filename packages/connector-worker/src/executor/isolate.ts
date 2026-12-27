@@ -108,6 +108,9 @@ export interface IsolateExecutorOptions {
 
 const MIB = 1024 * 1024;
 
+/** Bytes a socket may hold for a guest that is not reading before the host stops receiving. */
+const SOCKET_QUEUE_BYTES = MIB;
+
 const DEFAULT_OPTIONS: IsolateExecutorOptions = {
   timeoutMs: 600_000,
   memoryMb: 512,
@@ -725,8 +728,10 @@ export class IsolateExecutor implements SyncExecutor {
     interface ActiveSocket {
       id: number;
       sock: net.Socket;
-      chunks: string[];
-      pendingReads: Array<(res: { data: string | null; done: boolean; error?: string }) => void>;
+      /** Received and not yet read by the guest; `sock` is paused while they exceed `SOCKET_QUEUE_BYTES`. */
+      chunks: Uint8Array[];
+      queuedBytes: number;
+      pendingReads: Array<(res: { data: Uint8Array | null; done: boolean; error?: string }) => void>;
       closed: boolean;
       closeError: string | null;
     }
@@ -750,13 +755,16 @@ export class IsolateExecutor implements SyncExecutor {
 
     const attachSocketListeners = (sock: net.Socket, active: ActiveSocket) => {
       sock.on('data', (buf: Buffer) => {
-        const b64 = buf.toString('base64');
-        if (active.pendingReads.length > 0) {
-          const r = active.pendingReads.shift()!;
-          r({ data: b64, done: false });
-        } else {
-          active.chunks.push(b64);
+        // A copy of just these bytes: `buf` may be a view on a larger pool.
+        const bytes = new Uint8Array(buf);
+        const read = active.pendingReads.shift();
+        if (read) {
+          read({ data: bytes, done: false });
+          return;
         }
+        active.chunks.push(bytes);
+        active.queuedBytes += bytes.byteLength;
+        if (active.queuedBytes > SOCKET_QUEUE_BYTES) sock.pause();
       });
       sock.on('end', () => {
         active.closed = true;
@@ -1169,6 +1177,7 @@ export class IsolateExecutor implements SyncExecutor {
             id,
             sock,
             chunks: [],
+            queuedBytes: 0,
             pendingReads: [],
             closed: false,
             closeError: null,
@@ -1180,22 +1189,30 @@ export class IsolateExecutor implements SyncExecutor {
         socketRead: async (idParam: unknown) => {
           const active = activeSockets.get(Number(idParam));
           if (!active) return { data: null, done: true };
-          if (active.chunks.length > 0) {
-            return { data: active.chunks.shift()!, done: false };
+          const queued = active.chunks.shift();
+          if (queued) {
+            active.queuedBytes -= queued.byteLength;
+            if (active.queuedBytes <= SOCKET_QUEUE_BYTES && active.sock.isPaused()) active.sock.resume();
+            return { data: queued, done: false };
           }
           if (active.closed) {
             return { data: null, done: true, error: active.closeError ?? undefined };
           }
-          return await new Promise<{ data: string | null; done: boolean; error?: string }>((resolve) => {
+          return await new Promise<{ data: Uint8Array | null; done: boolean; error?: string }>((resolve) => {
             active.pendingReads.push(resolve);
           });
         },
-        socketWrite: async (idParam: unknown, base64Data: unknown) => {
+        socketWrite: async (idParam: unknown, data: unknown) => {
           const active = activeSockets.get(Number(idParam));
           if (!active || active.closed) throw new Error('Socket is closed');
-          const buf = Buffer.from(String(base64Data), 'base64');
+          if (!(data instanceof Uint8Array)) throw new TypeError('socketWrite: expected a Uint8Array');
+          if (data.byteLength > this.options.messageBytes) {
+            // The bridge caps strings only; this is the same limit for bytes.
+            terminate({ name: 'OutputSizeExceeded', message: `a single bridge message exceeded ${this.options.messageBytes} bytes` });
+            return false;
+          }
           await new Promise<void>((resolve, reject) => {
-            active.sock.write(buf, (err) => (err ? reject(err) : resolve()));
+            active.sock.write(data, (err) => (err ? reject(err) : resolve()));
           });
           return true;
         },
