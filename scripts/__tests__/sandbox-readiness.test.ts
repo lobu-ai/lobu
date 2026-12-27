@@ -67,9 +67,9 @@ describe("sandbox frontend readiness", () => {
         },
       },
     } as unknown as Parameters<typeof waitReady>[0];
-    expect(await waitReady(sandbox, 30)).toBe(true);
+    expect(await waitReady(sandbox, 30, 1)).toBe(true);
     expect(attempts).toBe(2);
-  }, 15_000);
+  });
 
   test("retries a failed remote probe command without swallowing startup failures", async () => {
     let attempts = 0;
@@ -87,9 +87,9 @@ describe("sandbox frontend readiness", () => {
         },
       },
     } as unknown as Parameters<typeof waitReady>[0];
-    await expect(waitReady(sandbox, 30)).rejects.toThrow("37");
+    await expect(waitReady(sandbox, 30, 1)).rejects.toThrow("37");
     expect(attempts).toBe(2);
-  }, 15_000);
+  });
 
   test("fails immediately for a malformed probe response", async () => {
     const sandbox = {

@@ -32,30 +32,6 @@ const compiledApis = Object.fromEntries(
 const serverAjv = createAjv({ allErrors: false, strict: false, coerceTypes: false });
 
 describe('Discovery-compiled Google actions', () => {
-  test('coverage report', () => {
-    const rows = Object.entries(compiledApis).map(([api, c]) => {
-      const methods = discoveryMethods(c.doc).length;
-      const sizes = Object.values(c.actions)
-        .map((a) => JSON.stringify(a.inputSchema).length)
-        .sort((a, b) => a - b);
-      const reasons: Record<string, number> = {};
-      for (const s of c.skipped) reasons[s.reason] = (reasons[s.reason] ?? 0) + 1;
-      return {
-        api,
-        methods,
-        exposed: methods - c.skipped.length,
-        actions: Object.keys(c.actions).length,
-        reads: Object.values(c.actions).filter((a) => a.kind === 'read').length,
-        skipped: JSON.stringify(reasons),
-        uploadOnly: discoveryMethods(c.doc).filter((m) => m.supportsMediaUpload).length,
-        schemaP50: sizes[Math.floor(sizes.length / 2)],
-        schemaMax: sizes[sizes.length - 1],
-      };
-    });
-    console.table(rows);
-    expect(rows.length).toBe(9);
-  });
-
   test('every method is either an action or skipped with a reason, never silently lost', () => {
     for (const c of Object.values(compiledApis)) {
       const exposed = new Set([...c.targets.values()].map((t) => t.method.id));

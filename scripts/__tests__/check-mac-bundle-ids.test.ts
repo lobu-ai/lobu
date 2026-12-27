@@ -207,17 +207,7 @@ describe("check-mac-bundle-ids", () => {
     return attachMatch[1];
   }
 
-  it("keeps the README Mac download pointed at the published DMG", () => {
-    const dmg = publishedMacDmg();
-    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
-    const readmeMatch = readme.match(/releases\/latest\/download\/([^)\s]+)/);
-    if (!readmeMatch) {
-      throw new Error("README has no releases/latest/download link");
-    }
-    expect(readmeMatch[1]).toBe(dmg);
-  });
-
-  it("keeps the extension and catalog Mac downloads pointed at the published DMG", () => {
+  it("keeps the README, extension and catalog Mac downloads pointed at the published DMG", () => {
     const dmg = publishedMacDmg();
     const linked: Array<[string, string]> = [
       ["README.md", readFileSync(join(REPO_ROOT, "README.md"), "utf8")],

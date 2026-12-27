@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 
 const root = new URL("../../", import.meta.url);
 const manifest = (name: string) =>
@@ -53,21 +52,6 @@ if (!artifact.compiledCode || artifact.sourceFiles.files[artifact.sourceFiles.en
       "better-auth",
     ]) {
       expect(installed[name], name).toBeUndefined();
-    }
-  });
-
-  test("removes the unused Playwright CDP implementation and production alias", () => {
-    expect(
-      existsSync(
-        fileURLToPath(
-          new URL("packages/connector-sdk/src/browser/network.ts", root)
-        )
-      )
-    ).toBe(false);
-    for (const name of ["cli", "connector-worker", "connector-sdk"]) {
-      const pkg = manifest(name);
-      expect(pkg.dependencies?.["playwright-vanilla"]).toBeUndefined();
-      expect(pkg.peerDependencies?.["playwright-vanilla"]).toBeUndefined();
     }
   });
 });

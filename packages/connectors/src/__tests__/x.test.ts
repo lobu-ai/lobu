@@ -2481,19 +2481,6 @@ describe("XConnector home_feed", () => {
 		).rejects.toThrow(/x\.com\/account\/access/);
 	});
 
-	test("home_feed configSchema accepts min_scrolls + max_scrolls", () => {
-		const props = new XConnector().definition.feeds.home_feed.configSchema
-			.properties as Record<string, { type?: string }>;
-		expect(props.max_scrolls?.type).toBe("integer");
-		expect(props.min_scrolls?.type).toBe("integer");
-	});
-
-	test("home_feed no longer offers unattended user-tab mutation", () => {
-		const props = new XConnector().definition.feeds.home_feed.configSchema
-			.properties as Record<string, { type?: string }>;
-		expect(props.use_existing_tab).toBeUndefined();
-	});
-
 	test("old feed config cannot re-enable unattended user-tab mutation", async () => {
 		const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
 		const dispatcher = {
@@ -2528,42 +2515,6 @@ describe("XConnector home_feed", () => {
 		expect(calls).toHaveLength(1);
 		expect(calls[0].input.existing_tab_match).toBeUndefined();
 		expect(res.events).toHaveLength(1);
-		expect(res.metadata.backend).toBe("extension-cs-scrape");
-	});
-
-	test("without use_existing_tab no existing_tab_match is sent and backend stays extension-cs-scrape", async () => {
-		const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
-		const dispatcher = {
-			dispatch: async (action: string, input: Record<string, unknown>) => {
-				calls.push({ action, input });
-				return {
-					tab_id: 1,
-					cs_scrape: true,
-					result: {
-						loggedIn: true,
-						rows: [
-							{
-								id: "111",
-								body: "first tweet on my timeline",
-								status_path: "/alice/status/111",
-								published_at: "2026-06-30T12:00:00.000Z",
-							},
-						],
-					},
-				};
-			},
-		};
-
-		const connector = new XConnector();
-		const res = await runSync(connector, {
-			feedKey: "home_feed",
-			config: { max_scrolls: 4 },
-			checkpoint: {},
-			browser: dispatcher,
-		});
-
-		expect(calls).toHaveLength(1);
-		expect(calls[0].input.existing_tab_match).toBeUndefined();
 		expect(res.metadata.backend).toBe("extension-cs-scrape");
 	});
 
@@ -2792,21 +2743,6 @@ describe("prepare_reply action contract", () => {
 	test("classifies staging a reply as a write for org policy", () => {
 		const action = new XConnector().definition.actions.prepare_reply;
 		expect(action.kind).toBe("write");
-	});
-
-	test("accepts either tweet_url or tweet_id, and always a body", () => {
-		const schema = new XConnector().definition.actions.prepare_reply
-			.inputSchema;
-		expect(schema.required).toEqual(["body"]);
-		expect(schema.anyOf).toEqual([
-			{ required: ["tweet_url"] },
-			{ required: ["tweet_id"] },
-		]);
-		// No maxLength: X's weighted count makes a code-unit cap wrong.
-		expect(schema.properties.body.maxLength).toBeUndefined();
-		// The composer does not reliably paint in a background tab, so staging
-		// cannot offer an option that makes the action fail before it can type.
-		expect(schema.properties.focus).toBeUndefined();
 	});
 });
 

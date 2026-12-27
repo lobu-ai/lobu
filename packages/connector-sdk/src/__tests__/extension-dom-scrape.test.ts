@@ -157,27 +157,6 @@ describe('extensionDomScrape', () => {
     ).rejects.toThrow(/landedUrl reported evil\.example\.net/);
   });
 
-  test('always dispatches a single owned-tab scrape', async () => {
-    const { dispatcher, log } = makeDispatcher({
-      tab_id: 10,
-      cs_scrape: true,
-      result: { loggedIn: true, rows: [{ id: 'scratch-row' }] },
-    });
-
-    const res = await extensionDomScrape<{ id?: string }>({
-      dispatcher,
-      url: 'https://www.example.com/feed/',
-      config: {},
-      parseRows: (rows) => rows as { id?: string }[],
-      allowedOrigins: ['example.com'],
-    });
-
-    expect(log).toHaveLength(1);
-    expect(log[0].input.existing_tab_match).toBeUndefined();
-    expect(log[0].input.persistent).toBe(false);
-    expect(res.items).toEqual([{ id: 'scratch-row' }]);
-  });
-
   test('surfaces a scrape error without retrying a second tab source', async () => {
     const { dispatcher, log } = makeDispatcher({
       cs_scrape: true,

@@ -9,8 +9,7 @@
  * 503.
  *
  * The backoff loop lives here rather than being imported from `@lobu/core`:
- * core's root entry drags winston and OpenTelemetry into every
- * connector bundle, and the package root must stay loadable inside a V8
+ * core's root entry drags OpenTelemetry into every connector bundle, and the package root must stay loadable inside a V8
  * isolate. It keeps the semantics of core's `retryWithBackoff` for the one
  * configuration `withHttpRetry` uses: exponential, capped, full jitter.
  */
@@ -31,6 +30,14 @@ interface BackoffOptions {
   onRetry: (attempt: number, error: Error) => void;
 }
 
+/** The wait a server asked for with the response behind an error. */
+const requestedWaits = new WeakMap<Error, number>();
+
+/** Make the retry after `error`, if there is one, wait at least `ms`. */
+export function requestRetryAfter(error: Error, ms: number): void {
+  requestedWaits.set(error, ms);
+}
+
 async function retryWithBackoff<T>(fn: () => Promise<T>, options: BackoffOptions): Promise<T> {
   const { maxRetries, baseDelay, maxDelay, shouldRetry, onRetry } = options;
   let lastError: Error | undefined;
@@ -44,7 +51,14 @@ async function retryWithBackoff<T>(fn: () => Promise<T>, options: BackoffOptions
 
       if (attempt < maxRetries) {
         // Full jitter: the capped exponential delay multiplied by [1, 2).
-        const delay = Math.min(baseDelay * 2 ** attempt, maxDelay) * (1 + Math.random());
+        // A wait the server asked for replaces it when longer, plus up to one
+        // base delay so parallel runs do not all return at once.
+        const backoff = Math.min(baseDelay * 2 ** attempt, maxDelay) * (1 + Math.random());
+        const requested = requestedWaits.get(lastError);
+        const delay =
+          requested === undefined
+            ? backoff
+            : Math.max(backoff, requested + Math.random() * baseDelay);
 
         // A throwing caller callback must not swallow the retry.
         try {

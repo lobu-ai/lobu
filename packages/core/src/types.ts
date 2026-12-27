@@ -315,7 +315,7 @@ export interface ThreadResponsePayload {
 /**
  * Suggested prompts live in their own PURE module so the isolate guest can
  * reach them through `@lobu/core/agent-tooling` without dragging the rest of
- * core (and winston) in. Re-exported here so every existing importer of
+ * core in. Re-exported here so every existing importer of
  * `@lobu/core` keeps resolving the same one implementation.
  */
 export {

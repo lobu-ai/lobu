@@ -132,20 +132,38 @@ describe('createHttpClient', () => {
     const fetchMock = mock(async () => {
       attempt++;
       if (attempt < 2) {
-        // Retry-After of 1000s must be clamped by maxRetryAfterMs (10ms).
+        // Retry-After of 1000s must be clamped by maxRetryAfterMs (20s).
         return new Response('slow down', { status: 429, headers: { 'Retry-After': '1000' } });
       }
       return jsonResponse({ ok: true });
     });
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const client = createHttpClient({ maxRetryAfterMs: 10 });
+    const client = createHttpClient({ maxRetryAfterMs: 20_000 });
     const result = await client.get<{ ok: boolean }>('https://api.example.com/x');
     expect(result).toEqual({ ok: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    // The clamped 10ms, not the 1000s the header asked for.
-    expect(delays).toContain(10);
-    expect(Math.max(...delays)).toBeLessThan(2000);
+    expect(delays).toHaveLength(1);
+    expect(delays[0]).toBeGreaterThanOrEqual(20_000);
+    expect(delays[0]).toBeLessThan(21_000);
+  });
+
+  test('waits once per retry on a lasting 429, and not after the last attempt', async () => {
+    const fetchMock = mock(
+      async () => new Response('slow down', { status: 429, headers: { 'Retry-After': '5' } })
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    await expect(createHttpClient().get('https://api.example.com/x')).rejects.toThrow(/429/);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(delays).toHaveLength(5);
+    // The server's 5s wins until the backoff (8s, then 16s, with jitter) is longer.
+    for (const delay of delays.slice(0, 2)) {
+      expect(delay).toBeGreaterThanOrEqual(5_000);
+      expect(delay).toBeLessThan(6_000);
+    }
+    expect(delays[3]).toBeGreaterThanOrEqual(8_000);
+    expect(delays[4]).toBeGreaterThanOrEqual(16_000);
   });
 
   test('retry: false disables retrying (503 thrown after a single call)', async () => {

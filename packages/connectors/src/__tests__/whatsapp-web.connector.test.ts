@@ -12,7 +12,6 @@ import {
   it,
   mock,
 } from "bun:test";
-import { readFileSync } from "node:fs";
 import { constrainBrowserInput } from "../../../connector-sdk/src/browser-requirement.js";
 import WhatsAppWebConnector from "../whatsapp_web.js";
 import {
@@ -537,34 +536,6 @@ describe("canonical WhatsApp identity", () => {
     expect(canonicalizeJid("123-456@g.us")).toBe("123-456@g.us");
     expect(canonicalizeJid("999@lid")).toBe("999@lid");
   });
-
-  /**
-   * Measured against the live prod tab on 2026-09-06: a cold WhatsApp Web load
-   * traces 0:0 -> 5:0 -> 947:0 -> 947:23 -> ... -> 947:547 and is STILL
-   * climbing at t=24s. Readiness needs the `me:chatCount:msgCount` signature to
-   * hold for 500ms, so a 25s budget expired mid-stream on every run -- the feed
-   * failed `stores_settling` 9 times out of 10 and ingested nothing for days.
-   *
-   * The run itself is not the constraint: the executor allows 600s and each
-   * probe is its own fenced dispatch, so 25s was arbitrarily tight rather than
-   * a real bound. A warm tab still answers in ~1s, so raising this only changes
-   * how long a COLD tab is allowed to finish.
-   */
-  it("budgets readiness for a cold hydration, not just a warm tab", () => {
-    const source = readFileSync(
-      new URL("../whatsapp_web.ts", import.meta.url),
-      "utf8"
-    );
-    const match = source.match(/const READY_TIMEOUT_MS = ([\d_]+);/);
-    if (!match?.[1]) {
-      throw new Error("whatsapp_web.ts no longer declares READY_TIMEOUT_MS");
-    }
-    const readyTimeoutMs = Number(match[1].replaceAll("_", ""));
-    // A cold tab was still streaming at 24s; anything at or under that cannot
-    // outlast one measured hydration.
-    expect(readyTimeoutMs).toBeGreaterThanOrEqual(90_000);
-  });
-
 });
 
 // ── live row text ──────────────────────────────────────────────────────
@@ -772,6 +743,29 @@ describe("readiness over the generic chrome bridge", () => {
       ).rejects.toThrow(
         /^\[lobu:dependency_unavailable:browser_source_hydrating\] WhatsApp Web hydrating: stores_settling/
       );
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it("keeps waiting for a cold tab that needs 89 seconds to hydrate", async () => {
+    const realNow = Date.now;
+    let calls = 0;
+    const { dispatcher } = makeDispatcher({
+      probe: () => {
+        calls += 1;
+        if (calls > 1) return READY;
+        Date.now = () => realNow() + 89_000;
+        return {
+          ok: false,
+          error: { state: "hydrating", reason: "stores_settling" },
+        };
+      },
+      read_messages: readResponse([message("hydrated")]),
+    });
+    try {
+      const result = await liveRead(dispatcher);
+      expect(result.rows.map((row) => row.id)).toEqual(["hydrated"]);
     } finally {
       Date.now = realNow;
     }

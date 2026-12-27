@@ -5,8 +5,4 @@
  */
 
 export type { MediaFilePort, MediaFileResolution } from "./file-port";
-export {
-  createMediaPlugin,
-  createMediaTools,
-  type MediaPluginParams,
-} from "./tools";
+export { createMediaTools } from "./tools";

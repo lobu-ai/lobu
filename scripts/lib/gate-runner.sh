@@ -9,7 +9,7 @@
 # Contract:
 #   - Every job mirrors its ci.yml steps (same commands, same order).
 #   - Jobs whose prerequisites are missing (DATABASE_URL, submodule, docker,
-#     Chrome, dbmate) are SKIPPED with a reason, never silently passed and
+#     Chrome) are SKIPPED with a reason, never silently passed and
 #     never fatal — the command must stay non-disruptive. The summary lists
 #     every skip; CI covers what this runner cannot.
 #   - GitHub-only steps (PR diff gates, squawk scoping, client-regen) are
@@ -220,22 +220,14 @@ gate_migrations() {
   # dbmate up: migrate-up splits top-level statements so transaction:false
   # migrations with CREATE INDEX CONCURRENTLY apply outside a transaction.
   node scripts/migrate-up.mjs || return 1
-  # Ledger verify + pending-check contract (only with dbmate on PATH).
-  if command -v dbmate >/dev/null 2>&1; then
-    dbmate --migrations-dir db/migrations status || return 1
-    local pending
-    pending=$(dbmate --migrations-dir db/migrations status | grep -c '^\[ \]' || true)
-    [ "$pending" = "0" ] || { echo "::error::$pending migrations still pending after migrate-up" >&2; return 1; }
-    local pending_rc=0
-    node scripts/migrate-up.mjs --check-pending || pending_rc=$? || return 1
-    test "$pending_rc" -eq 3 || { echo "::error::--check-pending on a complete ledger returned $pending_rc, expected 3" >&2; return 1; }
-    printf -- '-- migrate:up\nSELECT 1;\n' > db/migrations/99999999999999_pending_probe.sql || return 1
-    pending_rc=0; node scripts/migrate-up.mjs --check-pending || pending_rc=$?
-    rm db/migrations/99999999999999_pending_probe.sql || return 1
-    test "$pending_rc" -eq 0 || { echo "::error::--check-pending with an unapplied migration returned $pending_rc, expected 0" >&2; return 1; }
-  else
-    echo "   (dbmate not on PATH — schema_migrations verify + pending-check contract skipped)"
-  fi
+  # Pending-check contract: 3 means every migration file is in the ledger.
+  local pending_rc=0
+  node scripts/migrate-up.mjs --check-pending || pending_rc=$? || return 1
+  test "$pending_rc" -eq 3 || { echo "::error::--check-pending on a complete ledger returned $pending_rc, expected 3" >&2; return 1; }
+  printf -- '-- migrate:up\nSELECT 1;\n' > db/migrations/99999999999999_pending_probe.sql || return 1
+  pending_rc=0; node scripts/migrate-up.mjs --check-pending || pending_rc=$?
+  rm db/migrations/99999999999999_pending_probe.sql || return 1
+  test "$pending_rc" -eq 0 || { echo "::error::--check-pending with an unapplied migration returned $pending_rc, expected 0" >&2; return 1; }
   # glibc floor on committed pgvector prebuilts (needs docker).
   gate_require_docker || return 0
   for arch in linux-x64 linux-arm64; do

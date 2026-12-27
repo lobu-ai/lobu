@@ -6,20 +6,14 @@
 
 export interface MapsListRow {
 	name: string;
-	visibility: "Private" | "Shared";
 	count: number | null;
 }
 
 export interface MapsSavedPlace {
 	originId: string;
 	name: string;
-	note: string;
-	address: string;
-	lat: number | null;
-	lng: number | null;
 	sourceUrl: string;
 	occurredAt: Date;
-	metadata: Record<string, unknown>;
 }
 
 export interface MapsSavedList {
@@ -32,26 +26,16 @@ export interface MapsSavedList {
 	places: MapsSavedPlace[];
 }
 
-interface PageBox {
-	left: number;
-	top: number;
-	width: number;
-	height: number;
-}
-
 interface PageScroller {
 	scrollHeight: number;
 	clientHeight: number;
 	scrollTop: number;
 	parentElement?: PageScroller | null;
-	getBoundingClientRect?: () => PageBox;
 }
 
 interface PageButton {
 	innerText: string;
 	getAttribute(name: string): string | null;
-	scrollIntoView(options: { block: string } & Record<string, string>): void;
-	getBoundingClientRect?: () => PageBox;
 	click?: () => void;
 	parentElement?: PageScroller | null;
 }
@@ -102,7 +86,7 @@ export function listRowFromText(value: string): MapsListRow | null {
 		.filter(Boolean);
 	const metaIndex = lines.findIndex((line) => /^(Private|Shared)·\d+ places?$/.test(line));
 	if (metaIndex >= 0) {
-		const meta = lines[metaIndex]?.match(/^(Private|Shared)·(\d+) places?$/);
+		const meta = lines[metaIndex]?.match(/·(\d+) places?$/);
 		if (!meta) return null;
 		// The drawer icon is on an earlier line. The name itself may start with
 		// punctuation or emoji, including a name made entirely of symbols.
@@ -110,19 +94,17 @@ export function listRowFromText(value: string): MapsListRow | null {
 		if (!name || name.length > 200) return null;
 		return {
 			name,
-			visibility: meta[1] as "Private" | "Shared",
-			count: meta[2] == null ? null : Number(meta[2]),
+			count: meta[1] == null ? null : Number(meta[1]),
 		};
 	}
 	const flat = value.replace(/\s+/g, " ").trim();
-	const meta = flat.match(/^(.*)\s+(Private|Shared)·(\d+) places?$/);
+	const meta = flat.match(/^(.*)\s+(?:Private|Shared)·(\d+) places?$/);
 	if (!meta) return null;
 	const name = (meta[1] ?? "").trim();
 	if (!name || name.length > 200) return null;
 	return {
 		name,
-		visibility: meta[2] as "Private" | "Shared",
-		count: meta[3] == null ? null : Number(meta[3]),
+		count: meta[2] == null ? null : Number(meta[2]),
 	};
 }
 
@@ -193,41 +175,6 @@ export function mapsSavedPage(command: string, args: { text?: string; occurrence
 		row.click();
 		return { found: true };
 	}
-	if (command === "reveal") {
-		const text = args.text ?? "";
-		const row = buttons.filter((button) => button.innerText === text)[args.occurrence ?? 0];
-		if (!row) return { found: false };
-		if (typeof row.getBoundingClientRect !== "function") {
-			row.scrollIntoView({ block: "center", behavior: "instant" });
-			return { found: true };
-		}
-		let scroller = row.parentElement;
-		while (scroller) {
-			if (scroller.scrollHeight > scroller.clientHeight + 24) break;
-			scroller = scroller.parentElement;
-		}
-		let scrolled = false;
-		if (scroller && typeof scroller.getBoundingClientRect === "function") {
-			const rowBox = row.getBoundingClientRect();
-			const host = scroller.getBoundingClientRect();
-			const next = scroller.scrollTop + rowBox.top - host.top - Math.max(0, (host.height - rowBox.height) / 2);
-			scrolled = next !== scroller.scrollTop;
-			scroller.scrollTop = next;
-		}
-		const after = row.getBoundingClientRect();
-		const centerX = after.left + after.width / 2;
-		const centerY = after.top + after.height / 2;
-		const width = typeof root.innerWidth === "number" ? root.innerWidth : 0;
-		const height = typeof root.innerHeight === "number" ? root.innerHeight : 0;
-		const inView =
-			after.width > 0 &&
-			after.height > 0 &&
-			centerX >= 0 &&
-			centerY >= 0 &&
-			(width === 0 || centerX < width) &&
-			(height === 0 || centerY < height);
-		return { found: true, inView, scrolled };
-	}
 	throw new Error(`Unknown Maps page command: ${command}`);
 }
 
@@ -280,15 +227,13 @@ function collapseRows(rows: MapsSavedPlace[]): MapsSavedPlace[] {
 	return [...places.values()];
 }
 
-function parsePlace(row: unknown, listId: string, listName: string, visibility: string): MapsSavedPlace {
+function parsePlace(row: unknown, listId: string, listName: string): MapsSavedPlace {
 	const entry = asRecord(row);
 	const info = asRecord(entry?.[1]);
 	if (!entry || !info) throw new Error(`Maps list "${listName}" included a place without an id`);
 	// A pin can be saved with a blank name. The note is not a stand-in: it
 	// changes without a new save and stays out of the event.
 	const name = text(entry[2]) || "Saved place";
-	const note = text(entry[3]);
-	const address = text(info[4]);
 	const latlng = asRecord(info[5]);
 	const lat = coordinate(latlng?.[2]);
 	const lng = coordinate(latlng?.[3]);
@@ -310,26 +255,12 @@ function parsePlace(row: unknown, listId: string, listName: string, visibility: 
 	return {
 		originId,
 		name,
-		note,
-		address,
-		lat: keptLat,
-		lng: keptLat == null ? null : lng,
 		sourceUrl: placeUrl(cid, keptLat, lng, name),
 		occurredAt: new Date(times.length > 0 ? Math.max(...times) : 0),
-		metadata: {
-			list_id: listId,
-			list_name: listName,
-			visibility,
-			...(address ? { address } : {}),
-			...(keptLat != null && lng != null ? { lat: keptLat, lng } : {}),
-			...(note ? { note } : {}),
-			...(cid ? { cid } : {}),
-			...(kg.startsWith("/g/") ? { place_key: kg } : {}),
-		},
 	};
 }
 
-export function parseMapsList(body: string, visibility: string): MapsSavedList {
+export function parseMapsList(body: string): MapsSavedList {
 	const jsonStart = body.indexOf("[");
 	if (jsonStart < 0) throw new Error("Maps saved list returned no list");
 	const json = JSON.parse(body.slice(jsonStart)) as unknown;
@@ -347,7 +278,7 @@ export function parseMapsList(body: string, visibility: string): MapsSavedList {
 	}
 	const raw = asRecord(head[8]) ?? [];
 	const parsed: MapsSavedPlace[] = [];
-	for (const row of raw) parsed.push(parsePlace(row, listId, name, visibility));
+	for (const row of raw) parsed.push(parsePlace(row, listId, name));
 	return { listId, name, listUrl, declared, rows: raw.length, places: collapseRows(parsed) };
 }
 

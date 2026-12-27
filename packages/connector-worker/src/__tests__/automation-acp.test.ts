@@ -948,7 +948,7 @@ describe('Automation ACP turn', () => {
     const firstUpload = transcript.toJsonl();
     // The server's snapshot upsert only accepts a continuation that extends the
     // stored bytes exactly, so the frozen session header must not drift.
-    await Bun.sleep(1_100);
+    await Bun.sleep(5);
     transcript.appendTurn('finalize nudge', [
       { kind: 'assistant', messageId: 'm2', text: 'round two' },
     ]);

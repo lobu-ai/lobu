@@ -230,6 +230,18 @@ function provisionNotice(sandbox: unknown): string | undefined {
   );
 }
 
+/** What the model reads: the tail that fits, a notice of what was cut, a failing exit code. */
+function renderBashOutput(output: string, exitCode: number): string {
+  const truncation = truncateTail(output);
+  let rendered = truncation.content || '(no output)';
+  if (truncation.truncated) {
+    const start = truncation.totalLines - truncation.outputLines + 1;
+    rendered += `\n\n[Showing lines ${start}-${truncation.totalLines} of ${truncation.totalLines}${truncation.truncatedBy === 'bytes' ? ` (${formatSize(MAX_BYTES)} limit)` : ''}]`;
+  }
+  if (exitCode !== 0) rendered += `\n\nCommand exited with code ${exitCode}`;
+  return rendered;
+}
+
 async function runRemoteBash(remote: RemoteRuntime, command: string, timeout: number | undefined): Promise<string> {
   const result = await remote.exec({
     command,
@@ -259,16 +271,8 @@ async function runRemoteBash(remote: RemoteRuntime, command: string, timeout: nu
   let output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
   const notice = provisionNotice(result.sandbox);
   if (notice) output += `${output.length > 0 && !output.endsWith('\n') ? '\n' : ''}${notice}`;
-  const truncation = truncateTail(output);
-  let rendered = truncation.content || '(no output)';
-  if (truncation.truncated) {
-    const start = truncation.totalLines - truncation.outputLines + 1;
-    rendered += `\n\n[Showing lines ${start}-${truncation.totalLines} of ${truncation.totalLines}${truncation.truncatedBy === 'bytes' ? ` (${formatSize(MAX_BYTES)} limit)` : ''}]`;
-  }
   // The route reports a missing exit code as the command failing with 1.
-  const exitCode = result.exitCode ?? 1;
-  if (exitCode !== 0) rendered += `\n\nCommand exited with code ${exitCode}`;
-  return rendered;
+  return renderBashOutput(output, result.exitCode ?? 1);
 }
 
 /**
@@ -429,15 +433,7 @@ export function createWorkspace(
           cwd: WORKSPACE_ROOT,
           ...(timeout !== undefined && timeout > 0 ? { signal: AbortSignal.timeout(timeout * 1000) } : {}),
         });
-        const combined = [result.stdout, result.stderr].filter((part) => part.length > 0).join('');
-        const truncation = truncateTail(combined);
-        let output = truncation.content || '(no output)';
-        if (truncation.truncated) {
-          const start = truncation.totalLines - truncation.outputLines + 1;
-          output += `\n\n[Showing lines ${start}-${truncation.totalLines} of ${truncation.totalLines}${truncation.truncatedBy === 'bytes' ? ` (${formatSize(MAX_BYTES)} limit)` : ''}]`;
-        }
-        if (result.exitCode !== 0) output += `\n\nCommand exited with code ${result.exitCode}`;
-        return text(output);
+        return text(renderBashOutput(`${result.stdout}${result.stderr}`, result.exitCode));
       },
     },
     read,

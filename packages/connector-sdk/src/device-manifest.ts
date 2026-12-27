@@ -235,30 +235,6 @@ function validateAuthSchema(authSchema: DeviceManifestSchema | undefined): void 
 }
 
 function rejectExecutableHandlers(specification: DeviceConnectorSpec): void {
-  const executableNames = [
-    'sync',
-    'execute',
-    'authenticate',
-    'query',
-    'search',
-    'registerWebhook',
-    'unregisterWebhook',
-  ];
-  for (const key of executableNames) {
-    if (typeof (specification as unknown as Record<string, unknown>)[key] === 'function') {
-      throw new Error(`device connector definitions cannot contain executable handler '${key}'`);
-    }
-  }
-  for (const [feedKey, feed] of Object.entries(specification.feeds ?? {})) {
-    if (typeof (feed as unknown as Record<string, unknown>).sync === 'function') {
-      throw new Error(`device connector feed '${feedKey}' cannot contain a sync handler`);
-    }
-  }
-  for (const [actionKey, action] of Object.entries(specification.actions ?? {})) {
-    if (typeof (action as unknown as Record<string, unknown>).execute === 'function') {
-      throw new Error(`device connector action '${actionKey}' cannot contain an execute handler`);
-    }
-  }
   const functionPath = findFunctionPath(specification);
   if (functionPath) {
     throw new Error(`device connector definitions cannot contain executable handler '${functionPath}'`);

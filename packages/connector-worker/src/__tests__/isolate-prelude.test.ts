@@ -7,25 +7,20 @@ import {
 import { createHash, createHmac, pbkdf2Sync } from 'node:crypto';
 import { createPreludeHostSync, GUEST_PRELUDE, PRELUDE_GLOBALS } from '../isolate/prelude.js';
 
-describe('guest prelude text', () => {
+describe('guest prelude', () => {
   it('installs every advertised global', () => {
-    for (const name of PRELUDE_GLOBALS) {
-      const installed = new RegExp(`(^|\\n)\\s*(global\\.${name}\\s*=|var ${name}\\s*=)`).test(GUEST_PRELUDE);
-      expect(installed, `${name} is listed in PRELUDE_GLOBALS but never installed`).toBe(true);
+    const guest = instantiateGuest();
+    // `module` and `exports` are script variables, not properties of the global.
+    for (const name of PRELUDE_GLOBALS.filter((name) => name !== 'module' && name !== 'exports')) {
+      expect(guest[name], `${name} is listed in PRELUDE_GLOBALS but never installed`).toBeDefined();
     }
   });
 
-  it('captures and removes the host handles so connector code cannot reach them', () => {
-    // The two ivm.References are captured once and removed from the global so
-    // connector code cannot reach the raw host dispatchers.
-    expect(GUEST_PRELUDE).toMatch(/delete global\.__host_sync/);
-    expect(GUEST_PRELUDE).toMatch(/delete global\.__host_async/);
-    expect(GUEST_PRELUDE).toMatch(/delete global\.__host_env_json/);
-  });
-
-  it('parses as JavaScript', () => {
-    // Construction alone parses the body; nothing runs.
-    expect(() => new Function(GUEST_PRELUDE)).not.toThrow();
+  it('removes the host handles so connector code cannot reach them', () => {
+    const guest = instantiateGuest();
+    for (const name of ['__host_sync', '__host_async', '__host_env_json']) {
+      expect(name in guest, name).toBe(false);
+    }
   });
 
   it('provides working crypto and Buffer shims in guest environment', () => {
