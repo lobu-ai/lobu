@@ -51,12 +51,6 @@ export interface GatewayConfig {
     /** OIDC issuer used to validate external/service tokens. */
     issuerUrl?: string;
   };
-  secrets: {
-    /** Read-only AWS Secrets Manager backend for `aws-sm://` refs. */
-    aws: {
-      region?: string;
-    };
-  };
 }
 
 /**
@@ -145,11 +139,6 @@ export function buildGatewayConfig(
     },
     auth: {
       issuerUrl: getOptionalEnv("EXTERNAL_AUTH_ISSUER_URL", undefined),
-    },
-    secrets: {
-      aws: {
-        region: process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION,
-      },
     },
   };
 

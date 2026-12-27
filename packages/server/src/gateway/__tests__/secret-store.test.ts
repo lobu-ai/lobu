@@ -10,7 +10,6 @@ import {
   SecretStoreRegistry,
   type SecretListEntry,
   type SecretPutOptions,
-  type SecretStore,
   type WritableSecretStore,
 } from "../secrets/index.js";
 import { orgContext } from "../../lobu/stores/org-context.js";
@@ -81,12 +80,6 @@ class InMemoryWritableStore implements WritableSecretStore {
 
   size(): number {
     return this.entries.size;
-  }
-}
-
-class ReadOnlyAwsStub implements SecretStore {
-  async get(_ref: SecretRef): Promise<string | null> {
-    return null;
   }
 }
 
@@ -237,15 +230,13 @@ describe("SecretStoreRegistry multi-backend routing", () => {
     expect(customStore.size()).toBe(0);
   });
 
-  test("delete() is a no-op (warns) for read-only backends", async () => {
+  test("delete() is a no-op (warns) for an unknown backend", async () => {
     const defaultStore = new InMemoryWritableStore();
-    const registry = new SecretStoreRegistry(
-      defaultStore,
-      { secret: defaultStore },
-      { readOnlyStores: { "aws-sm": new ReadOnlyAwsStub() } }
-    );
+    const registry = new SecretStoreRegistry(defaultStore, {
+      secret: defaultStore,
+    });
 
-    await registry.delete("aws-sm://foo");
+    await registry.delete("other://foo");
     const ref = await registry.put("agents/a/key", "hello");
     expect(await registry.get(ref)).toBe("hello");
   });

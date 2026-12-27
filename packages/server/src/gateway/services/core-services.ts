@@ -15,7 +15,6 @@ import {
 	createPostgresAppInstallationStore,
 } from "../../lobu/stores/app-installation-store.js";
 import { tryGetOrgId } from "../../lobu/stores/org-context.js";
-import { PostgresSecretStore } from "../../lobu/stores/postgres-secret-store.js";
 // inference_providers row access (per-modality custom upstreams) — the store
 // owns the SQL + api_key_ref decrypt; core-services owns org resolution.
 // See buildInferenceProviderSource below.
@@ -67,10 +66,7 @@ import {
 import { GrantStore, sweepExpiredGrants } from "../permissions/grant-store.js";
 import { SecretProxy } from "../proxy/secret-proxy.js";
 import { TokenRefreshJob } from "../proxy/token-refresh-job.js";
-import {
-	AwsSecretsManagerSecretStore,
-	SecretStoreRegistry,
-} from "../secrets/index.js";
+import type { SecretStoreRegistry } from "../secrets/index.js";
 import { sweepExpiredRateLimits, sweepExpiredQuotaHistory } from "../utils/rate-limiter.js";
 import { BedrockModelCatalog } from "./bedrock-model-catalog.js";
 import { BedrockOpenAIService } from "./bedrock-openai-service.js";
@@ -119,7 +115,7 @@ export class CoreServices {
 	private userAuthProfileStore?: UserAuthProfileStore;
 	private oauthStateStore?: ProviderOAuthStateStore;
 	private secretProxy?: SecretProxy;
-	private secretStore?: SecretStoreRegistry;
+	private readonly secretStore: SecretStoreRegistry;
 	private tokenRefreshJob?: TokenRefreshJob;
 
 	// ============================================================================
@@ -180,7 +176,7 @@ export class CoreServices {
 	// Options stored for deferred initialization
 	private options: {
 		providerRegistry?: ProviderRegistryEntry[];
-		secretStore?: SecretStoreRegistry;
+		secretStore: SecretStoreRegistry;
 		providerCredentialResolver?: RuntimeProviderCredentialResolver;
 		stateAdapter?: import("chat").StateAdapter;
 		/** The tool registry's read-only classifier for `McpProxy`. */
@@ -193,13 +189,14 @@ export class CoreServices {
 			configStore: AgentConfigStore;
 			connectionStore: AgentConnectionStore;
 			providerRegistry?: ProviderRegistryEntry[];
-			secretStore?: SecretStoreRegistry;
+			secretStore: SecretStoreRegistry;
 			providerCredentialResolver?: RuntimeProviderCredentialResolver;
 			stateAdapter?: import("chat").StateAdapter;
 			isReadOnlyLobuTool?: (toolName: string) => boolean;
 		},
 	) {
 		this.options = options;
+		this.secretStore = options.secretStore;
 		this.configStore = options.configStore;
 		this.connectionStore = options.connectionStore;
 	}
@@ -350,22 +347,6 @@ export class CoreServices {
 		this.grantStore = new GrantStore();
 		logger.debug("Grant store initialized");
 
-		const defaultSecretStore = new PostgresSecretStore();
-		this.secretStore =
-			this.options.secretStore ??
-			new SecretStoreRegistry(
-				defaultSecretStore,
-				{ secret: defaultSecretStore },
-				{
-					readOnlyStores: {
-						"aws-sm": new AwsSecretsManagerSecretStore(
-							this.config.secrets.aws.region,
-						),
-					},
-				},
-			);
-		logger.debug("Secret store initialized");
-
 		// The generic app-installation primitive: the multi-tenant record of "Lobu
 		// App <X> is installed into external tenant <Y>", shared by every provider
 		// (GitHub App installs, Slack OAuth workspace installs, Jira sites, …).
@@ -439,10 +420,6 @@ export class CoreServices {
 		}
 
 		// Initialize auth profile and preference stores
-		if (!this.secretStore) {
-			throw new Error("Secret store must be initialized before auth services");
-		}
-
 		// Declared registry: empty, because every agent lives in Postgres.
 		this.declaredAgentRegistry = new DeclaredAgentRegistry();
 		this.agentSettingsStore.setDeclaredAgents(this.declaredAgentRegistry);
@@ -702,9 +679,6 @@ export class CoreServices {
 		logger.debug("Instruction service initialized");
 
 		// Initialize MCP tool cache and proxy
-		if (!this.secretStore) {
-			throw new Error("Secret store must be initialized before MCP proxy");
-		}
 		const mcpToolCache = new McpToolCache();
 		this.mcpProxy = new McpProxy(this.mcpConfigService, {
 			toolCache: mcpToolCache,
@@ -864,7 +838,6 @@ export class CoreServices {
 	}
 
 	getSecretStore(): SecretStoreRegistry {
-		if (!this.secretStore) throw new Error("Secret store not initialized");
 		return this.secretStore;
 	}
 

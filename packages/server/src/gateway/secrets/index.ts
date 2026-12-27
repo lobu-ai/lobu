@@ -1,15 +1,9 @@
 import {
-  GetSecretValueCommand,
-  type GetSecretValueCommandOutput,
-  SecretsManagerClient,
-} from "@aws-sdk/client-secrets-manager";
-import {
 	parseSecretRef,
 	createBuiltinSecretRef,
 	createLogger,
 	getErrorMessage,
 	isSecretRef,
-	safeJsonParse,
 	type SecretRef,
 } from "@lobu/core";
 import { tryGetOrgId } from "../../lobu/stores/org-context.js";
@@ -60,8 +54,7 @@ function canonicalSecretIdentity(
 ): { scheme: string; name: string } | null {
   const parsed = parseSecretRef(nameOrRef);
   if (parsed) {
-    // Strip a single leading slash from aws-sm-style paths so "/foo"
-    // and "foo" collapse onto the same identity.
+    // Strip leading slashes so "/foo" and "foo" collapse onto the same identity.
     const rawPath = parsed.path.replace(/^\/+/, "");
     const decoded = safeDecodeURIComponent(rawPath);
     if (decoded === null) return null;
@@ -72,67 +65,9 @@ function canonicalSecretIdentity(
   return { scheme: "secret", name: nameOrRef };
 }
 
-export class AwsSecretsManagerSecretStore implements SecretStore {
-  private readonly client: SecretsManagerClient;
-
-  constructor(region?: string) {
-    this.client = new SecretsManagerClient(region ? { region } : {});
-  }
-
-  async get(ref: SecretRef): Promise<string | null> {
-    const parsed = parseSecretRef(ref);
-    if (!parsed || parsed.scheme !== "aws-sm") return null;
-
-    const decoded = safeDecodeURIComponent(parsed.path.replace(/^\/+/, ""));
-    if (decoded === null) {
-      logger.warn({ ref }, "Invalid aws-sm secret ref path encoding");
-      return null;
-    }
-
-    let response: GetSecretValueCommandOutput;
-    try {
-      response = await this.client.send(
-        new GetSecretValueCommand({ SecretId: decoded })
-      );
-    } catch (error) {
-      logger.warn(
-        {
-          ref,
-          error: getErrorMessage(error),
-        },
-        "AWS Secrets Manager get failed"
-      );
-      return null;
-    }
-
-    const secretValue =
-      response.SecretString ??
-      (response.SecretBinary
-        ? Buffer.from(response.SecretBinary).toString("utf8")
-        : null);
-    if (secretValue === null) return null;
-
-    if (!parsed.fragment) {
-      return secretValue;
-    }
-
-    const json = safeJsonParse<Record<string, unknown>>(secretValue);
-    if (!json) {
-      logger.warn(
-        { ref, fragment: parsed.fragment },
-        "aws-sm secret payload is not JSON; fragment cannot be extracted"
-      );
-      return null;
-    }
-    const selected = json[parsed.fragment];
-    return typeof selected === "string" ? selected : null;
-  }
-}
-
 /**
  * Short-TTL in-memory cache for secret resolution. Dramatically cuts load on
- * the underlying secret store (Postgres) and the AWS Secrets Manager API
- * for hot paths (proxy forwards, env-var injection, auth profile listing).
+ * the underlying secret store (Postgres) for hot paths (proxy forwards, env-var injection, auth profile listing).
  * Invalidated on `put`/`delete` of the same name and LRU-capped to prevent
  * unbounded growth under a burst of unique refs within the TTL window.
  */
@@ -147,8 +82,6 @@ const DEFAULT_SECRET_CACHE_MAX = 5_000;
 interface SecretStoreRegistryOptions {
   cacheTtlMs?: number;
   cacheMax?: number;
-  /** Read-only backends keyed by ref scheme (e.g. `aws-sm`). */
-  readOnlyStores?: Record<string, SecretStore>;
 }
 
 export class SecretStoreRegistry implements WritableSecretStore {
@@ -159,7 +92,6 @@ export class SecretStoreRegistry implements WritableSecretStore {
   private readonly cacheTtlMs: number;
   private readonly cacheMax: number;
   private readonly writableStores: Record<string, WritableSecretStore>;
-  private readonly readOnlyStores: Record<string, SecretStore>;
 
   /**
    * @param defaultStore writable backend for the default scheme (usually
@@ -168,7 +100,7 @@ export class SecretStoreRegistry implements WritableSecretStore {
    *   land in that store.
    * @param writableStores every writable backend keyed by ref scheme,
    *   including the default. Must include the default scheme.
-   * @param options read-only backends + cache tuning.
+   * @param options cache tuning.
    */
   constructor(
     private readonly defaultStore: WritableSecretStore,
@@ -178,7 +110,6 @@ export class SecretStoreRegistry implements WritableSecretStore {
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_SECRET_CACHE_TTL_MS;
     this.cacheMax = options.cacheMax ?? DEFAULT_SECRET_CACHE_MAX;
     this.writableStores = writableStores;
-    this.readOnlyStores = options.readOnlyStores ?? {};
 
     // Sanity-check: the default store must also be registered in
     // `writableStores` under its scheme (usually `secret`) so routing by
@@ -210,8 +141,7 @@ export class SecretStoreRegistry implements WritableSecretStore {
     const parsed = parseSecretRef(ref);
     if (!parsed) return null;
 
-    const store =
-      this.writableStores[parsed.scheme] ?? this.readOnlyStores[parsed.scheme];
+    const store = this.writableStores[parsed.scheme];
     if (!store) {
       logger.warn({ scheme: parsed.scheme }, "Unknown secret backend");
       return null;
@@ -241,14 +171,6 @@ export class SecretStoreRegistry implements WritableSecretStore {
       const writable = this.writableStores[parsed.scheme];
       if (writable) {
         await writable.delete(nameOrRef);
-      } else if (this.readOnlyStores[parsed.scheme]) {
-        // Read-only backend — we can't delete. Warn but don't throw
-        // so cascade cleanups (e.g. deleteSecretsByPrefix) keep
-        // making progress on the rest of their work.
-        logger.warn(
-          { scheme: parsed.scheme, ref: nameOrRef },
-          "Cannot delete secret from read-only backend"
-        );
       } else {
         logger.warn(
           { scheme: parsed.scheme, ref: nameOrRef },
@@ -311,10 +233,8 @@ export class SecretStoreRegistry implements WritableSecretStore {
   }
 
   async list(prefix?: string): Promise<SecretListEntry[]> {
-    // Fan out across every writable backend so cascade cleanups
-    // (deleteSecretsByPrefix) see entries from non-default writable
-    // stores. Read-only backends are excluded — they don't support
-    // listing, and even if they did, we couldn't delete what we found.
+    // Fan out across every backend so cascade cleanups (deleteSecretsByPrefix)
+    // see entries from non-default stores.
     const schemes = Object.keys(this.writableStores);
     const merged = new Map<SecretRef, SecretListEntry>();
 

@@ -53,8 +53,6 @@ function minimalGatewayConfig(): GatewayConfig {
     anthropicProxy: {},
 		mcp: { publicGatewayUrl: "http://localhost:8080" },
     auth: {},
-
-    secrets: { aws: {} },
   };
 }
 
