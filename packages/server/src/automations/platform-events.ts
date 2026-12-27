@@ -15,13 +15,6 @@ import {
 } from "./activation";
 import { PLATFORM_EVENT_FEED_AUTO_PAUSED } from "./platform-event-catalog";
 
-export {
-	PLATFORM_AUTOMATION_EVENTS,
-	PLATFORM_EVENT_FEED_AUTO_PAUSED,
-	withPlatformAutomationEvents,
-	type PlatformAutomationEventDef,
-} from "./platform-event-catalog";
-
 export interface FeedAutoPausedInput {
 	organizationId: string;
 	feedId: number;

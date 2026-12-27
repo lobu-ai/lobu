@@ -17,8 +17,8 @@
 
 import type { DbClient } from '../db/client';
 import { AUTOMATION_DIGEST_TASK } from '../scheduled/task-definitions';
-import { enqueueTasksInTransaction } from '../scheduled/task-scheduler';
 import { automationDigestTaskKey } from './digest';
+import { enqueueAutomationTask } from './enqueue-task';
 
 /**
  * Everything the handler needs to REHYDRATE from durable state. The material
@@ -48,30 +48,10 @@ export async function enqueueAutomationDigest(
   tx: DbClient,
   payload: AutomationDigestTaskPayload
 ): Promise<number> {
-  const idempotencyKey = automationDigestTaskKey({
+  return enqueueAutomationTask(tx, AUTOMATION_DIGEST_TASK, automationDigestTaskKey({
     sourceRunId: payload.sourceRunId,
     connectionId: payload.connectionId,
     channelId: payload.channelId,
     fingerprint: payload.fingerprint,
-  });
-  const taskRunIds = await enqueueTasksInTransaction(tx, [
-    {
-      name: AUTOMATION_DIGEST_TASK,
-      payload,
-      opts: {
-        idempotencyKey,
-        maxAttempts: 3,
-        organizationId: payload.organizationId,
-        automationId: payload.automationId,
-        parentRunId: payload.sourceRunId,
-      },
-    },
-  ]);
-  const taskRunId = taskRunIds.get(idempotencyKey);
-  if (taskRunId === undefined) {
-    throw new Error(
-      `Failed to resolve queued digest task for source run ${payload.sourceRunId}`
-    );
-  }
-  return taskRunId;
+  }), payload);
 }

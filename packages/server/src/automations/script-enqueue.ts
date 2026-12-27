@@ -1,7 +1,7 @@
 import { type DbClient, getDb } from '../db/client';
 import { markAutomationRunFailed } from './run-completion';
 import { AUTOMATION_SCRIPT_TASK } from '../scheduled/task-definitions';
-import { enqueueTasksInTransaction } from '../scheduled/task-scheduler';
+import { enqueueAutomationTask } from './enqueue-task';
 import { runClaimFence, type RunClaim } from '../runs/run-lease';
 
 export interface AutomationScriptTaskPayload {
@@ -37,23 +37,9 @@ export async function enqueueAutomationScript(
       RETURNING id
     `;
     if (!run) return false;
-    const key = `${AUTOMATION_SCRIPT_TASK}:${payload.sourceRunId}`;
-    const tasks = await enqueueTasksInTransaction(tx, [
-      {
-        name: AUTOMATION_SCRIPT_TASK,
-        payload,
-        opts: {
-          idempotencyKey: key,
-          maxAttempts: 3,
-          organizationId: payload.organizationId,
-          automationId: payload.automationId,
-          parentRunId: payload.sourceRunId,
-        },
-      },
-    ]);
-    const taskRunId = tasks.get(key);
-    if (taskRunId === undefined)
-      throw new Error('Automation script task was not queued');
+    const taskRunId = await enqueueAutomationTask(
+      tx, AUTOMATION_SCRIPT_TASK, `${AUTOMATION_SCRIPT_TASK}:${payload.sourceRunId}`, payload,
+    );
     await tx`
       UPDATE runs
       SET run_metadata = COALESCE(run_metadata, '{}'::jsonb) ||
