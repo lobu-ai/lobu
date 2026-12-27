@@ -9,9 +9,9 @@ import IMessageConnector, {
   appleNsSince,
   decodeAttributedBody,
   isoFromAppleDate,
-  quoteShellArg,
   type MessageRowOutput,
 } from '../imessage';
+import { quoteShellArg } from '../os-shell';
 
 // Generated on macOS with NSArchiver.archivedData(withRootObject:
 // NSAttributedString(string: ...)) and committed as hex only. All strings are
