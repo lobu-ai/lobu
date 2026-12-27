@@ -32,7 +32,7 @@ import { validateToolArgs } from "../tools/validate-args";
 import { ToolUserError } from "../utils/errors";
 import { mcpAuth } from "../auth/middleware";
 import { resolveAutomationTriggerWrite } from "../automations/triggers";
-import { type DbClient, getDb } from "../db/client";
+import { type DbClient, getDb, parsePgTextArray } from "../db/client";
 import { grantStrategyFor } from "../gateway/auth/oauth/grant-strategy";
 import { UserAuthProfileStore } from "../gateway/auth/settings/user-auth-profile-store";
 import {
@@ -63,7 +63,6 @@ import { insertConfigChangeEventInTransaction } from "../utils/insert-event";
 import logger from "../utils/logger";
 import { generateCodeVerifier } from "../utils/pkce";
 import { lockOrganizationForRelationshipClaims } from "../utils/relationship-claims";
-import { countRuntimeMessagingClientsByAgent } from "./client-routes";
 import { getLobuCoreServices } from "./gateway";
 import { orgContext } from "./stores/org-context";
 import {
@@ -75,22 +74,6 @@ import { ensureOAuthInferenceProvider } from "./stores/provider-secrets";
 import { routeFailure } from "../diagnostics";
 
 const routes = new Hono<{ Bindings: Env }>();
-
-/**
- * Coerce an `array_agg` result into a real `string[]`. With the `::text` cast
- * the driver returns a JS array, but if some schema still hands back a raw
- * Postgres array literal (`'{telegram,slack}'`) we parse it rather than letting
- * a string leak to the UI, where `.map` would throw.
- */
-function toStringArray(value: unknown): string[] {
-	if (Array.isArray(value)) return value.map(String);
-	if (typeof value === "string") {
-		const inner = value.replace(/^\{/, "").replace(/\}$/, "").trim();
-		if (!inner) return [];
-		return inner.split(",").map((s) => s.replace(/^"|"$/g, "").trim());
-	}
-	return [];
-}
 
 const configStore = createPostgresAgentConfigStore();
 
@@ -110,17 +93,6 @@ function buildRequestBaseUrls(c: any, agentId: string, providerId: string) {
 	};
 }
 
-/**
- * Validate a PATCHed `models` list. Every entry must be an explicit
- * `<slug>/<model>` ref (no bare model ids, no `auto` in either position) whose
- * slug resolves at the ORG level: a registry provider module OR one of the
- * org's `inference_providers` rows. Validating against the org-level set (not
- * the agent's own list) is what makes the write atomic — an entry can never
- * dangle on "the agent hasn't installed that provider yet", because the list
- * being written IS the install.
- *
- * Returns `{ error }` JSON on the first invalid entry, or null when valid.
- */
 /**
  * Legacy agent-settings model fields removed in the atomic cutover. A PATCH
  * carrying any of these is rejected (see the config route) rather than silently
@@ -400,31 +372,14 @@ function hasFreshCredential(profiles: AuthProfile[]): boolean {
 routes.get("/", async (c) => {
 	const agents = await configStore.listAgents();
 
-	// Count connections per agent
 	const sql = getDb();
 	const orgId = c.get("organizationId")!;
-	const connCounts = await sql`
-    SELECT c.agent_id,
-      count(*)::int as count,
-      count(*) FILTER (WHERE c.status = 'active')::int as active_count
-    FROM connections c
-    JOIN agents a ON a.id = c.agent_id AND a.organization_id = c.organization_id
-    WHERE c.organization_id = ${orgId}
-      AND c.credential_mode IS NOT NULL
-      AND c.deleted_at IS NULL
-    GROUP BY c.agent_id
-  `;
-	const countMap = new Map(connCounts.map((r: any) => [r.agent_id, r.count]));
-	const activeCountMap = new Map(
-		connCounts.map((r: any) => [r.agent_id, r.active_count])
-	);
 
 	const [
 		systemRows,
-		runtimeClientCounts,
+		connectionRows,
 		automationCounts,
 		userCounts,
-		platformRows,
 		providerRows,
 		lastReplyRows,
 		lastRunRows,
@@ -432,7 +387,19 @@ routes.get("/", async (c) => {
 		sql<{ system_agent_id: string | null }>`
 			SELECT system_agent_id FROM organization WHERE id = ${orgId} LIMIT 1
 		`,
-		countRuntimeMessagingClientsByAgent(orgId),
+		// Connection counts and distinct platforms per agent.
+		sql`
+        SELECT c.agent_id,
+          count(*)::int as count,
+          count(*) FILTER (WHERE c.status = 'active')::int as active_count,
+          array_agg(DISTINCT c.connector_key::text) as platforms
+        FROM connections c
+        JOIN agents a ON a.id = c.agent_id AND a.organization_id = c.organization_id
+        WHERE c.organization_id = ${orgId}
+          AND c.credential_mode IS NOT NULL
+          AND c.deleted_at IS NULL
+        GROUP BY c.agent_id
+      `,
 		// Automations owned by each agent (active only).
 		sql`
         SELECT managed_agent_id, count(*)::int as count
@@ -446,19 +413,6 @@ routes.get("/", async (c) => {
         FROM agent_users
         WHERE organization_id = ${orgId}
         GROUP BY agent_id
-      `,
-		// Distinct connection platforms per agent. Cast to text so the driver always
-		// returns a JS array — array_agg over an enum/varchar column can come back as
-		// a raw `'{telegram,slack}'` string when postgres.js has no array parser for
-		// the element OID, which then blows up `.map` in the UI.
-		sql`
-        SELECT c.agent_id, array_agg(DISTINCT c.connector_key::text) as platforms
-        FROM connections c
-        JOIN agents a ON a.id = c.agent_id AND a.organization_id = c.organization_id
-        WHERE c.organization_id = ${orgId}
-          AND c.credential_mode IS NOT NULL
-          AND c.deleted_at IS NULL
-        GROUP BY c.agent_id
       `,
 		// Provider ids per agent, derived from the `models` list's slug prefixes.
 		sql`
@@ -499,23 +453,20 @@ routes.get("/", async (c) => {
 	]);
 	const systemAgentId = systemRows[0]?.system_agent_id ?? null;
 
-	const clientCountMap = new Map<string, Set<string>>();
-	for (const [agentId, runtimeIds] of runtimeClientCounts.entries()) {
-		let ids = clientCountMap.get(agentId);
-		if (!ids) {
-			ids = new Set<string>();
-			clientCountMap.set(agentId, ids);
-		}
-		for (const clientId of runtimeIds) ids.add(clientId);
-	}
+	const countMap = new Map(
+		connectionRows.map((r: any) => [r.agent_id, r.count])
+	);
+	const activeCountMap = new Map(
+		connectionRows.map((r: any) => [r.agent_id, r.active_count])
+	);
+	const platformsMap = new Map(
+		connectionRows.map((r: any) => [r.agent_id, parsePgTextArray(r.platforms)])
+	);
 	const automationCountMap = new Map(
 		automationCounts.map((r: any) => [r.managed_agent_id, r.count])
 	);
 	const userCountMap = new Map(
 		userCounts.map((r: any) => [r.agent_id, r.count])
-	);
-	const platformsMap = new Map(
-		platformRows.map((r: any) => [r.agent_id, toStringArray(r.platforms)])
 	);
 	const providersMap = new Map<string, string[]>();
 	for (const r of providerRows) {
@@ -562,7 +513,7 @@ routes.get("/", async (c) => {
 			system: a.agentId === systemAgentId,
 			connectionCount: countMap.get(a.agentId) ?? 0,
 			activeConnectionCount: activeCountMap.get(a.agentId) ?? 0,
-			clientCount: clientCountMap.get(a.agentId)?.size ?? 0,
+			clientCount: userCountMap.get(a.agentId) ?? 0,
 			automationCount: automationCountMap.get(a.agentId) ?? 0,
 			userCount: userCountMap.get(a.agentId) ?? 0,
 			platforms: platformsMap.get(a.agentId) ?? [],
@@ -1042,24 +993,21 @@ routes.get("/:agentId", async (c) => {
 	const [connectionStats] = await sql`
     SELECT
       count(*)::int as connection_count,
-      count(*) FILTER (WHERE status = 'active')::int as active_connection_count
+      count(*) FILTER (WHERE status = 'active')::int as active_connection_count,
+      (
+        SELECT count(*)::int FROM agent_users
+        WHERE organization_id = ${organizationId} AND agent_id = ${agentId}
+      ) as client_count
     FROM connections
     WHERE agent_id = ${agentId} AND organization_id = ${organizationId}
       AND credential_mode IS NOT NULL AND deleted_at IS NULL
   `;
-	const clientIds = new Set<string>();
-	const runtimeClientCounts =
-		await countRuntimeMessagingClientsByAgent(organizationId);
-	for (const runtimeClientId of runtimeClientCounts.get(agentId) ?? []) {
-		clientIds.add(runtimeClientId);
-	}
-
 	return c.json({
 		...snapshot.metadata,
 		settings,
 		connectionCount: connectionStats?.connection_count ?? 0,
 		activeConnectionCount: connectionStats?.active_connection_count ?? 0,
-		clientCount: clientIds.size,
+		clientCount: connectionStats?.client_count ?? 0,
 		status:
 			(connectionStats?.active_connection_count ?? 0) > 0 ? "active" : "idle",
 	});
@@ -1147,28 +1095,8 @@ routes.get("/:agentId/config", async (c) => {
 	return c.json({ ...settings, authProfiles });
 });
 
-// ── Pending write-gate proposal (config-approval prefill) ────────────────────
-//
-// A config change an agent proposes (from Slack or elsewhere) is held as
-// a pending internal run; the chat-history replay only surfaces its approval
-// card in the EXACT originating conversation, so a web deep link to the config
-// form never sees it. This conversation-agnostic read returns the held proposal
-// by run_id so a prefilled deep link (`/agents/:agentId/settings?run_id=…`) can
-// render the proposed change for review + approve. Org-scoped + Postgres-backed,
-// so correct under N replicas.
-//
-// AuthZ: org-scoped by the middleware `organizationId`; the held proposal must
-// also TARGET `:agentId`. Scoped to manage_agents update runs, whose proposal
-// carries agent_id at the top level (manage_automations, whose proposal nests
-// managed_agent_id under `args`, is excluded — see below).
-routes.get("/:agentId/config/pending/:runId", async (c) => {
-	const { agentId } = c.req.param();
-	const organizationId = c.get("organizationId") as string;
-	const runId = Number(c.req.param("runId"));
-	if (!Number.isInteger(runId) || runId <= 0) {
-		return c.json({ error: "Invalid run id" }, 400);
-	}
-
+/** The pending internal approval held by one run of this organization. */
+async function loadPendingProposal(organizationId: string, runId: number) {
 	const rows = await getDb()<{
 		action: string | null;
 		proposal: Record<string, unknown> | null;
@@ -1191,7 +1119,32 @@ routes.get("/:agentId/config/pending/:runId", async (c) => {
 		ORDER BY e.id DESC
 		LIMIT 1
 	`;
-	const row = rows[0];
+	return rows[0];
+}
+
+// ── Pending write-gate proposal (config-approval prefill) ────────────────────
+//
+// A config change an agent proposes (from Slack or elsewhere) is held as
+// a pending internal run; the chat-history replay only surfaces its approval
+// card in the EXACT originating conversation, so a web deep link to the config
+// form never sees it. This conversation-agnostic read returns the held proposal
+// by run_id so a prefilled deep link (`/agents/:agentId/settings?run_id=…`) can
+// render the proposed change for review + approve. Org-scoped + Postgres-backed,
+// so correct under N replicas.
+//
+// AuthZ: org-scoped by the middleware `organizationId`; the held proposal must
+// also TARGET `:agentId`. Scoped to manage_agents update runs, whose proposal
+// carries agent_id at the top level (manage_automations, whose proposal nests
+// managed_agent_id under `args`, is excluded — see below).
+routes.get("/:agentId/config/pending/:runId", async (c) => {
+	const { agentId } = c.req.param();
+	const organizationId = c.get("organizationId") as string;
+	const runId = Number(c.req.param("runId"));
+	if (!Number.isInteger(runId) || runId <= 0) {
+		return c.json({ error: "Invalid run id" }, 400);
+	}
+
+	const row = await loadPendingProposal(organizationId, runId);
 	if (!row) return c.json({ error: "No pending proposal for this run" }, 404);
 
 	// Scoped to manage_agents UPDATE: this feeds the AGENT config form (name /
@@ -1247,29 +1200,7 @@ routes.get("/:agentId/automations/:automationId/pending/:runId", async (c) => {
 		return c.json({ error: "Invalid run id" }, 400);
 	}
 
-	const rows = await getDb()<{
-		action: string | null;
-		proposal: Record<string, unknown> | null;
-		current: Record<string, unknown> | null;
-		tool: string | null;
-	}>`
-		SELECT e.metadata->>'action' AS action,
-		       e.metadata->'proposal' AS proposal,
-		       e.metadata->'current' AS current,
-		       e.metadata->>'tool' AS tool
-		FROM runs r
-		JOIN current_event_records e
-		  ON e.run_id = r.id
-		 AND e.interaction_type = 'approval'
-		 AND e.interaction_status = 'pending'
-		WHERE r.id = ${runId}
-		  AND r.organization_id = ${organizationId}
-		  AND r.run_type = 'internal'
-		  AND r.approval_status = 'pending'
-		ORDER BY e.id DESC
-		LIMIT 1
-	`;
-	const row = rows[0];
+	const row = await loadPendingProposal(organizationId, runId);
 	if (!row) return c.json({ error: "No pending proposal for this run" }, 404);
 
 	// Scoped to manage_automations UPDATE: the automation edit form reviews a single

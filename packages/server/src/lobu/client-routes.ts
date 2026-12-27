@@ -173,24 +173,6 @@ async function listMessagingClients(options: {
 	});
 }
 
-export async function countRuntimeMessagingClientsByAgent(
-	organizationId: string,
-): Promise<Map<string, Set<string>>> {
-	const clients = await listMessagingClients({ organizationId });
-	const counts = new Map<string, Set<string>>();
-
-	for (const client of clients) {
-		let ids = counts.get(client.assignedAgentId);
-		if (!ids) {
-			ids = new Set<string>();
-			counts.set(client.assignedAgentId, ids);
-		}
-		ids.add(client.id);
-	}
-
-	return counts;
-}
-
 routes.get("/", mcpAuth, async (c) => {
 	return withOrg(c, async () => {
 		const organizationId = c.get("organizationId") as string;
@@ -323,12 +305,8 @@ routes.delete("/mcp/:clientId", mcpAuth, async (c) => {
 		}
 		const sql = getDb();
 
-		const rows = await sql`
-	      SELECT
-	        oc.id,
-	        oc.client_name,
-	        COALESCE(org_token.user_id, grant_code.user_id) AS owner_user_id
-	      FROM oauth_clients oc
+		// Who holds each registration `oc` in this workspace.
+		const ownerJoins = sql`
 	      LEFT JOIN LATERAL (
 	        SELECT ot.user_id
 	        FROM oauth_tokens ot
@@ -371,6 +349,14 @@ routes.delete("/mcp/:clientId", mcpAuth, async (c) => {
 	        ORDER BY grant_row.created_at DESC, grant_row.grant_id DESC
 	        LIMIT 1
 	      ) grant_code ON true
+	    `;
+		const rows = await sql`
+	      SELECT
+	        oc.id,
+	        oc.client_name,
+	        COALESCE(org_token.user_id, grant_code.user_id) AS owner_user_id
+	      FROM oauth_clients oc
+	      ${ownerJoins}
 	      WHERE oc.id = ${clientId}
 	        AND (
 	          oc.organization_id = ${organizationId}
@@ -392,56 +378,17 @@ routes.delete("/mcp/:clientId", mcpAuth, async (c) => {
 		};
 		if (revokeAll && target.client_name && target.owner_user_id) {
 			const siblings = await sql`
-	        SELECT sibling.id
-	        FROM oauth_clients sibling
-	        LEFT JOIN LATERAL (
-	          SELECT ot.user_id
-	          FROM oauth_tokens ot
-	          WHERE ot.client_id = sibling.id
-	            AND (
-	              ot.organization_id = ${organizationId}
-	              OR ot.granted_organization_ids @> ${pgTextArray([organizationId])}::text[]
-	            )
-	          ORDER BY
-	            (ot.revoked_at IS NULL AND ot.expires_at > NOW()) DESC,
-	            ot.created_at DESC,
-	            ot.id DESC
-	          LIMIT 1
-	        ) org_token ON true
-	        LEFT JOIN LATERAL (
-	          SELECT grant_row.user_id
-	          FROM (
-	            SELECT ac.user_id, ac.created_at, ac.code AS grant_id
-	            FROM oauth_authorization_codes ac
-	            WHERE ac.client_id = sibling.id
-	              AND ac.expires_at > NOW()
-	              AND (
-	                ac.organization_id = ${organizationId}
-	                OR ac.granted_organization_ids @> ${pgTextArray([organizationId])}::text[]
-	              )
-	            UNION ALL
-	            SELECT dc.user_id, dc.created_at, dc.device_code AS grant_id
-	            FROM oauth_device_codes dc
-	            WHERE dc.client_id = sibling.id
-	              AND dc.user_id IS NOT NULL
-	              AND dc.status = 'approved'
-	              AND dc.expires_at > NOW()
-	              AND (
-	                dc.organization_id = ${organizationId}
-	                OR dc.granted_organization_ids @> ${pgTextArray([organizationId])}::text[]
-	              )
-	          ) grant_row
-	          ORDER BY grant_row.created_at DESC, grant_row.grant_id DESC
-	          LIMIT 1
-	        ) grant_code ON true
-	        WHERE sibling.client_name = ${target.client_name}
+	        SELECT oc.id
+	        FROM oauth_clients oc
+	        ${ownerJoins}
+	        WHERE oc.client_name = ${target.client_name}
 	          AND COALESCE(org_token.user_id, grant_code.user_id) = ${target.owner_user_id}
 	          AND (
-	            sibling.organization_id = ${organizationId}
+	            oc.organization_id = ${organizationId}
 	            OR org_token.user_id IS NOT NULL
 	            OR grant_code.user_id IS NOT NULL
 	          )
-	        ORDER BY sibling.id
+	        ORDER BY oc.id
 	      `;
 			const ids = (siblings as Array<{ id: string }>).map((r) => r.id);
 			if (ids.length > 0) targetIds = ids;

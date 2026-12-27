@@ -447,9 +447,25 @@ describe("agent list wire keys", () => {
         ('org-other', ${AGENT}, 'telegram', 'theirs-1'),
         ('org-other', ${AGENT}, 'telegram', 'theirs-2')
     `;
-    const res = await (await importAgentRoutes()).request("/");
-    const body = (await res.json()) as { agents: Array<Record<string, unknown>> };
-    expect(body.agents.find((item) => item.agentId === AGENT)?.userCount).toBe(1);
+    await sql`
+      INSERT INTO connections (organization_id, connector_key, slug, status, agent_id, credential_mode) VALUES
+        (${ORG}, 'telegram', 'counted-telegram', 'active', ${AGENT}, 'byo'),
+        (${ORG}, 'slack', 'counted-slack', 'paused', ${AGENT}, 'byo')
+    `;
+    const app = await importAgentRoutes();
+    const body = (await (await app.request("/")).json()) as { agents: Array<Record<string, unknown>> };
+    expect(body.agents.find((item) => item.agentId === AGENT)).toMatchObject({
+      userCount: 1,
+      clientCount: 1,
+      connectionCount: 2,
+      activeConnectionCount: 1,
+      platforms: ["slack", "telegram"],
+    });
+    expect(await (await app.request(`/${AGENT}`)).json()).toMatchObject({
+      clientCount: 1,
+      connectionCount: 2,
+      activeConnectionCount: 1,
+    });
   });
 
   test("GET / names what the agent last did: a reply or a run it analyzed", async () => {
