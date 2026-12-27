@@ -507,12 +507,15 @@ describe('an Automation window and a writer still open across it', () => {
         while (reading) await db.notify('arrival_axis_wake', '');
       })();
       let oldest = readFrom;
-      // Each read has a few percent chance of seeing the listener mid-wake.
-      for (let read = 0; read < 1_500; read++) {
-        oldest = Math.min(oldest, (await readArrivalHorizon(db as unknown as DbClient)).getTime());
+      try {
+        // Each read has a few percent chance of seeing the listener mid-wake.
+        for (let read = 0; read < 1_500; read++) {
+          oldest = Math.min(oldest, (await readArrivalHorizon(db as unknown as DbClient)).getTime());
+        }
+      } finally {
+        reading = false;
+        await notifying;
       }
-      reading = false;
-      await notifying;
       expect(readFrom - oldest).toBeLessThan(1_000);
     } finally {
       await unlisten();
