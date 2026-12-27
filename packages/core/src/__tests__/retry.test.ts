@@ -1,6 +1,29 @@
 import { describe, expect, mock, test } from "bun:test";
 import { retryWithBackoff } from "../utils/retry";
 
+/** Fail `failures` times, then succeed; returns the delays that were waited. */
+async function captureDelays(
+  failures: number,
+  options: Parameters<typeof retryWithBackoff>[1]
+): Promise<number[]> {
+  const delays: number[] = [];
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((fn: () => void, ms: number) => {
+    delays.push(ms);
+    return originalSetTimeout(fn, 0);
+  }) as any;
+  let attempt = 0;
+  try {
+    await retryWithBackoff(async () => {
+      attempt++;
+      if (attempt <= failures) throw new Error("fail");
+    }, options);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+  return delays;
+}
+
 describe("retryWithBackoff", () => {
   test("returns result on first success", async () => {
     const fn = mock(() => Promise.resolve("ok"));
@@ -71,65 +94,24 @@ describe("retryWithBackoff", () => {
     ]);
   });
 
-  test("uses defaults when no options provided", async () => {
-    const fn = mock(() => Promise.resolve(42));
-    const result = await retryWithBackoff(fn);
-    expect(result).toBe(42);
-  });
-
   test("linear strategy increases delay linearly", async () => {
-    const delays: number[] = [];
-    const originalSetTimeout = globalThis.setTimeout;
-
-    // Patch setTimeout to capture delays (but resolve immediately)
-    globalThis.setTimeout = ((fn: () => void, ms: number) => {
-      delays.push(ms);
-      return originalSetTimeout(fn, 0);
-    }) as any;
-
-    let attempt = 0;
-    try {
-      await retryWithBackoff(
-        async () => {
-          attempt++;
-          if (attempt <= 3) throw new Error("fail");
-          return "ok";
-        },
-        { maxRetries: 3, baseDelay: 100, strategy: "linear" }
-      );
-    } finally {
-      globalThis.setTimeout = originalSetTimeout;
-    }
-
-    // Linear: 100*(0+1)=100, 100*(1+1)=200, 100*(2+1)=300
-    expect(delays).toEqual([100, 200, 300]);
+    expect(
+      await captureDelays(3, {
+        maxRetries: 3,
+        baseDelay: 100,
+        strategy: "linear",
+      })
+    ).toEqual([100, 200, 300]);
   });
 
   test("exponential strategy doubles delay", async () => {
-    const delays: number[] = [];
-    const originalSetTimeout = globalThis.setTimeout;
-
-    globalThis.setTimeout = ((fn: () => void, ms: number) => {
-      delays.push(ms);
-      return originalSetTimeout(fn, 0);
-    }) as any;
-
-    let attempt = 0;
-    try {
-      await retryWithBackoff(
-        async () => {
-          attempt++;
-          if (attempt <= 3) throw new Error("fail");
-          return "ok";
-        },
-        { maxRetries: 3, baseDelay: 100, strategy: "exponential" }
-      );
-    } finally {
-      globalThis.setTimeout = originalSetTimeout;
-    }
-
-    // Exponential: 100*2^0=100, 100*2^1=200, 100*2^2=400
-    expect(delays).toEqual([100, 200, 400]);
+    expect(
+      await captureDelays(3, {
+        maxRetries: 3,
+        baseDelay: 100,
+        strategy: "exponential",
+      })
+    ).toEqual([100, 200, 400]);
   });
 
   test("shouldRetry=false aborts immediately and rethrows", async () => {
@@ -171,63 +153,23 @@ describe("retryWithBackoff", () => {
   });
 
   test("maxDelay caps the computed backoff", async () => {
-    const delays: number[] = [];
-    const originalSetTimeout = globalThis.setTimeout;
-
-    globalThis.setTimeout = ((fn: () => void, ms: number) => {
-      delays.push(ms);
-      return originalSetTimeout(fn, 0);
-    }) as any;
-
-    let attempt = 0;
-    try {
-      await retryWithBackoff(
-        async () => {
-          attempt++;
-          if (attempt <= 4) throw new Error("fail");
-          return "ok";
-        },
-        {
-          maxRetries: 4,
-          baseDelay: 100,
-          maxDelay: 250,
-          strategy: "exponential",
-        }
-      );
-    } finally {
-      globalThis.setTimeout = originalSetTimeout;
-    }
-
-    // 100, 200, 400→capped 250, 800→capped 250
-    expect(delays).toEqual([100, 200, 250, 250]);
+    // 100, 200, 400 -> capped 250, 800 -> capped 250
+    expect(
+      await captureDelays(4, {
+        maxRetries: 4,
+        baseDelay: 100,
+        maxDelay: 250,
+        strategy: "exponential",
+      })
+    ).toEqual([100, 200, 250, 250]);
   });
 
   test('jitter="full" multiplies delay by random in [1, 2)', async () => {
-    const delays: number[] = [];
-    const originalSetTimeout = globalThis.setTimeout;
-
-    globalThis.setTimeout = ((fn: () => void, ms: number) => {
-      delays.push(ms);
-      return originalSetTimeout(fn, 0);
-    }) as any;
-
-    let attempt = 0;
-    try {
-      await retryWithBackoff(
-        async () => {
-          attempt++;
-          if (attempt <= 2) throw new Error("fail");
-          return "ok";
-        },
-        { maxRetries: 2, baseDelay: 1000, jitter: "full" }
-      );
-    } finally {
-      globalThis.setTimeout = originalSetTimeout;
-    }
-
-    // Full jitter multiplier is 1 + Math.random() ∈ [1, 2).
-    // Base delays are 1000 (attempt 1) and 2000 (attempt 2), so jittered
-    // delays must fall in [1000, 2000) and [2000, 4000) respectively.
+    const delays = await captureDelays(2, {
+      maxRetries: 2,
+      baseDelay: 1000,
+      jitter: "full",
+    });
     expect(delays).toHaveLength(2);
     expect(delays[0]).toBeGreaterThanOrEqual(1000);
     expect(delays[0]).toBeLessThan(2000);

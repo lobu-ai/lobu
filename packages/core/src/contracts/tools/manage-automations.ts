@@ -1228,11 +1228,14 @@ export type AutomationTriggerResult = Static<
   typeof AutomationTriggerResultSchema
 >;
 
+export const ListAutomationsResultSchema = Type.Object({
+  action: Type.Literal("list"),
+  automations: Type.Array(Type.Record(Type.String(), Type.Unknown())),
+});
+export type ListAutomationsResult = Static<typeof ListAutomationsResultSchema>;
+
 export const ManageAutomationsResultSchema = Type.Union([
-  Type.Object({
-    action: Type.Literal("list"),
-    automations: Type.Array(Type.Record(Type.String(), Type.Unknown())),
-  }),
+  ListAutomationsResultSchema,
   AutomationListDueResultSchema,
   Type.Object({
     action: Type.Literal("create"),
@@ -1401,9 +1404,3 @@ export const ListAutomationsSchema = Type.Pick(ManageAutomationsSchema, [
 ]);
 
 export type ListAutomationsArgs = Static<typeof ListAutomationsSchema>;
-
-export const ListAutomationsResultSchema = Type.Object({
-  action: Type.Literal("list"),
-  automations: Type.Array(Type.Record(Type.String(), Type.Unknown())),
-});
-export type ListAutomationsResult = Static<typeof ListAutomationsResultSchema>;
