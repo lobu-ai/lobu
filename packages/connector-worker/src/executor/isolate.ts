@@ -1192,7 +1192,11 @@ export class IsolateExecutor implements SyncExecutor {
           const queued = active.chunks.shift();
           if (queued) {
             active.queuedBytes -= queued.byteLength;
-            if (active.queuedBytes <= SOCKET_QUEUE_BYTES && active.sock.isPaused()) active.sock.resume();
+            if (active.queuedBytes <= SOCKET_QUEUE_BYTES && active.sock.isPaused()) {
+              // `resume()` defers to nextTick, which Node does not drain after a call from the
+              // isolate: made here, it would wait for the next unrelated timer or I/O.
+              setImmediate(() => active.sock.resume());
+            }
             return { data: queued, done: false };
           }
           if (active.closed) {

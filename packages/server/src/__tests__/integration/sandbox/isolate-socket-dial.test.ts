@@ -90,7 +90,7 @@ it("stops receiving while the guest is not reading, and then delivers every byte
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 	try {
 		const code = await createIsolateConnectorCompiler().compileConnectorForIsolateFromSource(SLOW_READER_CONNECTOR);
-		const result = (await new IsolateExecutor({ timeoutMs: 30_000 }).execute(code, {
+		const result = (await new IsolateExecutor({ timeoutMs: 15_000 }).execute(code, {
 			mode: "query" as const,
 			query: "read",
 			config: { HOST: "127.0.0.1", PORT: String((server.address() as AddressInfo).port) },
@@ -105,7 +105,7 @@ it("stops receiving while the guest is not reading, and then delivers every byte
 	} finally {
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
-}, 40_000);
+}, 25_000);
 
 describe("socketOpen dials every validated address in resolver order", () => {
 	let server: Server;
