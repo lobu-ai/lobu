@@ -1555,31 +1555,18 @@ async function recallExactContentId(
 
 async function fetchContentSnippets(
   gate: AuthzScope,
-  workspaceSlug: string,
-  query: string | null,
-  contentLimit: number,
-  readRestrictions: EntityReadRestrictions,
-  env?: Env,
-  queryEmbedding?: number[],
-  agentId?: string,
-  minSimilarity?: number,
-  excludeWorkspaceAudit?: boolean,
-  excludeOperationalTrail?: boolean,
-  entityId?: number,
-  signal?: AbortSignal,
-  federatedPhrase?: FederatedPhrase,
-  deadlineAt?: number
+  ctx: RecallContext
 ): Promise<{ snippets: ContentSnippet[]; queryEmbeddingUnavailable: boolean; partialRecall: boolean }> {
   const result = await searchContentByText(
-    query,
+    ctx.query,
     {
       organization_id: gate.organizationId,
-      signal,
-      deadline_at: deadlineAt,
-      federatedPhrase,
-      ...(entityId != null && { entity_id: entityId }),
-      ...(excludeWorkspaceAudit && { exclude_workspace_audit: true }),
-      ...(excludeOperationalTrail && { exclude_operational_trail: true }),
+      signal: ctx.signal,
+      deadline_at: ctx.deadlineAt,
+      federatedPhrase: ctx.federatedPhrase,
+      ...(ctx.entityId != null && { entity_id: ctx.entityId }),
+      ...(ctx.excludeWorkspaceAudit && { exclude_workspace_audit: true }),
+      ...(ctx.excludeOperationalTrail && { exclude_operational_trail: true }),
       // Recall is a memory surface, not an ops console: internal tool-invocation
       // audit rows and config/lifecycle state-change rows only title-match into
       // noise here (duplicate Automation titles, "query_sql completed" for an
@@ -1602,8 +1589,8 @@ async function fetchContentSnippets(
       },
       // An agent's or Automation's record read blocks withhold linked events
       // from the candidate set, so a blocked event cannot take a recall slot.
-      read_restrictions: readRestrictions,
-      limit: contentLimit,
+      read_restrictions: ctx.readRestrictions,
+      limit: ctx.contentLimit,
       // The caller's `min_similarity` is the advertised recall floor (schema:
       // 0.0-1.0, default 0.3). It used to be hardcoded to 0.4 here, so the knob
       // was completely inert: sweeping 0 → 1.0 never changed the result set, and
@@ -1611,9 +1598,9 @@ async function fetchContentSnippets(
       // rather than defaulting here — `search-path.ts` already applies the SAME
       // documented 0.3 (and clamps it to [0,1]); a second copy of the constant
       // could silently drift from the one that actually reaches the SQL.
-      min_similarity: minSimilarity,
-      query_embedding: queryEmbedding,
-      agent_id: agentId,
+      min_similarity: ctx.minSimilarity,
+      query_embedding: ctx.queryEmbedding,
+      agent_id: ctx.contentAgentId,
       // Recall wants the most *relevant* matching content, not the most recent.
       // This also opts into the bounded recall-only candidate path (the implicit
       // default is a chronological date feed).
@@ -1624,7 +1611,7 @@ async function fetchContentSnippets(
       // title + text) would otherwise fill every recall slot.
       collapse_identical_content: true,
     },
-    env
+    ctx.env
   );
 
   const snippets = result.content.map((c) => {
@@ -1658,8 +1645,8 @@ async function fetchContentSnippets(
       // `combined_score` is the SQL ranking key; Postgres numeric arrives as a string.
       match_score: Number(c.combined_score ?? 0),
       entity_ids: Array.isArray(c.entity_ids) ? c.entity_ids.map(Number) : [],
-      workspace_slug: workspaceSlug,
-      workspace_slugs: [workspaceSlug],
+      workspace_slug: ctx.workspaceSlug,
+      workspace_slugs: [ctx.workspaceSlug],
     };
   });
   return {
@@ -2212,23 +2199,7 @@ export async function gatherLocalRecall(
   // The bounded reads stop themselves. This also releases an arm that is held
   // up by one of its small unbounded lookups.
   const { signal } = searchReadBounds(lifetime);
-  const contentPromise = fetchContentSnippets(
-    gate,
-    ctx.workspaceSlug,
-    ctx.query,
-    ctx.contentLimit,
-    ctx.readRestrictions,
-    ctx.env,
-    ctx.queryEmbedding,
-    ctx.contentAgentId,
-    ctx.minSimilarity,
-    ctx.excludeWorkspaceAudit,
-    ctx.excludeOperationalTrail,
-    ctx.entityId,
-    ctx.signal,
-    ctx.federatedPhrase,
-    deadlineAt
-  );
+  const contentPromise = fetchContentSnippets(gate, { ...ctx, deadlineAt });
   const conversationPromise = shouldSearchConversation
     ? fetchConversationSnippets(gate, ctx.workspaceSlug, ctx.query as string, ctx.contentLimit, lifetime)
     : Promise.resolve(null);
@@ -2891,56 +2862,45 @@ async function searchWorkspaceImpl(
 // tenants' activity volumes through aggregate counts. Each count is
 // gated on `e.organization_id = $callerOrg` so we return zeros for
 // cross-org rows. Connection counts additionally apply per-user visibility.
-function entitySelectColumns(callerOrgParamIdx: number, scope: AuthzScope, readableSql: string, childReadPredicate = 'TRUE'): string {
+function entitySelectColumns(callerOrgParamIdx: number, readableSql: string, childReadPredicate = 'TRUE'): string {
   const ownOrg = `e.organization_id = $${callerOrgParamIdx}`;
-  const connectionVisibility = compileConnectionRowVisibility(scope, 'cn');
   return `
   e.id, e.organization_id, e.name, et.slug AS entity_type, e.slug, e.metadata, pe.id AS parent_id,
   pe.name as parent_name, pe.slug as parent_slug, pet.slug as parent_entity_type,
   CASE WHEN ${ownOrg} THEN
-    COALESCE((
+    (
       SELECT COUNT(*) FROM (
         SELECT 1 FROM current_event_records ev
         WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')}
           AND ev.organization_id = e.organization_id ${readableSql}
         LIMIT ${CONTENT_COUNT_PROBE_LIMIT}
       ) content_probe
-    ), 0)
+    )
   ELSE 0 END as content_count,
+  COALESCE(connection_counts.total, 0) as connection_count,
+  COALESCE(connection_counts.active, 0) as active_connection_count,
   CASE WHEN ${ownOrg} THEN
-    COALESCE((
-      SELECT COUNT(DISTINCT cn.connector_key)
-      FROM feeds f
-      JOIN connections cn ON cn.id = f.connection_id
-      WHERE e.id = ANY(f.entity_ids)
-        AND f.organization_id = e.organization_id
-        AND cn.organization_id = e.organization_id
-        AND f.deleted_at IS NULL
-        AND cn.deleted_at IS NULL
-        ${connectionVisibility}
-    ), 0)
-  ELSE 0 END as connection_count,
-  CASE WHEN ${ownOrg} THEN
-    COALESCE((
-      SELECT COUNT(DISTINCT cn.connector_key)
-      FROM feeds f
-      JOIN connections cn ON cn.id = f.connection_id
-      WHERE e.id = ANY(f.entity_ids)
-        AND f.organization_id = e.organization_id
-        AND cn.organization_id = e.organization_id
-        AND f.deleted_at IS NULL
-        AND cn.deleted_at IS NULL
-        ${connectionVisibility}
-        AND cn.status = 'active'
-    ), 0)
-  ELSE 0 END as active_connection_count,
-  CASE WHEN ${ownOrg} THEN
-    COALESCE((SELECT COUNT(*) FROM entities c WHERE c.parent_id = e.id AND c.organization_id = e.organization_id AND c.deleted_at IS NULL AND ${childReadPredicate}), 0)
+    (SELECT COUNT(*) FROM entities c WHERE c.parent_id = e.id AND c.organization_id = e.organization_id AND c.deleted_at IS NULL AND ${childReadPredicate})
   ELSE 0 END as children_count,
   CASE WHEN ${ownOrg} THEN
-    COALESCE((SELECT COUNT(*) FROM automations i WHERE e.id = ANY(i.entity_ids) AND i.organization_id = e.organization_id), 0)
+    (SELECT COUNT(*) FROM automations i WHERE e.id = ANY(i.entity_ids) AND i.organization_id = e.organization_id)
   ELSE 0 END as automation_count`;
 }
+
+/** Connector counts for {@link entitySelectColumns}. Join it only where the page is already bounded. */
+const connectionCountsJoinSql = (callerOrgParamIdx: number, scope: AuthzScope) => `
+  LEFT JOIN LATERAL (
+    SELECT COUNT(DISTINCT cn.connector_key) AS total,
+      COUNT(DISTINCT cn.connector_key) FILTER (WHERE cn.status = 'active') AS active
+    FROM feeds f
+    JOIN connections cn ON cn.id = f.connection_id
+    WHERE e.id = ANY(f.entity_ids)
+      AND f.organization_id = e.organization_id
+      AND cn.organization_id = e.organization_id
+      AND f.deleted_at IS NULL
+      AND cn.deleted_at IS NULL
+      ${compileConnectionRowVisibility(scope, 'cn')}
+  ) connection_counts ON e.organization_id = $${callerOrgParamIdx}`;
 
 const entityJoinsSql = (parentReadPredicate = 'TRUE') => `
   FROM entities e
@@ -3086,7 +3046,7 @@ async function queryEntities(
   // flag is on (default), so an agent looking up "Apple" finds tenant-local
   // and canonical hits in one call. The result row carries the org_id so the
   // agent can tell which is which. The same param index is reused by the
-  // count subqueries in entitySelectColumns(orgParamIdx, scope), which gate
+  // counts in entitySelectColumns and connectionCountsJoinSql, which gate
   // operational counts (events, connections, automations) on caller-org rows
   // so cross-org public results don't leak other tenants' activity.
   const includePublic = args.include_public_catalogs ?? true;
@@ -3192,9 +3152,10 @@ async function queryEntities(
   const rows = await boundedQuery<EntityQueryRow>(
     getDb(),
     `WITH page AS (${page})
-    SELECT ${entitySelectColumns(orgParamIdx, scope, readable, childReadPredicate)}, page.match_score,
+    SELECT ${entitySelectColumns(orgParamIdx, readable, childReadPredicate)}, page.match_score,
       '${matchReason}' AS match_reason, page.vector_similarity
     ${entityJoinsSql(parentReadPredicate)} JOIN page ON page.id = e.id
+    ${connectionCountsJoinSql(orgParamIdx, scope)}
     ORDER BY (e.organization_id = $${orgParamIdx}) DESC, page.match_score DESC, e.id ASC`,
     params,
     searchReadBounds(lifetime)
@@ -3259,8 +3220,9 @@ async function fetchEntityById(
   const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
   const rows = await boundedQuery<EntityQueryRow>(
     getDb(),
-    `SELECT ${entitySelectColumns(2, scope, readable, childReadPredicate)}
+    `SELECT ${entitySelectColumns(2, readable, childReadPredicate)}
     ${entityJoinsSql(parentReadPredicate)}
+    ${connectionCountsJoinSql(2, scope)}
     ${readableEntityByIdSql(readPredicate)}`,
     params,
     searchReadBounds(lifetime)

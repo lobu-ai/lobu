@@ -527,9 +527,7 @@ async function sdkMethodSearch(
 		// case-sensitive prefix match would misreport those as hidden.
 		const prefix = `${lower}.`;
 		const ns = catalog.filter(([p]) => p.toLowerCase().startsWith(prefix));
-		const topLevel = catalog.filter(([p]) => p.toLowerCase() === lower);
-		const combined = [...topLevel, ...ns];
-		if (combined.length === 0) {
+		if (ns.length === 0) {
 			const hiddenNs = Object.entries(SDK_DISCOVERY_METADATA).filter(([p]) =>
 				p.toLowerCase().startsWith(prefix)
 			);
@@ -553,14 +551,14 @@ async function sdkMethodSearch(
 				hiddenNamespaceNote = `${lower}.* exists (${hiddenNs.length} method(s), access: ${accessLabels}) but none are visible${mode === "read" ? " in mode='read'" : ""} at your tier. ${nextStep ?? ""}`.trim();
 			}
 		}
-		if (combined.length > 0) {
+		if (ns.length > 0) {
 			return {
 				query,
-				match_count: combined.length,
-				results: combined.slice(0, limit).map(([p, m]) => renderListLine(p, m)),
+				match_count: ns.length,
+				results: ns.slice(0, limit).map(([p, m]) => renderListLine(p, m)),
 				notes:
-					combined.length > limit
-						? `${combined.length - limit} more matches; raise \`limit\` or refine the query.`
+					ns.length > limit
+						? `${ns.length - limit} more matches; raise \`limit\` or refine the query.`
 						: mode === "read"
 							? "Showing query_sdk-safe methods only. Pass mode='full' for write/admin methods."
 							: undefined,
@@ -607,21 +605,11 @@ async function sdkMethodSearch(
 	}
 
 	if (matches.length === 0) {
-		// Connector intent-search is handled by the sdkSearchImpl wrapper, which
-		// merges live-connector hits ahead of these method results — so a
-		// zero-method query like "website" still returns the connector.
-		const hiddenExact = METADATA_BY_LOWER_PATH.get(lower);
-		const existsButHidden = hiddenExact
-			? hiddenMethodNote(hiddenExact[0], hiddenExact[1], mode, policyDenied, ctx)
-			: undefined;
 		return {
 			query,
 			match_count: 0,
 			results: [],
-			notes:
-				hiddenNamespaceNote ??
-				existsButHidden ??
-				noNameMatchNote(mode),
+			notes: hiddenNamespaceNote ?? noNameMatchNote(mode),
 		};
 	}
 
