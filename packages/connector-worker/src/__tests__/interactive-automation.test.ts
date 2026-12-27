@@ -2,7 +2,6 @@ import { afterEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import type { AutomationPollPayload, PollResponse } from '@lobu/core/contracts/worker/protocol';
 import { executeAutomationRun, isInteractiveSessionEligible } from '../daemon/automation.js';
 import { executeRun } from '../daemon/executor.js';
-import { executeRun } from '../daemon/executor.js';
 import { WorkerHttpError } from '../daemon/client.js';
 import * as interactive from '../daemon/interactive-session.js';
 import { resolveDaemonWorkerId } from '../daemon/start.js';

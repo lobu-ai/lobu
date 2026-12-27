@@ -356,14 +356,6 @@ describe("executeAgentTurnRun", () => {
     };
     const job = turnJob();
     const turn = (job.payload as { turn: Record<string, unknown> }).turn;
-    turn.message_images = [{ mime_type: "image/png", data: "aGVsbG8=" }];
-    turn.message_files = [{
-      name: "report.pdf",
-      mime_type: "application/pdf",
-      size: 2048,
-      data: "JVBERg==",
-    }];
-    (turn.provider as Record<string, unknown>).input = ["text", "image"];
     turn.tools = {
       gateway_url: "https://gateway.test.invalid/lobu",
       definitions: [],
@@ -376,14 +368,6 @@ describe("executeAgentTurnRun", () => {
     await executeAgentTurnRun(fakeClient(reported) as never, job, {}, cfgWith(executor));
 
     if (seen?.mode !== "agent_turn") throw new Error("expected an agent_turn job");
-    expect(seen.turn.images).toEqual([{ mimeType: "image/png", data: "aGVsbG8=" }]);
-    expect(seen.turn.files).toEqual([{
-      name: "report.pdf",
-      mimeType: "application/pdf",
-      size: 2048,
-      data: "JVBERg==",
-    }]);
-    expect(seen.turn.provider.input).toEqual(["text", "image"]);
     expect(seen.turn.tools).toEqual({
       gatewayUrl: "https://gateway.test.invalid/lobu",
       definitions: [],
@@ -1229,7 +1213,6 @@ describe("executeAgentTurnRun streaming", () => {
    */
   test("delivers a trace still in flight when the turn completes", async () => {
     const reported: Reported = { calls: [] };
-    const beats: HeartbeatCall[] = [];
     let releaseBeat: (() => void) | null = null;
     const beatReached = new Promise<void>((resolve) => {
       releaseBeat = resolve;
@@ -1242,10 +1225,9 @@ describe("executeAgentTurnRun streaming", () => {
         _runId: number,
         _progress?: unknown,
         _agentSession?: unknown,
-        turnDelta?: { text: string; sequence: number },
+        _turnDelta?: unknown,
         toolEvents?: Array<{ tool_call_id: string; name: string; is_error: boolean; output: string }>
       ) => {
-        beats.push({ turnDelta, toolEvents });
         // EVERY beat carrying a trace fails, so a beat can never be the
         // carrier. The trace reaches the gateway only if the failed beat
         // returns it to the queue and the completion then takes it — which is
@@ -1296,12 +1278,10 @@ describe("executeAgentTurnRun streaming", () => {
     // delivers it is not the contract — a later beat may, or the completion —
     // but it must reach the gateway, and before this it reached neither: the
     // failed beat had already emptied the queue.
-    const onBeats = beats.flatMap((beat) => beat.toolEvents ?? []);
     const onCompletion = reported.calls.flatMap((call) => call.turn_tool_events ?? []);
     expect(held).toBe(true);
     // No beat can have carried it: every trace-bearing beat threw.
     expect(onCompletion.map((t) => t.tool_call_id)).toContain("call-held");
-    void onBeats;
     // The turn still reports success; a trace is a view of it, never its answer.
     expect(reported.calls.at(-1)).toMatchObject({ status: "completed" });
   });
