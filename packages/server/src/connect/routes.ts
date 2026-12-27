@@ -1237,29 +1237,15 @@ async function handleOAuthCallback(
       // Stamp Jira cloud_id via atomic JSONB merge so a concurrent replica
       // updating webhook state is not clobbered by a full
       // config rewrite. Drop prior site keys then || the patch.
-      if (jiraSite) {
-        const sitePatch = jiraSiteConfigPatch(jiraSite);
-        await tx`
-          UPDATE connections
-          SET account_id = ${connectionAccountStamp(tx, { organizationId: tokenRow.organization_id,
-                connectorKey: tx`connections.connector_key`, connectionId: tokenRow.connection_id, account: resolvedAccountId })},
-              auth_profile_id = COALESCE(${authProfileId ?? null}, auth_profile_id),
-              status = CASE WHEN status = 'paused' THEN status ELSE 'active' END,
-              error_message = CASE WHEN status = 'paused' THEN error_message ELSE NULL END,
-              visibility = CASE WHEN ${forcePrivate} THEN 'private' ELSE visibility END,
-              display_name = COALESCE(display_name, ${displayNameOverride}),
-              config = (
+      const jiraColumns = jiraSite
+        ? tx`config = (
                 (COALESCE(config, '{}'::jsonb)
                   - 'cloud_id' - 'site_cloud_id' - 'site_url' - 'site_name' - 'accessible_sites')
-                || ${tx.json(sitePatch)}::jsonb
+                || ${tx.json(jiraSiteConfigPatch(jiraSite))}::jsonb
               ),
-              external_tenant_id = COALESCE(${jiraSite.cloudId}, external_tenant_id),
-              updated_at = NOW()
-          WHERE id = ${tokenRow.connection_id}
-            AND organization_id = ${tokenRow.organization_id}
-        `;
-      } else {
-        await tx`
+              external_tenant_id = COALESCE(${jiraSite.cloudId}, external_tenant_id),`
+        : tx``;
+      await tx`
           UPDATE connections
           SET account_id = ${connectionAccountStamp(tx, { organizationId: tokenRow.organization_id,
                 connectorKey: tx`connections.connector_key`, connectionId: tokenRow.connection_id, account: resolvedAccountId })},
@@ -1268,12 +1254,11 @@ async function handleOAuthCallback(
               error_message = CASE WHEN status = 'paused' THEN error_message ELSE NULL END,
               visibility = CASE WHEN ${forcePrivate} THEN 'private' ELSE visibility END,
               display_name = COALESCE(display_name, ${displayNameOverride}),
+              ${jiraColumns}
               updated_at = NOW()
           WHERE id = ${tokenRow.connection_id}
             AND organization_id = ${tokenRow.organization_id}
         `;
-      }
-
     }
 
     await tx`

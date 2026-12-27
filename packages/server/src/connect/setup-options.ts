@@ -12,6 +12,7 @@ import {
   resolveAppInstallCredentials,
   trustedAppInstallationMethod,
 } from '../gateway/installation/app-install-credentials';
+import { readResponseTextWithLimit } from '../utils/bounded-response';
 import { isCloudMode } from '../utils/cloud-mode';
 import { resolveCloudOrigin } from './cloud-credential';
 import {
@@ -99,22 +100,9 @@ export async function fetchCloudSetupOptions(
   });
   if (!response.ok) throw new Error('Cloud setup discovery unavailable');
   // Public metadata stays bounded even if a configured upstream misbehaves.
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error('Cloud setup discovery returned no body');
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > 65536) throw new Error('Cloud setup response too large');
-      chunks.push(value);
-    }
-  } finally {
-    await reader.cancel();
-  }
-  const result: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  const result: unknown = JSON.parse(
+    await readResponseTextWithLimit(response, 65536, 'Cloud setup response too large')
+  );
   if (
     !Value.Check(ConnectionSetupOptionsSchema, result) ||
     result.connector_key !== connectorKey ||
