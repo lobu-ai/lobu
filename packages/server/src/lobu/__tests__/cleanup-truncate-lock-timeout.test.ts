@@ -82,7 +82,7 @@ describe('truncateAllTables — blocked-lock timeout (#2818)', () => {
         const startedAt = performance.now();
         let caught: (Error & { code?: string }) | null = null;
         try {
-          await truncateAllTables(owner, `"${PROBE_TABLE}"`, canDisableTriggers);
+          await truncateAllTables(owner, `"${PROBE_TABLE}"`, canDisableTriggers, 300);
         } catch (err) {
           caught = err as Error & { code?: string };
         } finally {

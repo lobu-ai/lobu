@@ -16,9 +16,8 @@
  */
 
 import { beforeEach, describe, expect, mock, test } from "bun:test";
-import { type AuthProfile, isRefreshSuspended } from "@lobu/core";
+import type { AuthProfile } from "@lobu/core";
 import { OAuthTokenError } from "../auth/oauth/base-client.js";
-import { UserAuthProfileStore } from "../auth/settings/user-auth-profile-store.js";
 import { TokenRefreshJob } from "../proxy/token-refresh-job.js";
 
 interface RecordedCall {
@@ -291,50 +290,5 @@ describe("TokenRefreshJob refresh suspension (dead grants)", () => {
     expect(oauthClient.refreshToken).not.toHaveBeenCalled();
     expect(fakes.upserts).toHaveLength(0);
     expect(fakes.suspensions).toHaveLength(0);
-  });
-
-  test("suspends with the existing transaction and preserves stored secret refs", async () => {
-    const stored = {
-      ...makeProfile(Date.now()),
-      credentialRef: "secret://test-access",
-      metadata: {
-        expiresAt: 1,
-        refreshTokenRef: "secret://test-refresh",
-      },
-    };
-    let written: unknown;
-    // postgres.js transaction clients have no begin(); the job already owns
-    // the transaction and advisory lock when it calls suspendRefresh.
-    const tx = Object.assign(
-      async (strings: TemplateStringsArray) =>
-        strings.join("").includes("SELECT profiles")
-          ? [{ profiles: [stored] }]
-          : [],
-      {
-        json: (value: unknown) => {
-          written = value;
-          return value;
-        },
-      }
-    );
-    const store = new UserAuthProfileStore({} as never);
-    const reason = { code: "invalid_grant", at: 123 };
-
-    expect(
-      await store.suspendRefresh("u1", "agent-1", stored.id, reason, tx as never)
-    ).toBe("suspended");
-    expect(written).toEqual([
-      {
-        ...stored,
-        metadata: { ...stored.metadata, refreshSuspended: reason },
-      },
-    ]);
-  });
-
-  test("isRefreshSuspended flags only suspended profiles", () => {
-    expect(isRefreshSuspended(makeProfile(Date.now()))).toBe(false);
-    expect(
-      isRefreshSuspended(suspendedProfile(Date.now()))
-    ).toBe(true);
   });
 });

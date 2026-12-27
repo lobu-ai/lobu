@@ -834,29 +834,14 @@ describe("slack channel visibility gate (e2e via search_memory)", () => {
     // The Slack link is a separate real mechanism (Connect-my-DM / email claim);
     // attach it so the channel member collapses onto Carol's $member.
     const sql = getTestDb();
-    const memberRows = await sql<{ entity_id: number }>`
+    const [identity] = await sql<{ entity_id: number }>`
       SELECT entity_id FROM entity_identities
       WHERE organization_id = ${org.id}
-        AND namespace = 'email' AND identifier = 'carol@acme.test'
+        AND namespace = 'auth_user_id' AND identifier = ${carol.id}
         AND deleted_at IS NULL
-      LIMIT 1
     `;
-    // The email identity is written by ensureMemberEntity-adjacent provisioning;
-    // fall back to looking the member up by metadata if email identity is absent.
-		let memberEntityId: number | null =
-			memberRows.length > 0 ? Number(memberRows[0].entity_id) : null;
-    if (memberEntityId === null) {
-      const byMeta = await sql<{ id: number }>`
-        SELECT e.id FROM entities e
-        JOIN entity_types et ON et.id = e.entity_type_id AND et.slug = '$member'
-        WHERE e.organization_id = ${org.id}
-          AND e.metadata->>'email' = 'carol@acme.test'
-          AND e.deleted_at IS NULL
-        LIMIT 1
-      `;
-      memberEntityId = byMeta.length > 0 ? Number(byMeta[0].id) : null;
-    }
-    expect(memberEntityId).not.toBeNull();
+    expect(identity, "ensureMemberEntity wrote no auth_user_id identity").toBeDefined();
+    const memberEntityId = Number(identity.entity_id);
 		const combined = normalizeSlackUserId(TEAM, "U01CAROL");
     await sql`
       INSERT INTO entity_identities (organization_id, entity_id, namespace, identifier, source_connector)

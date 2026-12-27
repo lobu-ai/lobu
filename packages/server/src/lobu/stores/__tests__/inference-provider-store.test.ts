@@ -5,7 +5,7 @@
  * list → read-key → merge-capabilities → soft-delete → recreate cycle.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import {
   cleanupTestDatabase,
   getTestDb,
@@ -36,11 +36,6 @@ const ORG = 'org-inference-test';
 describe('inference-provider store', () => {
   beforeEach(async () => {
     await cleanupTestDatabase();
-  });
-
-  afterEach(async () => {
-    const db = getTestDb();
-    await db`TRUNCATE inference_providers, agent_secrets`;
   });
 
   it('runs the full create → list → read → update → delete → recreate cycle', async () => {
@@ -346,11 +341,6 @@ describe('inference-provider health writeback', () => {
 
   beforeEach(async () => {
     await cleanupTestDatabase();
-  });
-
-  afterEach(async () => {
-    const db = getTestDb();
-    await db`TRUNCATE inference_providers, agent_secrets`;
   });
 
   it('marks a failing provider and surfaces the reason on the list', async () => {

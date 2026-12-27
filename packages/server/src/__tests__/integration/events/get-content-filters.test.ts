@@ -248,6 +248,7 @@ describe('getContent > org-wide entity_types filter', () => {
   let personEventId: number;
   let companyEventId: number;
   let unlinkedEventId: number;
+  let foreignEntityEventId: number;
 
   beforeAll(async () => {
     const seeded = await seedOwnerOrg('Entity Types Filter Org', 'entity-types-filter@example.com');
@@ -286,6 +287,18 @@ describe('getContent > org-wide entity_types filter', () => {
         organization_id: org.id,
       })
     ).id;
+    const foreignPerson = await createTestEntity({
+      name: 'Bob',
+      entity_type: 'person',
+      organization_id: (await createTestOrganization({ name: 'Other Entity Types Org' })).id,
+    });
+    foreignEntityEventId = (
+      await createTestEvent({
+        entity_ids: [foreignPerson.id],
+        content: 'Event linked to another workspace entity',
+        organization_id: org.id,
+      })
+    ).id;
   });
 
   it('returns only events linked to entities of the selected type slugs', async () => {
@@ -304,6 +317,7 @@ describe('getContent > org-wide entity_types filter', () => {
     expect(ids).toContain(personEventId);
     expect(ids).not.toContain(companyEventId);
     expect(ids).not.toContain(unlinkedEventId);
+    expect(ids).not.toContain(foreignEntityEventId);
   });
 
   it('matches any of multiple selected entity type slugs', async () => {

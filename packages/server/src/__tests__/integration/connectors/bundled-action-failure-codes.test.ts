@@ -22,7 +22,7 @@ import { createAuthProfile } from "../../../utils/auth-profiles";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import { createTestConnection, createTestConnectorDefinition, seedOwnerContext } from "../../setup/test-fixtures";
-import { post } from "../../setup/test-helpers";
+import { captureOperationFailures, post } from "../../setup/test-helpers";
 import { serveWorkerJobs } from "../../setup/worker-poll";
 
 const GOOGLE = { google_drive: GoogleDriveConnector, google_gmail: GmailConnector, youtube: YouTubeConnector };
@@ -169,8 +169,7 @@ describe("the code a bundled connector's failed action is recorded under", () =>
 
 	/** Run one action, with the paired browser answering its Chrome steps, and return what was recorded about it. */
 	async function run(source: Source, operation_key: string, input: Record<string, unknown>, browser?: (step: string) => StepReport) {
-		const write = vi.spyOn(process.stdout, "write");
-		try {
+		const { result, recorded } = await captureOperationFailures(async () => {
 			const executing = manageOperations(
 				{ action: "execute", connection_id: connections[source], operation_key, input }, {} as Env, ctx,
 			) as Promise<Record<string, unknown>>;
@@ -189,15 +188,10 @@ describe("the code a bundled connector's failed action is recorded under", () =>
 					},
 				});
 			}
-			const result = await executing;
-			const issue = write.mock.calls.map(([line]) => String(line)).join("").split("\n")
-				.filter((line) => line.includes('"operation_failure"'))
-				.map((line) => JSON.parse(line.slice(line.indexOf("{"))))
-				.find((line) => line.run_id === result.run_id);
-			return { status: result.status, code: result.error_code, message: result.error_message, kind: issue?.error_kind };
-		} finally {
-			write.mockRestore();
-		}
+			return executing;
+		});
+		const issue = recorded.find((record) => record.run_id === result.run_id);
+		return { status: result.status, code: result.error_code, message: result.error_message, kind: issue?.error_kind };
 	}
 
 	it.each([

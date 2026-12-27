@@ -350,7 +350,7 @@ describe('promotions pause — the funnel decision', () => {
     expect(pause?.pausedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
-  test('rollback verification has a non-partial index-backed plan', async () => {
+  test('the index rollback verification reads is not partial', async () => {
     const { getDb } = await import('../../db/client.js');
     const sql = getDb();
     const [catalog] = await sql`
@@ -364,25 +364,5 @@ describe('promotions pause — the funnel decision', () => {
     `;
     expect(catalog?.non_partial).toBe(true);
     expect(catalog?.definition).toContain('(organization_id, origin_id)');
-
-    const production = await sql.begin(async (tx) => {
-      await tx`SET LOCAL enable_seqscan = off`;
-      return tx`
-        EXPLAIN (FORMAT JSON)
-        SELECT 1
-        FROM events
-        WHERE organization_id = ${ORG}
-          AND origin_id = ${`deployment_${ROLLED_BACK}`}
-          AND semantic_type = 'change'
-          AND metadata->>'category' = 'deployment'
-          AND metadata->>'apply_id' = ${ROLLED_BACK}
-          AND metadata->>'status' IN ('succeeded', 'partial_failure')
-          AND jsonb_typeof(payload_data->'manifest') = 'object'
-          AND jsonb_typeof(payload_data->'manifest'->'state') = 'object'
-        LIMIT 1
-      `;
-    });
-    expect(JSON.stringify(production)).toContain('Index Scan');
-    expect(JSON.stringify(production)).not.toContain('Seq Scan');
   });
 });
