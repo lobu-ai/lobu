@@ -369,6 +369,9 @@ secretName: ""
 
 # Database settings (for connecting to CNPG cluster)
 database:
+  # If set, overrides DATABASE_URL from secret
+  host: ""
+  port: 5432
   name: "app"  # Database name (required when usePooler=true)
   # Secret containing database credentials (from CNPG)
   existingSecret: ""
