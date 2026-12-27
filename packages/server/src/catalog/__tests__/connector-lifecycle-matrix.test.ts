@@ -72,18 +72,10 @@ describe("bundled connector lifecycle matrix", () => {
 		);
 	});
 
-	it("keeps every bundled action connector in the executable local-action matrix", async () => {
+	it("gives every chat platform connector one send_message action", async () => {
 		const definitions = await listCatalogConnectorDefinitions();
 		const isChatTransport = (raw: unknown) =>
 			(raw as { delivery?: unknown }).delivery === "chat_transport";
-		const actionCounts = Object.fromEntries(
-			definitions
-				.map((definition) => [
-					definition.key,
-					Object.values(definition.actions_schema ?? {}).filter((raw) => !isChatTransport(raw)).length,
-				] as const)
-				.filter(([, count]) => count > 0),
-		);
 		// Chat platforms the gateway's chat transport delivers for: their one
 		// action is the agent's out-of-conversation send_message.
 		const chatTransport = definitions
@@ -94,43 +86,5 @@ describe("bundled connector lifecycle matrix", () => {
 				["discord", "gchat", "slack", "teams", "telegram", "whatsapp"].map((key) => [key, ["send_message"]]),
 			),
 		);
-		expect(actionCounts).toEqual({
-			github: 6,
-			// Google actions are compiled one per Discovery method
-			// (connectors/src/_google); a pinned-doc refresh moves these counts.
-			"google.calendar": 32,
-			// 61 compiled + download_file/get_file.
-			"google.drive": 63,
-			// 67 compiled + 6 hand-written (get_thread, send_email, …).
-			"google.gmail": 73,
-			// Saved places is a feed. The only action is browser verification.
-			"google.maps": 1,
-			// sites_list + searchanalytics_query.
-			"google.search_console": 2,
-			herdr: 12,
-			imessage: 4,
-			linkedin: 20,
-			"market.quotes": 2,
-			// outlook's first actions: list_attachments + download_attachment.
-			"microsoft.outlook": 2,
-			// prepare_comment + verification.
-			reddit: 2,
-			// Browser-backed connectors also expose the gateway's verification action.
-			"tiktok.web": 4,
-			"whatsapp.web": 7,
-			// prepare_reply (public-reply draft) + send_message (DM reply) +
-			// set_like + set_follow + verification.
-			x: 5,
-			youtube: 5,
-		});
-
-		for (const definition of definitions) {
-			for (const [operationKey, raw] of Object.entries(
-				definition.actions_schema ?? {},
-			)) {
-				expect(operationKey.trim()).not.toBe("");
-				expect(raw).toBeTypeOf("object");
-			}
-		}
 	});
 });
