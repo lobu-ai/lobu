@@ -19,7 +19,7 @@ export function buildCatalogNamespace(
 	const { method } = createActionCaller(manageCatalog, env, ctx, "catalog");
 
 	return {
-		listCatalog: method("list_catalog", { publicMethod: "listCatalog" }),
-		listInstalled: method("list_installed", { publicMethod: "listInstalled" }),
+		listCatalog: method("list_catalog"),
+		listInstalled: method("list_installed"),
 	};
 }

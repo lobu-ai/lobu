@@ -50,12 +50,12 @@ export function buildInferenceProvidersNamespace(
 		"inferenceProviders",
 	);
 	return {
-		list: method("list", { publicMethod: "list" }),
-		create: method("create", { publicMethod: "create" }),
-		update: method("update", { publicMethod: "update" }),
-		setDefault: method("set_default", { publicMethod: "setDefault" }),
-		setCapability: method("set_capability", { publicMethod: "setCapability" }),
-		rotateKey: method("rotate_key", { publicMethod: "rotateKey" }),
-		delete: method("delete", { publicMethod: "delete" }),
+		list: method("list"),
+		create: method("create"),
+		update: method("update"),
+		setDefault: method("set_default"),
+		setCapability: method("set_capability"),
+		rotateKey: method("rotate_key"),
+		delete: method("delete"),
 	};
 }
