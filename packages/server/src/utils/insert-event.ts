@@ -361,7 +361,9 @@ async function findCurrentEventByOrigin(
 ): Promise<
   | {
       id: number;
-      entity_ids: number[] | string | null;
+      entity_ids: number[] | null;
+      origin_id: string;
+      created_at: string;
       title: string | null;
       payload_text: string | null;
       payload_type: string;
@@ -388,7 +390,7 @@ async function findCurrentEventByOrigin(
   if (!params.connectionId || !params.originId) return undefined;
 
   const rows = await sql`
-    SELECT e.id, e.entity_ids, e.title, e.payload_text, e.payload_type, e.payload_data, e.payload_template,
+    SELECT e.id, e.entity_ids, e.origin_id, e.created_at, e.title, e.payload_text, e.payload_type, e.payload_data, e.payload_template,
            e.attachments, e.author_name, e.source_url, e.occurred_at, e.semantic_type, e.origin_type,
            e.metadata, e.score, e.origin_parent_id, e.interaction_type, e.interaction_status,
            e.interaction_input_schema, e.interaction_input, e.interaction_output, e.interaction_error
@@ -840,60 +842,32 @@ export async function insertEvent(
           !existingHasRawBrowserParent &&
           isSemanticallyEqual(existing, params)
         ) {
-          // Reread before touching the embedding. If the row got
-          // deleted / tombstoned between findCurrentEventByOrigin and
-          // here, upsertEmbedding would FK-fail instead of letting us
-          // fall through cleanly to a fresh insert (CodeRabbit catch
-          // on PR #780).
-          const existingRows = await activeSql`
-            SELECT id, entity_ids, origin_id, title, semantic_type, created_at
-            FROM events
-            WHERE id = ${existing.id}
-            LIMIT 1
-          `;
-          const existingRow = existingRows[0] as InsertedEvent | undefined;
-          if (existingRow) {
-            await upsertEmbedding(
-              existingRow.id,
-              params.embedding,
-              params.embeddingModel,
-              activeSql
-            );
-            // Durable content matched, so no new version is warranted. Volatile
-            // observations may still have moved; reconcile them on this row.
-            const stateWritten = await applyVolatileState(
-              existingRow.id,
-              { metadata: existing.metadata ?? null, score: existing.score ?? null },
-              params,
-              activeSql
-            );
-            if (stateWritten && notifyContentChange) {
-              await notifyEventContentChanged(activeSql, existingRow.id);
-            }
-            const settled = {
-              ...existingRow,
-              change: (stateWritten ? 'state_updated' : 'unchanged') as
-                | 'state_updated'
-                | 'unchanged',
-            };
-            await options?.afterPersist?.(settled, activeSql);
-            return settled;
-          }
-          // Race: the existing row was deleted/tombstoned between the
-          // findCurrentEventByOrigin lookup above and the SELECT here. Fall
-          // through into the INSERT path with `supersedesEventId` unset so we
-          // create a fresh row instead of crashing on `undefined.id`.
-          logger.warn(
-            {
-              existingId: existing.id,
-              originId: browserConnector ? '[browser-origin]' : params.originId,
-            },
-            '[insert-event] existing row vanished between find and reread — proceeding with fresh insert'
+          await upsertEmbedding(existing.id, params.embedding, params.embeddingModel, activeSql);
+          // Durable content matched, so no new version is warranted. Volatile
+          // observations may still have moved; reconcile them on this row.
+          const stateWritten = await applyVolatileState(
+            existing.id,
+            { metadata: existing.metadata ?? null, score: existing.score ?? null },
+            params,
+            activeSql
           );
-        } else {
-          supersedesEventId = existing.id;
-          previousOccurredAt = existing.occurred_at;
+          if (stateWritten && notifyContentChange) {
+            await notifyEventContentChanged(activeSql, existing.id);
+          }
+          const settled: InsertedEvent = {
+            id: existing.id,
+            entity_ids: existing.entity_ids,
+            origin_id: existing.origin_id,
+            title: existing.title,
+            semantic_type: existing.semantic_type,
+            created_at: existing.created_at,
+            change: stateWritten ? 'state_updated' : 'unchanged',
+          };
+          await options?.afterPersist?.(settled, activeSql);
+          return settled;
         }
+        supersedesEventId = existing.id;
+        previousOccurredAt = existing.occurred_at;
       }
     }
 
@@ -1800,20 +1774,6 @@ interface LifecycleEventParams {
   hasStateChangeEvent?: boolean;
 }
 
-/**
- * Record an entity-lifecycle change as a `semantic_type='change'` event.
- * Used by the metric_series SQL to compute cumulative counts (agents,
- * connections, …) and the dashboard sparklines. Fire-and-forget.
- *
- * Metadata shape (queryable via `metadata->>'category'`, etc.):
- *   {
- *     "category": "lifecycle",
- *     "entity_type": "connection",
- *     "op": "created",
- *     "entity_id": "...",
- *     "extra": { ... }    // optional
- *   }
- */
 // ============================================
 // Config Change Event (settings/deployment audit trail)
 // ============================================
@@ -1929,12 +1889,28 @@ function stateChangeMetadata(
   };
 }
 
-function stateChangePayload(
-  params: StateChangeEventParams<AuditResourceKind>
-): Record<string, unknown> {
+function stateChangeEvent(
+  params: StateChangeEventParams<AuditResourceKind>,
+  category: 'config' | 'workspace',
+  originId: string
+): InsertEventParams & { organizationId: string } {
   const state = redactConfigState(params.resourceKind, params.state);
-  const before = params.before === undefined ? undefined : redactConfigState(params.resourceKind, params.before);
-  return before === undefined ? { state } : { state, before };
+  return {
+    entityIds: params.entityIds ?? [],
+    organizationId: params.organizationId,
+    originId,
+    title: params.summary,
+    semanticType: 'change',
+    originType: `${category}_${params.resourceKind}_${params.op}`,
+    payloadType: 'empty',
+    payloadData:
+      params.before === undefined
+        ? { state }
+        : { state, before: redactConfigState(params.resourceKind, params.before) },
+    metadata: stateChangeMetadata(params, category),
+    createdBy: params.createdBy ?? null,
+    clientId: params.clientId ?? null,
+  };
 }
 
 function recordStateChangeEvent(
@@ -1946,19 +1922,7 @@ function recordStateChangeEvent(
 
   retryWithBackoff(
     () =>
-      insertConnectionlessAuditEvent({
-        entityIds: params.entityIds ?? [],
-        organizationId: params.organizationId,
-        originId: externalId,
-        title: params.summary,
-        semanticType: 'change',
-        originType: `${category}_${params.resourceKind}_${params.op}`,
-        payloadType: 'empty',
-        payloadData: stateChangePayload(params),
-        metadata: stateChangeMetadata(params, category),
-        createdBy: params.createdBy ?? null,
-        clientId: params.clientId ?? null,
-      },
+      insertConnectionlessAuditEvent(stateChangeEvent(params, category, externalId),
       { subject: params.resourceKind, op: params.op },
       { skipActivation }),
     AUDIT_EVENT_RETRY
@@ -2010,19 +1974,7 @@ async function insertStateChangeEventInTransaction(
 ): Promise<InsertedEvent> {
   const originId = `${category}_${params.resourceKind}_${params.op}_${params.resourceId}_${crypto.randomUUID()}`;
   return insertConnectionlessAuditEvent(
-    {
-      entityIds: params.entityIds ?? [],
-      organizationId: params.organizationId,
-      originId,
-      title: params.summary,
-      semanticType: 'change',
-      originType: `${category}_${params.resourceKind}_${params.op}`,
-      payloadType: 'empty',
-      payloadData: stateChangePayload(params),
-      metadata: stateChangeMetadata(params, category),
-      createdBy: params.createdBy ?? null,
-      clientId: params.clientId ?? null,
-    },
+    stateChangeEvent(params, category, originId),
     { subject: params.resourceKind, op: params.op },
     { sql, skipActivation }
   );
@@ -2032,6 +1984,20 @@ export function recordWorkspaceChangeEvent(params: WorkspaceChangeEventParams): 
   recordStateChangeEvent(params, 'workspace', params.hasLifecycleEvent);
 }
 
+/**
+ * Record an entity-lifecycle change as a `semantic_type='change'` event.
+ * Used by the metric_series SQL to compute cumulative counts (agents,
+ * connections, …) and the dashboard sparklines. Fire-and-forget.
+ *
+ * Metadata shape (queryable via `metadata->>'category'`, etc.):
+ *   {
+ *     "category": "lifecycle",
+ *     "entity_type": "connection",
+ *     "op": "created",
+ *     "entity_id": "...",
+ *     "extra": { ... }    // optional
+ *   }
+ */
 export function recordLifecycleEvent(params: LifecycleEventParams, sql?: DbClient): void | Promise<InsertedEvent> {
   // Include a random suffix so two same-entity/op lifecycle writes in the same
   // millisecond get distinct originIds (and distinct audit: idempotency keys).
