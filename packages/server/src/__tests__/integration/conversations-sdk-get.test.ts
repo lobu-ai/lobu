@@ -144,6 +144,10 @@ describe("conversations list/get platform resolution", () => {
 		for (const conversation_id of ["other-owned", "member-platform"]) {
 			await expect(conversations.get({ agent_id: AGENT, conversation_id })).rejects.toMatchObject({ httpStatus: 404 });
 		}
+		const { conversations: listed } = await conversations.list({ agent_id: AGENT }) as { conversations: ConversationRecord[] };
+		const listedIds = listed.map((row) => row.conversation_id);
+		expect(listedIds).toContain("member-owned");
+		expect(listedIds).not.toContain("other-owned");
 		await expect(buildConversationsNamespace({ ...ctx, userId: null }, env).get({
 			agent_id: AGENT, conversation_id: "member-owned",
 		})).rejects.toMatchObject({ httpStatus: 401 });
