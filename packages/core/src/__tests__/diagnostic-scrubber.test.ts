@@ -364,6 +364,7 @@ describe("diagnostic credential scrubber", () => {
         github: `token-${SECRET}`,
         note: "kept",
       },
+      secretsByName: { provider: SECRET },
       credentials_json: JSON.stringify({ password: SECRET }),
     }) as Record<string, Record<string, unknown>>;
     expect(result.credentialsByName).toEqual({
@@ -371,6 +372,7 @@ describe("diagnostic credential scrubber", () => {
       github: "[REDACTED]",
       note: "[REDACTED]",
     });
+    expect(result.secretsByName).toEqual({ provider: "[REDACTED]" });
     expect(result.credentials_json).toBe("[REDACTED]");
     expect(JSON.stringify(result)).not.toContain(SECRET);
   });
@@ -426,9 +428,13 @@ describe("diagnostic credential scrubber", () => {
     // any other segment stays readable.
     const result = scrubDiagnosticValue({
       requestAuthorizationHeader: `Bearer ${SECRET}`,
+      requestAuthorizationValue: SECRET,
+      proxy_authorization_value: SECRET,
       headers: { "content-type": "application/json" },
     }) as Record<string, unknown>;
     expect(result.requestAuthorizationHeader).toBe("[REDACTED]");
+    expect(result.requestAuthorizationValue).toBe("[REDACTED]");
+    expect(result.proxy_authorization_value).toBe("[REDACTED]");
     expect(result.headers).toEqual({ "content-type": "application/json" });
     expect(JSON.stringify(result)).not.toContain(SECRET);
   });
