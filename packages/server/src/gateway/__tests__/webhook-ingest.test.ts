@@ -775,39 +775,39 @@ describe("handleWebhookIngest rate limiting", () => {
 	});
 });
 
+async function buildManager() {
+	const { ChatInstanceManager } = await import(
+		"../connections/chat-instance-manager.js"
+	);
+	const { createPostgresAgentConnectionStore } = await import(
+		"../../lobu/stores/postgres-stores.js"
+	);
+	const { PostgresSecretStore } = await import(
+		"../../lobu/stores/postgres-secret-store.js"
+	);
+	const { SecretStoreRegistry } = await import("../secrets/index.js");
+
+	const connectionStore = createPostgresAgentConnectionStore();
+	const postgresSecretStore = new PostgresSecretStore();
+	const secretStore = new SecretStoreRegistry(postgresSecretStore, {
+		secret: postgresSecretStore,
+	});
+	const manager = new ChatInstanceManager() as any;
+	manager.services = {
+		getPublicGatewayUrl: () => "",
+		getSecretStore: () => secretStore,
+		getConnectionStore: () => connectionStore,
+		getAutomationSubscriptionService: () => ({
+			resolveForConnection: async () => null,
+		}),
+		getCommandRegistry: () => undefined,
+	};
+	manager.publicGatewayUrl = "";
+	manager.connectionStore = connectionStore;
+	return { manager, connectionStore, secretStore };
+}
+
 describe("ChatInstanceManager webhook wiring", () => {
-	async function buildManager() {
-		const { ChatInstanceManager } = await import(
-			"../connections/chat-instance-manager.js"
-		);
-		const { createPostgresAgentConnectionStore } = await import(
-			"../../lobu/stores/postgres-stores.js"
-		);
-		const { PostgresSecretStore } = await import(
-			"../../lobu/stores/postgres-secret-store.js"
-		);
-		const { SecretStoreRegistry } = await import("../secrets/index.js");
-
-		const connectionStore = createPostgresAgentConnectionStore();
-		const postgresSecretStore = new PostgresSecretStore();
-		const secretStore = new SecretStoreRegistry(postgresSecretStore, {
-			secret: postgresSecretStore,
-		});
-		const manager = new ChatInstanceManager() as any;
-		manager.services = {
-			getPublicGatewayUrl: () => "",
-			getSecretStore: () => secretStore,
-			getConnectionStore: () => connectionStore,
-			getAutomationSubscriptionService: () => ({
-				resolveForConnection: async () => null,
-			}),
-			getCommandRegistry: () => undefined,
-		};
-		manager.publicGatewayUrl = "";
-		manager.connectionStore = connectionStore;
-		return { manager, connectionStore };
-	}
-
 	test("addConnection auto-generates a token, secretizes it, starts no instance", async () => {
 		await seedAgentRow(AGENT, { organizationId: ORG });
 		const { orgContext } = await import("../../lobu/stores/org-context.js");
@@ -1355,38 +1355,6 @@ describe("ChatInstanceManager webhook wiring", () => {
  * apply unchanged.
  */
 describe("connector-connection webhook bridge (connections table)", () => {
-	async function buildManager() {
-		const { ChatInstanceManager } = await import(
-			"../connections/chat-instance-manager.js"
-		);
-		const { createPostgresAgentConnectionStore } = await import(
-			"../../lobu/stores/postgres-stores.js"
-		);
-		const { PostgresSecretStore } = await import(
-			"../../lobu/stores/postgres-secret-store.js"
-		);
-		const { SecretStoreRegistry } = await import("../secrets/index.js");
-
-		const connectionStore = createPostgresAgentConnectionStore();
-		const postgresSecretStore = new PostgresSecretStore();
-		const secretStore = new SecretStoreRegistry(postgresSecretStore, {
-			secret: postgresSecretStore,
-		});
-		const manager = new ChatInstanceManager() as any;
-		manager.services = {
-			getPublicGatewayUrl: () => "",
-			getSecretStore: () => secretStore,
-			getConnectionStore: () => connectionStore,
-			getAutomationSubscriptionService: () => ({
-				resolveForConnection: async () => null,
-			}),
-			getCommandRegistry: () => undefined,
-		};
-		manager.publicGatewayUrl = "";
-		manager.connectionStore = connectionStore;
-		return { manager, secretStore };
-	}
-
 	/**
 	 * Seed a connector `connections` row that has "registered" a GitHub webhook:
 	 * the signing secret is persisted as a real `secret://` ref (under org

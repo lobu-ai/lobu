@@ -13,23 +13,17 @@
  * soulMd/guardrails/tool surface) via the REST routes.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
   ensureDbForGatewayTests,
   resetTestDatabase,
 } from "../../gateway/__tests__/helpers/db-setup.js";
-import {
-  authStash,
-  coreServicesStash,
-  installRouteTestMocks,
-} from "./helpers/route-test-mocks";
+import { authStash, installRouteTestMocks } from "./helpers/route-test-mocks";
 
 installRouteTestMocks();
 
 const ORG = "org-manage-access";
 const AGENT = "manage-access-agent";
-/** Mirrors the `authStash` default in ./helpers/route-test-mocks. */
-const DEFAULT_MEMBER_ROLE = "owner";
 
 async function seedOrgAndAgent(): Promise<void> {
   const { getDb } = await import("../../db/client.js");
@@ -63,40 +57,15 @@ async function importSandboxRoutes() {
   return mod.sandboxRoutes;
 }
 
-/** Every `authStash` field this file overwrites, as found on entry. */
-let stashOnEntry: typeof authStash;
-
 beforeAll(async () => {
-  stashOnEntry = { ...authStash };
   await ensureDbForGatewayTests();
 }, 60_000);
 
 beforeEach(async () => {
   await resetTestDatabase();
   await seedOrgAndAgent();
-  authStash.user = {
-    id: "u1",
-    name: "Test",
-    email: "u1@test",
-    emailVerified: true,
-  };
   authStash.organizationId = ORG;
-  authStash.authSource = "session";
-  authStash.mcpAuthInfo = null;
-  // `authStash` is process-wide and shared by every src/lobu route test (see
-  // the helper's header): bun runs all files in ONE process, so a file that
-  // leaves a non-default value here breaks whichever sibling runs next and
-  // relies on the default. `deployment-routes.test.ts` already save/restores
-  // around its own override. So reset to the helper default (`owner`) here,
-  // let each test opt into `member` explicitly, and put the whole stash back
-  // in `afterAll` — otherwise this file's role, org and user leak out of it.
-  authStash.memberRole = DEFAULT_MEMBER_ROLE;
-  coreServicesStash.services = null;
 }, 30_000);
-
-afterAll(() => {
-  Object.assign(authStash, stashOnEntry);
-});
 
 describe("agent management mutations — role gate", () => {
   test("member: PATCH /config is denied", async () => {

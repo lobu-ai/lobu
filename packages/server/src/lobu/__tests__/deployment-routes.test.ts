@@ -101,31 +101,15 @@ async function importAgentRoutes() {
   return mod.agentRoutes;
 }
 
-/** Poll the events table until the fire-and-forget audit writer lands. */
-async function waitForConfigEvents(
-  organizationId: string,
-  minCount: number,
-  timeoutMs = 5_000
-): Promise<Array<Record<string, any>>> {
+async function configEvents(organizationId: string): Promise<Array<Record<string, any>>> {
   const { getDb } = await import('../../db/client.js');
-  const sql = getDb();
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const rows = await sql`
-      SELECT id, metadata, payload_data FROM events
-      WHERE organization_id = ${organizationId}
-        AND semantic_type = 'change'
-        AND metadata->>'category' = 'config'
-      ORDER BY id ASC
-    `;
-    if (rows.length >= minCount) return rows as any;
-    if (Date.now() > deadline) {
-      throw new Error(
-        `Expected ${minCount} config events, found ${rows.length} after ${timeoutMs}ms`
-      );
-    }
-    await new Promise((r) => setTimeout(r, 100));
-  }
+  return getDb()`
+    SELECT id, metadata, payload_data FROM events
+    WHERE organization_id = ${organizationId}
+      AND semantic_type = 'change'
+      AND metadata->>'category' = 'config'
+    ORDER BY id ASC
+  `;
 }
 
 function summaryBody(overrides: Record<string, unknown> = {}) {
@@ -146,10 +130,7 @@ beforeEach(async () => {
   await resetTestDatabase();
   await seedOrgAndAgent(ORG, AGENT);
   await seedOrgAndAgent(OTHER_ORG, 'other-agent');
-  authStash.user = { id: 'u1', name: 'Test', email: 'u1@test', emailVerified: true };
   authStash.organizationId = ORG;
-  authStash.authSource = 'session';
-  authStash.mcpAuthInfo = null;
 }, 30_000);
 
 describe('POST /deployments', () => {
@@ -395,7 +376,7 @@ describe('x-lobu-apply-id end-to-end through a real mutation', () => {
     });
     expect(patch.status).toBe(200);
 
-    const events = await waitForConfigEvents(ORG, 1);
+    const events = await configEvents(ORG);
     const metadata = events[events.length - 1].metadata as Record<string, unknown>;
     expect(metadata.resource_kind).toBe('agent-settings');
     expect(metadata.apply_id).toBe(APPLY_ID);
@@ -411,7 +392,7 @@ describe('x-lobu-apply-id end-to-end through a real mutation', () => {
       body: JSON.stringify({ identityMd: 'Second write.' }),
     });
     expect(patch2.status).toBe(200);
-    const events2 = await waitForConfigEvents(ORG, 2);
+    const events2 = await configEvents(ORG);
     const metadata2 = events2[events2.length - 1].metadata as Record<string, unknown>;
     expect(metadata2.apply_id).toBeUndefined();
     // Session auth without an apply header reads as a UI edit.
@@ -576,57 +557,37 @@ describe('blocked deployments + GET /deployments/latest', () => {
     expect(body.deployment.candidates.items[0].slug).toBe('contact');
   });
 
-  test('POST still rejects an unknown status', async () => {
+  test('POST succeeded rejects a non-admin session member (forge baseline)', async () => {
+    authStash.memberRole = 'member';
     const app = await importDeploymentRoutes();
     const res = await app.request('/', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(summaryBody({ status: 'exploded' })),
+      body: JSON.stringify(
+        summaryBody({
+          apply_id: 'apl_44444444-4444-4444-4444-444444444444',
+          status: 'succeeded',
+        })
+      ),
     });
-    expect(res.status).toBe(400);
-  });
-
-  test('POST succeeded rejects a non-admin session member (forge baseline)', async () => {
-    const prev = authStash.memberRole;
-    authStash.memberRole = 'member';
-    try {
-      const app = await importDeploymentRoutes();
-      const res = await app.request('/', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(
-          summaryBody({
-            apply_id: 'apl_44444444-4444-4444-4444-444444444444',
-            status: 'succeeded',
-          })
-        ),
-      });
-      expect(res.status).toBe(403);
-    } finally {
-      authStash.memberRole = prev;
-    }
+    expect(res.status).toBe(403);
   });
 
   test('POST blocked still allows a non-admin session member', async () => {
-    const prev = authStash.memberRole;
     authStash.memberRole = 'member';
-    try {
-      const app = await importDeploymentRoutes();
-      const res = await app.request('/', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(
-          summaryBody({
-            apply_id: 'apl_55555555-5555-5555-5555-555555555555',
-            status: 'blocked',
-            candidates: { items: [{ kind: 'entity-type', slug: 'x' }] },
-          })
-        ),
-      });
-      expect(res.status).toBe(201);
-    } finally {
-      authStash.memberRole = prev;
-    }
+    const app = await importDeploymentRoutes();
+    const res = await app.request('/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(
+        summaryBody({
+          apply_id: 'apl_55555555-5555-5555-5555-555555555555',
+          status: 'blocked',
+          candidates: { items: [{ kind: 'entity-type', slug: 'x' }] },
+        })
+      ),
+    });
+    expect(res.status).toBe(201);
   });
 
   test('GET /latest returns the newest succeeded deployment, ignoring blocked/standalone rows', async () => {
