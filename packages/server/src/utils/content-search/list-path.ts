@@ -52,21 +52,14 @@ import {
   type OrgScopeWhere,
 } from './visibility';
 import {
-  appendStandardEventFilters,
   buildStandardParams,
   buildStandardWhereSql,
   RUN_JOIN_SQL,
 } from './params';
 
 /**
- * Shared count + query-pair execution for both `listContentInternal` branches.
- *
- * The two branches differ only in how they assemble `whereExpr` (the full
- * WHERE body, excluding the org scope and the date cursor clause) and whether
- * they need the `automation_run_events` join (`joinSql`). Everything past
- * that — the count, the empty-result short-circuit, the
- * `candidate_set/result_set` vs `result_set` CTE pair, param indexing, dedup,
- * and the response shape — is identical, so it lives here.
+ * Count + query-pair execution for `listContentInternal`. `whereExpr` is the
+ * full WHERE body, excluding the org scope and the date cursor clause.
  *
  * `orgScope` stays separate from `whereExpr` so an org-wide read can restate
  * its cursor bound on the indexed recency key next to the organization
@@ -75,7 +68,6 @@ import {
  */
 async function executeListQuery(args: {
   sql: DbClient;
-  joinSql: string;
   whereExpr: string;
   orgScope: OrgScopeWhere;
   /** Bounded by `f.organization_id = $org` alone, with no entity. */
@@ -99,7 +91,7 @@ async function executeListQuery(args: {
   includeTotal: boolean;
   signal?: AbortSignal;
 }): Promise<ContentSearchResponse> {
-  const { sql, joinSql, countParams, includeTotal } = args;
+  const { sql, countParams, includeTotal } = args;
   // Capped by Postgres and cancelled with the caller (utils/bounded-read.ts).
   const read = (text: string, params: unknown[], signal = args.signal) =>
     boundedQuery(sql, text, params, {
@@ -109,7 +101,7 @@ async function executeListQuery(args: {
   const whereExpr = `${args.whereExpr} ${args.orgScope.sql}`;
   const countSql = `SELECT COUNT(*) as total FROM current_event_records f
       LEFT JOIN connections c ON c.id = f.connection_id
-      ${joinSql}
+      ${RUN_JOIN_SQL}
       WHERE ${whereExpr}`;
   // An org-wide count reads the organization's live rows through an
   // org-leading index, and on prod those pages are cached. For an organization
@@ -158,7 +150,6 @@ async function executeListQuery(args: {
   let querySQL: string;
   if (args.useDateFeed) {
     const candidateSetSql = buildDateCandidateSetSql({
-      joinSql,
       whereExpr,
       cursorSql: cursorClause.sql,
       // An org-wide read carries `f.organization_id = $org`; the cursor bound
@@ -193,7 +184,7 @@ async function executeListQuery(args: {
           NULL::bigint as cursor_fetched_count
         FROM current_event_records f
         LEFT JOIN connections c ON c.id = f.connection_id
-        ${joinSql}
+        ${RUN_JOIN_SQL}
         WHERE ${whereExpr}
         ORDER BY ${args.orderByForResultSet}
         LIMIT $${limitIdx} OFFSET $${offsetIdx}
@@ -214,7 +205,7 @@ async function executeListQuery(args: {
           f.created_at
         FROM current_event_records f
         LEFT JOIN connections c ON c.id = f.connection_id
-        ${joinSql}
+        ${RUN_JOIN_SQL}
         WHERE ${whereExpr}
         ORDER BY ${args.orderByForResultSet}
         LIMIT $${limitIdx} OFFSET $${offsetIdx}
@@ -307,7 +298,6 @@ async function executeListQuery(args: {
  * scan can stop after enough rows pass the remaining filters.
  */
 export function buildDateCandidateSetSql(args: {
-  joinSql: string;
   whereExpr: string;
   cursorSql: string;
   /**
@@ -325,7 +315,7 @@ export function buildDateCandidateSetSql(args: {
           f.created_at
         FROM current_event_records f
         LEFT JOIN connections c ON c.id = f.connection_id
-        ${args.joinSql}
+        ${RUN_JOIN_SQL}
         WHERE ${args.whereExpr} ${args.rangeSql}
           ${args.cursorSql}
         ORDER BY ${buildDateCandidateOrderBy(args.cursor, 'f')}
@@ -385,12 +375,6 @@ export async function listContentInternal(
     (options.classification_filters && options.classification_filters.length > 0)
   );
 
-  const classificationFilters = options.classification_filters ?? [];
-  const hasClassificationFilters = classificationFilters.length > 0;
-  const filtersBySlug = hasClassificationFilters
-    ? groupClassificationFilters(classificationFilters)
-    : null;
-
   // Pre-fetch the entity's identity claims so the entity-link UNION only
   // emits branches for namespaces this entity actually has. For an entity
   // with 0 identities (~17% of the rows in real data) the legacy
@@ -408,172 +392,6 @@ export async function listContentInternal(
       extraColumns: listExtraColumns,
       orderBy: orderByForFinalSelect,
     });
-
-  if (hasClassificationFilters && filtersBySlug) {
-    const classifierIds = await resolveClassifierIds(sql, filtersBySlug, {
-      organizationId,
-      entityId,
-    });
-    const connectionFilterClause = buildConnectionFilter(connectionIdsArray);
-    const feedFilterClause = buildFeedFilter(feedIdsArray);
-    const runFilterClause = buildRunFilter(runIdsArray);
-
-    const baseConditions: string[] = [];
-    const baseParams: any[] = [];
-    let orgScope: OrgScopeWhere = { sql: '', params: [] };
-
-    // Pre-built entity-link fragment for thread_meta's recursive walk.
-    // When entity_id is set we use the trimmed UNION; otherwise threadMeta
-    // doesn't need an entity filter (org-wide listings already constrain
-    // candidates upstream).
-    let threadEntityLinkSql: string | undefined;
-    if (entityId != null) {
-      // Inline the entity id as a literal so the planner picks the
-      // entity-specific GIN scan instead of building a generic plan that
-      // ignores selectivity. The id is already a number from the typed
-      // option; we further validate via validateNumericId below before
-      // passing to buildEntityLinkUnion.
-      const validatedId = validateNumericId(entityId, 'entity_id');
-      const link = buildEntityLinkUnion({
-        entityIdLiteral: validatedId,
-        scopes: entityScopes,
-        alias: 'f',
-        baseParamIndex: baseParams.length + 1,
-        ownerOrganizationId: organizationId,
-      });
-      baseConditions.push(link.sql);
-      baseParams.push(...link.params);
-      // Same shape, alias `p`, for thread_meta's recursive parent walk.
-      threadEntityLinkSql = buildEntityLinkUnion({
-        entityIdLiteral: validatedId,
-        scopes: entityScopes,
-        alias: 'p',
-        // params don't need fresh slots — they're the same identifier values
-        // emitted by the outer `link` already in baseParams. We re-bind them
-        // by reusing the same $N slots.
-        baseParamIndex: baseParams.length - link.params.length + 1,
-        ownerOrganizationId: organizationId,
-      }).sql;
-    } else {
-      // Avoid treating $1 as a bigint entity id while walking parent threads.
-      threadEntityLinkSql = 'TRUE';
-    }
-    // Keep classification-filtered listings on the same owner scope as the
-    // standard listing path. The predicate itself is handed to
-    // executeListQuery structurally (see `orgScope` there); only its params
-    // take their slot here.
-    orgScope = buildOrgScopeWhere({
-      organization_id: organizationId,
-      baseParamIndex: baseParams.length + 1,
-    });
-    baseParams.push(...orgScope.params);
-
-    baseConditions.push(connectionFilterClause);
-    baseConditions.push(feedFilterClause);
-    baseConditions.push(runFilterClause);
-
-    appendStandardEventFilters(
-      baseConditions,
-      baseParams,
-      {
-        platform: options.platform,
-        sinceDate,
-        untilDate,
-        windowOnRecencyKey,
-        run_id: options.run_id,
-        engagement_min: options.engagement_min,
-        engagement_max: options.engagement_max,
-        semantic_type: options.semantic_type,
-        event_category: options.event_category,
-        resource_kind: options.resource_kind,
-        resource_id: options.resource_id,
-        interaction_status: options.interaction_status,
-        agent_id: options.agent_id,
-        client_id: options.client_id,
-        mcp_activity: options.mcp_activity,
-        exclude_operational_trail: options.exclude_operational_trail,
-        exclude_internal_ops: options.exclude_internal_ops,
-        exclude_recall_bookkeeping: options.exclude_recall_bookkeeping,
-      }
-    );
-
-    const classificationExists = buildClassificationExistsClauses(
-      filtersBySlug,
-      classifierIds,
-      options.classification_source,
-      baseParams.length + 1
-    );
-    if (!classificationExists) {
-      return emptyListResponse({ limit, effectiveOffset, useDateFeed, cursor, includeTotal });
-    }
-
-    baseConditions.push(...classificationExists.clauses);
-    const whereSql = baseConditions.length > 0 ? baseConditions.join(' AND ') : '1=1';
-    const filterParamsBeforeExclude = [...baseParams, ...classificationExists.params];
-    const excludeClause = buildExcludeAutomationClause(
-      options.exclude_automation_id,
-      filterParamsBeforeExclude.length + 1
-    );
-    const paramsBeforeProduced = [...filterParamsBeforeExclude, ...excludeClause.params];
-    const producedClause = buildProducedByAutomationClause(
-      options.produced_by_automation_id,
-      paramsBeforeProduced.length + 1
-    );
-    const paramsBeforeAnalyzed = [...paramsBeforeProduced, ...producedClause.params];
-    const analyzedClause = buildAnalyzedByAutomationClause(
-      options.analyzed_by_automation_id,
-      paramsBeforeAnalyzed.length + 1
-    );
-    const filterParamsBeforeVisibility = [...paramsBeforeAnalyzed, ...analyzedClause.params];
-    const visibilityClause = buildConnectionVisibilityClause({
-      organizationId: options.visibility_scope?.organizationId,
-      userId: options.visibility_scope?.userId ?? null,
-      personalMemoryPrincipal: options.visibility_scope?.personalMemoryPrincipal ?? null,
-      excludeWorkspaceAudit: options.exclude_workspace_audit,
-      baseParamIndex: filterParamsBeforeVisibility.length + 1,
-    });
-    const filterParamsBeforeEntityTypes = [
-      ...filterParamsBeforeVisibility,
-      ...visibilityClause.params,
-    ];
-    const entityTypesClause = buildEntityTypesFilterClause({
-      entity_types: options.entity_types,
-      entity_id: entityId,
-      organization_id: organizationId,
-      baseParamIndex: filterParamsBeforeEntityTypes.length + 1,
-    });
-    const paramsBeforeReadPolicy = [...filterParamsBeforeEntityTypes, ...entityTypesClause.params];
-    const readPolicyClause = buildEventReadPolicyClause(
-      options.read_restrictions,
-      paramsBeforeReadPolicy.length + 1
-    );
-    const allFilterParams = [...paramsBeforeReadPolicy, ...readPolicyClause.params];
-
-    return executeListQuery({
-      sql,
-      joinSql: '',
-      whereExpr: `${whereSql} ${excludeClause.sql}${producedClause.sql}${analyzedClause.sql} ${visibilityClause.sql}${entityTypesClause.sql}${readPolicyClause.sql} ${futureClause.sql}`,
-      orgScope,
-      orgWide,
-      countParams: allFilterParams,
-      entityId: entityId ?? null,
-      threadEntityLinkSqlForP: threadEntityLinkSql,
-      excludeOperationalTrail: options.exclude_operational_trail,
-      needClassifications,
-      useDateFeed,
-      cursor,
-      orderByForResultSet,
-      orderByForProbe,
-      latestClassificationsCteSql,
-      mkFinalSelect,
-      readPolicy: readPolicyClause.predicate,
-      limit,
-      effectiveOffset,
-      fetchLimit,
-      includeTotal,
-      signal: options.signal,
-    });
-  }
 
   const connectionCondition = buildConnectionFilter(connectionIdsArray);
   const feedCondition = buildFeedFilter(feedIdsArray);
@@ -662,9 +480,24 @@ export async function listContentInternal(
   const readPolicyClause = buildEventReadPolicyClause(options.read_restrictions, countParams.length + 1);
   countParams.push(...readPolicyClause.params);
 
+  let classificationSql = '';
+  if (options.classification_filters?.length) {
+    const filtersBySlug = groupClassificationFilters(options.classification_filters);
+    const classificationExists = buildClassificationExistsClauses(
+      filtersBySlug,
+      await resolveClassifierIds(sql, filtersBySlug, { organizationId, entityId }),
+      options.classification_source,
+      countParams.length + 1
+    );
+    if (!classificationExists) {
+      return emptyListResponse({ limit, effectiveOffset, useDateFeed, cursor, includeTotal });
+    }
+    classificationSql = classificationExists.clauses.map((clause) => ` AND ${clause}`).join('');
+    countParams.push(...classificationExists.params);
+  }
+
   return executeListQuery({
     sql,
-    joinSql: RUN_JOIN_SQL,
     entityId: entityId ?? null,
     whereExpr: `${standardWhereSql}
           AND ${connectionCondition}
@@ -673,12 +506,8 @@ export async function listContentInternal(
           ${options.exclude_operational_trail ? `AND ${operationalTrailExclusionSql('f')}` : ''}
           ${
             // Internal-ops filter. Recall lands here, not on the search path,
-            // whenever its query is shorter than three characters and no
-            // embedding was supplied — `search_memory({ query: 'Q3' })` on a
-            // workspace-scoped connection is the live case (searchContentByText
-            // routes on that length). Without this, the rows the search path
-            // hides come straight back through the other door. See the comment
-            // on the sibling site above.
+            // whenever it runs without a query. Without this, the rows the
+            // search path hides come straight back through the other door.
             options.exclude_internal_ops && !options.semantic_type
               ? `AND ${INTERNAL_OPS_EXCLUSION_SQL}`
               : ''
@@ -692,7 +521,7 @@ export async function listContentInternal(
           ${producedFilterClause.sql}
           ${analyzedFilterClause.sql}
           ${visibilityClause.sql}
-          ${entityTypesClause.sql} ${resourceClause.sql}${readPolicyClause.sql} ${futureClause.sql}`,
+          ${entityTypesClause.sql} ${resourceClause.sql}${readPolicyClause.sql}${classificationSql} ${futureClause.sql}`,
     orgScope,
     orgWide,
     countParams,
