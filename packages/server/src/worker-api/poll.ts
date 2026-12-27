@@ -961,7 +961,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
           ON http_ap.id = con.auth_profile_id AND http_ap.organization_id = r.organization_id
         -- Pin target platform: chrome-extension pins on non-chrome connectors mean
         -- browser affinity (scrape via that extension), not "run parent sync on
-        -- the extension". See dispatch-chrome-action preferredBrowserWorkerForConnection.
+        -- the extension".
         -- A sign-in names its device only on the run: it has no connection.
         LEFT JOIN device_workers pin_dw ON pin_dw.id = COALESCE(r.target_device_worker_id, con.device_worker_id)
         LEFT JOIN LATERAL (

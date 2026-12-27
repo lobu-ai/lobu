@@ -10,7 +10,6 @@
 
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import {
-  preferredBrowserWorkerForConnection,
   resolveOnlineChromeConnection,
 } from '../../worker-api/dispatch-chrome-action';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
@@ -133,22 +132,35 @@ describe('resolveOnlineChromeConnection — self-healing chrome pin', () => {
     expect(await pinOf(connId)).toBeNull();
   });
 
-  it('preferredBrowserWorkerForConnection only returns chrome-extension pins', async () => {
-    const ext = await seedExtWorker(userId, orgId, { online: true });
-    const slug = `li-${Math.random().toString(36).slice(2, 8)}`;
-    const [li] = (await sql`
-      INSERT INTO connections (
-        organization_id, connector_key, slug, display_name, status,
-        created_by, visibility, device_worker_id, created_at, updated_at
-      ) VALUES (
-        ${orgId}, 'linkedin', ${slug}, 'LinkedIn', 'active',
-        ${userId}, 'private', ${ext}::uuid, NOW(), NOW()
-      )
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
+  it('concurrent rebinds to one browser agree on a single connection', async () => {
+    const target = await seedExtWorker(userId, orgId, { online: true });
+    const rows = [await seedChromeConn(orgId, userId, null), await seedChromeConn(orgId, userId, null)];
 
-    expect(await preferredBrowserWorkerForConnection(li.id, sql)).toBe(ext);
-    expect(await preferredBrowserWorkerForConnection(null, sql)).toBeNull();
+    const results = await Promise.all(Array.from({ length: 6 }, () =>
+      resolveOnlineChromeConnection(orgId, sql, { preferredDeviceWorkerId: target })));
+
+    const pins = await Promise.all(rows.map(pinOf));
+    expect(pins.filter((pin) => pin === target)).toHaveLength(1);
+    const owner = rows[pins.indexOf(target)];
+    expect(results).toEqual(results.map(() => ({ connectionId: owner, deviceWorkerId: target })));
+  });
+
+  it('concurrent rebinds of one connection never hand out a browser it was not asked for', async () => {
+    const targets = [
+      await seedExtWorker(userId, orgId, { online: true }),
+      await seedExtWorker(userId, orgId, { online: true }),
+    ];
+    const connId = await seedChromeConn(orgId, userId, null);
+
+    const results = await Promise.all(targets.map((target) =>
+      resolveOnlineChromeConnection(orgId, sql, { preferredDeviceWorkerId: target })));
+
+    const pin = await pinOf(connId);
+    expect(targets).toContain(pin);
+    expect(results[targets.indexOf(pin!)]).toEqual({ connectionId: connId, deviceWorkerId: pin });
+    results.forEach((result, i) => {
+      if (result) expect(result).toEqual({ connectionId: connId, deviceWorkerId: targets[i] });
+    });
   });
 
   // --- Multi-chrome (prod topology: Mac mini + MacBook) ---
