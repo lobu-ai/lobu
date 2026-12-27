@@ -30,7 +30,7 @@ import { isAdminOrOwnerRole } from "../../../tools/access-control.js";
 import { getMembershipRole } from "../../../workspace/multi-tenant.js";
 import { buildApiConversationId } from "../../services/api-conversation-id.js";
 import { mapApprovalInteractionRow } from "../../services/approval-interaction.js";
-import { findConversationById } from "../../services/conversations-store.js";
+import { getConversation } from "../../services/conversations-store.js";
 import { readAutomationRunThreads } from "../../services/automation-run-thread.js";
 import {
 	createOwnershipResolver,
@@ -686,7 +686,7 @@ export function createAgentHistoryRoutes(deps: {
 		// non-owner org member whose access comes from the channel, not from a
 		// conversations row — so a miss falls through to the channel gate rather
 		// than 404ing, which is what the row-mandatory version got wrong.
-		const row = await findConversationById({
+		const row = await getConversation({
 			organizationId: scope.organizationId,
 			agentId: scope.agentId,
 			conversationId,

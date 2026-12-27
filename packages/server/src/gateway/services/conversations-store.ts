@@ -192,46 +192,20 @@ export async function resolveConversationLocationLabel(args: {
 /** Audience a conversation listing is built for. See {@link listConversations}. */
 type ConversationListScope = "user" | "shared" | "admin";
 
-/**
- * Look up a conversation by its STORED id, without knowing its platform.
- *
- * The read path addresses a conversation by the id the listing handed out, and
- * that id alone does not say which platform it belongs to — only the row does.
- * Callers use the returned `kind`/`userId` to apply the right fence: an owned
- * conversation is its owner's, a platform one is gated on channel visibility.
- * Deriving those facts by parsing the id string is what made owned
- * conversations unreadable in the first place.
- */
-export async function findConversationById(args: {
-	organizationId: string;
-	agentId: string;
-	conversationId: string;
-}): Promise<ConversationListRow | null> {
-	const { organizationId, agentId, conversationId } = args;
-	const sql = getDb();
-	const rows = await sql<{
-		platform: string;
-		conversation_id: string;
-		thread_id: string | null;
-		kind: ConversationKind;
-		user_id: string | null;
-		title: string | null;
-		location_label: string | null;
-		is_direct: boolean | null;
-		last_activity_at: Date | null;
-		created_at: Date;
-	}>`
-    SELECT platform, conversation_id, thread_id, kind, user_id, title, location_label,
-           is_direct, last_activity_at, created_at
-    FROM public.conversations
-    WHERE organization_id = ${organizationId}
-      AND agent_id = ${agentId}
-      AND conversation_id = ${conversationId}
-      AND archived_at IS NULL
-    LIMIT 1
-  `;
-	const r = rows[0];
-	if (!r) return null;
+interface ConversationRow {
+	platform: string;
+	conversation_id: string;
+	thread_id: string | null;
+	kind: ConversationKind;
+	user_id: string | null;
+	title: string | null;
+	location_label: string | null;
+	is_direct: boolean | null;
+	last_activity_at: Date | null;
+	created_at: Date;
+}
+
+function toListRow(r: ConversationRow): ConversationListRow {
 	return {
 		platform: r.platform,
 		conversationId: r.conversation_id,
@@ -246,6 +220,12 @@ export async function findConversationById(args: {
 	};
 }
 
+/**
+ * Look up a conversation by its STORED id. Callers use the returned
+ * `kind`/`userId` to apply the right fence: an owned conversation is its
+ * owner's, a platform one is gated on channel visibility. Never derive those
+ * facts by parsing the id string.
+ */
 export async function getConversation(args: {
 	organizationId: string;
 	agentId: string;
@@ -255,18 +235,7 @@ export async function getConversation(args: {
 }): Promise<ConversationListRow | null> {
 	const { organizationId, agentId, platform, conversationId } = args;
 	const sql = getDb();
-	const rows = await sql<{
-		platform: string;
-		conversation_id: string;
-		thread_id: string | null;
-		kind: ConversationKind;
-		user_id: string | null;
-		title: string | null;
-		location_label: string | null;
-		is_direct: boolean | null;
-		last_activity_at: Date | null;
-		created_at: Date;
-	}>`
+	const rows = await sql<ConversationRow>`
     SELECT platform, conversation_id, thread_id, kind, user_id, title, location_label,
            is_direct, last_activity_at, created_at
     FROM public.conversations
@@ -278,20 +247,7 @@ export async function getConversation(args: {
     LIMIT 2
   `;
 	// Two rows suffice to reject ambiguity; explicit platforms remain unique by PK.
-	if (rows.length !== 1) return null;
-	const r = rows[0];
-	return {
-		platform: r.platform,
-		conversationId: r.conversation_id,
-		threadId: r.thread_id,
-		kind: r.kind,
-		userId: r.user_id,
-		title: r.title,
-		locationLabel: r.location_label,
-		isDirect: r.is_direct,
-		lastActivityAt: r.last_activity_at ?? r.created_at,
-		createdAt: r.created_at,
-	};
+	return rows.length === 1 ? toListRow(rows[0]) : null;
 }
 
 /**
@@ -382,18 +338,7 @@ export async function listConversations(args: {
 }): Promise<ConversationListRow[]> {
 	const { organizationId, agentId, scope, userId } = args;
 	const sql = getDb();
-	const rows = await sql<{
-		platform: string;
-		conversation_id: string;
-		thread_id: string | null;
-		kind: ConversationKind;
-		user_id: string | null;
-		title: string | null;
-		location_label: string | null;
-		is_direct: boolean | null;
-		last_activity_at: Date | null;
-		created_at: Date;
-	}>`
+	const rows = await sql<ConversationRow>`
     SELECT platform, conversation_id, thread_id, kind, user_id, title, location_label,
            is_direct, last_activity_at, created_at
     FROM public.conversations
@@ -416,16 +361,5 @@ export async function listConversations(args: {
 			}
     ORDER BY last_activity_at DESC NULLS LAST, created_at DESC
   `;
-	return rows.map((r) => ({
-		platform: r.platform,
-		conversationId: r.conversation_id,
-		threadId: r.thread_id,
-		kind: r.kind,
-		userId: r.user_id,
-		title: r.title,
-		locationLabel: r.location_label,
-		isDirect: r.is_direct,
-		lastActivityAt: r.last_activity_at ?? r.created_at,
-		createdAt: r.created_at,
-	}));
+	return rows.map(toListRow);
 }
