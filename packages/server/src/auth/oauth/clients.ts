@@ -354,32 +354,6 @@ export class OAuthClientsStore {
   }
 
   /**
-   * Delete a client
-   */
-  async deleteClient(clientId: string): Promise<boolean> {
-    const result = await this.sql`
-      DELETE FROM oauth_clients WHERE id = ${clientId}
-      RETURNING id, organization_id, client_name
-    `;
-    if (result.length === 0) return false;
-    const row = result[0] as {
-      id: string;
-      organization_id: string | null;
-      client_name: string | null;
-    };
-    if (row.organization_id) {
-      recordLifecycleEvent({
-        organizationId: row.organization_id,
-        entityType: 'client',
-        op: 'deleted',
-        entityId: clientId,
-        summary: `Connected app "${row.client_name || clientId}" removed`,
-      });
-    }
-    return true;
-  }
-
-  /**
    * Revoke a client's tokens and MCP sessions within one organization.
    *
    * A registration can hold grants for several people, so callers may scope
@@ -813,19 +787,6 @@ export class OAuthClientsStore {
       level,
       grantedOrganizationIds: [...grantedOrganizationIds],
     };
-  }
-
-  /**
-   * List clients for a user
-   */
-  async listClientsByUser(userId: string): Promise<OAuthClient[]> {
-    const result = await this.sql`
-      SELECT * FROM oauth_clients
-      WHERE user_id = ${userId}
-      ORDER BY created_at DESC
-    `;
-
-    return result.map((client) => this.toOAuthClient(client as StoredOAuthClient));
   }
 
   /**
