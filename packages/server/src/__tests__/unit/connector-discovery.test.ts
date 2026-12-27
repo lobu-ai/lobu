@@ -100,6 +100,11 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 			expect(context.memberRole).toBe("member");
 			return catalog(args, env, context);
 		}) as typeof catalog;
+		let organizationReads = 0;
+		deps.listOrganizations = async () => {
+			organizationReads++;
+			return [];
+		};
 		const account = { ...ctx, organizationId: null, memberRole: null,
 			allowCrossOrg: true, grantedOrganizationIds: ["alpha", "beta", "revoked"] } as AccountToolContext;
 		const hits = await searchLiveConnectors("website", env, account, deps);
@@ -108,6 +113,7 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 		expect(hits[1]).toContain('client.org("beta")');
 		expect(new Set(visited)).toEqual(new Set(["alpha", "beta"]));
 		expect(JSON.stringify(hits)).not.toContain("revoked");
+		expect(organizationReads).toBe(1);
 	});
 
 	it("gives regular members an owner/admin handoff without impossible elevation", async () => {

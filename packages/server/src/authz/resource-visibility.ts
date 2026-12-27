@@ -47,6 +47,7 @@ import { ACL_RESOURCE_TYPE_SLUG } from '@lobu/connector-sdk';
 import { CHAT_PLATFORMS } from '@lobu/core';
 import { enforcedConnectionsSelectSql } from './acl-state.js';
 import { aclConnectionIdSql } from './acl-observability.js';
+import { memberClaimEntityIdSql } from './member-claim-predicate.js';
 import { PERSONAL_MEMORY_OWNER_NAMESPACE, PERSONAL_MEMORY_IDENTITY_SOURCE } from '../identity/personal-memory-identity';
 import type { AuthzScope } from './scope.js';
 import {
@@ -82,25 +83,7 @@ export function compileResourceVisibility(
 
   // The caller's verified `$member` entity — the `from` side of every
   // membership edge below.
-  const memberSubquery = `(
-            SELECT mei.entity_id
-            FROM public.entity_identities mei
-            JOIN public.entities me
-              ON me.id = mei.entity_id
-              AND me.organization_id = mei.organization_id
-              AND me.deleted_at IS NULL
-            JOIN public.entity_types met
-              ON met.id = me.entity_type_id
-              AND met.organization_id = me.organization_id
-              AND met.slug = '$member'
-            WHERE mei.organization_id = ${orgParam}
-              AND mei.namespace = 'auth_user_id'
-              AND mei.identifier = ${userParam}
-              AND mei.scope_key IS NULL
-              AND mei.source_connector = 'auth:signup'
-              AND mei.deleted_at IS NULL
-            LIMIT 1
-          )`;
+  const memberSubquery = `(${memberClaimEntityIdSql(orgParam, userParam)} LIMIT 1)`;
 
   // Keep these sets independent of the event row so the planner can reuse
   // them across candidates. The chosen plan still depends on how each set

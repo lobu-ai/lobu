@@ -9,7 +9,7 @@ import {
 } from "../../../automations/skill-snapshots";
 import { type PinnableSkill, librarySkillsByName } from '../../../skills/workspace-skills';
 import type { DbClient } from '../../../db/client';
-import { getDb } from '../../../db/client';
+import { getDb, parsePgNumberArray } from '../../../db/client';
 import { ToolUserError } from '../../../utils/errors';
 import {
   requireOrgReadAccess,
@@ -563,19 +563,6 @@ export async function assertOutputEventTypesExist(
 // Automation access control
 // ============================================
 
-function parseAutomationEntityIds(raw: unknown): number[] {
-  if (Array.isArray(raw)) return raw.map(Number).filter((id) => Number.isFinite(id));
-  if (typeof raw === 'string') {
-    return raw
-      .replace(/[{}]/g, '')
-      .split(',')
-      .filter(Boolean)
-      .map(Number)
-      .filter((id) => Number.isFinite(id));
-  }
-  return [];
-}
-
 async function getAutomationAccessRows(
   automationIds: string[],
   organizationId: string | null | undefined,
@@ -653,18 +640,7 @@ export async function requireAutomationAccess(
   }
 
   for (const row of rows) {
-    const automationOrgId = row.organization_id ? String(row.organization_id) : null;
-    if (!automationOrgId || automationOrgId !== ctx.organizationId) {
-      // Cross-org access attempt is a client/permission fault, not a server
-      // error — surface it as a 403 ToolUserError so the REST layer returns the
-      // right status and it stays out of the operational alert feed.
-      throw new ToolUserError(
-        `Access denied: Automation ${row.id} does not belong to your organization`,
-        403
-      );
-    }
-
-    const entityIds = parseAutomationEntityIds(row.entity_ids);
+    const entityIds = parsePgNumberArray(row.entity_ids);
     if (entityIds.length > 0) {
       for (const entityId of entityIds) {
         if (mode === 'write') {

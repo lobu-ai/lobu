@@ -225,11 +225,11 @@ export async function filterChannelsForRequester<T extends GatedChannelRow>(
   // Only resolve the requester's membership when at least one connection is
   // actively enforcing (full+fresh). Onboarded-but-stale connections fail closed
   // regardless of who is asking, so they need no membership lookup.
-  const anyEnforcing = [...states.values()].some((s) => s.status === "enforced");
+  const anyEnforcing = [...states.values()].some((s) => s === "enforced");
   const seenTenant = new Set<string>();
   const enforcingTenants: EnforcingTenant[] = [];
   for (const r of rows) {
-    if (states.get(r.id)?.status !== "enforced" || !r.team_id) continue;
+    if (states.get(r.id) !== "enforced" || !r.team_id) continue;
     const dedupe = `${r.platform}\u0000${r.team_id}`;
     if (seenTenant.has(dedupe)) continue;
     seenTenant.add(dedupe);
@@ -246,7 +246,7 @@ export async function filterChannelsForRequester<T extends GatedChannelRow>(
   return rows.filter((r) => {
     const state = states.get(r.id);
     if (!state) return ownedConnections.has(r.id);
-    if (state.status !== "enforced") return false; // stale/unsupported → fail closed
+    if (state !== "enforced") return false; // stale/unsupported → fail closed
     const key = rowToChannelKey(r);
     if (key === null) return false; // no team id → can't form the key → fail closed
     return visibleKeys.has(key);

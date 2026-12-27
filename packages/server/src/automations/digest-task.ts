@@ -97,6 +97,21 @@ export async function runAutomationDigestTask(
 ): Promise<AutomationDigestTaskOutcome> {
   const { organizationId, automationId, sourceRunId } = payload;
   const sql = getDb();
+  const track = (
+    reactionType: string,
+    toolArgs: Record<string, unknown>,
+    toolResult: Record<string, unknown>
+  ) =>
+    trackAutomationReaction({
+      organizationId,
+      automationId,
+      sourceRunId,
+      runId: taskRunId,
+      reactionType,
+      toolName: 'automation_digest',
+      toolArgs: { attempt, ...toolArgs },
+      toolResult,
+    });
 
   if (
     !Number.isSafeInteger(payload.connectionId) ||
@@ -139,30 +154,12 @@ export async function runAutomationDigestTask(
   const changes = asDigestChanges(asRecord(changeSet?.metadata).changes);
   const material = materialDigestChanges(changes);
   if (material.length === 0) {
-    await trackAutomationReaction({
-      organizationId,
-      automationId,
-      sourceRunId,
-      runId: taskRunId,
-      reactionType: 'digest_skipped',
-      toolName: 'automation_digest',
-      toolArgs: { attempt, reason: 'no material changes' },
-      toolResult: { success: true },
-    });
+    await track('digest_skipped', { reason: 'no material changes' }, { success: true });
     return { status: 'skipped', reason: 'no material changes' };
   }
   if (fingerprintMaterialDigestChanges(changes) !== payload.fingerprint) {
     const error = 'Digest fingerprint does not match the committed change set';
-    await trackAutomationReaction({
-      organizationId,
-      automationId,
-      sourceRunId,
-      runId: taskRunId,
-      reactionType: 'digest_failed',
-      toolName: 'automation_digest',
-      toolArgs: { attempt, fingerprint: payload.fingerprint },
-      toolResult: { success: false, error },
-    });
+    await track('digest_failed', { fingerprint: payload.fingerprint }, { success: false, error });
     return { status: 'failed', error };
   }
 
@@ -189,16 +186,7 @@ export async function runAutomationDigestTask(
   if (!automation) return { status: 'skipped', reason: 'automation not found' };
   const current = automation.delivery_target;
   if (!current) {
-    await trackAutomationReaction({
-      organizationId,
-      automationId,
-      sourceRunId,
-      runId: taskRunId,
-      reactionType: 'digest_skipped',
-      toolName: 'automation_digest',
-      toolArgs: { attempt, reason: 'delivery target cleared' },
-      toolResult: { success: true },
-    });
+    await track('digest_skipped', { reason: 'delivery target cleared' }, { success: true });
     return { status: 'skipped', reason: 'delivery target cleared' };
   }
   // Both sides are the stored normalized target (writes canonicalize to the
@@ -212,24 +200,14 @@ export async function runAutomationDigestTask(
       `Digest destination changed since run ${sourceRunId} committed; ` +
       `not delivering to a superseded channel. Rebind to the exact snapshot ` +
       `to recover within the scheduler's bounded retries.`;
-    await trackAutomationReaction({
-      organizationId,
-      automationId,
-      sourceRunId,
-      runId: taskRunId,
-      reactionType: 'digest_failed',
-      toolName: 'automation_digest',
-      toolArgs: {
-        attempt,
-        reason: 'destination changed',
-        expected_connection_id: payload.connectionId,
-        expected_channel_id: payload.channelId,
-        current_connection_id: Number(current.connection_id),
-        current_channel_id: String(current.channel_id),
-        fingerprint: payload.fingerprint,
-      },
-      toolResult: { success: false, error },
-    });
+    await track('digest_failed', {
+      reason: 'destination changed',
+      expected_connection_id: payload.connectionId,
+      expected_channel_id: payload.channelId,
+      current_connection_id: Number(current.connection_id),
+      current_channel_id: String(current.channel_id),
+      fingerprint: payload.fingerprint,
+    }, { success: false, error });
     throw new Error(error);
   }
   const configured = await loadConfiguredAutomationDeliveryTarget(
@@ -258,16 +236,7 @@ export async function runAutomationDigestTask(
   `;
   const userIds = recipients.map((r) => r.userId);
   if (userIds.length === 0) {
-    await trackAutomationReaction({
-      organizationId,
-      automationId,
-      sourceRunId,
-      runId: taskRunId,
-      reactionType: 'digest_skipped',
-      toolName: 'automation_digest',
-      toolArgs: { attempt, reason: 'no recipients' },
-      toolResult: { success: true },
-    });
+    await track('digest_skipped', { reason: 'no recipients' }, { success: true });
     return { status: 'skipped', reason: 'no recipients' };
   }
 
@@ -313,26 +282,16 @@ export async function runAutomationDigestTask(
     LIMIT 1
   `;
 
-  await trackAutomationReaction({
-    organizationId,
-    automationId,
-    sourceRunId,
-    runId: taskRunId,
-    reactionType: 'digest_queued',
-    toolName: 'automation_digest',
-    toolArgs: {
-      attempt,
-      fingerprint: payload.fingerprint,
-      connection_id: payload.connectionId,
-      channel_id: payload.channelId,
-      notification_event_id: notification.eventId,
-      delivery_task_id: deliveryTask ? Number(deliveryTask.id) : null,
-    },
-    toolResult: {
-      success: true,
-      eventId: notification.eventId,
-      deliveryTaskId: deliveryTask ? Number(deliveryTask.id) : null,
-    },
+  await track('digest_queued', {
+    fingerprint: payload.fingerprint,
+    connection_id: payload.connectionId,
+    channel_id: payload.channelId,
+    notification_event_id: notification.eventId,
+    delivery_task_id: deliveryTask ? Number(deliveryTask.id) : null,
+  }, {
+    success: true,
+    eventId: notification.eventId,
+    deliveryTaskId: deliveryTask ? Number(deliveryTask.id) : null,
   });
 
   logger.info(

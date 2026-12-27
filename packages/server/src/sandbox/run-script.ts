@@ -448,18 +448,6 @@ function classifyRuntimeError(
 	if (classification && classification.retryable === undefined) {
 		return { name: "ScriptError", message, ...classification };
 	}
-	// Expected user-input errors (bad SDK args, business-rule failures) must NOT
-	// leak a server-bundle stack to the client — the message already carries the
-	// actionable "Invalid arguments for client.x.y: …" guidance, and the full
-	// stack stays in server logs/observability. An unexpected ScriptError keeps
-	// its stack (a genuine bug the developer needs to trace).
-	const isExpectedUserError =
-		rawName === "ClientSdkActionError" ||
-		rawName === "McpScopeRequiredError" ||
-		rawName === "AccessDeniedError" ||
-		rawName === "ToolUserError" ||
-		rawMessage === "Script must `export default` an async function" ||
-		/^Invalid arguments for /.test(rawMessage);
 	if (rawName === "ClientSdkActionError") {
 		return {
 			name: "ClientSdkActionError",
@@ -486,7 +474,14 @@ function classifyRuntimeError(
 			...classification,
 		};
 	}
-	if (isExpectedUserError) {
+	// Expected user-input errors (bad SDK args, business-rule failures) must NOT
+	// leak a server-bundle stack to the client: the message already carries the
+	// actionable "Invalid arguments for client.x.y: …" guidance, and the full
+	// stack stays in server logs. An unexpected ScriptError keeps its stack.
+	if (
+		rawMessage === "Script must `export default` an async function" ||
+		/^Invalid arguments for /.test(rawMessage)
+	) {
 		return { name: "ValidationError", message, ...classification };
 	}
 	// A trusted classification belongs to a host failure, never an isolate
@@ -1311,6 +1306,21 @@ export async function runScript(
 	}
 	const appendTrace = makeTraceAppender(limits.traceBytes);
 	const appendPreview = makeTraceAppender(limits.traceBytes);
+	/** What every outcome reports, whether the script compiled, threw or returned. */
+	const runReport = () => ({
+		logs,
+		durationMs: Date.now() - started,
+		sdkCalls,
+		skippedCalls,
+		traceDropped: appendTrace.dropped() + appendPreview.dropped(),
+		sdkCallTrace,
+		startedSideEffects: [...startedSideEffects.entries()].map(
+			([path, { access, count }]) => ({ path, access, count }),
+		),
+		requiredMcpScopes: [...requiredMcpScopes],
+		accessRemedy,
+		sideEffectPreview,
+	});
 
 	// Never reject a host Reference promise across a disposed isolate. Preserve
 	// typed SDK errors in envelopes, including failures during workspace lookup.
@@ -1318,19 +1328,19 @@ export async function runScript(
 	// retryable timeout the MCP and REST boundaries answer with.
 	function sdkErrorEnvelope(thrown: unknown, path?: string): string | null {
 		if (terminated) return terminalEnvelope();
+		const json = JSON.stringify({ __lobu_sdk_dispatch: 1, ok: false, error: sdkErrorFields(thrown, path) });
+		return guardMessage(json) ? json : terminalEnvelope();
+	}
+
+	function sdkErrorFields(thrown: unknown, path?: string): Record<string, unknown> {
 		const error = asReadTimeout(thrown);
 		accessRemedy ??= accessRemedyOf(error);
 		if (error instanceof SandboxRuntimeFailure) {
-			const json = JSON.stringify({
-				__lobu_sdk_dispatch: 1,
-				ok: false,
-				error: {
-					name: error.reason,
-					message: error.message,
-					classificationToken: trustRuntimeFailure(error.reason),
-				},
-			});
-			return guardMessage(json) ? json : terminalEnvelope();
+			return {
+				name: error.reason,
+				message: error.message,
+				classificationToken: trustRuntimeFailure(error.reason),
+			};
 		}
 		if (error instanceof McpScopeRequiredError) {
 			requiredMcpScopes.add(error.requiredScope);
@@ -1338,88 +1348,62 @@ export async function runScript(
 			if (path && METHOD_METADATA[path]?.access !== "read") {
 				scopeDenialToken = classificationToken;
 			}
-			const json = JSON.stringify({
-				__lobu_sdk_dispatch: 1,
-				ok: false,
-				error: {
-					name: error.name,
-					message: error.message,
-					classificationToken,
-				},
-			});
-			return guardMessage(json) ? json : terminalEnvelope();
+			return {
+				name: error.name,
+				message: error.message,
+				classificationToken,
+			};
 		}
 		// A role or scope gate, or a `client.org()` target outside the caller's
 		// reach, refused the call: a permission denial, never retryable, whatever
 		// its rendered guidance says.
 		if (error instanceof AccessDeniedError || error instanceof CrossOrgAccessDenied) {
-			const json = JSON.stringify({
-				__lobu_sdk_dispatch: 1,
-				ok: false,
-				error: {
-					name: error.name,
-					message: error.message,
-					classificationToken: trustErrorClassification("PERMISSION"),
-				},
-			});
-			return guardMessage(json) ? json : terminalEnvelope();
+			return {
+				name: error.name,
+				message: error.message,
+				classificationToken: trustErrorClassification("PERMISSION"),
+			};
 		}
 		if (error instanceof ClientSdkActionError) {
 			const code = classifyClientSdkActionResult(error.result);
-			const json = JSON.stringify({
-				__lobu_sdk_dispatch: 1,
-				ok: false,
-				error: {
-					name: error.name,
-					message: error.message,
-					details: safeErrorDetails(error.result),
-					classificationToken: trustErrorClassification(
-						code,
-						true,
-						path === "operations.execute" ? accessFixOf(error.result.fix) : null,
-						error.result.offline_refusal === true,
-					),
-				},
-			});
-			return guardMessage(json) ? json : terminalEnvelope();
+			return {
+				name: error.name,
+				message: error.message,
+				details: safeErrorDetails(error.result),
+				classificationToken: trustErrorClassification(
+					code,
+					true,
+					path === "operations.execute" ? accessFixOf(error.result.fix) : null,
+					error.result.offline_refusal === true,
+				),
+			};
 		}
 		if (error instanceof ToolUserError) {
 			const code = classifyToolUserError(error);
-			const json = JSON.stringify({
-				__lobu_sdk_dispatch: 1,
-				ok: false,
-				error: {
-					name: error.name,
-					message: error.message,
-					// A script that catches the failure branches on these (e.g.
-					// `mismatched_fields` on PRECONDITION_FAILED), not on prose.
-					...(error.details === undefined
-						? {}
-						: { details: safeErrorDetails(error.details) }),
-					classificationToken: trustErrorClassification(code),
-				},
-			});
-			return guardMessage(json) ? json : terminalEnvelope();
+			return {
+				name: error.name,
+				message: error.message,
+				// A script that catches the failure branches on these (e.g.
+				// `mismatched_fields` on PRECONDITION_FAILED), not on prose.
+				...(error.details === undefined
+					? {}
+					: { details: safeErrorDetails(error.details) }),
+				classificationToken: trustErrorClassification(code),
+			};
 		}
 		if (isToolError(error)) {
-			const json = JSON.stringify({
-				__lobu_sdk_dispatch: 1,
-				ok: false,
-				error: {
-					name: error.name,
-					message: error.message,
-					classificationToken:
-						trustErrorClassification(error.code),
-				},
-			});
-			return guardMessage(json) ? json : terminalEnvelope();
+			return {
+				name: error.name,
+				message: error.message,
+				classificationToken: trustErrorClassification(error.code),
+			};
 		}
 		// Classification belongs at the script-result boundary: guest catch blocks
 		// still need the host error's name and diagnostic message. An untyped
 		// host failure is still the host's, so it carries a trusted INTERNAL
 		// token: only an error without any host token is the script's own.
 		// It has no typed retryability verdict; keep the existing task retries.
-		const failure = {
+		return {
 			name: boundScriptErrorText(error instanceof Error ? error.name : "Error", MAX_SCRIPT_ERROR_NAME_BYTES),
 			message: boundScriptErrorText(
 				error instanceof Error ? error.message : errorFieldText(error, "Script execution failed"),
@@ -1427,8 +1411,6 @@ export async function runScript(
 			),
 			classificationToken: trustErrorClassification("INTERNAL", false),
 		};
-		const json = JSON.stringify({ __lobu_sdk_dispatch: 1, ok: false, error: failure });
-		return guardMessage(json) ? json : terminalEnvelope();
 	}
 
 	let ivm: IsolatedVmRuntime | null = null;
@@ -1525,7 +1507,6 @@ export async function runScript(
 		);
 		return {
 			success: false,
-			logs,
 			error: err instanceof SandboxRuntimeFailure
 				? runtimeFailureError(err)
 				: {
@@ -1536,17 +1517,7 @@ export async function runScript(
 				line: loc?.line,
 				column: loc?.column,
 			},
-			durationMs: Date.now() - started,
-			sdkCalls: 0,
-			skippedCalls: 0,
-			traceDropped: 0,
-			sdkCallTrace,
-			startedSideEffects: [...startedSideEffects.entries()].map(
-				([path, { access, count }]) => ({ path, access, count }),
-			),
-			requiredMcpScopes: [...requiredMcpScopes],
-			accessRemedy,
-			sideEffectPreview,
+			...runReport(),
 		};
 	}
 
@@ -1878,21 +1849,10 @@ export async function runScript(
 					| undefined;
 				return {
 					success: false,
-					logs,
 					error: classifyRuntimeError(scriptError ?? {}, hostErrorTrust, true),
 					onlyScopeDenial: possibleEffects === 1 && scopeDenialToken !== undefined &&
 						scriptError?.classificationToken === scopeDenialToken,
-					durationMs: Date.now() - started,
-					sdkCalls,
-					skippedCalls,
-					traceDropped: appendTrace.dropped() + appendPreview.dropped(),
-					sdkCallTrace,
-					startedSideEffects: [...startedSideEffects.entries()].map(
-						([path, { access, count }]) => ({ path, access, count }),
-					),
-					requiredMcpScopes: [...requiredMcpScopes],
-					accessRemedy,
-					sideEffectPreview,
+					...runReport(),
 				};
 			}
 		}
@@ -1931,18 +1891,7 @@ export async function runScript(
 			...(returnValuePreview !== undefined
 				? { returnValuePreview, returnTruncated }
 				: { returnValue }),
-			logs,
-			durationMs: Date.now() - started,
-			sdkCalls,
-			skippedCalls,
-			traceDropped: appendTrace.dropped() + appendPreview.dropped(),
-			sdkCallTrace,
-			startedSideEffects: [...startedSideEffects.entries()].map(
-				([path, { access, count }]) => ({ path, access, count }),
-			),
-			requiredMcpScopes: [...requiredMcpScopes],
-			accessRemedy,
-			sideEffectPreview,
+			...runReport(),
 		};
 	} catch (err) {
 		// Name the runtime failure from host state, never from the rejection's
@@ -1960,22 +1909,11 @@ export async function runScript(
 		const e = terminated ? terminalError() : err;
 		return {
 			success: false,
-			logs,
 			error:
 				e instanceof SandboxRuntimeFailure
 					? runtimeFailureError(e)
 					: classifyRuntimeError(e, hostErrorTrust, false),
-			durationMs: Date.now() - started,
-			sdkCalls,
-			skippedCalls,
-			traceDropped: appendTrace.dropped() + appendPreview.dropped(),
-			sdkCallTrace,
-			startedSideEffects: [...startedSideEffects.entries()].map(
-				([path, { access, count }]) => ({ path, access, count }),
-			),
-			requiredMcpScopes: [...requiredMcpScopes],
-			accessRemedy,
-			sideEffectPreview,
+			...runReport(),
 		};
 	} finally {
 		finishRun();

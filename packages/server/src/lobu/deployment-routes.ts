@@ -299,27 +299,7 @@ routes.get("/", async (c) => {
 		}
 		return {
 			type: "change" as const,
-			id: row.id,
-			createdAt: row.created_at,
-			title: row.title,
-			resourceKind: canonicalConfigResourceKind(metadata.resource_kind),
-			resourceId: metadata.resource_id ?? null,
-			op: metadata.op ?? null,
-			action: metadata.action ?? null,
-			changedFields: metadata.changed_fields ?? null,
-			actorSource: metadata.actor_source ?? null,
-			createdBy: row.created_by ?? null,
-			clientId: row.client_id ?? null,
-			agentId: metadata.agent_id ?? null,
-			actingAutomationId: metadata.acting_automation_id ?? null,
-			actingRunId: metadata.acting_run_id ?? null,
-			mcpSessionId: metadata.mcp_session_id ?? null,
-			mcpConversationId: metadata.mcp_conversation_id ?? null,
-			tokenType: metadata.token_type ?? null,
-			requestedBy: metadata.requested_by ?? null,
-			approvedBy: metadata.approved_by ?? null,
-			approvalRunId: metadata.approval_run_id ?? null,
-			approvalReference: metadata.approval_reference ?? null,
+			...changeSummary(row, metadata),
 		};
 	});
 
@@ -368,6 +348,32 @@ async function fetchChangesWithBefore(
 	`;
 }
 
+function changeSummary(row: Record<string, any>, metadata: Record<string, unknown>) {
+	return {
+		id: row.id,
+		createdAt: row.created_at,
+		title: row.title,
+		resourceKind: canonicalConfigResourceKind(metadata.resource_kind),
+		resourceId: metadata.resource_id ?? null,
+		op: metadata.op ?? null,
+		action: metadata.action ?? null,
+		changedFields: metadata.changed_fields ?? null,
+		actorSource: metadata.actor_source ?? null,
+		createdBy: row.created_by ?? null,
+		clientId: row.client_id ?? null,
+		agentId: metadata.agent_id ?? null,
+		actingAutomationId: metadata.acting_automation_id ?? null,
+		actingRunId: metadata.acting_run_id ?? null,
+		mcpSessionId: metadata.mcp_session_id ?? null,
+		mcpConversationId: metadata.mcp_conversation_id ?? null,
+		tokenType: metadata.token_type ?? null,
+		requestedBy: metadata.requested_by ?? null,
+		approvedBy: metadata.approved_by ?? null,
+		approvalRunId: metadata.approval_run_id ?? null,
+		approvalReference: metadata.approval_reference ?? null,
+	};
+}
+
 function toChangeDetail(row: Record<string, any>) {
 	const metadata = (row.metadata ?? {}) as Record<string, unknown>;
 	const payload = (row.payload_data ?? {}) as Record<string, unknown>;
@@ -384,28 +390,8 @@ function toChangeDetail(row: Record<string, any>) {
 	const hasExplicitBefore = Object.prototype.hasOwnProperty.call(payload, 'before');
 	const explicitBefore = (hasExplicitBefore ? payload.before : undefined) as Record<string, unknown> | null | undefined;
 	return {
-		id: row.id,
-		createdAt: row.created_at,
-		title: row.title,
-		resourceKind: canonicalConfigResourceKind(metadata.resource_kind),
-		resourceId: metadata.resource_id ?? null,
-		op: metadata.op ?? null,
-		action: metadata.action ?? null,
-		changedFields: metadata.changed_fields ?? null,
-		actorSource: metadata.actor_source ?? null,
+		...changeSummary(row, metadata),
 		applyId: metadata.apply_id ?? null,
-		createdBy: row.created_by ?? null,
-		clientId: row.client_id ?? null,
-		agentId: metadata.agent_id ?? null,
-		actingAutomationId: metadata.acting_automation_id ?? null,
-		actingRunId: metadata.acting_run_id ?? null,
-		mcpSessionId: metadata.mcp_session_id ?? null,
-		mcpConversationId: metadata.mcp_conversation_id ?? null,
-		tokenType: metadata.token_type ?? null,
-		requestedBy: metadata.requested_by ?? null,
-		approvedBy: metadata.approved_by ?? null,
-		approvalRunId: metadata.approval_run_id ?? null,
-		approvalReference: metadata.approval_reference ?? null,
 		before: hasExplicitBefore ? (explicitBefore ?? null) : (beforePayload?.state ?? null),
 		after: payload.state ?? null,
 	};

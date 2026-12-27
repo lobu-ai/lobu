@@ -64,7 +64,6 @@ import { DEVICE_ONLINE_WINDOW_SECONDS } from "../../../../utils/device-liveness"
 import {
 	DEVICE_PIN_TOMBSTONE_MESSAGES,
 	effectiveConnectionErrorMessage,
-	isDevicePinTombstone,
 } from "../../../../utils/device-pin-tombstones";
 import { deleteConnectionAclRow } from "../../../../authz/acl-observability";
 import {
@@ -142,6 +141,7 @@ import type { ConnectionsArgs, ManageConnectionsResult } from "../schemas";
 import {
 	isManagedLenderConnect,
 	resolveDeviceBinding,
+	findDevicePinConflict,
 } from "./device-binding";
 import {
 	deriveConnectionFacets,
@@ -951,18 +951,14 @@ export async function handleCreate(
 		return deviceBinding;
 	}
   if (deviceBinding.deviceWorkerId) {
-    const dup = (await sql`
-      SELECT id FROM connections
-      WHERE organization_id = ${organizationId}
-        AND connector_key = ${args.connector_key}
-        AND device_worker_id = ${deviceBinding.deviceWorkerId}
-        AND deleted_at IS NULL
-      LIMIT 1
-    `) as unknown as Array<{ id: number }>;
-    if (dup.length > 0) {
-      return withFailureCode({
-        error: `A ${connector.name} connection (id: ${dup[0].id}) is already assigned to that device in this org.`,
-      }, "VALIDATION");
+    const pinConflict = await findDevicePinConflict({
+      organizationId,
+      connectorKey: args.connector_key,
+      deviceWorkerId: deviceBinding.deviceWorkerId,
+      label: connector.name,
+    });
+    if (pinConflict) {
+      return withFailureCode({ error: pinConflict }, "VALIDATION");
     }
   }
 
@@ -1296,18 +1292,14 @@ export async function handleCreate(
 		effectiveDeviceWorkerId &&
 		effectiveDeviceWorkerId !== deviceBinding.deviceWorkerId
 	) {
-    const dup = (await sql`
-      SELECT id FROM connections
-      WHERE organization_id = ${organizationId}
-        AND connector_key = ${args.connector_key}
-        AND device_worker_id = ${effectiveDeviceWorkerId}
-        AND deleted_at IS NULL
-      LIMIT 1
-    `) as unknown as Array<{ id: number }>;
-    if (dup.length > 0) {
-      return withFailureCode({
-        error: `A ${connector.name} connection (id: ${dup[0].id}) is already assigned to that device in this org.`,
-      }, "VALIDATION");
+    const pinConflict = await findDevicePinConflict({
+      organizationId,
+      connectorKey: args.connector_key,
+      deviceWorkerId: effectiveDeviceWorkerId,
+      label: connector.name,
+    });
+    if (pinConflict) {
+      return withFailureCode({ error: pinConflict }, "VALIDATION");
     }
   }
   const connectionStatus =
@@ -2094,19 +2086,15 @@ export async function handleUpdate(
 	// holds hits the index as a raw 23505 instead of a readable error. Only
 	// the create path was guarded; the update path was not.
 	if (nextDeviceWorkerId) {
-		const pinDup = (await sql`
-        SELECT id FROM connections
-        WHERE organization_id = ${organizationId}
-          AND connector_key = ${existing.connector_key}
-          AND device_worker_id = ${nextDeviceWorkerId}
-          AND deleted_at IS NULL
-          AND id <> ${args.connection_id}
-        LIMIT 1
-      `) as unknown as Array<{ id: number }>;
-		if (pinDup.length > 0) {
-			return withFailureCode({
-				error: `A ${existing.connector_key} connection (id: ${pinDup[0].id}) is already assigned to that device in this org.`,
-			}, "VALIDATION");
+		const pinConflict = await findDevicePinConflict({
+			organizationId,
+			connectorKey: existing.connector_key,
+			deviceWorkerId: nextDeviceWorkerId,
+			label: existing.connector_key,
+			excludeConnectionId: args.connection_id,
+		});
+		if (pinConflict) {
+			return withFailureCode({ error: pinConflict }, "VALIDATION");
 		}
 	}
 
@@ -2268,10 +2256,7 @@ export async function handleUpdate(
       // loser's violation must abort the general update too, or a combined
       // request reports failure while persisting the display_name/config/auth
       // changes it claims to have rejected.
-      if (
-        hasDeviceWorkerArg ||
-        (updateProfileDeviceWorkerId && !hasDeviceWorkerArg)
-      ) {
+      if (hasDeviceWorkerArg || updateProfileDeviceWorkerId) {
         await tx`
           UPDATE connections
           SET device_worker_id = ${nextDeviceWorkerId},
@@ -2307,7 +2292,7 @@ export async function handleUpdate(
         ...(args.visibility !== undefined ? ['visibility'] : []),
       ];
       await insertToolConfigChange(ctx, { resourceKind: "connection", resourceId: args.connection_id, op: "updated", summary: `Connection '${finalRows[0].display_name ?? finalRows[0].slug ?? args.connection_id}' updated`, before: lockedRows[0] as Record<string, unknown>, state: finalRows[0] as Record<string, unknown>, changedFields }, tx);
-      return { rows };
+      return { rows: finalRows };
     });
     if ("denial" in updateOutcome && updateOutcome.denial) {
       return updateOutcome.denial;
@@ -2328,45 +2313,17 @@ export async function handleUpdate(
 		// transaction aborted, so nothing was persisted — report the same readable
 		// collision the pre-flight would have.
 		if (isConnectionDevicePinUniqueViolation(err)) {
-			const winner = (await sql`
-        SELECT id FROM connections
-        WHERE organization_id = ${organizationId}
-          AND connector_key = ${existing.connector_key}
-          AND device_worker_id = ${nextDeviceWorkerId}
-          AND deleted_at IS NULL
-        LIMIT 1
-      `) as unknown as Array<{ id: number }>;
+			const pinConflict = nextDeviceWorkerId && await findDevicePinConflict({
+				organizationId,
+				connectorKey: existing.connector_key,
+				deviceWorkerId: nextDeviceWorkerId,
+				label: existing.connector_key,
+			});
 			return {
-				error: winner[0]
-					? `A ${existing.connector_key} connection (id: ${winner[0].id}) is already assigned to that device in this org.`
-					: `That device is already assigned to another ${existing.connector_key} connection in this org.`,
+				error: pinConflict || `That device is already assigned to another ${existing.connector_key} connection in this org.`,
 			};
 		}
     throw err;
-  }
-
-	let clearedDeviceTombstone = false;
-	if (
-		hasDeviceWorkerArg ||
-		(updateProfileDeviceWorkerId && !hasDeviceWorkerArg)
-	) {
-		// Any change to the pin (set or clear) drops DELETE/move tombstones.
-		// Re-pinning a live device also un-pauses so the connection can run again.
-		const previousError = (updated[0] as Record<string, unknown>)
-			.error_message as string | null;
-		const pinningDevice = nextDeviceWorkerId != null;
-		clearedDeviceTombstone = isDevicePinTombstone(previousError);
-		(updated[0] as Record<string, unknown>).device_worker_id =
-			nextDeviceWorkerId;
-		if (clearedDeviceTombstone) {
-			(updated[0] as Record<string, unknown>).error_message = null;
-			if (
-				pinningDevice &&
-				(updated[0] as Record<string, unknown>).status === "paused"
-			) {
-				(updated[0] as Record<string, unknown>).status = "active";
-			}
-		}
   }
 
   const updatedConnection = updated[0] as {

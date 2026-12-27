@@ -207,38 +207,20 @@ export async function handleList(
 		counts = new Map();
 	}
 
-	const uniqueOrgIds = [
-		...new Set(
-			(result as any[]).map((r) => r.organization_id as string).filter(Boolean)
-		),
-	];
-	const orgSlugMap = new Map<string, string>();
-	for (const orgId of uniqueOrgIds) {
-		const slug = await getOrganizationSlug(orgId);
-		if (slug) orgSlugMap.set(orgId, slug);
-	}
+	const orgSlug = await getOrganizationSlug(ctx.organizationId);
 
-	// Flag each frozen skill copy against the library, one read per workspace.
+	// Flag each frozen skill copy against the library.
 	if (args.include_details) {
-		const byOrg = new Map<string, any[]>();
-		for (const automation of result as any[]) {
-			if (!Array.isArray(automation.skills) || automation.skills.length === 0) continue;
-			const rows = byOrg.get(automation.organization_id) ?? [];
-			rows.push(automation);
-			byOrg.set(automation.organization_id, rows);
-		}
-		for (const [orgId, rows] of byOrg) {
-			const flagged = await flagPinnedSkillCopies(sql, orgId, rows.map((row) => row.skills));
-			rows.forEach((row, index) => {
-				row.skills = flagged[index];
-			});
-		}
+		const rows = (result as any[]).filter((row) => Array.isArray(row.skills) && row.skills.length > 0);
+		const flagged = await flagPinnedSkillCopies(sql, ctx.organizationId, rows.map((row) => row.skills));
+		rows.forEach((row, index) => {
+			row.skills = flagged[index];
+		});
 	}
 
 	const automationsWithPendingCount = (result as any[]).map((automation) => {
 		const automationId = Number(automation.automation_id);
 		const countData = counts.get(automationId) || { pending: 0, historical: 0 };
-		const orgSlug = orgSlugMap.get(automation.organization_id as string) ?? null;
 
 		// Workspace-level route: agentless (device-pinned / manual-only)
 		// Automations carry a view_url just like agent-owned ones.
@@ -251,12 +233,6 @@ export async function handleList(
 			health_last_event_activation_at: lastEventActivationAt,
 			...rest
 		} = automation;
-
-		if (!args.include_details) {
-			delete (rest as Record<string, unknown>).prompt;
-			delete (rest as Record<string, unknown>).skills;
-			delete (rest as Record<string, unknown>).description;
-		}
 
 		// Stringify `automation_id` to match the rest of the manage_automations
 		// contract: `handleCreate` returns `String(automationId)`, the input schema

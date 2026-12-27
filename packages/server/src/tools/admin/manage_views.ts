@@ -357,15 +357,12 @@ async function compileRetained(retained: {
 }
 
 /**
- * Validate a CLI-bundled browser bundle: non-empty and under the same cap the
- * server compiler enforces, so the two set paths store comparable artifacts.
+ * Validate a CLI-bundled browser bundle: under the same cap the server
+ * compiler enforces, so the two set paths store comparable artifacts.
  * The bundle is author code shipped over an operator credential — the same
  * trust as `source_code` — so no recompilation, just the size check.
  */
 function checkCompiledCode(compiledCode: string): string {
-  if (compiledCode.length === 0) {
-    throw new ToolUserError('set requires compiled_code to be non-empty', 400);
-  }
   const bytes = Buffer.byteLength(compiledCode, 'utf8');
   if (bytes > VIEW_COMPILED_MAX_BYTES) {
     throw new ToolUserError(

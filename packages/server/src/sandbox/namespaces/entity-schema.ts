@@ -95,7 +95,7 @@ export function buildEntitySchemaNamespace(
 		ctx,
 		"entitySchema",
 	);
-	const entityMethod = (
+	const methodFor = (schemaType: "entity_type" | "relationship_type") => (
 		actionName: string,
 		publicMethod: string,
 		mapArgs: (...args: any[]) => object = (input) => input ?? {},
@@ -103,24 +103,10 @@ export function buildEntitySchemaNamespace(
 		method(actionName, {
 			publicMethod,
 			fields: (FIELDS as Record<string, ActionFields>)[publicMethod],
-			mapArgs: (...args) => ({
-				...mapArgs(...args),
-				schema_type: "entity_type",
-			}),
+			mapArgs: (...args) => ({ ...mapArgs(...args), schema_type: schemaType }),
 		});
-	const relationshipMethod = (
-		actionName: string,
-		publicMethod: string,
-		mapArgs: (...args: any[]) => object = (input) => input ?? {},
-	) =>
-		method(actionName, {
-			publicMethod,
-			fields: (FIELDS as Record<string, ActionFields>)[publicMethod],
-			mapArgs: (...args) => ({
-				...mapArgs(...args),
-				schema_type: "relationship_type",
-			}),
-		});
+	const entityMethod = methodFor("entity_type");
+	const relationshipMethod = methodFor("relationship_type");
 
 	return {
 		manage,

@@ -29,7 +29,7 @@ import { POLICY_PERSON_ID_METADATA_KEY, resolvePolicyPerson } from "../../../../
 import { latestPolicyCodeResults, POLICY_CODE_METADATA_KEY, type PolicyCodeLookup } from "../../../../authz/policy-code";
 import { POLICY_CONVERSATION_METADATA_KEY, type PolicyConversationRef, readPolicyConversation, resolvePolicyConversation } from "../../../../authz/policy-conversation";
 import { authzScopeFromToolContext } from "../../../../authz/scope";
-import { type DbClient, getDb } from "../../../../db/client";
+import { type DbClient, getDb, parsePgNumberArray } from "../../../../db/client";
 import { chatAccessOfToolContext, DEVICE_ACCESS_REFUSED, decideDeviceAccess } from "../../../../authz/device-access";
 import type { Env } from "../../../../index";
 import {
@@ -742,15 +742,7 @@ export async function resolveConnectionCardEntityIds(
       WHERE connection_id = ${connectionId} AND deleted_at IS NULL AND entity_ids IS NOT NULL
       LIMIT 1
     `;
-	// The driver hands back either a parsed array or the raw `{1,2}` literal,
-	// depending on the column's declared type.
-	const rawEntityIds =
-		(feedRows[0] as { entity_ids: string | number[] } | undefined)
-			?.entity_ids ?? null;
-	if (rawEntityIds === null) return [];
-	return typeof rawEntityIds === "string"
-		? rawEntityIds.replace(/[{}]/g, "").split(",").filter(Boolean).map(Number)
-		: rawEntityIds.map(Number);
+	return parsePgNumberArray(feedRows[0]?.entity_ids);
 }
 
 function pendingApprovalMessage(
@@ -1443,6 +1435,32 @@ export async function handleExecute(
 		: executesOnDevice
 			? "device"
 			: "inline";
+	// `runMetadata` is read when the run is created: an owner review adds to it.
+	const createRun = (tx: DbClient, mode: typeof approvalMode | "check") =>
+		createConnectorOperationRun({
+			organizationId: ctx.organizationId,
+			connectionId: connection.id,
+			connectorKey: connection.connector_key,
+			operationKey: operation.operation_key,
+			operationInput: input,
+			approvalMode: mode,
+			activation,
+			requireCompiledCode: operation.backend === "local_action",
+			// Persist the TRUSTED principal so a queued run's policy is
+			// re-evaluated at approve time against who queued it, not who
+			// approves it (sol #5) — and in the SAME acting mode, so an
+			// autonomous run's tighter autonomous rule isn't lost to an
+			// attended recheck.
+			policyPrincipalKind: actor.kind,
+			policyPrincipalId: actor.id,
+			createdByUserId: activation ? visibilityUserId : ctx.userId,
+			automationId: ctx.actingAutomationId,
+			parentRunId: ctx.actingRunId,
+			runMetadata,
+			sdkBrowserContext,
+			idempotencyKey: args.idempotency_key,
+			db: tx,
+		});
 
 	// Every operation run binds run creation to its ledger card in ONE
 	// transaction (#2033 item 16): if the card write fails, the run must not
@@ -1482,30 +1500,7 @@ export async function handleExecute(
 		const { claim, eventId, approvalUrl } = await sql.begin(async (tx) => {
 			await delegation?.assertActive(tx);
 			await assertLiveConnectionForHold(tx, ctx.organizationId, connection.id);
-			const createdRun = await createConnectorOperationRun({
-				organizationId: ctx.organizationId,
-				connectionId: connection.id,
-				connectorKey: connection.connector_key,
-				operationKey: operation.operation_key,
-				operationInput: input,
-				approvalMode,
-				activation,
-				requireCompiledCode: operation.backend === "local_action",
-				// Persist the TRUSTED principal so a queued run's policy is
-				// re-evaluated at approve time against who queued it, not who
-				// approves it (sol #5) — and in the SAME acting mode, so an
-				// autonomous run's tighter autonomous rule isn't lost to an
-				// attended recheck.
-				policyPrincipalKind: actor.kind,
-				policyPrincipalId: actor.id,
-				createdByUserId: activation ? visibilityUserId : ctx.userId,
-				automationId: ctx.actingAutomationId,
-				parentRunId: ctx.actingRunId,
-				runMetadata,
-				sdkBrowserContext,
-				idempotencyKey: args.idempotency_key,
-				db: tx,
-			});
+			const createdRun = await createRun(tx, approvalMode);
 			if (!createdRun.created) {
 				return { claim: createdRun, eventId: null, approvalUrl: null };
 			}
@@ -1608,25 +1603,7 @@ export async function handleExecute(
 		const claim = await sql.begin(async (tx) => {
 			await delegation?.assertActive(tx);
 			await assertLiveConnectionForHold(tx, ctx.organizationId, connection.id);
-			return createConnectorOperationRun({
-				organizationId: ctx.organizationId,
-				connectionId: connection.id,
-				connectorKey: connection.connector_key,
-				operationKey: operation.operation_key,
-				operationInput: input,
-				approvalMode: "check",
-				activation,
-				requireCompiledCode: operation.backend === "local_action",
-				policyPrincipalKind: actor.kind,
-				policyPrincipalId: actor.id,
-				createdByUserId: activation ? visibilityUserId : ctx.userId,
-				automationId: ctx.actingAutomationId,
-				parentRunId: ctx.actingRunId,
-				runMetadata,
-				sdkBrowserContext,
-				idempotencyKey: args.idempotency_key,
-				db: tx,
-			});
+			return createRun(tx, "check");
 		});
 		await trackOperationReaction(claim.runId);
 		if (!claim.created) return replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery);
@@ -1642,25 +1619,7 @@ export async function handleExecute(
 	const claim = await sql.begin(async (tx) => {
 		await delegation?.assertActive(tx);
 		if (synchronousQuery) ctx.abortSignal?.throwIfAborted();
-		const createdRun = await createConnectorOperationRun({
-			organizationId: ctx.organizationId,
-			connectionId: connection.id,
-			connectorKey: connection.connector_key,
-			operationKey: operation.operation_key,
-			operationInput: input,
-			approvalMode,
-			requireCompiledCode: operation.backend === "local_action",
-			policyPrincipalKind: actor.kind,
-			policyPrincipalId: actor.id,
-			createdByUserId: activation ? visibilityUserId : ctx.userId,
-			automationId: ctx.actingAutomationId,
-			parentRunId: ctx.actingRunId,
-			runMetadata,
-			sdkBrowserContext,
-			idempotencyKey: args.idempotency_key,
-			activation,
-			db: tx,
-		});
+		const createdRun = await createRun(tx, approvalMode);
 		// An idempotent replay adopts the existing run — and its existing card.
 		// Writing a second one here would fork the chain the terminal supersede
 		// walks.

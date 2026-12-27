@@ -261,8 +261,9 @@ export async function resolvePinnedSelection(args: {
 	//    (sandbox_mode IS NULL) so the first writer wins and a repoint never
 	//    overwrites an existing pin. A racer that lost the conflict gets 0 rows
 	//    back (the WHERE guard fails) and re-reads the winner's pin.
-	try {
-		const rows = (await sql`
+	//    A database error must propagate: the turn is then retried, and never runs
+	//    in the wrong realm.
+	const rows = (await sql`
       INSERT INTO public.conversations
         (organization_id, agent_id, platform, conversation_id, kind,
          sandbox_mode, sandbox_provider_id, sandbox_id, sandbox_pinned_at)
@@ -278,29 +279,19 @@ export async function resolvePinnedSelection(args: {
         WHERE public.conversations.sandbox_mode IS NULL
       RETURNING sandbox_mode, sandbox_provider_id, sandbox_id
     `) as PinRow[];
-		if (rows[0]) return pinFromRow(rows[0]);
-		// 0 rows: a racer pinned first (the DO UPDATE WHERE guard suppressed our
-		// write). Re-read the winner's pin.
-		const reread = await readPin(
-			sql,
-			organizationId,
-			agentId,
-			platform,
-			conversationId,
-		);
-		if (reread) return reread;
-	} catch (err) {
-		// Both the pin read AND the upsert/reread errored (a DB outage). We can't
-		// read the frozen realm and can't durably pin, so ANY value we return risks
-		// running an existing pinned conversation in the wrong realm — builtin is
-		// still "not the pinned realm". The only correct action is to STOP the turn:
-		// throw, which the dispatch caller (message-consumer handleMessage) turns
-		// into an OrchestratorError → queue retry. The turn re-runs once the DB
-		// recovers and reads/pins the real realm — it never executes in a wrong one.
-		throw err;
-	}
-	// Unreachable: the upsert returns our pin, the racer's pin (reread), or throws
-	// (handled above). Throw defensively rather than silently pick a realm.
+	if (rows[0]) return pinFromRow(rows[0]);
+	// 0 rows: a racer pinned first (the DO UPDATE WHERE guard suppressed our
+	// write). Re-read the winner's pin.
+	const reread = await readPin(
+		sql,
+		organizationId,
+		agentId,
+		platform,
+		conversationId,
+	);
+	if (reread) return reread;
+	// Unreachable: the upsert returns our pin, the racer's pin (reread), or throws.
+	// Throw defensively rather than silently pick a realm.
 	throw new Error(
 		"resolvePinnedSelection: unreachable — pin upsert returned no row and did not throw",
 	);

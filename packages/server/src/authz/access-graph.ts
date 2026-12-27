@@ -54,6 +54,7 @@ import {
   RELATIONSHIP_CLAIMS_METADATA_KEY,
   retractRelationshipClaimFromDepartures,
 } from '../utils/relationship-claims.js';
+import { resolveEntityCreator } from '../utils/resolve-entity-creator.js';
 import {
   PURPOSE_AUTHORIZATION,
   withAclEdgeWrite,
@@ -84,21 +85,6 @@ const EMPTY_RESULT: AccessGraphResult = {
   createdEdges: 0,
   removedEdges: 0,
 };
-
-/** Resolve an org owner/admin as `entities.created_by` / edge `created_by`
- * (NOT NULL). Same query both source builders used. */
-async function resolveOrgCreator(orgId: string): Promise<string | null> {
-  const sql = getDb();
-  const rows = await sql<{ userId: string }>`
-		SELECT "userId"
-		FROM "member"
-		WHERE "organizationId" = ${orgId}
-		ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
-		         "createdAt" ASC
-		LIMIT 1
-	`;
-  return rows.length > 0 ? rows[0].userId : null;
-}
 
 /** Ensure the org has a `person` entity type — the type new (genuinely-unknown)
  * members are auto-created as. Prod seeds default types at org creation, but a
@@ -491,7 +477,7 @@ export async function buildAccessGraph(params: {
   // fallback serves direct callers that build from data already in hand.
   const syncFence = params.syncFence ?? (await captureAclSyncFence(organizationId));
 
-  const creatorUserId = await resolveOrgCreator(organizationId);
+  const creatorUserId = await resolveEntityCreator(getDb(), organizationId, null);
   if (!creatorUserId) {
     logger.warn(
       { organization_id: organizationId, connector: connectorKey },

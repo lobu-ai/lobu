@@ -2439,6 +2439,31 @@ describe("operations.execute backend lifecycle", () => {
 		).toEqual(["api.example.test"]);
 	});
 
+	it("refuses an HTTP server before the connection's credential is sent", async () => {
+		const sql = getTestDb();
+		const [{ openapi_config: original }] = await sql<{ openapi_config: Record<string, unknown> }>`
+			SELECT openapi_config FROM connector_definitions
+			WHERE organization_id = ${orgId} AND key = ${HTTP} AND status = 'active'
+		`;
+		const setConfig = (config: Record<string, unknown>) => sql`
+			UPDATE connector_definitions SET openapi_config = ${sql.json(config as never)}
+			WHERE organization_id = ${orgId} AND key = ${HTTP}
+		`;
+		await setConfig({ ...original, serverUrl: "http://api.example.test" });
+		try {
+			expect(await manageOperations(
+				{ action: "execute", connection_id: httpConnectionId, operation_key: "get_repo", input: { path: { owner: "acme", repo: "app" } } },
+				{} as Env,
+				ctx,
+			)).toMatchObject({ status: "failed", error_message: expect.stringMatching(/require HTTPS/i) });
+			expect(
+				vi.mocked(globalThis.fetch).mock.calls.filter(([input]) => String(input).startsWith("http://")),
+			).toEqual([]);
+		} finally {
+			await setConfig(original);
+		}
+	});
+
 	it("keeps every OpenAPI path parameter inside its template segment", async () => {
 		const fetchMock = vi.mocked(globalThis.fetch);
 		const repoFetches = () =>

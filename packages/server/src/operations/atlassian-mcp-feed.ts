@@ -381,11 +381,6 @@ export async function readAtlassianMcpFeed(params: {
 			})
 		).cloudId;
 	}
-	if (!cloudId) {
-		throw new Error(
-			"Jira source read requires a cloud_id. Reconnect the Atlassian connection or set config.cloud_id.",
-		);
-	}
 
 	const jql = buildAtlassianMcpJql({
 		baseQuery: params.baseQuery,

@@ -444,9 +444,6 @@ function checkViewLinkTarget(view: StoredView, declaration: ViewActionLinkUpdate
 
 async function resolveViewLinkWriteTarget(params: InvokeViewActionParams, view: StoredView, declaration: ViewActionLinkUpdates): Promise<ViewLinkWriteTarget> {
 	if (!params.caller) throw new ToolUserError("A signed-in Lobu user is required for relationship updates", 401);
-	if (![declaration.relationshipType, declaration.fromEntityType, declaration.toEntityType].every(value => typeof value === "string" && value.length > 0) || !Array.isArray(declaration.fields) || declaration.fields.length === 0 || declaration.fields.length > 50 || !declaration.fields.every(field => typeof field === "string" && field.length > 0)) {
-		throw new ToolUserError("Invalid relationship action declaration", 400);
-	}
 	const value = params.value ?? {};
 	const id = value.relationship_id;
 	if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) throw new ToolUserError("value.relationship_id must name one relationship", 400);

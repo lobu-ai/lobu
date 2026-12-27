@@ -26,7 +26,7 @@
  */
 
 import type { Env, ReactionContext } from '@lobu/connector-sdk';
-import { getDb, pgBigintArray } from '../db/client';
+import { getDb } from '../db/client';
 import { AUTOMATION_REACTION_TASK } from '../scheduled/task-definitions';
 import { reactionScriptResultFields, trackAutomationReaction } from '../utils/automation-reactions';
 import { getErrorMessage } from '@lobu/core';
@@ -34,6 +34,7 @@ import { QueueReportedError } from '../gateway/infrastructure/queue/types';
 import logger from '../utils/logger';
 import { executeReaction } from './reaction-executor';
 import type { AutomationReactionTaskPayload } from './reaction-enqueue';
+import { loadScriptEntities } from './script-entities';
 
 /**
  * Deterministic reaction-script failure classes that a retry can never fix.
@@ -154,32 +155,12 @@ export async function runAutomationReactionTask(
   const entityIds = script?.entities ?? (Array.isArray(automation.entity_ids)
     ? automation.entity_ids.map(Number)
     : []);
-  const entityRows =
-    entityIds.length > 0
-      ? await sql<{
-          id: number;
-          name: string;
-          entity_type: string;
-          metadata: Record<string, unknown> | null;
-        }>`
-          SELECT e.id, e.name, et.slug AS entity_type, e.metadata
-          FROM entities e
-          JOIN entity_types et ON et.id = e.entity_type_id
-          WHERE e.id = ANY(${pgBigintArray(entityIds)}::bigint[])
-            AND e.organization_id = ${organizationId}
-        `
-      : [];
 
   const runMetadata = asRecord(run.run_metadata);
   const context: ReactionContext = {
     extracted_data: asRecord(run.action_output),
     sources: asRecord(run.run_metadata).preparation_sources as Record<string, unknown[]> | undefined,
-    entities: entityRows.map((e) => ({
-      id: Number(e.id),
-      name: e.name,
-      entity_type: e.entity_type,
-      metadata: e.metadata ?? {},
-    })),
+    entities: await loadScriptEntities(sql, organizationId, entityIds),
     window: {
       run_id: sourceRunId,
       automation_id: automationId,

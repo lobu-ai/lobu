@@ -94,11 +94,9 @@ export function buildConnectionsNamespace(
 			}),
 		}),
 		create: method("create"),
-		setupOptions: method("setup_options", { publicMethod: "setupOptions" }),
+		setupOptions: method("setup_options"),
 		connect: method("connect"),
-		connectManaged: method("connect_managed", {
-			publicMethod: "connectManaged",
-		}),
+		connectManaged: method("connect_managed"),
 		update: method("update"),
 		delete: method("delete", {
 			mapArgs: (connection_id) => ({
@@ -131,11 +129,8 @@ export function buildConnectionsNamespace(
 				),
 			}),
 		}),
-		installConnector: method("install_connector", {
-			publicMethod: "installConnector",
-		}),
+		installConnector: method("install_connector"),
 		uninstallConnector: method("uninstall_connector", {
-			publicMethod: "uninstallConnector",
 			mapArgs: (connector_key) => ({
 				connector_key: idArg(
 					"connections.uninstallConnector",
@@ -145,26 +140,12 @@ export function buildConnectionsNamespace(
 				),
 			}),
 		}),
-		getConnectorSource: method("get_connector_source", {
-			publicMethod: "getConnectorSource",
-		}),
-		validateConnectorSource: method("validate_connector_source", {
-			publicMethod: "validateConnectorSource",
-		}),
-		updateConnectorSource: method("update_connector_source", {
-			publicMethod: "updateConnectorSource",
-		}),
-		rollbackConnectorVersion: method("rollback_connector_version", {
-			publicMethod: "rollbackConnectorVersion",
-		}),
-		toggleConnectorLogin: method("toggle_connector_login", {
-			publicMethod: "toggleConnectorLogin",
-		}),
-		updateConnectorAuth: method("update_connector_auth", {
-			publicMethod: "updateConnectorAuth",
-		}),
-		updateConnectorDefaultConfig: method("update_connector_default_config", {
-			publicMethod: "updateConnectorDefaultConfig",
-		}),
+		getConnectorSource: method("get_connector_source"),
+		validateConnectorSource: method("validate_connector_source"),
+		updateConnectorSource: method("update_connector_source"),
+		rollbackConnectorVersion: method("rollback_connector_version"),
+		toggleConnectorLogin: method("toggle_connector_login"),
+		updateConnectorAuth: method("update_connector_auth"),
+		updateConnectorDefaultConfig: method("update_connector_default_config"),
 	};
 }

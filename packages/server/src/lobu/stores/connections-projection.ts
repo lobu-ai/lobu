@@ -521,28 +521,14 @@ export async function softDeleteChatConnectionProjection(
   connectionId: string,
 ): Promise<ExpiredConnectionApprovals[]> {
   const slug = runtimeConnectionIdToSlug(connectionId);
-  const expired: ExpiredConnectionApprovals[] = [];
+  let tombstoned: Array<{ id: string; organization_id: string }>;
   if (orgId) {
     await lockOrganizationForRelationshipClaims(sql, orgId);
-    const tombstoned = (await sql`
+    tombstoned = await sql`
       UPDATE connections SET deleted_at = now(), updated_at = now()
       WHERE organization_id = ${orgId} AND slug = ${slug} AND deleted_at IS NULL
-      RETURNING id::text AS id
-    `) as Array<{ id: string }>;
-    for (const row of tombstoned) {
-      expired.push({
-        organizationId: orgId,
-        runIds: await settleConnectionHolds(sql, orgId, row.id),
-      });
-      await retractConnectionRelationshipClaims(sql, {
-        organizationId: orgId,
-        connectionId: row.id,
-      });
-      await deleteConnectionAclRow(sql, {
-        organizationId: orgId,
-        connectionId: row.id,
-      });
-    }
+      RETURNING id::text AS id, organization_id
+    `;
   } else {
     // Live chat slugs are globally unique. Discover the parent without locking
     // the child row, then preserve parent -> child lock order for the update.
@@ -554,25 +540,20 @@ export async function softDeleteChatConnectionProjection(
     for (const owner of owners) {
       await lockOrganizationForRelationshipClaims(sql, owner.organization_id);
     }
-    const tombstoned = (await sql`
+    tombstoned = await sql`
       UPDATE connections SET deleted_at = now(), updated_at = now()
       WHERE slug = ${slug} AND deleted_at IS NULL
       RETURNING id::text AS id, organization_id
-    `) as Array<{ id: string; organization_id: string }>;
-    for (const row of tombstoned) {
-      expired.push({
-        organizationId: row.organization_id,
-        runIds: await settleConnectionHolds(sql, row.organization_id, row.id),
-      });
-      await retractConnectionRelationshipClaims(sql, {
-        organizationId: row.organization_id,
-        connectionId: row.id,
-      });
-      await deleteConnectionAclRow(sql, {
-        organizationId: row.organization_id,
-        connectionId: row.id,
-      });
-    }
+    `;
+  }
+  const expired: ExpiredConnectionApprovals[] = [];
+  for (const { id: tombstonedId, organization_id: organizationId } of tombstoned) {
+    expired.push({
+      organizationId,
+      runIds: await settleConnectionHolds(sql, organizationId, tombstonedId),
+    });
+    await retractConnectionRelationshipClaims(sql, { organizationId, connectionId: tombstonedId });
+    await deleteConnectionAclRow(sql, { organizationId, connectionId: tombstonedId });
   }
   return expired;
 }

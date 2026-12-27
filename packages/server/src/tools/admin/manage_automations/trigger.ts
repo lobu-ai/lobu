@@ -406,23 +406,13 @@ export async function handleSetReactionScript(
         FOR UPDATE
       `;
       if (base) await assertAutomationConfigVersionsUnchanged(args, ctx.organizationId, base, tx);
-      const lockedBefore = new Map<number, string | null>(
-        locked.map((r) => [Number(r.id), (r.reaction_script as string | null) ?? null]),
-      );
-      const lockedBeforeSchema = new Map<number, unknown>(
-        locked.map((r) => [Number(r.id), (r.reaction_input_schema as unknown) ?? null]),
-      );
       await tx`
       UPDATE automations
       SET reaction_script = NULL, reaction_script_compiled = NULL,
           reaction_input_schema = NULL
       WHERE automation_group_id = ${groupId} AND organization_id = ${ctx.organizationId}
     `;
-      const cleared = await tx`
-        SELECT id, reaction_script, reaction_input_schema FROM automations
-        WHERE automation_group_id = ${groupId} AND organization_id = ${ctx.organizationId}
-      `;
-      for (const row of cleared) {
+      for (const row of locked) {
         const rowId = Number(row.id);
         await insertToolConfigChange(ctx, {
           resourceKind: "automation",
@@ -433,8 +423,8 @@ export async function handleSetReactionScript(
           before: {
             id: rowId,
             automation_group_id: groupId,
-            reaction_script: lockedBefore.get(rowId) ?? null,
-            reaction_input_schema: lockedBeforeSchema.get(rowId) ?? null,
+            reaction_script: row.reaction_script ?? null,
+            reaction_input_schema: row.reaction_input_schema ?? null,
           },
           state: {
             id: rowId,

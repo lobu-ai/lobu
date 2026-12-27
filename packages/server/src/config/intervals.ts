@@ -118,12 +118,6 @@ export const intervals = {
     return parseEnvInt('EMBEDDED_WORKER_POLL_INTERVAL_MS', 5_000);
   },
 
-  /** Grace window (ms) an embedded worker subprocess gets after SIGTERM
-   *  before the orchestrator escalates to SIGKILL. */
-  get workerKillTimeoutMs(): number {
-    return parseEnvInt('WORKER_KILL_TIMEOUT_MS', 5_000);
-  },
-
   /** Cadence of the isolate lane's run heartbeat, mirroring
    *  `DEFAULT_CONFIG.heartbeatIntervalMs` in the worker's `daemon/executor.ts`.
    *  Declared here because `turnDefaultDeadlineMs` is a multiple of it and

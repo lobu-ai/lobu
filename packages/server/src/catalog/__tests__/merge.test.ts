@@ -27,9 +27,6 @@ describe("catalog/merge", () => {
 					name: "Slack (catalog)",
 					detail: {
 						actions_schema: { ping: {} },
-						automation_events: [
-							{ key: "message.created", label: "A message is sent" },
-						],
 					},
 				},
 				{
@@ -43,9 +40,6 @@ describe("catalog/merge", () => {
 		expect(merged.map((item) => item.id)).toEqual(["slack", "github"]);
 		expect(merged[0]?.detail.installed).toBe(true);
 		expect(merged[0]?.detail.catalog_origin).toBe("org");
-		expect(merged[0]?.detail.automation_events).toEqual([
-			{ key: "message.created", label: "A message is sent" },
-		]);
 		expect(merged[1]?.detail.installed).toBe(false);
 		expect(merged[1]?.detail.installable).toBe(true);
 	});

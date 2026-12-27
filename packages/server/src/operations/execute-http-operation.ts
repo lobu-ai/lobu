@@ -211,15 +211,7 @@ async function readHttpOperationResponse(response: Response): Promise<string> {
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
-function fetchAuthenticatedHttpOperation(
-	url: string | URL,
-	init: RequestInit,
-): Promise<Response> {
-	return fetchCredentialedPublicUrl(url, init);
-}
-
 export const __httpOperationTestOnly = {
-	fetchAuthenticatedHttpOperation,
 	MAX_HTTP_OPERATION_RESPONSE_BYTES,
 	readHttpOperationResponse,
 	requestAbortSignal,
@@ -298,7 +290,7 @@ export async function executeHttpOperation(
 		let response: Response;
 		let text: string;
 		try {
-			response = await fetchAuthenticatedHttpOperation(url, {
+			response = await fetchCredentialedPublicUrl(url, {
 				method: operation.backend_config.method,
 				headers,
 				body: isRead ? undefined : requestBody,
