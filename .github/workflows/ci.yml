@@ -800,42 +800,10 @@ jobs:
         run: bun install
 
       - name: Build packages server depends on
-        # embeddings → connector-worker order matters: connector-worker's
-        # src/embeddings.ts imports `@lobu/embeddings` and resolves it via
-        # the workspace symlink → dist. connector-worker itself is required
-        # because `packages/server/src/utils/connector-catalog.ts` imports
-        # `@lobu/connector-worker/compile` (the shared compile pipeline),
-        # which resolves via the package's `exports` field to
-        # `./dist/compile/index.js`. Vitest's vite-node resolver follows
-        # the `import` condition and fails to load if dist is absent —
-        # which transitively breaks every integration file whose import
-        # graph touches `runs/queue-service` / `worker-api` / `connector-catalog`.
-        #
-        # pgvector-embedded must build too: the test backend
-        # (src/__tests__/setup/embedded-postgres-backend.ts) imports
-        # `@lobu/pgvector-embedded`, so vite resolves its `import` condition
-        # (./dist/index.js) at transform time even though the embedded backend
-        # is never started when DATABASE_URL points at the external Postgres.
+        # Vitest resolves workspace packages through their export maps to dist,
+        # so a missing build breaks every file that imports one.
         if: steps.dist-cache.outputs.cache-hit != 'true'
-        run: |
-          cd packages/core && bun run build && cd ../..
-          # connector-worker's build bundles the agent guest, whose sources
-          # import the plugin packages (types at tsc time, code at bundle
-          # time), so those dists must exist first, in dependency order.
-          cd packages/plugin-api && bun run build && cd ../..
-          cd packages/plugin-host && bun run build && cd ../..
-          cd packages/plugin-toolkit && bun run build && cd ../..
-          cd packages/plugin-memory && bun run build && cd ../..
-          cd packages/plugin-conversations && bun run build && cd ../..
-          cd packages/plugin-media && bun run build && cd ../..
-          cd packages/connector-sdk && bun run build && cd ../..
-          # @lobu/views ships real guest runtime to server-side compilation
-          # (packages/server/src/views/views.ts require.resolve); its exports
-          # map points at dist, so compile it like the siblings.
-          cd packages/views && bun run build && cd ../..
-          cd packages/embeddings && bun run build && cd ../..
-          cd packages/connector-worker && bun run build && cd ../..
-          cd packages/pgvector-embedded && bun run build && cd ../..
+        run: node scripts/build-packages.mjs --skip-applications
 
       - name: Build native view runtime for browser validation
         # Server-only dependency builds omit app assets. The save validator must
@@ -1015,25 +983,7 @@ jobs:
 
       - name: Build packages server depends on
         if: steps.dist-cache.outputs.cache-hit != 'true'
-        run: |
-          cd packages/core && bun run build && cd ../..
-          # connector-worker's build bundles the agent guest, whose sources
-          # import the plugin packages (types at tsc time, code at bundle
-          # time), so those dists must exist first, in dependency order.
-          cd packages/plugin-api && bun run build && cd ../..
-          cd packages/plugin-host && bun run build && cd ../..
-          cd packages/plugin-toolkit && bun run build && cd ../..
-          cd packages/plugin-memory && bun run build && cd ../..
-          cd packages/plugin-conversations && bun run build && cd ../..
-          cd packages/plugin-media && bun run build && cd ../..
-          cd packages/connector-sdk && bun run build && cd ../..
-          # @lobu/views ships real guest runtime to server-side compilation
-          # (packages/server/src/views/views.ts require.resolve); its exports
-          # map points at dist, so compile it like the siblings.
-          cd packages/views && bun run build && cd ../..
-          cd packages/embeddings && bun run build && cd ../..
-          cd packages/connector-worker && bun run build && cd ../..
-          cd packages/pgvector-embedded && bun run build && cd ../..
+        run: node scripts/build-packages.mjs --skip-applications
 
       - name: Build native view runtime for browser validation
         # Server-only dependency builds omit app assets. The save validator must
