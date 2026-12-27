@@ -865,7 +865,7 @@ describe("workspace purge", () => {
 			if ("error" in device) throw new Error(device.error);
 			expect(await provider.claimDeviceCodeForUser(device.user_code, target.userId)).toBeTruthy();
 			expect(
-				await provider.approveDeviceCode(device.user_code, target.userId, grant.primary, undefined, grant.granted),
+				await provider.approveDeviceCode(device.user_code, target.userId, grant.primary, 'mcp:read', grant.granted),
 			).toBe(device.user_code);
 		}
 		await sql`

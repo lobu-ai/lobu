@@ -298,29 +298,15 @@ export async function persistAuthCredentials(params: {
 	organizationId: string;
 	authProfileId: number;
 	credentials: Record<string, unknown>;
-	secretStore?: WritableSecretStore;
 	db?: DbClient;
 }): Promise<Record<string, string>> {
 	const write = async (sql: DbClient): Promise<Record<string, string>> => {
-		// Lock the profile row so a concurrent delete cannot race a secret
-		// write and leave credentials without a profile.
-		const locked = await sql`
-      SELECT id
-      FROM auth_profiles
-      WHERE id = ${params.authProfileId}
-        AND organization_id = ${params.organizationId}
-      FOR UPDATE
-    `;
-		if (locked.length === 0) {
-			throw new Error(
-				`auth profile ${params.authProfileId} not found for credential write`,
-			);
-		}
+		// Locks the profile row first, so a concurrent delete cannot leave
+		// credentials without a profile.
 		const refs = await storeAuthCredentialRefs({
 			organizationId: params.organizationId,
 			authProfileId: params.authProfileId,
 			credentials: params.credentials,
-			secretStore: params.secretStore,
 			db: sql,
 		});
 		await sql`

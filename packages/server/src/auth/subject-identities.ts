@@ -364,6 +364,49 @@ export async function signInProvesChatIdentity(
 }
 
 /**
+ * Stamp one proven chat identity onto the user's `$member` in each org. Errors
+ * propagate: only the login path may swallow them.
+ */
+async function stampMemberOrgs(
+	userId: string,
+	memberOrgs: Awaited<ReturnType<typeof resolveMemberOrgsForUser>>,
+	namespace: string,
+	identifier: string,
+	source?: string,
+): Promise<void> {
+	for (const org of memberOrgs) {
+		const context = {
+			userId,
+			organizationId: org.tenantOrganizationId,
+			memberEntityId: org.memberEntityId,
+			namespace,
+		};
+		const outcome = await withChatIdentityLock(namespace, identifier, (tx) =>
+			adoptChatIdentityOntoMember(
+				tx,
+				org.tenantOrganizationId,
+				org.memberEntityId,
+				namespace,
+				identifier,
+				userId,
+				"provider",
+			),
+		);
+		if (outcome === "conflict") {
+			// Another `$member` already holds this platform id. Two humans cannot
+			// share one account, so this is a data problem a person must look at —
+			// never silently reassign.
+			log.warn(
+				context,
+				"chat-identity: identity already claimed by a different $member — leaving it alone",
+			);
+		} else {
+			log.debug({ ...context, source, outcome }, "chat-identity: linked chat identity to $member");
+		}
+	}
+}
+
+/**
  * On sign-in with a provider that proves a chat identity, write that identity
  * onto the user's `$member` entity, sourced `auth:signup`, in EVERY org where
  * they are a member. Idempotent, and a no-op for every other provider.
@@ -419,44 +462,7 @@ export async function persistLoginChatIdentity(
 			return;
 		}
 
-		for (const org of memberOrgs) {
-			const outcome = await withChatIdentityLock(identity.namespace, combined, (tx) =>
-				adoptChatIdentityOntoMember(
-					tx,
-					org.tenantOrganizationId,
-					org.memberEntityId,
-					identity.namespace,
-					combined,
-					account.userId,
-					"provider",
-				),
-			);
-			if (outcome === "conflict") {
-				// Another `$member` already holds this platform id. Two
-				// humans cannot share one account, so this is a data problem a person
-				// must look at — never silently reassign.
-				log.warn(
-					{
-						userId: account.userId,
-						organizationId: org.tenantOrganizationId,
-						memberEntityId: org.memberEntityId,
-						namespace: identity.namespace,
-					},
-					"chat-identity: identity already claimed by a different $member — leaving it alone",
-				);
-				continue;
-			}
-			log.debug(
-				{
-					userId: account.userId,
-					organizationId: org.tenantOrganizationId,
-					namespace: identity.namespace,
-					source: principal?.source,
-					outcome,
-				},
-				"chat-identity: linked chat identity to $member",
-			);
-		}
+		await stampMemberOrgs(account.userId, memberOrgs, identity.namespace, combined, principal?.source);
 	} catch (err) {
 		log.error(
 			{ err, userId: account.userId, providerId: account.providerId },
@@ -500,29 +506,5 @@ export async function stampSlackIdentityForUser(
 		);
 		return;
 	}
-	for (const org of memberOrgs) {
-		const outcome = await withChatIdentityLock(slackChatUserIdentity.namespace, combined, (tx) =>
-			adoptChatIdentityOntoMember(
-				tx,
-				org.tenantOrganizationId,
-				org.memberEntityId,
-				slackChatUserIdentity.namespace,
-				combined,
-				userId,
-				"provider",
-			),
-		);
-		if (outcome === "conflict") {
-			// A different `$member` already holds this Slack id. Two
-			// humans cannot share one workspace account — never silently reassign.
-			log.warn(
-				{
-					userId,
-					organizationId: org.tenantOrganizationId,
-					memberEntityId: org.memberEntityId,
-				},
-				"slack-identity: slack_user_id already claimed by a different $member — leaving it alone",
-			);
-		}
-	}
+	await stampMemberOrgs(userId, memberOrgs, slackChatUserIdentity.namespace, combined);
 }
