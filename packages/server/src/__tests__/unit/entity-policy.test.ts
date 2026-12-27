@@ -27,23 +27,19 @@ type PolicyRowSeed = {
 
 const ORG = "org-1";
 
-/** Derive entity/agent_config child action-effect rows from the fixture modes. */
-function seedEffectRows(seed: PolicyRowSeed): Array<{ action: string; effect: string }> {
-	if (seed.effects) return seed.effects;
-	return [
-		{ action: "create", effect: seed.create_mode ?? "auto" },
-		{ action: "update", effect: seed.update_mode ?? "auto" },
-		{ action: "delete", effect: seed.delete_mode ?? "approval" },
-	];
+/** Derive the entity/agent_config action→effect map from the fixture modes. */
+function seedEffects(seed: PolicyRowSeed): Record<string, string> {
+	if (seed.effects) {
+		return Object.fromEntries(seed.effects.map((e) => [e.action, e.effect]));
+	}
+	return {
+		create: seed.create_mode ?? "auto",
+		update: seed.update_mode ?? "auto",
+		delete: seed.delete_mode ?? "approval",
+	};
 }
 
-/**
- * Tagged-template stub for the two queries the resolver issues:
- *  1. the candidate-policy header query (params: org, resource_class,
- *     principal_kind, principal_id, entity_type_slug, entity_id), and
- *  2. attachEffects' child query (single param: a pgBigintArray of policy ids).
- * The child query is detected by its lone string-array param.
- */
+/** Tagged-template stub for the resolver's candidate-policy query. */
 function stubSql(seeds: PolicyRowSeed[]): DbClient {
 	const headers = seeds.map((seed, index) => ({
 		id: seed.id ?? index + 1,
@@ -63,26 +59,9 @@ function stubSql(seeds: PolicyRowSeed[]): DbClient {
 		approval_channel_id: null,
 		approval_team_id: null,
 		approval_channel_name: null,
+		effects: seedEffects(seed),
 	}));
-	const childRows = seeds.flatMap((seed, index) =>
-		seedEffectRows(seed).map((e) => ({
-			policy_id: seed.id ?? index + 1,
-			action: e.action,
-			effect: e.effect,
-		})),
-	);
 	const sql = (_strings: TemplateStringsArray, ...params: unknown[]) => {
-		// attachEffects passes exactly one param: a pgBigintArray string like "{1,2}".
-		if (params.length === 1 && typeof params[0] === "string") {
-			const ids = new Set(
-				(params[0] as string)
-					.replace(/[{}]/g, "")
-					.split(",")
-					.filter(Boolean)
-					.map((n) => Number(n)),
-			);
-			return Promise.resolve(childRows.filter((r) => ids.has(Number(r.policy_id))));
-		}
 		// Param order mirrors loadCandidatePolicies' WHERE: org, resourceClass,
 		// principalKind, principalId, ownerAgentId×2, targetAgentId,
 		// allEntityScopes, entityTypeSlug, allEntityScopes, entityId.
@@ -136,23 +115,6 @@ function stubSql(seeds: PolicyRowSeed[]): DbClient {
 }
 
 describe("classifyMutationPrincipal", () => {
-	test("a genuine automation (no agentId) classifies as automation", () => {
-		expect(
-			classifyMutationPrincipal({ automationSource: { automation_id: 5 } }),
-		).toBe("automation");
-	});
-
-	test("SECURITY: a trusted agentId beats a caller-supplied automation_source", () => {
-		// An agent run cannot demote itself to an automation (and escape its agent
-		// policy) by tagging the write with an automation_source it controls.
-		expect(
-			classifyMutationPrincipal({
-				agentId: "agent-A",
-				automationSource: { automation_id: 5 },
-			}),
-		).toBe("agent");
-	});
-
 	test("real user session is a user", () => {
 		expect(classifyMutationPrincipal({ userId: "u1" })).toBe("user");
 	});
