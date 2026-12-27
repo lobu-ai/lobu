@@ -1574,22 +1574,25 @@ export default class GitHubConnector extends ConnectorRuntime {
     token: string | null
   ): Promise<GitHubPage> {
     const query = `
-      query($owner: String!, $repo: String!, $cursor: String, $commentCursor: String) {
+      query($owner: String!, $repo: String!, $first: Int!, $cursor: String, $commentCursor: String) {
         repository(owner: $owner, name: $repo) {
-          discussions(first: 1, after: $cursor, orderBy: {field: CREATED_AT, direction: ASC}) {
+          discussions(first: $first, after: $cursor, orderBy: {field: CREATED_AT, direction: ASC}) {
             pageInfo { hasNextPage endCursor }
-            nodes {
-              number
-              comments(first: 100, after: $commentCursor) {
-                pageInfo { hasNextPage endCursor }
-                nodes {
-                  id
-                  body
-                  url
-                  createdAt
-                  updatedAt
-                  author { login ... on User { databaseId } }
-                  reactions { totalCount }
+            edges {
+              cursor
+              node {
+                number
+                comments(first: 100, after: $commentCursor) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes {
+                    id
+                    body
+                    url
+                    createdAt
+                    updatedAt
+                    author { login ... on User { databaseId } }
+                    reactions { totalCount }
+                  }
                 }
               }
             }
@@ -1603,9 +1606,12 @@ export default class GitHubConnector extends ConnectorRuntime {
         repository?: {
           discussions?: {
             pageInfo?: GitHubPageInfo;
-            nodes?: Array<{
-              number: number;
-              comments?: { nodes?: Array<Omit<GraphQLDiscussionCommentNode, 'discussion'>>; pageInfo?: GitHubPageInfo };
+            edges?: Array<{
+              cursor: string;
+              node: {
+                number: number;
+                comments?: { nodes?: Array<Omit<GraphQLDiscussionCommentNode, 'discussion'>>; pageInfo?: GitHubPageInfo };
+              };
             }>;
           };
         };
@@ -1613,19 +1619,23 @@ export default class GitHubConnector extends ConnectorRuntime {
     }>({
       token,
       query,
-      variables: { owner: repo.owner, repo: repo.repo, cursor: progress.cursor, commentCursor: progress.comment_cursor },
+      variables: {
+        owner: repo.owner,
+        repo: repo.repo,
+        // A comment cursor belongs to one discussion, so continue that one alone.
+        first: progress.comment_cursor ? 1 : 25,
+        cursor: progress.cursor,
+        commentCursor: progress.comment_cursor,
+      },
     });
 
     const connection = response.data?.repository?.discussions;
     const cursor = nextGitHubCursor(connection?.pageInfo, progress.cursor);
-    const discussions = connection?.nodes ?? [];
-    const commentCursor = discussions[0]
-      ? nextGitHubCursor(discussions[0].comments?.pageInfo, progress.comment_cursor)
-      : undefined;
     const since = new Date(progress.since).getTime();
     const result: EventEnvelope[] = [];
 
-    for (const discussion of discussions) {
+    let before = progress.cursor;
+    for (const { cursor: after, node: discussion } of connection?.edges ?? []) {
       const comments = discussion.comments?.nodes ?? [];
       for (const comment of comments) {
         const createdAt = new Date(comment.createdAt);
@@ -1651,13 +1661,16 @@ export default class GitHubConnector extends ConnectorRuntime {
           },
         });
       }
+      const commentCursor = nextGitHubCursor(discussion.comments?.pageInfo, progress.comment_cursor);
+      if (commentCursor) return { events: result, next: { cursor: before, comment_cursor: commentCursor } };
+      // One commit stays near a page of events; the rest of the batch is read again.
+      if (result.length >= 100 && after !== connection?.pageInfo?.endCursor) {
+        return { events: result, next: { cursor: after } };
+      }
+      before = after;
     }
 
-    return {
-      events: result,
-      next: commentCursor ? { cursor: progress.cursor, comment_cursor: commentCursor }
-        : cursor ? { cursor } : undefined,
-    };
+    return { events: result, next: cursor ? { cursor } : undefined };
   }
 
   private async syncStargazers(
