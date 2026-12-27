@@ -1657,20 +1657,12 @@ jobs:
           echo "$changed"
           echo "$changed" | xargs npx --yes squawk-cli@2.58.0 --exclude=ban-drop-column,require-timeout-settings
 
-      - name: Install dbmate
-        run: |
-          # Retry transient GitHub release failures such as HTTP 503.
-          curl -fsSL --retry 5 --retry-delay 2 \
-            -o /usr/local/bin/dbmate \
-            https://github.com/amacneil/dbmate/releases/download/v2.21.0/dbmate-linux-amd64
-          chmod +x /usr/local/bin/dbmate
-
       - name: Raise maintenance_work_mem for ivfflat index builds
         # The baseline idx_events_embedding ivfflat index (lists=1000) needs
         # ~150MB to build; the default 64MB fails with "memory required is
         # 150 MB". Service containers can't override the postgres command, so
-        # set it at the system level + reload (reload-context GUC, so dbmate's
-        # fresh sessions pick it up). Wait for readiness first (this job has no
+        # set it at the system level + reload (reload-context GUC, so new
+        # sessions pick it up). Wait for readiness first (this job has no
         # health-wait step of its own).
         run: |
           for _ in {1..20}; do
@@ -1696,8 +1688,7 @@ jobs:
         # CONCURRENTLY cannot run inside a transaction block". migrate-up.mjs
         # splits top-level statements so CONCURRENTLY runs on its own, and still
         # records versions in the dbmate-compatible public.schema_migrations
-        # ledger (the `dbmate status` verify step below reads it). Its only
-        # runtime dep is `postgres`; npm can't install the workspace root
+        # ledger. Its only runtime dep is `postgres`; npm can't install the workspace root
         # (workspace: protocol), so install just that package in a scratch dir
         # and expose it via a top-level node_modules entry the ESM loader resolves.
         run: |
@@ -1714,18 +1705,6 @@ jobs:
         # Includes the historical schema plus legacy NULL actors missed by an empty DB.
         run: node --test scripts/__tests__/migration-entrypoint.node-test.mjs
 
-      - name: Verify migrations are listed in the schema_migrations table
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/lobu_ci?sslmode=disable
-        run: |
-          dbmate --migrations-dir db/migrations status
-          # Fail if any pending remain
-          pending=$(dbmate --migrations-dir db/migrations status | grep -c '^\[ \]' || true)
-          if [ "$pending" != "0" ]; then
-            echo "::error::$pending migrations still pending after dbmate up"
-            exit 1
-          fi
-
       - name: Pending-check contract (pre-upgrade quiesce fast path)
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/lobu_ci?sslmode=disable
@@ -1737,7 +1716,7 @@ jobs:
         # below are read and discarded without touching the schema.
         run: |
           probe=db/migrations/99999999999999_pending_probe.sql
-          # A complete ledger reports 3.
+          # A complete ledger reports 3: every migration file is recorded.
           pending_rc=0; node scripts/migrate-up.mjs --check-pending || pending_rc=$?
           test "$pending_rc" -eq 3
           # An unmarked pending file reports 0 -- quiesce.
