@@ -140,7 +140,9 @@ describe('validatePublicUrl rejects what the shared classifier blocks', () => {
     'http://255.255.255.255/', // broadcast
     'http://198.18.0.1/', // benchmarking
     'http://localhost/',
+    'http://localhost./', // a trailing dot names the same host
     'http://foo.internal/',
+    'http://foo.internal./',
   ];
   for (const url of blocked) {
     test(`rejects ${url}`, () => expect(() => validatePublicUrl(url)).toThrow());
