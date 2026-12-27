@@ -231,16 +231,16 @@ async function githubUserGet<T>(
 }
 
 /**
- * Find the account that owns the installation the user is trying to link, among
- * the installations the user can administer (`GET /user/installations`,
- * paginated). Returns the account `{login, type}` for the matching id, `null`
- * when the id is not in the user's set ("not owned"), or `undefined` on an HTTP
- * failure (the caller treats that as "cannot verify" → reject, no mutation).
+ * Walk the installations of this App the user can access
+ * (`GET /user/installations`, paginated) until `visit` returns a value.
+ * Returns that value, `null` when none did, or `undefined` on an HTTP failure
+ * (the callers treat that as "cannot verify" → reject, no mutation).
  */
-async function defaultFetchInstallationAccount(
+async function findUserInstallation<T>(
 	userToken: string,
-	installationId: number,
-): Promise<InstallationAccount | null | undefined> {
+	purpose: string,
+	visit: (installationId: number, account: InstallationAccount) => T | undefined,
+): Promise<T | null | undefined> {
 	const perPage = 100;
 	let page = 1;
 	let total = Number.POSITIVE_INFINITY;
@@ -257,7 +257,7 @@ async function defaultFetchInstallationAccount(
 		if (!result.ok) {
 			logger.warn(
 				{ status: result.status, page },
-				"GitHub /user/installations returned non-OK while verifying install ownership",
+				`GitHub /user/installations returned non-OK while ${purpose}`,
 			);
 			return undefined;
 		}
@@ -267,17 +267,29 @@ async function defaultFetchInstallationAccount(
 		if (installs.length === 0) break;
 		for (const inst of installs) {
 			seen += 1;
-			if (inst.id === installationId && inst.account?.login) {
-				return {
-					login: inst.account.login,
-					type: inst.account.type,
-					id: inst.account.id,
-				};
-			}
+			if (typeof inst.id !== "number" || !inst.account?.login) continue;
+			const { login, type, id } = inst.account;
+			const found = visit(inst.id, { login, type, id });
+			if (found !== undefined) return found;
 		}
 		page += 1;
 	}
 	return null;
+}
+
+/**
+ * The account that owns the installation the user is trying to link, or `null`
+ * when the id is not in the user's set ("not owned").
+ */
+function defaultFetchInstallationAccount(
+	userToken: string,
+	installationId: number,
+): Promise<InstallationAccount | null | undefined> {
+	return findUserInstallation(
+		userToken,
+		"verifying install ownership",
+		(id, account) => (id === installationId ? account : undefined),
+	);
 }
 
 /**
@@ -303,52 +315,19 @@ async function defaultFetchSoleAccessibleInstallation(
 	| "ambiguous"
 	| undefined
 > {
-	const perPage = 100;
-	let page = 1;
-	let total = Number.POSITIVE_INFINITY;
-	let seen = 0;
-	const MAX_PAGES = 100;
-	const found: Array<{ installationId: number; account: InstallationAccount }> =
-		[];
-	while (seen < total && page <= MAX_PAGES) {
-		const result = await githubUserGet<{
-			total_count?: number;
-			installations?: Array<{ id?: number; account?: InstallationAccount }>;
-		}>(
-			`https://api.github.com/user/installations?per_page=${perPage}&page=${page}`,
-			userToken,
-		);
-		if (!result.ok) {
-			logger.warn(
-				{ status: result.status, page },
-				"GitHub /user/installations returned non-OK while recovering installation id",
-			);
+	let sole: { installationId: number; account: InstallationAccount } | null =
+		null;
+	const stopped = await findUserInstallation(
+		userToken,
+		"recovering installation id",
+		(installationId, account) => {
+			// More than one → ambiguous; we can't safely pick which to recover.
+			if (sole) return "ambiguous" as const;
+			sole = { installationId, account };
 			return undefined;
-		}
-		const body = result.data;
-		total = typeof body.total_count === "number" ? body.total_count : seen;
-		const installs = Array.isArray(body.installations) ? body.installations : [];
-		if (installs.length === 0) break;
-		for (const inst of installs) {
-			seen += 1;
-			if (typeof inst.id === "number" && inst.account?.login) {
-				found.push({
-					installationId: inst.id,
-					account: {
-						login: inst.account.login,
-						type: inst.account.type,
-						id: inst.account.id,
-					},
-				});
-				// More than one → ambiguous; we can't safely pick which to recover.
-				if (found.length > 1) return "ambiguous";
-			}
-		}
-		page += 1;
-	}
-	if (found.length === 0) return null;
-	if (found.length > 1) return "ambiguous";
-	return found[0];
+		},
+	);
+	return stopped === null ? sole : stopped;
 }
 
 /** The authenticated user's GitHub login (`GET /user`), or undefined on failure. */
@@ -693,6 +672,42 @@ export interface AutoProvisionResult {
 }
 
 /**
+ * Mint the installation's OWN scoped token, or null (logged) when the install
+ * is not active or the mint fails. The connector method's env-var names are
+ * stamped onto the row so the provider reads the right gateway env vars (same
+ * path as resolveAppInstallationCredential).
+ */
+async function mintInstallationToken(
+	store: AppInstallationStore,
+	step: string,
+	logContext: { install_id: number } & Record<string, unknown>,
+): Promise<string | null> {
+	const install = await store.getById(logContext.install_id);
+	if (!install || install.status !== "active") {
+		logger.warn(logContext, `${step} skipped: install missing or not active`);
+		return null;
+	}
+	try {
+		const minted = await getInstallationTokenRegistry().mintFor({
+			...install,
+			metadata: {
+				...install.metadata,
+				appIdKey: install.metadata?.appIdKey ?? "GITHUB_APP_ID",
+				privateKeyKey:
+					install.metadata?.privateKeyKey ?? "GITHUB_APP_PRIVATE_KEY",
+			},
+		});
+		return minted.token;
+	} catch (error) {
+		logger.warn(
+			{ ...logContext, error: getErrorMessage(error) },
+			`${step} skipped: could not mint installation token`,
+		);
+		return null;
+	}
+}
+
+/**
  * After a successful install bind, create one `issues` feed per repo the
  * installation can access, and enqueue an initial backfill sync for each NEW
  * feed (next_run_at=now so the orchestrator picks it up promptly). This is what
@@ -726,42 +741,13 @@ export async function autoProvisionGithubIssueFeeds(params: {
 		enqueuedRunIds: [],
 	};
 
-	// Mint the installation's OWN scoped token. The connector method's env-var
-	// names are stamped onto the row so the provider reads the right gateway env
-	// vars (same path as resolveAppInstallationCredential). A mint failure means
-	// no repos can be safely enumerated — bail (the bind still stands).
-	const install = await params.store.getById(params.installId);
-	if (!install || install.status !== "active") {
-		logger.warn(
-			{ install_id: params.installId, connection_id: params.connectionId },
-			"Auto-provision skipped: install missing or not active",
-		);
-		return result;
-	}
-	const installWithKeys = {
-		...install,
-		metadata: {
-			...install.metadata,
-			appIdKey: install.metadata?.appIdKey ?? "GITHUB_APP_ID",
-			privateKeyKey: install.metadata?.privateKeyKey ?? "GITHUB_APP_PRIVATE_KEY",
-		},
-	};
-
-	let token: string;
-	try {
-		const minted = await getInstallationTokenRegistry().mintFor(installWithKeys);
-		token = minted.token;
-	} catch (error) {
-		logger.warn(
-			{
-				install_id: params.installId,
-				connection_id: params.connectionId,
-				error: getErrorMessage(error),
-			},
-			"Auto-provision skipped: could not mint installation token",
-		);
-		return result;
-	}
+	// A mint failure means no repos can be safely enumerated — bail (the bind
+	// still stands).
+	const token = await mintInstallationToken(params.store, "Auto-provision", {
+		install_id: params.installId,
+		connection_id: params.connectionId,
+	});
+	if (!token) return result;
 
 	const fetchRepos =
 		params.fetchInstallationRepositories ?? defaultFetchInstallationRepositories;
@@ -886,38 +872,11 @@ export async function provisionGithubTeamGraph(params: {
 	// Only orgs have members.
 	if (params.account.type !== "Organization") return empty;
 
-	const install = await params.store.getById(params.installId);
-	if (!install || install.status !== "active") {
-		logger.warn(
-			{ install_id: params.installId, organization_id: params.organizationId },
-			"Team-graph skipped: install missing or not active",
-		);
-		return empty;
-	}
-	const installWithKeys = {
-		...install,
-		metadata: {
-			...install.metadata,
-			appIdKey: install.metadata?.appIdKey ?? "GITHUB_APP_ID",
-			privateKeyKey: install.metadata?.privateKeyKey ?? "GITHUB_APP_PRIVATE_KEY",
-		},
-	};
-
-	let token: string;
-	try {
-		const minted = await getInstallationTokenRegistry().mintFor(installWithKeys);
-		token = minted.token;
-	} catch (error) {
-		logger.warn(
-			{
-				install_id: params.installId,
-				organization_id: params.organizationId,
-				error: error instanceof Error ? error.message : String(error),
-			},
-			"Team-graph skipped: could not mint installation token",
-		);
-		return empty;
-	}
+	const token = await mintInstallationToken(params.store, "Team-graph", {
+		install_id: params.installId,
+		organization_id: params.organizationId,
+	});
+	if (!token) return empty;
 
 	const fetchMembers = params.fetchOrgMembers ?? defaultFetchOrgMembers;
 	const members = await fetchMembers(token, params.account.login);

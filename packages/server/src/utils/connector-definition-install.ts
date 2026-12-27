@@ -547,6 +547,64 @@ async function upsertConnectorDefinitionRecordsInTransaction(
       AND EXCLUDED.source_path IS NOT DISTINCT FROM connector_versions.source_path
     )
   `;
+  const setVersionArtifact = sql`
+    SET compiled_code = CASE
+          WHEN ${replaceVersionArtifact} THEN EXCLUDED.compiled_code
+          WHEN connector_versions.source_path LIKE 'device-manifest://%'
+            THEN EXCLUDED.compiled_code
+          ELSE COALESCE(EXCLUDED.compiled_code, connector_versions.compiled_code)
+        END,
+        compiled_code_hash = CASE
+          WHEN ${replaceVersionArtifact}
+            OR connector_versions.source_path LIKE 'device-manifest://%'
+            THEN EXCLUDED.compiled_code_hash
+          ELSE COALESCE(EXCLUDED.compiled_code_hash, connector_versions.compiled_code_hash)
+        END,
+        -- The fingerprint rides with the artifact, never independently: when a
+        -- reinstall REPLACES compiled_code, take the incoming fingerprint even
+        -- when it is NULL (a pre-compiled upload replacing a pipeline-compiled
+        -- artifact must not inherit the old row's "current" attestation).
+        compile_config_hash = CASE
+          WHEN ${replaceVersionArtifact} THEN EXCLUDED.compile_config_hash
+          WHEN connector_versions.source_path LIKE 'device-manifest://%'
+            THEN EXCLUDED.compile_config_hash
+          WHEN EXCLUDED.compiled_code IS NOT NULL THEN EXCLUDED.compile_config_hash
+          ELSE connector_versions.compile_config_hash
+        END,
+        source_files = CASE
+          WHEN ${replaceVersionArtifact}
+            OR connector_versions.source_path LIKE 'device-manifest://%'
+            OR EXCLUDED.compiled_code IS NOT NULL OR EXCLUDED.source_code IS NOT NULL
+            THEN EXCLUDED.source_files
+          ELSE connector_versions.source_files
+        END,
+        dependencies = CASE
+          WHEN ${replaceVersionArtifact}
+            OR connector_versions.source_path LIKE 'device-manifest://%'
+            OR EXCLUDED.compiled_code IS NOT NULL OR EXCLUDED.source_code IS NOT NULL
+            THEN EXCLUDED.dependencies
+          ELSE connector_versions.dependencies
+        END,
+        source_complete = CASE
+          WHEN ${replaceVersionArtifact}
+            OR connector_versions.source_path LIKE 'device-manifest://%'
+            OR EXCLUDED.compiled_code IS NOT NULL OR EXCLUDED.source_code IS NOT NULL
+            THEN EXCLUDED.source_complete
+          ELSE connector_versions.source_complete
+        END,
+        source_code = CASE
+          WHEN ${replaceVersionArtifact} THEN EXCLUDED.source_code
+          WHEN connector_versions.source_path LIKE 'device-manifest://%'
+            THEN EXCLUDED.source_code
+          ELSE COALESCE(EXCLUDED.source_code, connector_versions.source_code)
+        END,
+        source_path = CASE
+          WHEN ${replaceVersionArtifact}
+            OR connector_versions.source_path LIKE 'device-manifest://%'
+            THEN EXCLUDED.source_path
+          ELSE COALESCE(EXCLUDED.source_path, connector_versions.source_path)
+        END
+  `;
   if (params.versionScope === 'shared') {
     // Bundled catalog pointer: identical for every org, deduped on the one
     // shared organization_id-IS-NULL row.
@@ -562,62 +620,7 @@ async function upsertConnectorDefinitionRecordsInTransaction(
         ${record.dependencies ? sql.json(record.dependencies) : null}, ${record.sourceComplete ?? false}
       )
       ON CONFLICT (connector_key, version) WHERE organization_id IS NULL DO UPDATE
-      SET compiled_code = CASE
-            WHEN ${replaceVersionArtifact} THEN EXCLUDED.compiled_code
-            WHEN connector_versions.source_path LIKE 'device-manifest://%'
-              THEN EXCLUDED.compiled_code
-            ELSE COALESCE(EXCLUDED.compiled_code, connector_versions.compiled_code)
-          END,
-          compiled_code_hash = CASE
-            WHEN ${replaceVersionArtifact}
-              OR connector_versions.source_path LIKE 'device-manifest://%'
-              THEN EXCLUDED.compiled_code_hash
-            ELSE COALESCE(EXCLUDED.compiled_code_hash, connector_versions.compiled_code_hash)
-          END,
-          -- The fingerprint rides with the artifact, never independently: when a
-          -- reinstall REPLACES compiled_code, take the incoming fingerprint even
-          -- when it is NULL (a pre-compiled upload replacing a pipeline-compiled
-          -- artifact must not inherit the old row's "current" attestation).
-          compile_config_hash = CASE
-            WHEN ${replaceVersionArtifact} THEN EXCLUDED.compile_config_hash
-            WHEN connector_versions.source_path LIKE 'device-manifest://%'
-              THEN EXCLUDED.compile_config_hash
-            WHEN EXCLUDED.compiled_code IS NOT NULL THEN EXCLUDED.compile_config_hash
-            ELSE connector_versions.compile_config_hash
-          END,
-          source_files = CASE
-            WHEN ${replaceVersionArtifact}
-              OR connector_versions.source_path LIKE 'device-manifest://%'
-              OR EXCLUDED.compiled_code IS NOT NULL OR EXCLUDED.source_code IS NOT NULL
-              THEN EXCLUDED.source_files
-            ELSE connector_versions.source_files
-          END,
-          dependencies = CASE
-            WHEN ${replaceVersionArtifact}
-              OR connector_versions.source_path LIKE 'device-manifest://%'
-              OR EXCLUDED.compiled_code IS NOT NULL OR EXCLUDED.source_code IS NOT NULL
-              THEN EXCLUDED.dependencies
-            ELSE connector_versions.dependencies
-          END,
-          source_complete = CASE
-            WHEN ${replaceVersionArtifact}
-              OR connector_versions.source_path LIKE 'device-manifest://%'
-              OR EXCLUDED.compiled_code IS NOT NULL OR EXCLUDED.source_code IS NOT NULL
-              THEN EXCLUDED.source_complete
-            ELSE connector_versions.source_complete
-          END,
-          source_code = CASE
-            WHEN ${replaceVersionArtifact} THEN EXCLUDED.source_code
-            WHEN connector_versions.source_path LIKE 'device-manifest://%'
-              THEN EXCLUDED.source_code
-            ELSE COALESCE(EXCLUDED.source_code, connector_versions.source_code)
-          END,
-          source_path = CASE
-            WHEN ${replaceVersionArtifact}
-              OR connector_versions.source_path LIKE 'device-manifest://%'
-              THEN EXCLUDED.source_path
-            ELSE COALESCE(EXCLUDED.source_path, connector_versions.source_path)
-          END
+      ${setVersionArtifact}
       WHERE ${versionWriteChangesRow}
     `;
     return { updated: wasActive };
@@ -644,58 +647,7 @@ async function upsertConnectorDefinitionRecordsInTransaction(
       )
       ON CONFLICT (organization_id, connector_key, version) WHERE organization_id IS NOT NULL
       DO UPDATE
-      SET compiled_code = CASE
-            WHEN ${replaceVersionArtifact} THEN EXCLUDED.compiled_code
-            WHEN connector_versions.source_path LIKE 'device-manifest://%'
-              THEN EXCLUDED.compiled_code
-            ELSE COALESCE(EXCLUDED.compiled_code, connector_versions.compiled_code)
-          END,
-          compiled_code_hash = CASE
-            WHEN ${replaceVersionArtifact}
-              OR connector_versions.source_path LIKE 'device-manifest://%'
-              THEN EXCLUDED.compiled_code_hash
-            ELSE COALESCE(EXCLUDED.compiled_code_hash, connector_versions.compiled_code_hash)
-          END,
-          compile_config_hash = CASE
-            WHEN ${replaceVersionArtifact} THEN EXCLUDED.compile_config_hash
-            WHEN connector_versions.source_path LIKE 'device-manifest://%'
-              THEN EXCLUDED.compile_config_hash
-            WHEN EXCLUDED.compiled_code IS NOT NULL THEN EXCLUDED.compile_config_hash
-            ELSE connector_versions.compile_config_hash
-          END,
-          source_files = CASE
-            WHEN ${replaceVersionArtifact}
-              OR connector_versions.source_path LIKE 'device-manifest://%'
-              OR EXCLUDED.compiled_code IS NOT NULL OR EXCLUDED.source_code IS NOT NULL
-              THEN EXCLUDED.source_files
-            ELSE connector_versions.source_files
-          END,
-          dependencies = CASE
-            WHEN ${replaceVersionArtifact}
-              OR connector_versions.source_path LIKE 'device-manifest://%'
-              OR EXCLUDED.compiled_code IS NOT NULL OR EXCLUDED.source_code IS NOT NULL
-              THEN EXCLUDED.dependencies
-            ELSE connector_versions.dependencies
-          END,
-          source_complete = CASE
-            WHEN ${replaceVersionArtifact}
-              OR connector_versions.source_path LIKE 'device-manifest://%'
-              OR EXCLUDED.compiled_code IS NOT NULL OR EXCLUDED.source_code IS NOT NULL
-              THEN EXCLUDED.source_complete
-            ELSE connector_versions.source_complete
-          END,
-          source_code = CASE
-            WHEN ${replaceVersionArtifact} THEN EXCLUDED.source_code
-            WHEN connector_versions.source_path LIKE 'device-manifest://%'
-              THEN EXCLUDED.source_code
-            ELSE COALESCE(EXCLUDED.source_code, connector_versions.source_code)
-          END,
-          source_path = CASE
-            WHEN ${replaceVersionArtifact}
-              OR connector_versions.source_path LIKE 'device-manifest://%'
-              THEN EXCLUDED.source_path
-            ELSE COALESCE(EXCLUDED.source_path, connector_versions.source_path)
-          END
+      ${setVersionArtifact}
       WHERE ${versionWriteChangesRow}
     `;
   } else {
