@@ -547,7 +547,6 @@ export function createGatewayApp(
       const agentManagementRouter = createAgentRoutes({
         userAgentsStore,
         agentMetadataStore,
-        agentSettingsStore,
       });
       app.route("/api/v1/agents", agentManagementRouter);
       logger.debug("Agent management routes enabled at :8080/api/v1/agents/*");
