@@ -120,7 +120,7 @@ function wantsHtml(c: Context<ConnectTokenEnv, string>): boolean {
 
 async function sessionUserId(c: Context<ConnectTokenEnv, string>): Promise<string | null> {
   try {
-    const auth = await createAuth(c.env, c.req.raw);
+    const auth = await createAuth(c.env);
     const session = await resolveSession(auth, c.req.raw.headers);
     return session?.user?.id ?? null;
   } catch {

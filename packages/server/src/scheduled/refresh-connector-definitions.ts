@@ -90,8 +90,9 @@ export async function refreshConnectorDefinitions(): Promise<RefreshResult> {
     }
     try {
       // SAME write path as install (upsertBundledConnectorForOrg): recompile
-      // bundled source → upsert this org's definition. compileConnectorForIsolateFromFile
-      // is mtime-LRU-cached, so re-resolving the same key across orgs is cheap.
+      // bundled source → upsert this org's definition. The compile
+      // and the metadata extraction are cached per connector, so orgs that share
+      // a key cost only the write.
       const refreshed = await upsertBundledConnectorForOrg({
         organizationId: row.organization_id,
         connectorKey: row.key,

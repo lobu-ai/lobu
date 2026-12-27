@@ -10,7 +10,6 @@ import {
   buildConnectionVisibilityClause,
   buildEntityLinkUnion,
   type EntityIdentityScope,
-  entityLinkMatchSql,
   fetchEntityIdentityScopes,
 } from './content-search';
 import {
@@ -156,8 +155,8 @@ async function buildFilterConditionsAndJoins(
   sql: DbClient,
   entityId: number,
   filters: NormalizedScoreFilters,
-  baseParamIndex: number = 1,
-  entityScopes?: EntityIdentityScope[]
+  baseParamIndex: number,
+  entityScopes: EntityIdentityScope[]
 ): Promise<{
   filterConditions: string[];
   additionalJoins: string[];
@@ -166,23 +165,15 @@ async function buildFilterConditionsAndJoins(
 }> {
   let paramIndex = baseParamIndex;
   const params: unknown[] = [];
-  // Use the trimmed UNION when scopes were pre-fetched. Falls back to the
-  // legacy 7-branch UNION (kept for the few callers that don't pre-fetch).
-  let entityLinkSql: string;
-  if (entityScopes !== undefined) {
-    const link = buildEntityLinkUnion({
-      entityIdLiteral: entityId,
-      scopes: entityScopes,
-      alias: 'f',
-      baseParamIndex: paramIndex,
-    });
-    entityLinkSql = link.sql;
-    params.push(...link.params);
-    paramIndex += link.params.length;
-  } else {
-    entityLinkSql = entityLinkMatchSql(`${entityId}::bigint`);
-  }
-  const filterConditions: string[] = [entityLinkSql];
+  const link = buildEntityLinkUnion({
+    entityIdLiteral: entityId,
+    scopes: entityScopes,
+    alias: 'f',
+    baseParamIndex: paramIndex,
+  });
+  params.push(...link.params);
+  paramIndex += link.params.length;
+  const filterConditions: string[] = [link.sql];
   const additionalJoins: string[] = [];
 
   if (filters?.connection_ids && filters.connection_ids.length > 0) {

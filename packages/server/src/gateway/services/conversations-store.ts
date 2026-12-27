@@ -271,8 +271,10 @@ export async function readConversationReply(args: {
 	organizationId: string;
 	conversationId: string;
 	messageId: string;
+	/** The message's own run. Its reply is always a later row. */
+	afterRunId?: number;
 }): Promise<ConversationReply | null> {
-	const { organizationId, conversationId, messageId } = args;
+	const { organizationId, conversationId, messageId, afterRunId = 0 } = args;
 	const sql = getDb();
 	const rows = await sql<{ payload: Record<string, unknown> | null }>`
     WITH response_rows AS (
@@ -284,6 +286,7 @@ export async function readConversationReply(args: {
              END AS payload
       FROM public.runs
       WHERE organization_id = ${organizationId}
+        AND id > ${afterRunId}
         AND run_type = 'chat_message'
         AND queue_name = 'thread_response'
         AND status IN ('completed', 'failed')

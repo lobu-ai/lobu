@@ -222,7 +222,7 @@ export function createLobuAuthBridge() {
 		// 2. Better Auth path — cookie or Better-Auth bearer session-token.
 		//    Only runs when the request did NOT present an owl_pat_* bearer.
 		try {
-			const auth = await createAuth(c.env, c.req.raw);
+			const auth = await createAuth(c.env);
 			const session = await resolveSession(auth, c.req.raw.headers);
 			if (session?.user && session.session) {
 				c.set("user", session.user);
