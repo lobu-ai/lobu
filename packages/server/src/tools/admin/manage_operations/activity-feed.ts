@@ -129,9 +129,7 @@ type RawCard = ActivityCard & {
 };
 
 function isFailedStatus(status: string | null | undefined): boolean {
-	return (
-		status === "failed" || status === "timeout" || status === "error"
-	);
+	return status === "failed" || status === "timeout";
 }
 
 /**
@@ -360,7 +358,6 @@ export function runHref(
 		connection_id: number | null;
 		connector_key: string | null;
 		approval_status: string | null;
-		managed_agent_id: string | null;
 	},
 ): string | null {
 	if (row.run_type === "automation" && row.automation_id != null) {
@@ -373,8 +370,7 @@ export function runHref(
 	) {
 		if (
 			row.run_type === "action" &&
-			(row.approval_status === "pending" ||
-				row.approval_status === "pending_approval")
+			row.approval_status === "pending"
 		) {
 			return (
 				buildResourcePermalink(ownerSlug, {
