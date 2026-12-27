@@ -66,6 +66,7 @@ import type { ManageConnectionsResult, ConnectionsArgs } from "../schemas";
 import {
 	resolveDeviceBinding,
 	isManagedLenderConnect,
+	findDevicePinConflict,
 } from "./device-binding";
 import { getErrorMessage } from "@lobu/core";
 import { callerIsAdmin } from "../../helpers/db-helpers";
@@ -226,18 +227,14 @@ async function handleConnectImpl(
 		return deviceBinding;
 	}
   if (deviceBinding.deviceWorkerId) {
-    const dup = (await sql`
-      SELECT id FROM connections
-      WHERE organization_id = ${organizationId}
-        AND connector_key = ${args.connector_key}
-        AND device_worker_id = ${deviceBinding.deviceWorkerId}
-        AND deleted_at IS NULL
-      LIMIT 1
-    `) as unknown as Array<{ id: number }>;
-    if (dup.length > 0) {
-      return withFailureCode({
-        error: `A ${connector.name} connection (id: ${dup[0].id}) is already assigned to that device in this org.`,
-      }, 'VALIDATION');
+    const pinConflict = await findDevicePinConflict({
+      organizationId,
+      connectorKey: args.connector_key,
+      deviceWorkerId: deviceBinding.deviceWorkerId,
+      label: connector.name,
+    });
+    if (pinConflict) {
+      return withFailureCode({ error: pinConflict }, 'VALIDATION');
     }
   }
 
@@ -500,19 +497,14 @@ async function handleConnectImpl(
 		effectiveDeviceWorkerIdConnect &&
 		effectiveDeviceWorkerIdConnect !== deviceBinding.deviceWorkerId
 	) {
-    const dup = (await sql`
-      SELECT id FROM connections
-      WHERE organization_id = ${organizationId}
-        AND connector_key = ${args.connector_key}
-        AND device_worker_id = ${effectiveDeviceWorkerIdConnect}
-        AND deleted_at IS NULL
-      LIMIT 1
-    `) as unknown as Array<{ id: number }>;
-    if (dup.length > 0) {
-      return withFailureCode({
-        error: `A ${connector.name} connection (id: ${dup[0].id}) is already assigned to that device in this org.`,
-        setup_url: setupUrl,
-      }, 'VALIDATION');
+    const pinConflict = await findDevicePinConflict({
+      organizationId,
+      connectorKey: args.connector_key,
+      deviceWorkerId: effectiveDeviceWorkerIdConnect,
+      label: connector.name,
+    });
+    if (pinConflict) {
+      return withFailureCode({ error: pinConflict, setup_url: setupUrl }, 'VALIDATION');
     }
   }
   const browserProfileUsable =
