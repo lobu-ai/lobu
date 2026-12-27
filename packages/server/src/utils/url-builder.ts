@@ -174,7 +174,8 @@ function providerConnectorPath(slug: string, provider?: string): string {
  * page (which hosts the create-provider form while the provider is not
  * connected yet) — as opposed to *picking a model* on an agent (which is
  * {@link buildAgentSettingsUrl}). This is the same live route the pre-enqueue
- * model-provider preflight links to.
+ * model-provider preflight links to. A connected provider renders its management
+ * body on the same page.
  *
  * `model`/`reason`/`agentId` prefill the connect form and drive the agent
  * explainer banner. Returns null when any required piece is missing; callers
@@ -201,26 +202,6 @@ export async function buildProviderConnectUrl(
     if (prefill.reason) url.searchParams.set('reason', prefill.reason);
     if (prefill.agentId) url.searchParams.set('agentId', prefill.agentId);
   }
-  return url.toString();
-}
-
-/**
- * Build the org's existing-provider management URL — the same connector detail
- * page as {@link buildProviderConnectUrl} (a connected provider renders its
- * management body there). `model` is non-secret targeting context carried from
- * the worker; it opens the provider's edit controls.
- */
-export async function buildProviderManagementUrl(
-  publicGatewayUrl: string | undefined,
-  organizationId: string | undefined,
-  target?: { provider?: string; model?: string }
-): Promise<string | null> {
-  if (!publicGatewayUrl || !organizationId) return null;
-  const slug = await getOrganizationSlug(organizationId).catch(() => null);
-  if (!slug) return null;
-  const webOrigin = publicGatewayUrl.replace(/\/+$/, '').replace(/\/lobu$/, '');
-  const url = new URL(providerConnectorPath(slug, target?.provider), `${webOrigin}/`);
-  if (target?.provider && target.model) url.searchParams.set('model', target.model);
   return url.toString();
 }
 

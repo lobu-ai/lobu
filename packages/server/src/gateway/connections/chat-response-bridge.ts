@@ -21,7 +21,6 @@ import { getDb } from "../../db/client.js";
 import {
   buildAgentSettingsUrl,
   buildProviderConnectUrl,
-  buildProviderManagementUrl,
   type RenderedAgentError,
   renderAgentError,
 } from "../../utils/url-builder.js";
@@ -677,7 +676,7 @@ export class ChatResponseBridge implements ResponseRenderer {
             }),
           // Provider auth/quota/routing → manage the exact existing provider.
           'provider-management': () =>
-            buildProviderManagementUrl(gatewayUrl, orgId, payload.errorContext),
+            buildProviderConnectUrl(gatewayUrl, orgId, payload.errorContext),
         },
         payload.errorContext
       );
