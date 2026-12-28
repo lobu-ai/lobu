@@ -12,6 +12,8 @@ import type { DbClient } from "../db/client";
 export interface ReviewTargetCall {
 	organizationId: string;
 	connectionId: number;
+	/** The input the operation declares: a field it doesn't declare names nothing it acts on. */
+	inputSchema: Record<string, unknown> | undefined;
 	input: Record<string, unknown>;
 }
 
@@ -27,7 +29,7 @@ export interface ReviewTargetSource {
 	connectorKey: string;
 	/** One plain-text line, or null when the target is unknown. */
 	reviewTarget(sql: DbClient, call: ReviewTargetCall): Promise<string | null>;
-	/** The facts, or null when the call's input names no target. */
+	/** The facts, or null when the call names no target. */
 	callTarget(sql: DbClient, call: ReviewTargetCall): Promise<CallTarget | null>;
 }
 

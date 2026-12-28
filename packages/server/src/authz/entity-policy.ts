@@ -1510,7 +1510,8 @@ export async function resolveConnectorPolicy(
 	// Discovery has no input, so there a condition on the target is unknown like any other.
 	const target = args.input && args.connectionId !== null && (usesCode || policies.some((rule) => readsTarget(rule.condition)))
 		? await resolveCallTarget(args.sql ?? getDb(), args.operation.connector_key,
-			{ organizationId: args.organizationId, connectionId: args.connectionId, input: args.input })
+			{ organizationId: args.organizationId, connectionId: args.connectionId,
+				inputSchema: args.operation.input_schema, input: args.input })
 		: null;
 	// The looked-up target always replaces one a caller wrote into its input.
 	const input = args.input && { ...args.input, [TARGET_FIELD]: target ?? undefined };

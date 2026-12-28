@@ -865,7 +865,8 @@ describe('operation policy at durable dispatch', () => {
   async function chromeBrowsers() {
     await createTestConnectorDefinition({ key: 'chrome', name: 'Chrome', organization_id: organizationId });
     await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({
-      click_ref: { name: 'Click element by ref', kind: 'write' }, evaluate: { name: 'Run a page script', kind: 'write' },
+      click_ref: { name: 'Click element by ref', kind: 'write', input_schema: { type: 'object', properties: { ref: { type: 'object' } }, required: ['ref'] } },
+      evaluate: { name: 'Run a page script', kind: 'write', input_schema: { type: 'object', properties: { expression: { type: 'string' } } } },
     })} WHERE organization_id = ${organizationId} AND key = 'chrome'`;
     const browsers = [];
     for (const slug of ['asked', 'unrelated']) {
@@ -901,8 +902,8 @@ describe('operation policy at durable dispatch', () => {
       resourceClass: 'connector_action', connectorKey: 'chrome', effects: { execute: 'approval' },
     });
 
-    const held = async (document_epoch: number, ref_id: number) => {
-      const id = await chromeRun(asked.id, 'click_ref', { status: 'pending', input: { ref: { document_epoch, ref_id } } });
+    const held = async (document_epoch: number, ref_id: number, action = 'click_ref') => {
+      const id = await chromeRun(asked.id, action, { status: 'pending', input: { ref: { document_epoch, ref_id } } });
       expect(await admit(id)).toBe(false);
       const [card] = await sql`SELECT id, metadata FROM current_event_records WHERE run_id = ${id} AND semantic_type = 'operation'`;
       const [notice] = await sql`SELECT payload_text FROM events WHERE organization_id = ${organizationId}
@@ -921,8 +922,9 @@ describe('operation policy at durable dispatch', () => {
     expect((await held(41, 3)).target).toBe('Link with no visible label on shop.example');
     expect((await held(41, 4)).target).toBe(`Button “${'x'.repeat(100)}…” on shop.example`);
     // Unknown stays unsaid: an element the snapshot lacks, a page never read, another browser's page.
-    for (const [epoch, ref] of [[41, 9], [40, 1], [77, 1]] as const) {
-      const unknown = await held(epoch, ref);
+    // So does a reference on an action that ignores it, such as a page script.
+    for (const [epoch, ref, action] of [[41, 9], [40, 1], [77, 1], [41, 1, 'evaluate']] as const) {
+      const unknown = await held(epoch, ref, action);
       expect(unknown.target).toBeUndefined();
       expect(unknown.notice).not.toContain('Target:');
     }
@@ -979,6 +981,8 @@ describe('operation policy at durable dispatch', () => {
     const history: PolicyCondition[] = [{ field: '/$target/label', op: 'has_word', value: ['history'] }];
     expect(await clicked(history, 'auto', ref(2))).toBe('auto');
     expect(await clicked(history, 'auto', ref(3))).toBe('approval');
+    // Nor on a reference added to an action that doesn't use one.
+    expect(await clicked(history, 'auto', { expression: 'pay()', ...ref(2) }, 'evaluate')).toBe('approval');
 
     const forged = await handleExecute({
       action: 'execute', connection_id: asked.id, operation_key: 'click_ref', input: { ...ref(1), $target: { label: 'Close' } },

@@ -68,11 +68,16 @@ export function describePageElement(element: PageElement): string {
 	return `${kind} ${label ? `“${label}”` : "with no visible label"}${host ? ` on ${host}` : ""}`;
 }
 
-/** The element a call's `ref` names: undefined when the input has no `ref`, null when no recent snapshot issued it. */
+/**
+ * The element a call's `ref` names, or null when no recent snapshot issued it.
+ * Undefined when the call acts on no element: its input has no `ref`, or its
+ * operation doesn't declare one and so ignores what the caller added.
+ */
 async function findPageElement(
 	sql: DbClient,
-	{ organizationId, connectionId, input }: ReviewTargetCall,
+	{ organizationId, connectionId, inputSchema, input }: ReviewTargetCall,
 ): Promise<PageElement | null | undefined> {
+	if (!Object.hasOwn(inputSchema?.properties ?? {}, "ref")) return undefined;
 	if (input.ref === undefined || input.ref === null) return undefined;
 	const ref = input.ref as { document_epoch?: unknown; ref_id?: unknown };
 	if (!Number.isSafeInteger(ref.document_epoch) || !Number.isSafeInteger(ref.ref_id)) return null;
