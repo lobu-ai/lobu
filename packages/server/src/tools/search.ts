@@ -2999,22 +2999,16 @@ async function queryEntities(
   const querySql = variantsIdx ? 'variant.term' : query ? `$${addParam(query)}` : null;
   // Stored identifiers are matched through their `lower(identifier)` index.
   const lowerQuery = variantsIdx ? 'parsed.lowered' : `LOWER(${querySql})`;
-  // An accented letter can be one character or a letter and a mark, in the query
-  // and in a stored name, which can also mix the two. Compare names with the
-  // query in either form and as typed.
-  const composed = query?.normalize('NFC') ?? null;
-  const decomposed = query?.normalize('NFD') ?? null;
-  const hasAccents = composed !== decomposed;
-  const foldedQuery = variantsIdx
-    ? 'parsed.folded'
-    : foldedSql(hasAccents ? `NORMALIZE(${querySql}::text, NFC)` : `${querySql}`);
+  const foldedQuery = variantsIdx ? 'parsed.folded' : foldedSql(`${querySql}`);
   const foldedName = foldedSql('e.name');
+  // An accented letter can be one character or a letter and a mark, in the query
+  // and in a stored name. Compare names with the query as typed and in each form.
   const foldedForms = [foldedQuery];
-  if (hasAccents) {
-    foldedForms.push(variantsIdx ? 'parsed.folded_nfd' : foldedSql(`NORMALIZE(${querySql}::text, NFD)`));
-    if (query !== composed && query !== decomposed) {
-      foldedForms.push(variantsIdx ? 'parsed.folded_typed' : foldedSql(`${querySql}`));
-    }
+  for (const form of ['NFC', 'NFD']) {
+    if (!query || query === query.normalize(form)) continue;
+    foldedForms.push(variantsIdx
+      ? `parsed.folded_${form.toLowerCase()}`
+      : foldedSql(`NORMALIZE(${querySql}::text, ${form})`));
   }
   const anyForm = (condition: (form: string) => string) =>
     `(${foldedForms.map(condition).join(' OR ')})`;
@@ -3206,9 +3200,9 @@ async function queryEntities(
          SELECT hits.*
          FROM unnest($${variantsIdx}::text[]) WITH ORDINALITY AS variant(term, position)
          CROSS JOIN LATERAL (
-           SELECT lower(variant.term) AS lowered, ${foldedSql('NORMALIZE(variant.term, NFC)')} AS folded,
-             ${foldedSql('NORMALIZE(variant.term, NFD)')} AS folded_nfd, ${foldedSql('variant.term')} AS folded_typed,
-             tsvector_to_array(to_tsvector('simple', ${foldedSql('NORMALIZE(variant.term, NFC)')})) AS words,
+           SELECT lower(variant.term) AS lowered, ${foldedSql('variant.term')} AS folded,
+             ${foldedSql('NORMALIZE(variant.term, NFC)')} AS folded_nfc, ${foldedSql('NORMALIZE(variant.term, NFD)')} AS folded_nfd,
+             tsvector_to_array(to_tsvector('simple', ${foldedSql('variant.term')})) AS words,
              CASE WHEN variant.position = 1 THEN websearch_to_tsquery('english', variant.term) END AS tsquery
            OFFSET 0
          ) parsed

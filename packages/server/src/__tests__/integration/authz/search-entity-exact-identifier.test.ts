@@ -174,6 +174,8 @@ describe('search_memory > exact-identifier entity match', () => {
       { query: 'Öztürk', min_similarity: 1 },
       { query: 'Who introduced us to Gülşen Öztürk last week?', min_similarity: 1 },
       { query: `Who introduced us to ${name} last week?`, min_similarity: 1 },
+      // A typo, in the form the name is stored in.
+      { query: 'Gülşem Öztürk'.normalize('NFD'), min_similarity: 0.6 },
     ]) {
       const result = await search(
         { ...args, include_content: false },
