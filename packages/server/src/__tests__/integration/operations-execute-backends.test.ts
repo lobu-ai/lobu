@@ -1540,13 +1540,13 @@ describe("operations.execute backend lifecycle", () => {
 		const requireEmptyRefused = await stage("mid-gated", typeRef({ require_empty: true, clear_first: false }), "0.9.23");
 		expect(requireEmptyRefused).toMatchObject({ result: { status: "failed", error_code: "PRECONDITION_FAILED" }, handed: [] });
 
-		// An extension before 0.9.26 would answer full_page with the visible part.
+		// An extension before 0.9.27 would answer full_page with the visible part.
 		const fullPage = (full_page: boolean) => ({ action: "screenshot", input: { tab_id: 1, full_page } });
-		const fullPageRefused = await stage("old-full-page", fullPage(true), "0.9.25");
+		const fullPageRefused = await stage("old-full-page", fullPage(true), "0.9.26");
 		expect(fullPageRefused).toMatchObject({ result: { status: "failed", error_code: "PRECONDITION_FAILED" }, handed: [] });
-		const visiblePart = await stage("old-visible-part", fullPage(false), "0.9.25");
+		const visiblePart = await stage("old-visible-part", fullPage(false), "0.9.26");
 		expect(visiblePart).toMatchObject({ result: { status: "completed" }, handed: ["screenshot"] });
-		const fullPageServed = await stage("new-full-page", fullPage(true), "0.9.26");
+		const fullPageServed = await stage("new-full-page", fullPage(true), "0.9.27");
 		expect(fullPageServed).toMatchObject({ result: { status: "completed" }, handed: ["screenshot"] });
 
 		// The same extension still serves type_ref without the gated input, and

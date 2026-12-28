@@ -17,11 +17,11 @@ const PLATFORM = "chrome-extension";
 // under a dialog or overlay, or one focus never reaches, instead of handing the
 // text to whatever holds focus.
 //
-// full_page arrives in 0.9.26. An older extension would answer with a picture of
+// full_page arrives in 0.9.27. An older extension would answer with a picture of
 // the visible part only, and nothing in it says so.
 const OFFSCREEN_SNAPSHOT_FLOOR = new Map([[PLATFORM, "0.9.21"]]);
 const REQUIRE_EMPTY_FLOOR = new Map([[PLATFORM, "0.9.24"]]);
-const FULL_PAGE_FLOOR = new Map([[PLATFORM, "0.9.26"]]);
+const FULL_PAGE_FLOOR = new Map([[PLATFORM, "0.9.27"]]);
 
 const GATED_INPUTS = [
 	{ action: "get_accessibility_tree", input: "include_offscreen", floor: OFFSCREEN_SNAPSHOT_FLOOR },
