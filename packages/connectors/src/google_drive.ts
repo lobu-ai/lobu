@@ -45,7 +45,7 @@ import { refusalResult } from './action-refusal';
 import { compileGoogleActions, executeGoogleAction, oauthScopes } from './_google/actions';
 import type { DiscoveryDocument } from './_google/discovery';
 import driveDiscovery from './_google/discovery/drive_v3.json';
-import { requestGoogle } from './_google/errors';
+import { type GoogleErrorCode, requestGoogle } from './_google/errors';
 import { GOOGLE_API_POLICIES } from './_google/policies';
 import { sourceFileAttachment } from './source-file-attachment';
 
@@ -160,6 +160,18 @@ const EXPORT_MIME_TYPES: Record<string, string> = {
  * metadata and their content is fetched on demand through `download_file`.
  */
 const MAX_INLINE_TEXT_BYTES = 256 * 1024;
+
+/**
+ * Refusals of a content read that end on their own or when the user signs in
+ * again, with the HTTP status that says so. The run is classified by status,
+ * and Google sends 403 for a quota, which would read as a sign-in failure.
+ */
+const REFUSED_FOR_NOW_STATUS: Partial<Record<GoogleErrorCode, number>> = {
+  rate_limited: 429,
+  quota_exhausted: 429,
+  auth_expired: 401,
+  server_error: 503,
+};
 
 /** Field mask for files.list / changes.list. Drive v3 returns almost nothing without it. */
 const FILE_FIELDS =
@@ -989,12 +1001,25 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
 
     const { response, error } = await requestGoogle(http, request.url);
     if (error) {
-      const failure = `Drive ${exportMime ? 'files.export' : 'files.get'} error (${error.status} ${error.code}): ${error.message}`;
+      const operation = exportMime ? 'files.export' : 'files.get';
       // Drive refused for now, not for good. Fail the run, which leaves this
       // page uncommitted for the next one: an envelope without the text would
       // replace the stored text, and nothing would ever fetch it again.
-      if (error.retryable || error.code === 'quota_exhausted') throw new Error(failure);
-      return { ok: false, error: failure };
+      const status = REFUSED_FOR_NOW_STATUS[error.code];
+      if (status !== undefined) {
+        throw new HttpStatusError({
+          prefix: `Drive ${operation}`,
+          method: 'GET',
+          url: request.url,
+          status,
+          statusText: error.code,
+          bodyText: `${error.code}: ${error.message}`,
+        });
+      }
+      return {
+        ok: false,
+        error: `Drive ${operation} error (${error.status} ${error.code}): ${error.message}`,
+      };
     }
 
     const raw = await response.text();

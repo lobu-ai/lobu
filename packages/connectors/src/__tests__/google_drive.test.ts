@@ -1615,14 +1615,20 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
 });
 
 describe('GoogleDriveConnector content failure visibility', () => {
-  test('a rate-limited content read commits nothing, so the stored text stays', async () => {
-    // Drive answers a per-user rate limit with 403, like a permanent refusal.
+  // Drive answers a rate limit or a quota with 403, like a permanent refusal.
+  // The status is what the run is classified by: throttled, or signed out.
+  test.each([
+    ['userRateLimitExceeded', 403, 429, 3],
+    ['quotaExceeded', 403, 429, 1],
+    ['downloadQuotaExceeded', 403, 429, 1],
+    ['authError', 401, 401, 1],
+  ])('a content read refused for now (%s) commits nothing, so the stored text stays', async (reason, sent, status, reads) => {
     const connector = new GoogleDriveConnector();
     const drive = fakeDrive([
       changesList([
         { changes: [{ fileId: 'a', file: driveFile('a') }], newStartPageToken: 'T2' },
       ]),
-      contentBody(driveError('userRateLimitExceeded'), 403),
+      contentBody(driveError(reason), sent),
     ]);
     connector.client = () => drive.client;
 
@@ -1633,8 +1639,8 @@ describe('GoogleDriveConnector content failure visibility', () => {
         checkpoint: { page_token: 'T1' },
         credentials: { accessToken: 'tok' },
       })
-    ).rejects.toThrow('rate_limited');
-    expect(drive.trace.filter((call) => call === 'media')).toHaveLength(3);
+    ).rejects.toMatchObject({ name: 'HttpStatusError', status });
+    expect(drive.trace.filter((call) => call === 'media')).toHaveLength(reads);
   });
 
   test('a failed export is recorded, not silently indistinguishable from no-text', async () => {

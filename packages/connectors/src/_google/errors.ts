@@ -73,7 +73,7 @@ const RATE_LIMIT_REASONS = new Set([
   'userRateLimitExceeded',
   'RATE_LIMIT_EXCEEDED',
 ]);
-const QUOTA_REASONS = new Set(['quotaExceeded', 'dailyLimitExceeded']);
+const QUOTA_REASONS = new Set(['quotaExceeded', 'dailyLimitExceeded', 'downloadQuotaExceeded']);
 const SCOPE_REASONS = new Set(['ACCESS_TOKEN_SCOPE_INSUFFICIENT', 'insufficientPermissions']);
 const DISABLED_REASONS = new Set(['SERVICE_DISABLED', 'accessNotConfigured', 'API_DISABLED']);
 
