@@ -46,7 +46,7 @@ let ownerId: string;
 let askConnectorRuleId: number;
 
 async function approvalNotifications() {
-  return sql`SELECT e.id, e.metadata, e.payload_data FROM events e
+  return sql`SELECT e.id, e.title, e.metadata, e.payload_data FROM events e
     JOIN notification_targets t ON t.event_id = e.id
     WHERE e.organization_id = ${organizationId} AND t.user_id = ${ownerId}
       AND e.metadata->>'notification_type' = 'action_approval_needed'`;
@@ -670,6 +670,8 @@ describe('operation policy at durable dispatch', () => {
     expect(await sql`SELECT id FROM events WHERE id = ${original.id}`).toHaveLength(1);
     const notifications = await approvalNotifications();
     expect(notifications).toHaveLength(1);
+    // The declared name, never the operation key.
+    expect(notifications[0].title).toBe('Action "Perform" needs approval');
     expect(notifications[0].metadata).toMatchObject({
       resource_id: String(current.id),
       delivery_request: { context: { decisionRunId: id }, targets: [] },
@@ -865,7 +867,9 @@ describe('operation policy at durable dispatch', () => {
   async function chromeBrowsers() {
     await createTestConnectorDefinition({ key: 'chrome', name: 'Chrome', organization_id: organizationId });
     await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({
-      click_ref: { name: 'Click element by ref', kind: 'write', input_schema: { type: 'object', properties: { ref: { type: 'object' } }, required: ['ref'] } },
+      click_ref: { name: 'Click', kind: 'write', input_schema: { type: 'object', properties: {
+        ref: { type: 'object', 'x-hidden': true }, button: { type: 'string' },
+      }, required: ['ref'] } },
       evaluate: { name: 'Run a page script', kind: 'write', input_schema: { type: 'object', properties: { expression: { type: 'string' } } } },
     })} WHERE organization_id = ${organizationId} AND key = 'chrome'`;
     const browsers = [];
@@ -903,13 +907,17 @@ describe('operation policy at durable dispatch', () => {
     });
 
     const held = async (document_epoch: number, ref_id: number, action = 'click_ref') => {
-      const id = await chromeRun(asked.id, action, { status: 'pending', input: { ref: { document_epoch, ref_id } } });
+      const id = await chromeRun(asked.id, action, { status: 'pending', input: { ref: { document_epoch, ref_id }, button: 'left' } });
       expect(await admit(id)).toBe(false);
       const [card] = await sql`SELECT id, metadata FROM current_event_records WHERE run_id = ${id} AND semantic_type = 'operation'`;
       const [notice] = await sql`SELECT payload_text FROM events WHERE organization_id = ${organizationId}
         AND metadata->>'notification_type' = 'action_approval_needed' AND metadata->>'resource_id' = ${String(card.id)}`;
+      const fields = new Map<string, unknown>(card.metadata.review_fields.map((field: { key: string; value: unknown }) => [field.key, field.value]));
+      // The reference is the connector's own, where its schema says so; the card names what it points at instead.
+      expect(fields.has('input_ref')).toBe(action !== 'click_ref');
+      expect(fields.get('input_button')).toBe('left');
       return {
-        target: card.metadata.review_fields.find((field: { key: string }) => field.key === 'target')?.value,
+        target: fields.get('target'),
         notice: notice.payload_text as string,
       };
     };
