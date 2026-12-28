@@ -264,11 +264,16 @@ describe('a company sign-in opens only its own workspace', () => {
     await act('at-both', null, 'account_tool');
     await getTestDb()`UPDATE mcp_client_conversations SET title = 'Private plans' WHERE conversation_id = 'at-both'`;
     await act('at-side', side.id, 'side_tool');
+    await getTestDb()`
+      INSERT INTO mcp_sessions (session_id, user_id, client_id, organization_id, expires_at)
+      VALUES ('side-transport', ${person.id}, ${clientId}, ${side.id}, NOW() + interval '1 hour')
+    `;
+    await getTestDb()`UPDATE mcp_client_conversations SET transport_session_ids = '["side-transport"]' WHERE conversation_id = 'at-both'`;
 
     const activity = (query: string, as: string) => call('GET', `/api/me/clients/activity-scopes${query}`, as);
     const listed = await activity(`?organization_id=${acme.id}`, cookie);
     expect(listed.json.scopes).toEqual([{
-      activityId: 'at-both', activityKind: 'conversation', organizationId: acme.id, isLive: false,
+      activityId: 'at-both', activityKind: 'conversation', organizationId: acme.id, isLive: null,
       clientId, clientName: 'ChatGPT', lastCallAt: expect.any(Number), tools: [], lastAction: '',
       title: null, firstCallAt: null, callCount: null, failedCount: null, unreadNotificationCount: null,
     }]);
@@ -276,7 +281,7 @@ describe('a company sign-in opens only its own workspace', () => {
     expect((await activity('', cookie)).status).toBe(403);
     const { cookieHeader } = await createTestSession(person.id);
     expect((await activity(`?organization_id=${acme.id}`, cookieHeader)).json.scopes).toMatchObject([
-      { activityId: 'at-both', title: 'Private plans', callCount: 3 },
+      { activityId: 'at-both', title: 'Private plans', callCount: 3, isLive: true },
     ]);
   });
 

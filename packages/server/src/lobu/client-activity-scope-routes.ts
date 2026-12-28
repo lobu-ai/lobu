@@ -187,6 +187,7 @@ routes.get("/", mcpAuth, async (c) => {
 			// These describe the whole conversation, which may have continued in
 			// the person's other workspaces or their account.
 			...(confinedTo && {
+				isLive: null,
 				title: null,
 				lastAction: "",
 				firstCallAt: null,
