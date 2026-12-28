@@ -17,6 +17,7 @@
  */
 import { createHash } from "node:crypto";
 import { stableStringify } from "@lobu/core/contracts/tools/view-content-hash";
+import type { CallTarget } from "../operations/review-target";
 import type { PolicyCall } from "../policies/policy";
 import type { EntityApprovalPolicy } from "./entity-policy";
 import type { ClassifyOutcome, PolicyCodeCondition } from "./policy-conditions";
@@ -24,7 +25,10 @@ import type { ClassifyOutcome, PolicyCodeCondition } from "./policy-conditions";
 export const POLICY_CODE_METADATA_KEY = "policy_code";
 
 /** Every fact a code condition sees, except the evaluation's time. */
-export type PolicyCallFacts = Omit<PolicyCall, "now">;
+export type PolicyCallFacts = Omit<PolicyCall, "now"> & {
+  /** What the call acts on, looked up by Lobu; null when its input names no target. */
+  target: CallTarget | null;
+};
 
 /** One stored code-condition result: rule id, condition index, outcome, and the hash of its inputs. */
 export interface PolicyCodeResult {
@@ -47,7 +51,7 @@ export interface PolicyCodeLookup {
   mode: "live" | "claim" | "replay";
   results: PolicyCodeResult[];
   /** The call's facts, read only when deciding fresh and some rule has a code condition. */
-  facts: () => Promise<PolicyCallFacts>;
+  facts: () => Promise<Omit<PolicyCallFacts, "target">>;
   /** `live`: runs the requested conditions in the isolate (`evaluatePolicyCodeConditions`). */
   evaluate?: (requests: PolicyCodeRequest[], facts: PolicyCallFacts) => Promise<PolicyCodeResult[]>;
   /** `claim`: sends the claim back to be evaluated outside its transaction; never returns. */
@@ -64,8 +68,8 @@ const OUTCOMES: readonly ClassifyOutcome[] = ["holds", "not", "unknown"];
 
 /** Identifies one evaluation: the source and the call's facts. JSONB may reorder keys, so this is canonical. */
 export function codeConditionHash(condition: PolicyCodeCondition, facts: PolicyCallFacts): string {
-  return createHash("sha256").update(stableStringify([1, condition.code, facts.connector, facts.operation,
-    facts.connection_id, facts.input, facts.caller, facts.person, facts.conversation])).digest("hex");
+  return createHash("sha256").update(stableStringify([2, condition.code, facts.connector, facts.operation,
+    facts.connection_id, facts.input, facts.target, facts.caller, facts.person, facts.conversation])).digest("hex");
 }
 
 /** The results stored on a run, ignoring anything malformed (which then reads as missing). */

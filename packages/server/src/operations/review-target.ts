@@ -1,5 +1,6 @@
 /**
- * What a held operation acts on, in words the person deciding it can judge.
+ * What an operation acts on: in words for the person deciding a held one, and
+ * as facts for the policy rules that decide it.
  *
  * Some operations name their target only by an internal reference. The
  * connector answers through its registered {@link ReviewTargetSource}; this
@@ -14,10 +15,20 @@ export interface ReviewTargetCall {
 	input: Record<string, unknown>;
 }
 
+/** What a call acts on. A fact Lobu doesn't know is null. */
+export interface CallTarget {
+	label: string | null;
+	role: string | null;
+	url: string | null;
+}
+
+/** Both methods read stored data only: callers may hold a row lock. */
 export interface ReviewTargetSource {
 	connectorKey: string;
-	/** One plain-text line, or null when the target is unknown. Reads stored data only: callers may hold a row lock. */
+	/** One plain-text line, or null when the target is unknown. */
 	reviewTarget(sql: DbClient, call: ReviewTargetCall): Promise<string | null>;
+	/** The facts, or null when the call's input names no target. */
+	callTarget(sql: DbClient, call: ReviewTargetCall): Promise<CallTarget | null>;
 }
 
 // Read at call time, so importing this module never depends on a source's module having finished loading.
@@ -25,11 +36,20 @@ function sources(): ReviewTargetSource[] {
 	return [chromeReviewTargetSource];
 }
 
+const sourceFor = (connectorKey: string) => sources().find((candidate) => candidate.connectorKey === connectorKey);
+
 export async function describeReviewTarget(
 	sql: DbClient,
 	connectorKey: string,
 	call: ReviewTargetCall,
 ): Promise<string | null> {
-	const source = sources().find((candidate) => candidate.connectorKey === connectorKey);
-	return source ? source.reviewTarget(sql, call) : null;
+	return (await sourceFor(connectorKey)?.reviewTarget(sql, call)) ?? null;
+}
+
+export async function resolveCallTarget(
+	sql: DbClient,
+	connectorKey: string,
+	call: ReviewTargetCall,
+): Promise<CallTarget | null> {
+	return (await sourceFor(connectorKey)?.callTarget(sql, call)) ?? null;
 }

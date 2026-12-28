@@ -258,7 +258,7 @@ export async function evaluateStepCodeConditions(params: {
   connectionId: number;
   actionKey: string;
   actor: ActingPrincipal;
-  facts: PolicyCallFacts;
+  facts: Omit<PolicyCallFacts, "target">;
 }): Promise<PolicyCodeResult[]> {
   const sql = getDb();
   const resolved = await getOperationForConnection(params.organizationId, params.connectionId, params.actionKey, sql);

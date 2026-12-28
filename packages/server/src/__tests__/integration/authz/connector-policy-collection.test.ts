@@ -948,7 +948,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
 
     const condition = (when: unknown) => ({ effect: "deny", kind: "guardrail", when });
     for (const [rule, message] of [
-      [condition([{ field: "/to", op: "starts_with", value: "x" }]), "rules[0].when[0].op must be one of eq, neq, in, not_in, contains, ends_with, not_ends_with, exists."],
+      [condition([{ field: "/to", op: "starts_with", value: "x" }]), "rules[0].when[0].op must be one of eq, neq, in, not_in, contains, has_word, ends_with, not_ends_with, exists."],
       [condition([{ field: "to", op: "eq", value: "x" }]), expect.stringMatching(/^rules\[0\]\.when\[0\]\.field must be a JSON pointer/)],
       [condition([{ field: "/a~2b", op: "exists" }]), expect.stringMatching(/^rules\[0\]\.when\[0\]\.field must be a JSON pointer/)],
       [condition(Array.from({ length: 9 }, () => ({ field: "/to", op: "exists" }))), "rules[0].when must list 1-8 conditions."],
@@ -958,6 +958,10 @@ export default ({ call, config }) => call.input.mode === "bulk"
       [condition([{ field: "/to", op: "in", value: "x" }]), "rules[0].when[0].value must be a non-empty array with op in."],
       [condition([{ field: "/to", op: "ends_with", value: 3 }]), "rules[0].when[0].value must be a non-empty string with op ends_with."],
       [condition([{ field: "/to", op: "exists", value: true }]), "rules[0].when[0].value is not accepted with op exists."],
+      [condition([{ field: "/to", op: "has_word", value: "pay" }]), "rules[0].when[0].value must be a non-empty list of non-empty text with op has_word."],
+      [condition([{ field: "/to", op: "has_word", value: [] }]), "rules[0].when[0].value must be a non-empty list of non-empty text with op has_word."],
+      [condition([{ field: "/to", op: "has_word", value: ["pay", " "] }]), "rules[0].when[0].value must be a non-empty list of non-empty text with op has_word."],
+      [condition([{ field: "/$target/name", op: "exists" }]), "rules[0].when[0].field must be one of /$target/label, /$target/role, /$target/url."],
       [condition([{ scan: "credit_cards", field: "/body" }]), "rules[0].when[0].scan must be one of secrets, pii."],
       [condition([{ scan: "pii", field: "/body", op: "eq" }]), "rules[0].when[0].op is not accepted on a scan condition (scan, field)."],
     ] as const) {
@@ -1006,6 +1010,10 @@ export default ({ call, config }) => call.input.mode === "bulk"
       rules: [{ effect: "deny", kind: "guardrail", when: [{ code }] }] });
     expect(message.status).toBe(400);
     expect(await message.json()).toMatchObject({ message: "rules[0].when[0].code: code conditions are only accepted on connector permission rules." });
+    const target = await request("PUT", replies, { revision: (await (await request("GET", replies)).json()).revision,
+      rules: [{ effect: "deny", kind: "guardrail", when: [{ field: "/$target/label", op: "has_word", value: ["pay"] }] }] });
+    expect(target.status).toBe(400);
+    expect(await target.json()).toMatchObject({ message: "rules[0].when[0].field: $target is only accepted on connector permission rules." });
     expect(await snapshot()).toEqual(saved);
   });
 
