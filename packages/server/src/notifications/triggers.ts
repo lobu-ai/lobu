@@ -347,13 +347,15 @@ export function formatActionApprovalBody(params: {
 	const connLabel = params.connectionName
 		? ` on ${escapeMarkdownText(truncateNotificationLine(params.connectionName))}`
 		: "";
-	const targetLine = params.operation?.target
-		? `\n\nTarget: ${escapeMarkdownText(truncateNotificationLine(params.operation.target))}`
+	// First, because a list row shows only the start of the first paragraph: two
+	// held clicks differ in nothing else.
+	const targetLead = params.operation?.target
+		? `Target: ${escapeMarkdownText(truncateNotificationLine(params.operation.target))}. `
 		: "";
 	const urlLine = params.approvalUrl
 		? `\n\nReview: ${formatReviewLink(params.approvalUrl)}`
 		: "";
-	return `A queued action${connLabel} is waiting for your review.${targetLine}${urlLine}`;
+	return `${targetLead}A queued action${connLabel} is waiting for your review.${urlLine}`;
 }
 
 /**
