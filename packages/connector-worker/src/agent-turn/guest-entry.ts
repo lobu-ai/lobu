@@ -595,6 +595,8 @@ export async function runAgentTurn(
     // replies too, so it cannot safely stand in for an unsettled owner answer.
     let ownerText = '';
     let stopReason: string | null = null;
+    // Whether the newest assistant message hit the output limit with no text.
+    let cutOffEmpty = false;
     let usage: AgentTurnOutput['usage'] = null;
     // While the pre-compaction memory flush runs, nothing it produces is the
     // turn's answer: no deltas leave the isolate and no text is kept.
@@ -699,6 +701,7 @@ export async function runAgentTurn(
         const settled = assistantText(message.content);
         if (settled.trim()) answer = settled;
         if (typeof message.stopReason === 'string') stopReason = message.stopReason;
+        cutOffEmpty = message.stopReason === 'length' && !settled.trim();
         if (message.usage) {
           usage = {
             input: (usage?.input ?? 0) + (message.usage.input ?? 0),
@@ -806,7 +809,11 @@ export async function runAgentTurn(
     const finalText = ownerAnswer ?? ownerText;
     // Tool-only turns can already have delivered their reply. Reject only a
     // provider-only turn with nothing to show, after native recovery settles.
+    // A final message cut off before any text is a failed reply even after a
+    // tool, unless the reply already went out in-band.
     const ended = (guardStopped ? null : agent.state.errorMessage) ||
+      (cutOffEmpty && !guardStopped && !repliedInBand
+        ? 'The model reached its output limit before writing a reply. Any actions it already took still stand.' : null) ||
       (!finalText.trim() && toolsUsed.size === 0 && steeredToolsUsed.size === 0
         ? 'The model returned no response. Please try again.' : null);
 

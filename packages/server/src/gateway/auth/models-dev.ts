@@ -4,6 +4,9 @@ const logger = createLogger("models-dev");
 
 const MODELS_DEV_URL = "https://models.dev/api.json";
 const CACHE_TTL_MS = 60 * 60 * 1000;
+// Agent turns read this catalog too, so an outage must not cost every message
+// the full fetch timeout.
+const FAILURE_BACKOFF_MS = 60 * 1000;
 
 /** One provider's models in the models.dev catalog, keyed by model id. */
 export interface ModelsDevProvider {
@@ -18,6 +21,7 @@ type ModelsDevCatalog = Record<string, ModelsDevProvider | undefined>;
 // cannot diverge in a way that matters.
 let cached: { at: number; catalog: ModelsDevCatalog } | undefined;
 let inFlight: Promise<ModelsDevCatalog | undefined> | undefined;
+let retryAt = 0;
 
 async function fetchModelsDevCatalog(): Promise<ModelsDevCatalog | undefined> {
   try {
@@ -37,11 +41,12 @@ async function fetchModelsDevCatalog(): Promise<ModelsDevCatalog | undefined> {
     cached = { at: Date.now(), catalog: payload as ModelsDevCatalog };
     return cached.catalog;
   } catch {
-    // Keep filtering with the last catalog models.dev returned; only a
-    // process that has never reached it lists models unfiltered.
+    retryAt = Date.now() + FAILURE_BACKOFF_MS;
+    // Keep using the last catalog models.dev returned; only a process that has
+    // never reached it lists models unfiltered and knows no output limits.
     logger.warn(
       cached
-        ? "models.dev catalog refresh failed; filtering with the last fetched catalog"
+        ? "models.dev catalog refresh failed; using the last fetched catalog"
         : "models.dev catalog unavailable; model listings stay unfiltered",
     );
     return cached?.catalog;
@@ -58,8 +63,11 @@ export async function loadModelsDevProvider(
 ): Promise<ModelsDevProvider | undefined> {
   if (!modelsDevId) return undefined;
   let catalog: ModelsDevCatalog | undefined;
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
-    catalog = cached.catalog;
+  if (
+    (cached && Date.now() - cached.at < CACHE_TTL_MS) ||
+    Date.now() < retryAt
+  ) {
+    catalog = cached?.catalog;
   } else {
     inFlight ??= fetchModelsDevCatalog().finally(() => {
       inFlight = undefined;
@@ -103,7 +111,24 @@ export function filterModelsByModelsDev<T extends { id: string }>(
   });
 }
 
+/** The output-token ceiling models.dev records for a model, if it has one. */
+export function modelsDevOutputLimit(
+  provider: ModelsDevProvider | undefined,
+  modelId: string,
+): number | undefined {
+  const known = provider?.models;
+  if (!known || typeof known !== "object" || !Object.hasOwn(known, modelId)) {
+    return undefined;
+  }
+  const entry = known[modelId] as { limit?: { output?: unknown } | null } | null;
+  const output = entry?.limit?.output;
+  return typeof output === "number" && Number.isSafeInteger(output) && output > 0
+    ? output
+    : undefined;
+}
+
 export function __resetModelsDevCacheForTests(): void {
   cached = undefined;
   inFlight = undefined;
+  retryAt = 0;
 }
