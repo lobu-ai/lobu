@@ -443,8 +443,10 @@ Any rule can also carry `when`, a list of 1-8 conditions on the action's input
 that must all hold for the rule to apply; otherwise it is ignored as if its
 scope did not match. A field condition is `{ field, op, value }`, where `field`
 is a JSON pointer such as `/to` and `op` is `eq`, `neq`, `in`, `not_in`,
-`contains`, `ends_with`, `not_ends_with`, or `exists` (no `value`). A missing
-field makes `exists` false and every other op false. On a present field, `neq`,
+`contains`, `has_word`, `ends_with`, `not_ends_with`, or `exists` (no `value`).
+A missing field makes `exists` false and every other op false. `has_word` takes
+a list of words and holds when the text contains any of them as a whole word,
+ignoring capitals: `pay` matches "Pay now" but not "Payment history". On a present field, `neq`,
 `not_in`, and `not_ends_with` are exactly the negation of `eq`, `in`, and
 `ends_with`. On a list, `ends_with` holds only if the list is non-empty and every
 element is a string ending with the value, so `not_ends_with` holds if any
@@ -462,6 +464,30 @@ hold or block counts, a conditional `auto` does not, and a conditional Always
 allow never lifts Ask there. Approvers see the condition on the approval card
 and in Activity; the caller gets only the rule's `note`. Only this collection
 accepts `when`.
+
+On an action that names a page element by reference, such as Chrome's
+`click_ref`, a field, scan or classifier condition can also read
+`/$target/label`, `/$target/role` and `/$target/url`. Lobu looks these up in the
+page snapshot the reference came from, never in what the caller sent: an input
+that contains `$target` is refused. The label is the element's name with hidden
+characters removed. An element without a label, a label that was cut short or a
+snapshot Lobu no longer finds counts as unknown: a rule that asks or blocks
+applies, and a rule that allows does not. On an action without a page element
+these fields are missing. A page chooses its own labels, so such a rule guards
+against pressing the wrong button on an honest page, not against a hostile one:
+
+```json
+{
+  "connector_key": "chrome",
+  "operation_key": "chrome::click_ref",
+  "effect": "approval",
+  "kind": "guardrail",
+  "when": [{ "field": "/$target/label", "op": "has_word", "value": ["pay", "send", "delete"] }]
+}
+```
+
+A connector supplies the element through `ReviewTargetSource`, registered in
+`packages/server/src/operations/review-target.ts`.
 
 A classifier condition is `{ classify, field, is, model? }`: it runs the
 workspace classifier named by `classify` on the text at `field` and holds when
@@ -630,7 +656,8 @@ per person, with their own counts. An idle gap reports `remaining: 1` and a
 A connector permission rule (`hook=operation`) may carry one code condition in
 its `when`: `{ code }`, the source of a policy file whose default export gets
 the call's facts flat (the fields of `call` described under custom policy
-files: `{ input, conversation, operation, caller, … }`) and returns `true` or
+files: `{ input, conversation, operation, caller, … }`), plus `target`, the page
+element the call acts on as `{ label, role, url }` or `null`, and returns `true` or
 `false`. A custom policy file gets `{ call, config }` instead and returns a
 limit or `null`.
 It is compiled on `PUT` (HTTP 400 with the compiler's reason; message, reply and

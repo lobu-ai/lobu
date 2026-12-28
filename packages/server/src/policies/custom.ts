@@ -359,7 +359,7 @@ export type PolicyConditionResult = { holds: boolean } | { error: string };
  * other return is its error, which the rule treats as unknown; only an
  * unavailable isolate throws.
  */
-export async function runPolicyCondition(source: string, call: PolicyCall): Promise<PolicyConditionResult> {
+export async function runPolicyCondition(source: string, call: PolicyCallFacts & Pick<PolicyCall, "now">): Promise<PolicyConditionResult> {
   let artifact: string;
   try {
     artifact = await compilePolicy(source);
