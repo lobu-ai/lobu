@@ -2535,6 +2535,28 @@ describe("XConnector home_feed", () => {
 		});
 	}
 
+	test("keeps the replacement when X updates an entry in the same response", async () => {
+		const res = await syncHomeFeed(
+			homeTimelineBrowser([], "home", [
+				{
+					entries: [
+						homeEntry(tweetResult("111", "alice", "text before the edit")),
+						homeEntry(tweetResult("112", "bob", "an untouched post")),
+					],
+				},
+				{
+					type: "TimelineReplaceEntry",
+					entry_id_to_replace: "tweet-111",
+					entry: homeEntry(tweetResult("111", "alice", "text after the edit")),
+				},
+			]),
+		);
+		expect(res.events.map((event: any) => event.payload_text)).toEqual([
+			"text after the edit",
+			"an untouched post",
+		]);
+	});
+
 	test("normalizes phone repost references for shared parsing and home origins", async () => {
 		const original = {
 			__typename: "Tweet",

@@ -906,14 +906,34 @@ function extractHomeTweet(result: any): XTweet | null {
 	return tweet && { ...tweet, text: displayedTweetText(shown) };
 }
 
-/** Desktop and phone instructions wrap entries in different containers. */
-function timelineInstructionEntries(instruction: any): any[] {
-	return [
-		instruction?.entries,
-		instruction?.entry ? [instruction.entry] : [],
-		instruction?.moduleItems,
-		instruction?.module_items,
-	].flatMap((entries) => (Array.isArray(entries) ? entries : []));
+/**
+ * Every entry of a timeline response in order. Desktop and phone instructions
+ * wrap entries in different containers, and a replacement takes the place of
+ * the entry it names.
+ */
+function timelineEntries(instructions: any[]): any[] {
+	const entries: any[] = [];
+	for (const instruction of instructions) {
+		const replacedId = instruction?.entry_id_to_replace;
+		const replaced = replacedId
+			? entries.findIndex(
+					(entry) => (entry?.entryId ?? entry?.entry_id) === replacedId,
+				)
+			: -1;
+		if (replaced >= 0 && instruction.entry) {
+			entries[replaced] = instruction.entry;
+			continue;
+		}
+		for (const rows of [
+			instruction?.entries,
+			instruction?.entry ? [instruction.entry] : [],
+			instruction?.moduleItems,
+			instruction?.module_items,
+		]) {
+			if (Array.isArray(rows)) entries.push(...rows);
+		}
+	}
+	return entries;
 }
 
 /**
@@ -929,36 +949,34 @@ export function extractTweetsFromInstructions(
 	const tweets: XTweet[] = [];
 	if (!Array.isArray(instructions)) return tweets;
 
-	for (const instruction of instructions) {
-		for (const entry of timelineInstructionEntries(instruction)) {
-			// Skip promoted entries by entryId prefix (promoted-tweet-…, promotedTweet-…).
-			const entryId: string = entry?.entryId ?? entry?.entry_id ?? "";
-			if (/^promoted/i.test(entryId)) continue;
+	for (const entry of timelineEntries(instructions)) {
+		// Skip promoted entries by entryId prefix (promoted-tweet-…, promotedTweet-…).
+		const entryId: string = entry?.entryId ?? entry?.entry_id ?? "";
+		if (/^promoted/i.test(entryId)) continue;
 
-			// A single tweet item.
-			const itemResult =
-				entry?.content?.itemContent?.tweet_results?.result ??
-				entry?.content?.content?.tweet_results?.result ??
-				entry?.item?.itemContent?.tweet_results?.result ??
-				entry?.item?.content?.tweet_results?.result;
-			if (itemResult) {
-				const tweet = extractTweet(itemResult);
+		// A single tweet item.
+		const itemResult =
+			entry?.content?.itemContent?.tweet_results?.result ??
+			entry?.content?.content?.tweet_results?.result ??
+			entry?.item?.itemContent?.tweet_results?.result ??
+			entry?.item?.content?.tweet_results?.result;
+		if (itemResult) {
+			const tweet = extractTweet(itemResult);
+			if (tweet && !tweet.promoted) tweets.push(tweet);
+			continue;
+		}
+
+		// A conversation module: a root tweet + threaded replies, each under
+		// its own `item.itemContent` (desktop) or `item.content` (phone).
+		const moduleItems = entry?.content?.items ?? entry?.items ?? [];
+		if (Array.isArray(moduleItems)) {
+			for (const modItem of moduleItems) {
+				const modResult =
+					modItem?.item?.itemContent?.tweet_results?.result ??
+					modItem?.item?.content?.tweet_results?.result ??
+					modItem?.itemContent?.tweet_results?.result;
+				const tweet = modResult && extractTweet(modResult);
 				if (tweet && !tweet.promoted) tweets.push(tweet);
-				continue;
-			}
-
-			// A conversation module: a root tweet + threaded replies, each under
-			// its own `item.itemContent` (desktop) or `item.content` (phone).
-			const moduleItems = entry?.content?.items ?? entry?.items ?? [];
-			if (Array.isArray(moduleItems)) {
-				for (const modItem of moduleItems) {
-					const modResult =
-						modItem?.item?.itemContent?.tweet_results?.result ??
-						modItem?.item?.content?.tweet_results?.result ??
-						modItem?.itemContent?.tweet_results?.result;
-					const tweet = modResult && extractTweet(modResult);
-					if (tweet && !tweet.promoted) tweets.push(tweet);
-				}
 			}
 		}
 	}
@@ -1031,19 +1049,17 @@ function summarizeXResponseShape(json: unknown): string {
 
 export function extractBottomCursor(instructions: any[]): string | undefined {
 	if (!Array.isArray(instructions)) return undefined;
-	for (const instruction of instructions) {
-		for (const entry of timelineInstructionEntries(instruction)) {
-			const content = entry?.content ?? entry?.item?.content ?? entry;
-			const cursorType = content?.cursorType ?? content?.cursor_type;
-			const value = content?.value ?? content?.cursorValue;
-			if (
-				typeof value === "string" &&
-				value.length > 0 &&
-				typeof cursorType === "string" &&
-				cursorType.toLowerCase() === "bottom"
-			) {
-				return value;
-			}
+	for (const entry of timelineEntries(instructions)) {
+		const content = entry?.content ?? entry?.item?.content ?? entry;
+		const cursorType = content?.cursorType ?? content?.cursor_type;
+		const value = content?.value ?? content?.cursorValue;
+		if (
+			typeof value === "string" &&
+			value.length > 0 &&
+			typeof cursorType === "string" &&
+			cursorType.toLowerCase() === "bottom"
+		) {
+			return value;
 		}
 	}
 	return undefined;
