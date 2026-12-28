@@ -15,6 +15,7 @@ import {
   selectTokenEndpointAuthMethod,
   validateDiscoveryDocument,
 } from '@better-auth/sso';
+import { defineRequestState } from '@better-auth/core/context';
 import { isPublicRoutableHost } from '@better-auth/core/utils/host';
 import { APIError, type BetterAuthPlugin } from 'better-auth';
 import { createAuthEndpoint, createAuthMiddleware, isAPIError } from 'better-auth/api';
@@ -147,6 +148,24 @@ async function readSettings(sql: DbClient, organizationId: string): Promise<SsoS
 /** Serializes setup changes with each other and with tokens being granted. */
 async function lockWorkspace(tx: DbClient, organizationId: string): Promise<void> {
   await tx`SELECT 1 FROM organization WHERE id = ${organizationId} FOR UPDATE`;
+  await tx`SELECT 1 FROM "ssoProvider" WHERE "organizationId" = ${organizationId} FOR UPDATE`;
+}
+
+/** What `manage` read when it decided that this request may change the provider. */
+const checkedSettings = defineRequestState<SsoSettings | null>(() => null);
+
+/**
+ * The plugin calls this with the provider row locked, just before it writes.
+ * Verifying the domain or requiring company sign-in in the meantime changes who
+ * may do this, so refuse and let the person try again.
+ */
+export async function refuseIfSettingsChanged(sql: DbClient, organizationId: string | null): Promise<void> {
+  const checked = await checkedSettings.get();
+  const current = organizationId ? await readSettings(sql, organizationId) : null;
+  if (checked?.id !== current?.id || checked?.domainVerified !== current?.domainVerified
+    || checked?.ssoRequiredAt?.getTime() !== current?.ssoRequiredAt?.getTime()) {
+    throw new APIError('CONFLICT', { code: 'SSO_SETTINGS_CHANGED', message: 'Company sign-in was changed at the same time. Try again.' });
+  }
 }
 
 /**
@@ -184,7 +203,7 @@ async function removeProvider(organizationId: string, actorId: string): Promise<
     const settings = await readSettings(tx, organizationId);
     if (!settings) throw new APIError('NOT_FOUND', { message: 'Company sign-in is not set up' });
     if (settings.ssoRequiredAt) throw stillRequired();
-    await tx`SELECT 1 FROM "ssoProvider" WHERE id = ${settings.id} FOR UPDATE`;
+    await refuseIfSettingsChanged(tx, organizationId);
     const people = await tx<{ userId: string }>`
       SELECT DISTINCT "userId" FROM account WHERE "providerId" = ${settings.providerId}
     `;
@@ -311,6 +330,7 @@ export function ssoSetup(resolveRequestSession: SessionResolver) {
     const changesSignIn = path === UPDATE_PATH || path === DELETE_PATH;
     const actorId = await requireManager(ctx.headers, organizationId, changesSignIn && settings?.domainVerified === true);
     if (!settings) throw new APIError('NOT_FOUND', { message: 'Company sign-in is not set up' });
+    await checkedSettings.set(settings);
 
     if (path === DELETE_PATH) {
       await removeProvider(organizationId, actorId);

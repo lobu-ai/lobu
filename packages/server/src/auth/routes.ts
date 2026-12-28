@@ -562,19 +562,24 @@ async function resolveDeepLinkToken(
 > {
   const sql = createDbClientFromEnv(c.env);
   const baseUrl = resolveBaseUrl({ request: c.req.raw });
-  const authInfo = await new OAuthProvider(sql, baseUrl).verifyAccessToken(token);
+  const tokens = new OAuthProvider(sql, baseUrl);
+  const authInfo = await tokens.verifyAccessToken(token);
   if (authInfo?.userId) {
     const allowed =
       canMintWebSession(authInfo) ||
       (options.acceptPre094ChromePanel === true &&
         (await isPre094ChromePanelCredential(sql, authInfo)));
     if (!allowed) return 'insufficient_scope';
+    const ssoWorkspace = await ssoWorkspaceOfToken({ ...authInfo, userId: authInfo.userId });
+    // Removing company sign-in revokes its tokens and forgets who used it in one
+    // step, so the lookup above is right only if the token is still valid.
+    if (!(await tokens.verifyAccessToken(token))) return null;
     return {
       userId: authInfo.userId,
       organizationId: authInfo.organizationId,
       tokenDerived: true,
       patPrincipalId: patPrincipalOfBearer(authInfo),
-      ssoWorkspace: await ssoWorkspaceOfToken({ ...authInfo, userId: authInfo.userId }),
+      ssoWorkspace,
       ssoStartedAt: null,
     };
   }

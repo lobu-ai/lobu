@@ -66,7 +66,7 @@ import { accountSecurity } from "./account-security";
 import { isSsoCallbackPath, isSsoProviderId } from "./sso/access";
 import { companySignIn } from "./sso/login";
 import { ssoSessionGuard } from "./sso/session-guard";
-import { DISABLED_SSO_PATHS, ssoSetup } from "./sso/setup";
+import { DISABLED_SSO_PATHS, refuseIfSettingsChanged, ssoSetup } from "./sso/setup";
 
 /** SPA page the magic-link email opens; it forwards to verify on click. */
 const MAGIC_LINK_CONFIRM_PATH = "/auth/magic-link";
@@ -382,7 +382,7 @@ export async function createAuth(
 			// comes before every plugin whose endpoints it limits.
 			ssoSessionGuard(resolveRequestSession),
 			ssoSetup(resolveRequestSession),
-			companySignIn(),
+			companySignIn(({ provider }) => refuseIfSettingsChanged(getDb(), provider.organizationId)),
 			// Self-describing login providers (Slack, …) that Better Auth has no
 			// built-in for. Same library + same downstream as `socialProviders`
 			// (account rows → the account.create hook → connector provisioning +

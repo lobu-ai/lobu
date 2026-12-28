@@ -110,8 +110,9 @@ async function joinWorkspace(user: User, assertedEmail: string, organizationId: 
   }
 }
 
-export function companySignIn(): BetterAuthPlugin {
+export function companySignIn(guardProviderMutation: SSOOptions['guardProviderMutation']): BetterAuthPlugin {
   const plugin = sso({
+    guardProviderMutation,
     domainVerification: { enabled: true, tokenPrefix: DOMAIN_TOKEN_PREFIX },
     // `joinWorkspace` does it, for the workspace that owns the provider only.
     organizationProvisioning: { disabled: true },

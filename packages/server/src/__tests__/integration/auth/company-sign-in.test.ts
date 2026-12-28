@@ -5,7 +5,7 @@
  * other way.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearAuthCacheForTests } from '../../../auth/index';
 import { withRequestPerson } from '../../../auth/sso/access';
 import { noteBearerHolder } from '../../../auth/sso/bearer';
@@ -30,6 +30,7 @@ import {
   type TestUser,
 } from '../../setup/test-fixtures';
 import { testRequest } from '../../setup/test-helpers';
+import * as membership from '../../../workspace/multi-tenant';
 
 const ORIGIN = 'http://localhost';
 const DOMAIN = 'acme.example.com';
@@ -89,7 +90,7 @@ beforeEach(async () => {
   ownerCookie = (await createTestSession(owner.id)).cookieHeader;
 });
 
-afterEach(() => idp.uninstall());
+afterEach(() => { vi.restoreAllMocks(); idp.uninstall(); });
 
 describe('signing in', () => {
   it.each(['oidc', 'saml'] as const)('opens the workspace for a new employee over %s', async (protocol) => {
@@ -602,5 +603,96 @@ describe('setting it up', () => {
     const trail = (await auditTrail()).join('\n');
     expect(trail).toContain(`Company sign-in set up for ${DOMAIN}`);
     expect(trail).toContain(`Company sign-in domain ${DOMAIN} verified`);
+  });
+});
+
+describe('concurrent provider changes', () => {
+  it.each([
+    ['GET', '/api/exchange-token?token=', 'pat'],
+    ['POST', '/api/extension-session', 'pat'],
+    ['GET', '/api/sse-ticket', 'pat'],
+    ['GET', '/api/exchange-token?token=', 'oauth'],
+    ['POST', '/api/extension-session', 'oauth'],
+    ['GET', '/api/sse-ticket', 'oauth'],
+  ] as const)('rejects %s %s when removal revokes its %s during verification', async (method, path, kind) => {
+    const { person } = await employeeWithOwnWorkspace();
+    const source = kind === 'pat'
+      ? await createTestPAT(person.id, acme.id, { scope: 'mcp:admin' })
+      : await createTestAccessToken(person.id, acme.id, (await createTestOAuthClient()).client_id, { scope: 'mcp:admin', authorizationGrantType: 'device_code' });
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const verify = OAuthProvider.prototype.verifyAccessToken;
+    let paused = false;
+    vi.spyOn(OAuthProvider.prototype, 'verifyAccessToken').mockImplementation(async function (token) {
+      const result = await verify.call(this, token);
+      if (token === source.token && !paused) {
+        paused = true;
+        entered.resolve();
+        await resume.promise;
+      }
+      return result;
+    });
+    const pending = path.endsWith('=')
+      ? call(method, path + encodeURIComponent(source.token))
+      : path.endsWith('extension-session')
+        ? testRequest(method, path, { rawBody: new URLSearchParams({ token: source.token }).toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }).then(async (response) => ({ status: response.status, headers: response.headers, json: await response.json(), text: '' }))
+        : call(method, path, undefined, undefined, source.token);
+    try {
+      await entered.promise;
+      const removed = await call('POST', '/api/auth/sso/delete-provider', ownerCookie, { providerId: `sso-${acme.id}` });
+      expect(removed.status, removed.text).toBe(200);
+    } finally { resume.resolve(); }
+    const result = await pending;
+    expect(result).toMatchObject({ status: 401, json: { error: 'invalid_token' } });
+    expect(result.headers.get('set-cookie')).toBeNull();
+    expect(await getTestDb()`SELECT id FROM session WHERE "userId" = ${person.id}`).toHaveLength(0);
+  });
+
+  it('rechecks required sign-in after the initial update authorization', async () => {
+    await setUp();
+    arrived(await idp.signIn({ subject: 'idp-olivia', email: owner.email }, { organizationSlug: 'acme' }));
+    const readRole = membership.getMembershipRole;
+    let transitioned = false;
+    vi.spyOn(membership, 'getMembershipRole').mockImplementation(async (org, user) => {
+      const role = await readRole(org, user);
+      if (org === acme.id && user === owner.id && !transitioned) {
+        transitioned = true;
+        const required = await call('POST', '/api/auth/sso/set-required', ownerCookie, { organizationId: acme.id, required: true });
+        expect(required.status, required.text).toBe(200);
+      }
+      return role;
+    });
+    const changed = await call('POST', '/api/auth/sso/update-provider', ownerCookie, { providerId: `sso-${acme.id}`, domain: 'other.example.com' });
+    expect(changed).toMatchObject({ status: 409, json: { code: 'SSO_PROVIDER_MUTATION_REJECTED' } });
+    const [provider] = await getTestDb()`SELECT domain, "domainVerified" FROM "ssoProvider"`;
+    expect(provider).toMatchObject({ domain: DOMAIN, domainVerified: true });
+  });
+
+  it.each(['update', 'delete'] as const)('refuses an admin %s when the owner verifies the domain meanwhile', async (action) => {
+    const registered = await register('oidc');
+    expect(registered.status, registered.text).toBe(200);
+    const { providerId, domainVerificationToken } = registered.json;
+    idp.publishTxt(`_lobu-${providerId}.${DOMAIN}`, domainVerificationToken);
+    const admin = await createTestUser();
+    await addUserToOrganization(admin.id, acme.id, 'admin');
+    const adminCookie = (await createTestSession(admin.id)).cookieHeader;
+    const readRole = membership.getMembershipRole;
+    let transitioned = false;
+    vi.spyOn(membership, 'getMembershipRole').mockImplementation(async (org, user) => {
+      const role = await readRole(org, user);
+      if (org === acme.id && user === admin.id && !transitioned) {
+        transitioned = true;
+        const verified = await call('POST', '/api/auth/sso/verify-domain', ownerCookie, { providerId });
+        expect(verified.status, verified.text).toBe(204);
+      }
+      return role;
+    });
+    const changed = await call('POST', `/api/auth/sso/${action}-provider`, adminCookie, {
+      providerId, ...(action === 'update' ? { oidcConfig: { clientSecret: 'changed-secret' } } : {}),
+    });
+    expect(changed.status, changed.text).toBe(409);
+    const shown = await call('GET', `/api/auth/sso/get-provider?providerId=${providerId}`, ownerCookie);
+    expect(shown.status, shown.text).toBe(200);
+    expect(shown.json.domainVerified).toBe(true);
   });
 });
