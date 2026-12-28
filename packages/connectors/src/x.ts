@@ -657,6 +657,9 @@ function unwrapGraphqlTweetResult(result: any): any {
 		legacy: {
 			...tweet.legacy,
 			...tweet.counts,
+			retweeted_status_result:
+				tweet.legacy?.retweeted_status_result ??
+				tweet.legacy?.retweeted_status_results,
 			full_text: details.full_text,
 			display_text_range: details.display_text_range,
 			created_at: details.created_at_ms,
@@ -907,13 +910,15 @@ export function extractTweetsFromInstructions(
 		const entries = instruction.entries ?? instruction.moduleItems ?? [];
 		for (const entry of entries) {
 			// Skip promoted entries by entryId prefix (promoted-tweet-…, promotedTweet-…).
-			const entryId: string = entry?.entryId ?? "";
+			const entryId: string = entry?.entryId ?? entry?.entry_id ?? "";
 			if (/^promoted/i.test(entryId)) continue;
 
 			// A single tweet item.
 			const itemResult =
 				entry?.content?.itemContent?.tweet_results?.result ??
-				entry?.item?.itemContent?.tweet_results?.result;
+				entry?.content?.content?.tweet_results?.result ??
+				entry?.item?.itemContent?.tweet_results?.result ??
+				entry?.item?.content?.tweet_results?.result;
 			if (itemResult) {
 				const tweet = extractTweet(itemResult);
 				if (tweet && !tweet.promoted) tweets.push(tweet);
@@ -921,12 +926,13 @@ export function extractTweetsFromInstructions(
 			}
 
 			// A conversation module: a root tweet + threaded replies, each under
-			// its own `item.itemContent.tweet_results.result`.
+			// its own `item.itemContent` (desktop) or `item.content` (phone).
 			const moduleItems = entry?.content?.items ?? entry?.items ?? [];
 			if (Array.isArray(moduleItems)) {
 				for (const modItem of moduleItems) {
 					const modResult =
 						modItem?.item?.itemContent?.tweet_results?.result ??
+						modItem?.item?.content?.tweet_results?.result ??
 						modItem?.itemContent?.tweet_results?.result;
 					const tweet = modResult && extractTweet(modResult);
 					if (tweet && !tweet.promoted) tweets.push(tweet);
@@ -2964,8 +2970,10 @@ async function syncHomeFeedViaExtension(
 		},
 		url: "https://x.com/home",
 		parseResponse: (_url, json) => {
-			const instructions = (json as any)?.data?.home?.home_timeline_urt
-				?.instructions;
+			const data = (json as any)?.data;
+			const instructions =
+				data?.home?.home_timeline_urt?.instructions ??
+				data?.home_timeline?.home_timeline_urt?.instructions;
 			if (!Array.isArray(instructions)) return [];
 			recognized = true;
 			return extractTweetsFromInstructions(instructions, extractHomeTweet);

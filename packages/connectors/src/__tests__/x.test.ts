@@ -2179,7 +2179,10 @@ function homeEntry(
 }
 
 /** Dispatcher whose x.com/home page loads one captured timeline response. */
-function homeTimelineBrowser(entries: unknown[]) {
+function homeTimelineBrowser(
+	entries: unknown[],
+	timelineKey: "home" | "home_timeline" = "home",
+) {
 	const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
 	return {
 		calls,
@@ -2193,7 +2196,7 @@ function homeTimelineBrowser(entries: unknown[]) {
 							url: "https://x.com/i/api/graphql/synthetic-hash/HomeLatestTimeline?variables=%7B%7D",
 							body: JSON.stringify({
 								data: {
-									home: {
+										[timelineKey]: {
 										home_timeline_urt: { instructions: [{ entries }] },
 									},
 								},
@@ -2329,55 +2332,195 @@ describe("XConnector home_feed", () => {
 		});
 	});
 
-	test("reads the layout X's phone web app sends", async () => {
-		const browser = homeTimelineBrowser([
-			homeEntry({
-				__typename: "Tweet",
-				rest_id: "111",
-				...HOME_AUTHOR,
-				legacy: { conversation_id_str: "100", lang: "en" },
-				counts: {
-					favorite_count: 1234,
+	for (const timelineKey of ["home", "home_timeline"] as const) {
+		test(`reads phone posts and conversations from data.${timelineKey}`, async () => {
+			const browser = homeTimelineBrowser(
+				[
+					{
+						entry_id: "tweet-111",
+						content: {
+							content: {
+								tweet_results: {
+									result: {
+										__typename: "Tweet",
+										rest_id: "111",
+										...HOME_AUTHOR,
+										legacy: { conversation_id_str: "100", lang: "en" },
+										counts: {
+											favorite_count: 1234,
+											retweet_count: 56,
+											reply_count: 7,
+											quote_count: 3,
+										},
+										details: {
+											full_text:
+												"a phone post https://t.co/abc https://t.co/pic",
+											display_text_range: [0, 29],
+											created_at_ms: Date.UTC(2025, 5, 4, 12),
+										},
+										url_entities: [
+											{
+												url: "https://t.co/abc",
+												expanded_url: "https://example.com/a",
+											},
+										],
+										media_entities2: [
+											{
+												type: "photo",
+												media_url_https:
+													"https://pbs.twimg.com/media/synthetic.jpg",
+											},
+										],
+										quoted_tweet_results: {
+											result: { __typename: "Tweet", rest_id: "50" },
+										},
+									},
+								},
+							},
+						},
+					},
+					{
+						entry_id: "home-conversation-112",
+						content: {
+							items: [
+								{
+									entry_id: "tweet-112",
+									item: {
+										content: {
+											tweet_results: {
+												result: {
+													__typename: "Tweet",
+													rest_id: "112",
+													...HOME_AUTHOR,
+													legacy: { conversation_id_str: "112" },
+													details: {
+														full_text: "conversation root",
+														created_at_ms: Date.UTC(2025, 5, 4, 12),
+													},
+												},
+											},
+										},
+									},
+								},
+								{
+									entry_id: "tweet-113",
+									item: {
+										content: {
+											tweet_results: {
+												result: {
+													__typename: "Tweet",
+													rest_id: "113",
+													...HOME_AUTHOR,
+													legacy: { conversation_id_str: "112" },
+													details: {
+														full_text: "conversation reply",
+														created_at_ms: Date.UTC(2025, 5, 4, 12),
+													},
+													reply_to_results: { rest_id: "112" },
+												},
+											},
+										},
+									},
+								},
+							],
+						},
+					},
+					{
+						entry_id: "promoted-tweet-114",
+						content: {
+							content: {
+								tweet_results: {
+									result: tweetResult("114", "brand", "a promoted post"),
+								},
+							},
+						},
+					},
+				],
+				timelineKey,
+			);
+			const res = await syncHomeFeed(browser);
+
+			expect(res.events).toHaveLength(3);
+			expect(res.events[0]).toMatchObject({
+				origin_id: "111",
+				payload_text: "a phone post https://example.com/a",
+				occurred_at: new Date("2025-06-04T12:00:00.000Z"),
+				attachments: [
+					{ kind: "image", url: "https://pbs.twimg.com/media/synthetic.jpg" },
+				],
+				metadata: {
+					upvotes: 1234,
 					retweet_count: 56,
 					reply_count: 7,
 					quote_count: 3,
+					is_quote: true,
+					quoted_tweet_id: "50",
+					conversation_id: "100",
 				},
-				details: {
-					full_text: "a phone post https://t.co/abc https://t.co/pic",
-					display_text_range: [0, 29],
-					created_at_ms: Date.UTC(2025, 5, 4, 12),
+			});
+			expect(res.events.slice(1)).toMatchObject([
+				{ origin_id: "112", payload_text: "conversation root" },
+				{
+					origin_id: "113",
+					origin_parent_id: "112",
+					payload_text: "conversation reply",
+					metadata: { is_reply: true, conversation_id: "112" },
 				},
-				url_entities: [
-					{ url: "https://t.co/abc", expanded_url: "https://example.com/a" },
-				],
-				media_entities2: [
-					{
-						type: "photo",
-						media_url_https: "https://pbs.twimg.com/media/synthetic.jpg",
-					},
-				],
-				quoted_tweet_results: { result: { __typename: "Tweet", rest_id: "50" } },
-			}),
-		]);
-		const res = await syncHomeFeed(browser);
+			]);
+		});
+	}
 
+	test("normalizes phone repost references for shared parsing and home origins", async () => {
+		const original = {
+			__typename: "Tweet",
+			rest_id: "50",
+			...HOME_AUTHOR,
+			legacy: { conversation_id_str: "50" },
+			details: {
+				full_text: "the original phone post in full",
+				created_at_ms: Date.UTC(2025, 5, 4, 12),
+			},
+		};
+		const repost = {
+			__typename: "Tweet",
+			rest_id: "111",
+			core: {
+				user_results: {
+					result: { rest_id: "9002", core: { screen_name: "bob" } },
+				},
+			},
+			legacy: {
+				retweeted_status_results: {
+					result: { __typename: "TweetWithVisibilityResults", tweet: original },
+				},
+			},
+			details: {
+				full_text: "RT @alice: the original phone po…",
+				created_at_ms: Date.UTC(2025, 5, 4, 12),
+			},
+		};
+		const entry = homeEntry(repost);
+		for (const instructions of [
+			[{ entries: [entry] }],
+			[
+				{
+					moduleItems: [
+						{ item: { content: { tweet_results: { result: repost } } } },
+					],
+				},
+			],
+		]) {
+			expect(extractTweetsFromInstructions(instructions)).toMatchObject([
+				{ id: "111", username: "bob", isRetweet: true, repostedTweetId: "50" },
+			]);
+		}
+		const res = await syncHomeFeed(homeTimelineBrowser([entry]));
 		expect(res.events).toHaveLength(1);
 		expect(res.events[0]).toMatchObject({
-			origin_id: "111",
-			payload_text: "a phone post https://example.com/a",
-			occurred_at: new Date("2025-06-04T12:00:00.000Z"),
-			attachments: [
-				{ kind: "image", url: "https://pbs.twimg.com/media/synthetic.jpg" },
-			],
-			metadata: {
-				upvotes: 1234,
-				retweet_count: 56,
-				reply_count: 7,
-				quote_count: 3,
-				is_quote: true,
-				quoted_tweet_id: "50",
-				conversation_id: "100",
-			},
+			origin_id: "50",
+			payload_text: "the original phone post in full",
+			author_name: "@alice",
+			metadata: { author_id: "9001", conversation_id: "50" },
 		});
 	});
 
