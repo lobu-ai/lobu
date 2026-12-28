@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { hasRequiredMcpScope } from "../auth/tool-access";
 import { mcpAuth } from "../auth/middleware";
+import { confinedWorkspaceOf } from "../auth/sso/access";
 import { getDb, pgTextArray } from "../db/client";
 import { unreadNotificationFilter } from "../notifications/service";
 import type { Env } from "../index";
@@ -78,6 +79,10 @@ routes.get("/", mcpAuth, async (c) => {
 	if (organizationId !== null && organizationId.length > 128) {
 		return c.json({ error: "Invalid organization ID" }, 400);
 	}
+	const confinedTo = await confinedWorkspaceOf(userId);
+	if (confinedTo && organizationId !== confinedTo) {
+		return c.json({ error: "Company sign-in opens only its own workspace" }, 403);
+	}
 	const activityKind = c.req.query("activity_kind")?.trim() || null;
 	if (
 		activityKind !== null &&
@@ -152,6 +157,18 @@ routes.get("/", mcpAuth, async (c) => {
 					: sql``
 			}
       AND mc.call_count > 0
+      ${
+				// A conversation has one title and tool list for every workspace it
+				// touched, so company sign-in sees only those that stayed in its own.
+				confinedTo
+					? sql`AND NOT EXISTS (
+              SELECT 1 FROM public.mcp_client_conversation_workspaces elsewhere
+              WHERE elsewhere.user_id = mc.user_id
+                AND elsewhere.client_identity = mc.client_identity
+                AND elsewhere.conversation_id = mc.conversation_id
+                AND elsewhere.organization_id <> ${confinedTo})`
+					: sql``
+			}
       ${activityKind ? sql`AND mc.activity_kind = ${activityKind}` : sql``}
       AND ${lastActivityAt} > now() - make_interval(days => ${ACTIVITY_WINDOW_DAYS})
       ${

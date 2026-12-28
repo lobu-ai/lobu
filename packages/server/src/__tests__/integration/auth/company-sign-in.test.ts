@@ -14,6 +14,8 @@ import { PersonalAccessTokenService } from '../../../auth/tokens';
 import { UserAgentsStore } from '../../../gateway/auth/user-agents-store';
 import { verifySettingsToken } from '../../../gateway/routes/public/settings-auth';
 import { verifyOwnedAgentAccess } from '../../../gateway/routes/shared/agent-ownership';
+import { recordMcpConversationActivity } from '../../../lobu/stores/mcp-client-conversations';
+import type { ToolContext } from '../../../tools/registry';
 import { cookiesFrom, type Identity, IdentityProvider, OIDC_CLIENT_SECRET, type SignInResult } from '../../setup/identity-provider';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -173,7 +175,9 @@ describe('who a company may speak for', () => {
     });
     expect(answer).toMatchObject({ status: 404, json: { code: 'SSO_NOT_SET_UP' } });
     const verify = await call('POST', '/api/auth/sso/verify-domain', ownerCookie, { providerId: registered.json.providerId });
-    expect(verify.status).toBeGreaterThanOrEqual(400);
+    // Not a 5xx: Cloudflare replaces those with a page of its own, and the admin
+    // would never learn that the DNS record is missing.
+    expect(verify).toMatchObject({ status: 409, json: { code: 'DOMAIN_VERIFICATION_FAILED' } });
     const [row] = await getTestDb()`SELECT "domainVerified" FROM "ssoProvider"`;
     expect(row!.domainVerified).toBe(false);
   });
@@ -245,6 +249,30 @@ describe('a company sign-in opens only its own workspace', () => {
       expect(answer.status, `${method} ${path}: ${answer.text}`).toBe(403);
     }
     expect((await call('GET', '/api/me/logins/any-app', cookie)).status).toBe(403);
+  });
+
+  it('lists the assistants used in its workspace, and no conversation that left it', async () => {
+    const { person, side, cookie } = await employeeWithOwnWorkspace();
+    const { client_id: clientId } = await createTestOAuthClient({ client_name: 'ChatGPT', owner_user_id: person.id });
+    for (const [conversation, workspaces] of [
+      ['at-acme', [acme.id]], ['at-both', [acme.id, side.id]], ['at-side', [side.id]],
+    ] as const) {
+      for (const organizationId of workspaces) {
+        await recordMcpConversationActivity({
+          ctx: { organizationId, userId: person.id, tokenType: 'oauth', clientId, mcpConversationId: conversation } as ToolContext,
+          toolName: 'query_sdk', failed: false,
+        });
+      }
+    }
+    const activity = async (query: string, as: string) => {
+      const answer = await call('GET', `/api/me/clients/activity-scopes${query}`, as);
+      return answer.json.scopes?.map((s: { activityId: string }) => s.activityId).sort() ?? answer.status;
+    };
+    expect(await activity(`?organization_id=${acme.id}`, cookie)).toEqual(['at-acme']);
+    expect(await activity(`?organization_id=${side.id}`, cookie)).toBe(403);
+    expect(await activity('', cookie)).toBe(403);
+    const { cookieHeader } = await createTestSession(person.id);
+    expect(await activity(`?organization_id=${acme.id}`, cookieHeader)).toEqual(['at-acme', 'at-both']);
   });
 
   it('cannot change how the person signs in', async () => {
