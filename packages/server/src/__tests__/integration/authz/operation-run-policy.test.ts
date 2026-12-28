@@ -865,7 +865,9 @@ describe('operation policy at durable dispatch', () => {
   async function chromeBrowsers() {
     await createTestConnectorDefinition({ key: 'chrome', name: 'Chrome', organization_id: organizationId });
     await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({
-      click_ref: { name: 'Click element by ref', kind: 'write', input_schema: { type: 'object', properties: { ref: { type: 'object' } }, required: ['ref'] } },
+      click_ref: { name: 'Click', kind: 'write', input_schema: { type: 'object', properties: {
+        ref: { type: 'object', 'x-hidden': true }, button: { type: 'string' },
+      }, required: ['ref'] } },
       evaluate: { name: 'Run a page script', kind: 'write', input_schema: { type: 'object', properties: { expression: { type: 'string' } } } },
     })} WHERE organization_id = ${organizationId} AND key = 'chrome'`;
     const browsers = [];
@@ -903,13 +905,17 @@ describe('operation policy at durable dispatch', () => {
     });
 
     const held = async (document_epoch: number, ref_id: number, action = 'click_ref') => {
-      const id = await chromeRun(asked.id, action, { status: 'pending', input: { ref: { document_epoch, ref_id } } });
+      const id = await chromeRun(asked.id, action, { status: 'pending', input: { ref: { document_epoch, ref_id }, button: 'left' } });
       expect(await admit(id)).toBe(false);
       const [card] = await sql`SELECT id, metadata FROM current_event_records WHERE run_id = ${id} AND semantic_type = 'operation'`;
       const [notice] = await sql`SELECT payload_text FROM events WHERE organization_id = ${organizationId}
         AND metadata->>'notification_type' = 'action_approval_needed' AND metadata->>'resource_id' = ${String(card.id)}`;
+      const fields = new Map<string, unknown>(card.metadata.review_fields.map((field: { key: string; value: unknown }) => [field.key, field.value]));
+      // The reference is the connector's own, where its schema says so; the card names what it points at instead.
+      expect(fields.has('input_ref')).toBe(action !== 'click_ref');
+      expect(fields.get('input_button')).toBe('left');
       return {
-        target: card.metadata.review_fields.find((field: { key: string }) => field.key === 'target')?.value,
+        target: fields.get('target'),
         notice: notice.payload_text as string,
       };
     };

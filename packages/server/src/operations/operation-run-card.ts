@@ -16,11 +16,14 @@ import { supersedeActionEvent } from "../tools/admin/approval-events";
 /** The same review details apply whether Ask is decided at admission or dispatch. */
 export function connectorApprovalMetadata(
 	connectionName: string,
-	operation: Pick<OperationDescriptor, "name" | "annotations">,
+	operation: Pick<OperationDescriptor, "name" | "annotations" | "input_schema">,
 	input: Record<string, unknown>,
 	/** What the input's internal references point at; see `describeReviewTarget`. */
 	target: string | null,
 ) {
+	// `x-hidden` marks a field as the connector's own plumbing. It stays in the
+	// card's stored input, out of the fields a person is asked to review.
+	const properties = (operation.input_schema?.properties ?? {}) as Record<string, { "x-hidden"?: unknown } | undefined>;
 	return {
 		...approvalContext(
 			ApprovalKind.Connector,
@@ -36,7 +39,7 @@ export function connectorApprovalMetadata(
 			{ key: "connection", value: connectionName },
 			{ key: "operation", value: operation.name },
 			...(target ? [{ key: "target", value: target }] : []),
-			...Object.entries(input).map(([key, value]) => ({
+			...Object.entries(input).filter(([key]) => properties[key]?.["x-hidden"] !== true).map(([key, value]) => ({
 				key: `input_${key}`,
 				value: value != null && isSecretKey(key) ? REDACTED_SENTINEL : deepRedactSecrets(value),
 			})),
