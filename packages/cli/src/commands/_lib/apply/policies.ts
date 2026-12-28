@@ -167,6 +167,7 @@ const CONDITION_OPS = [
   "in",
   "not_in",
   "contains",
+  "has_word",
   "ends_with",
   "not_ends_with",
   "exists",
@@ -175,12 +176,14 @@ const MAX_CONDITIONS = 8;
 const MAX_CLASSIFY_CONDITIONS = 2;
 const MAX_POINTER_LENGTH = 512;
 const MAX_CONDITION_VALUE_BYTES = 4096;
+const TARGET_POINTERS = ["/$target/label", "/$target/role", "/$target/url"];
 
 /** One field, scan or classify condition, as the server would accept it. */
 function checkCondition(
   key: string,
   condition: unknown,
-  at: string
+  at: string,
+  onAction: boolean
 ): Record<string, unknown> {
   if (!isRecord(condition)) return fail(key, `${at} must be an object.`);
   const only = (kind: string, fields: string[]) => {
@@ -199,6 +202,12 @@ function checkCondition(
     field.length > MAX_POINTER_LENGTH
   ) {
     fail(key, `${at}.field must be a JSON pointer such as "/to".`);
+  }
+  if (field.split("/")[1] === "$target") {
+    if (!onAction)
+      fail(key, `${at}.field: $target is only accepted on kind: rule.`);
+    if (!TARGET_POINTERS.includes(field))
+      fail(key, `${at}.field must be one of ${TARGET_POINTERS.join(", ")}.`);
   }
   if ("classify" in condition) {
     only("classify", ["classify", "field", "is", "model"]);
@@ -248,6 +257,19 @@ function checkCondition(
     fail(key, `${at}.value must be a non-empty array with op ${op}.`);
   }
   if (
+    op === "has_word" &&
+    !(
+      Array.isArray(value) &&
+      value.length &&
+      value.every((word) => typeof word === "string" && word.trim())
+    )
+  ) {
+    fail(
+      key,
+      `${at}.value must be a non-empty list of non-empty text with op ${op}.`
+    );
+  }
+  if (
     (op === "ends_with" || op === "not_ends_with") &&
     (typeof value !== "string" || !value)
   ) {
@@ -272,7 +294,7 @@ function checkCondition(
 function checkWhen(
   key: string,
   when: unknown,
-  code: boolean
+  onAction: boolean
 ): { fields: { when?: Record<string, unknown>[] }; codePath?: string } {
   if (when === undefined) return { fields: {} };
   if (!Array.isArray(when)) fail(key, "when must be a list of conditions.");
@@ -282,7 +304,7 @@ function checkWhen(
   const codeConditions = when.filter(
     (condition) => isRecord(condition) && "code" in condition
   ) as Record<string, unknown>[];
-  if (codeConditions.length > 0 && !code) {
+  if (codeConditions.length > 0 && !onAction) {
     fail(key, "a code condition is only accepted on kind: rule.");
   }
   if (codeConditions.length > 1) {
@@ -291,7 +313,7 @@ function checkWhen(
   const checked = when.flatMap((condition, index) =>
     codeConditions.includes(condition)
       ? []
-      : [checkCondition(key, condition, `when[${index}]`)]
+      : [checkCondition(key, condition, `when[${index}]`, onAction)]
   );
   if (checked.filter(isClassify).length > MAX_CLASSIFY_CONDITIONS) {
     fail(

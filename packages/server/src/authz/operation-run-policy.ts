@@ -258,7 +258,7 @@ export async function evaluateStepCodeConditions(params: {
   connectionId: number;
   actionKey: string;
   actor: ActingPrincipal;
-  facts: PolicyCallFacts;
+  facts: Omit<PolicyCallFacts, "target">;
 }): Promise<PolicyCodeResult[]> {
   const sql = getDb();
   const resolved = await getOperationForConnection(params.organizationId, params.connectionId, params.actionKey, sql);
@@ -376,7 +376,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   const connectionName = resolved?.connection.display_name ?? run.connector_key ?? 'Connection';
   const target = resolved
     ? await describeReviewTarget(sql, resolved.connection.connector_key, {
-      organizationId, connectionId: resolved.connection.id, input: run.action_input ?? {},
+      organizationId, connectionId: resolved.connection.id, inputSchema: resolved.operation.input_schema, input: run.action_input ?? {},
     })
     : null;
   const status = blocked ? 'rejected' : 'pending_approval';
