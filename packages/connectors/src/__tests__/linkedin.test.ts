@@ -2726,9 +2726,22 @@ describe("LinkedInConnector home_feed", () => {
         <span id="translatable-commentary-urn:li:activity:9000000000000000002"></span>
         <p>A comment-only current post with enough useful text for the filter</p>
         ${postActionBar({ comments: "1" })}
+      </div>
+      <div componentkey="expandedphone_layoutFeedType_MAIN_FEED_RELEVANCE">
+        <button aria-label="Open control menu for post by Phone Layout Author"></button>
+        <span id="translatable-commentary-urn:li:activity:9000000000000000003"></span>
+        <p>A post as a phone gets it, where Comment and Repost are links</p>
+        <button aria-label="Reaction button state: no reaction">31</button>
+        <a href="https://www.linkedin.com/feed/foryou/" aria-label="Comment">6</a>
+        <a href="https://www.linkedin.com/feed/foryou/" aria-label="Repost">3</a>
       </div>`);
 
-    const [all, reactionOnly, commentOnly] = res.events;
+    const [all, reactionOnly, commentOnly, phone] = res.events;
+    expect(phone.metadata).toMatchObject({
+      reactions: 31,
+      comments: 6,
+      reposts: 3,
+    });
     expect(all).toMatchObject({
       origin_id: "li_home_activity_8888888888888888888",
       score: 100,
