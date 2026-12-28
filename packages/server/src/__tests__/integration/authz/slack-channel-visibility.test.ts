@@ -198,7 +198,7 @@ describe("slack channel visibility gate (e2e via search_memory)", () => {
       orgId: org.id,
       agentId: agent.agentId,
       channelId: "C01RU",
-      text: "Договор подписан, İhale tamamlandı",
+      text: `Договор подписан, İhale tamamlandı, ${"Übergabe".normalize("NFD")}`,
     });
     // Holds the ASCII part of `İhale` only.
     await bindChannel({
@@ -220,7 +220,7 @@ describe("slack channel visibility gate (e2e via search_memory)", () => {
       ]),
     });
 
-    for (const query of ["договор", "ПОДПИСАН", "İHALE"]) {
+    for (const query of ["договор", "ПОДПИСАН", "İHALE", "übergabe"]) {
       const result = await searchAs(org.id, alice.id, agent.agentId, query);
       expect
         .soft((result.conversation_messages ?? []).map((m) => m.channel_id), query)

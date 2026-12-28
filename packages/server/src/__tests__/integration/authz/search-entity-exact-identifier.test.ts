@@ -164,6 +164,25 @@ describe('search_memory > exact-identifier entity match', () => {
     }
   });
 
+  it('finds a name stored with its accents as separate characters', async () => {
+    const name = 'Gülşen Öztürk'.normalize('NFD');
+    const entity = await createTestEntity({ name, slug: 'decomposed', organization_id: orgId });
+    for (const args of [
+      { query: name, fuzzy: false },
+      { query: 'GÜLŞEN ÖZTÜRK', fuzzy: false },
+      { query: 'Gülşen Öztürk', min_similarity: 1 },
+      { query: 'Öztürk', min_similarity: 1 },
+      { query: 'Who introduced us to Gülşen Öztürk last week?', min_similarity: 1 },
+    ]) {
+      const result = await search(
+        { ...args, include_content: false },
+        {} as Parameters<typeof search>[1],
+        ctxFor(orgId, userId)
+      );
+      expect.soft(result.matches.map((m) => m.id), JSON.stringify(args)).toEqual([entity.id]);
+    }
+  });
+
   it('bounds database round trips on a miss regardless of the number of fuzzy variants', async () => {
     const sql = getDb() as unknown as postgres.Sql;
     const countStatements = async (query: string) => {

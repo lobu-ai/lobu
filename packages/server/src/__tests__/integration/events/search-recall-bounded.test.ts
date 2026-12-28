@@ -249,6 +249,8 @@ describe('recall query budget', () => {
       hindi: 'किराया समझौता मार्च में नवीनीकृत होगा।',
       chinese: '合同 编号 甲方',
       english: 'The lease renewal is due in March.',
+      // Accents stored as separate characters, as macOS file names are.
+      decomposed: 'Élodie envoie le Reçu à Zoë.'.normalize('NFD'),
       // Long enough for recall to return the passage around the match.
       long: `${'Filler sentence. '.repeat(400)}Поставщик изменил тариф.${' More filler.'.repeat(400)}`,
     };
@@ -276,6 +278,8 @@ describe('recall query budget', () => {
       ['समझौता मार्च', 'hindi'],
       ['合同', 'chinese'],
       ['renewal lease', 'english'],
+      ['zoë élodie', 'decomposed'],
+      ['REÇU ZOË', 'decomposed'],
       ['поставщик', 'long'],
     ]) {
       for (const recall of [false, true]) {

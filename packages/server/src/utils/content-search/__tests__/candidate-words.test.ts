@@ -62,12 +62,11 @@ describe('selectCandidateWords', () => {
     ]);
   });
 
-  it('counts the matches of every spelling of a word', () => {
-    // Three unlisted spellings: 3 * 1,250 rows.
+  it('estimates a rare word the same however many spellings it has', () => {
     const spellings = ['ДОГОВОР', 'Договор', 'договор'];
     const frequencies = [word(spellings.join('|'), null, spellings)];
-    expect(selectCandidateWords([spellings.join('|')], frequencies, 3_749)).toEqual([]);
-    expect(selectCandidateWords([spellings.join('|')], frequencies, 3_750)).toHaveLength(1);
+    expect(selectCandidateWords([spellings.join('|')], frequencies, 1_249)).toEqual([]);
+    expect(selectCandidateWords([spellings.join('|')], frequencies, 1_250)).toHaveLength(1);
   });
 
   it('skips words the parser drops and words that stem like an earlier one', () => {
@@ -104,10 +103,8 @@ describe('tsqueryTokens', () => {
       '契約',
       'lease',
     ]);
-    // Turkish pairs i with İ; a combining dot never reaches the index.
-    const [istanbul] = tsqueryTokens('İstanbul');
-    expect(istanbul?.split('|')).toEqual(expect.arrayContaining(['İstanbul', 'istanbul', 'İSTANBUL']));
-    expect(istanbul).not.toContain('\u0307');
+    // Turkish pairs i with İ, which can also be stored as I and a combining dot.
+    expect(tsqueryTokens('İstanbul')).toEqual(['istanbul|i\u0307stanbul|İstanbul']);
     // However it is typed, it is one word of the query.
     expect(new Set(tsqueryTokens('договор Договор ДОГОВОР')).size).toBe(1);
     // A decomposed letter is the same word as its composed form.
@@ -115,7 +112,11 @@ describe('tsqueryTokens', () => {
   });
 
   it('counts a word typed in two cases once', () => {
-    for (const query of ['çağrı ÇAĞRI', 'décision DÉCISION', 'işlem İŞLEM', 'Lobu lobu']) {
+    for (const query of [
+      'çağrı ÇAĞRI', 'décision DÉCISION', 'işlem İŞLEM', 'Lobu lobu', 'sıra SIRA',
+      // The last word shares a spelling with each of the others.
+      'kira KİRA kıra', 'kira kıra KİRA', 'KİRA kıra KIRA',
+    ]) {
       expect(tsqueryTokens(query), query).toHaveLength(1);
     }
   });

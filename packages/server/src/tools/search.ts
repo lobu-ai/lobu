@@ -3001,6 +3001,15 @@ async function queryEntities(
   const lowerQuery = variantsIdx ? 'parsed.lowered' : `LOWER(${querySql})`;
   const foldedQuery = variantsIdx ? 'parsed.folded' : foldedSql(`${querySql}`);
   const foldedName = foldedSql('e.name');
+  // The query is composed. A name can be stored with its marks as separate
+  // characters, so a query with accents is also compared in that form.
+  const foldedForms = [foldedQuery];
+  if (query && query !== query.normalize('NFD')) {
+    foldedForms.push(variantsIdx ? 'parsed.folded_nfd' : foldedSql(`NORMALIZE(${querySql}::text, NFD)`));
+  }
+  const anyForm = (condition: (form: string) => string) =>
+    `(${foldedForms.map(condition).join(' OR ')})`;
+  const nameEquals = anyForm((form) => `${foldedName} = ${form}`);
 
   // Embedding param — only push when we have an embedding (avoids null::vector type error)
   const embeddingParamIdx = embedding?.length ? addParam(toVectorLiteral(embedding)) : null;
@@ -3066,9 +3075,9 @@ async function queryEntities(
       const coversQuery = wordsCoveredSql(foldedQuery, foldedName);
       const namedByQuerySql = `(${wordsCoveredSql(foldedName, foldedQuery)} OR ${coversQuery})`;
       const tsQuery = variantsIdx ? 'parsed.tsquery' : `websearch_to_tsquery('english', ${querySql})`;
-      const substring = `strpos(${foldedName}, ${foldedQuery}) > 0`;
+      const contains = (form: string) => `strpos(${foldedName}, ${form}) > 0`;
       const similar = `similarity(${foldedName}, ${foldedQuery}) > $${minSimParamIdx}::numeric`;
-      const fullMatch = `(${substring} OR e.content_tsv @@ ${tsQuery}
+      const fullMatch = `(${anyForm(contains)} OR e.content_tsv @@ ${tsQuery}
         OR (${similar} AND ${namedByQuerySql}))`;
       // Only the original query can match free text or a name fragment.
       // An extracted phrase can contain typos, but every word must match
@@ -3077,18 +3086,18 @@ async function queryEntities(
       const match = variantsIdx
         ? `CASE WHEN variant.position = 1 THEN ${fullMatch}
              WHEN variant.term = ANY($${addParam(pgTextArray(namePhrases))}::text[]) THEN
-               (${substring} AND strict_word_similarity(${foldedQuery}, ${foldedName}) = 1)
+               ${anyForm((form) => `(${contains(form)} AND strict_word_similarity(${form}, ${foldedName}) = 1)`)}
                OR (${similar} AND ${coversQuery} AND (cardinality(parsed.words) = 1
                  OR parsed.words && tsvector_to_array(to_tsvector('simple', ${foldedName}))))
              ELSE FALSE END`
         : fullMatch;
-      const textCondition = `(${foldedName} = ${foldedQuery} OR ${match} OR ${identifierExactSql})`;
+      const textCondition = `(${nameEquals} OR ${match} OR ${identifierExactSql})`;
       conditions.push(
         hasEmbedding ? `(${textCondition} OR e.embedding IS NOT NULL)` : textCondition
       );
     } else {
       conditions.push(
-        `(${foldedName} = ${foldedQuery} OR ${identifierExactSql})`
+        `(${nameEquals} OR ${identifierExactSql})`
       );
     }
   } else if (hasEmbedding) {
@@ -3154,7 +3163,7 @@ async function queryEntities(
     matchReason = 'vector_blend';
   } else if (fuzzyEnabled && querySql !== null) {
     vectorSimExpr = 'NULL';
-    scoreExpr = `CASE WHEN ${foldedName} = ${foldedQuery} OR ${identifierExactSql} THEN 1.0 ELSE similarity(${foldedName}, ${foldedQuery}) END`;
+    scoreExpr = `CASE WHEN ${nameEquals} OR ${identifierExactSql} THEN 1.0 ELSE similarity(${foldedName}, ${foldedQuery}) END`;
     matchReason = 'fuzzy_match';
   } else {
     vectorSimExpr = 'NULL';
@@ -3189,6 +3198,7 @@ async function queryEntities(
          FROM unnest($${variantsIdx}::text[]) WITH ORDINALITY AS variant(term, position)
          CROSS JOIN LATERAL (
            SELECT lower(variant.term) AS lowered, ${foldedSql('variant.term')} AS folded,
+             ${foldedSql('NORMALIZE(variant.term, NFD)')} AS folded_nfd,
              tsvector_to_array(to_tsvector('simple', ${foldedSql('variant.term')})) AS words,
              CASE WHEN variant.position = 1 THEN websearch_to_tsquery('english', variant.term) END AS tsquery
            OFFSET 0

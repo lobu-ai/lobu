@@ -304,10 +304,10 @@ const QUERY_WORD_FREQUENCY_SQL = `
     FROM unnest($1::text[]) AS t(token)
   )
   SELECT w.token, to_json(w.lexemes) AS lexemes,
-    -- A word's spellings are separate elements, so their matches add up. One
-    -- missing from the list counts as in selectCandidateWords.
-    (SELECT CASE WHEN count(e.freq) > 0
-        THEN sum(COALESCE(e.freq, stats.freqs[cardinality(stats.elems) + 1] / 2)) END
+    -- A word's spellings are separate elements, so their matches add up. Those
+    -- missing from the list count together once, as in selectCandidateWords.
+    (SELECT sum(e.freq) + CASE WHEN count(e.freq) < count(*)
+        THEN min(stats.freqs[cardinality(stats.elems) + 1]) / 2 ELSE 0 END
       FROM stats CROSS JOIN unnest(w.lexemes) AS l(lexeme)
       LEFT JOIN LATERAL (
         SELECT freq FROM unnest(stats.elems, stats.freqs) AS s(elem, freq) WHERE s.elem = l.lexeme
