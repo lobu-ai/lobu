@@ -2182,6 +2182,7 @@ function homeEntry(
 function homeTimelineBrowser(
 	entries: unknown[],
 	timelineKey: "home" | "home_timeline" = "home",
+	instructions: unknown[] = [{ entries }],
 ) {
 	const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
 	return {
@@ -2197,7 +2198,7 @@ function homeTimelineBrowser(
 							body: JSON.stringify({
 								data: {
 										[timelineKey]: {
-										home_timeline_urt: { instructions: [{ entries }] },
+										home_timeline_urt: { instructions },
 									},
 								},
 							}),
@@ -2355,7 +2356,7 @@ describe("XConnector home_feed", () => {
 										details: {
 											full_text:
 												"a phone post https://t.co/abc https://t.co/pic",
-											display_text_range: [0, 29],
+											display_text_range: [0, 46],
 											created_at_ms: Date.UTC(2025, 5, 4, 12),
 										},
 										url_entities: [
@@ -2366,6 +2367,7 @@ describe("XConnector home_feed", () => {
 										],
 										media_entities2: [
 											{
+												indices: [30, 46],
 												type: "photo",
 												media_url_https:
 													"https://pbs.twimg.com/media/synthetic.jpg",
@@ -2470,6 +2472,69 @@ describe("XConnector home_feed", () => {
 		});
 	}
 
+	for (const timelineKey of ["home", "home_timeline"] as const) {
+		test(`reads added module items, pinned and replacement entries from data.${timelineKey}`, async () => {
+			const phoneEntry = (id: string, replyTo?: string) => {
+				const result = {
+					__typename: "Tweet",
+					rest_id: id,
+					...HOME_AUTHOR,
+					legacy: { conversation_id_str: replyTo ?? id },
+					details: {
+						full_text: `phone post ${id}`,
+						created_at_ms: Date.UTC(2025, 5, 4, 12),
+					},
+					...(replyTo ? { reply_to_results: { rest_id: replyTo } } : {}),
+				};
+				return {
+					entry_id: `tweet-${id}`,
+					content: { content: { tweet_results: { result } } },
+				};
+			};
+			const moduleItem = (id: string) => {
+				const entry = phoneEntry(id, "110");
+				return { entry_id: entry.entry_id, item: entry.content };
+			};
+			const res = await syncHomeFeed(
+				homeTimelineBrowser([], timelineKey, [
+					{ __typename: "TimelineShowAlert" },
+					{
+						__typename: "TimelineAddToModule",
+						module_entry_id: "home-conversation-110",
+						module_items: [moduleItem("111"), moduleItem("112")],
+					},
+					{
+						__typename: "TimelineAddToModule",
+						moduleItems: [moduleItem("113")],
+					},
+					{ __typename: "TimelinePinEntry", entry: phoneEntry("114") },
+					{
+						__typename: "TimelineReplaceEntry",
+						entry_id_to_replace: "tweet-115",
+						entry: phoneEntry("115"),
+					},
+					{
+						__typename: "TimelinePinEntry",
+						entry: {
+							...phoneEntry("116"),
+							entry_id: "promoted-tweet-116",
+						},
+					},
+				]),
+			);
+			expect(res.events).toMatchObject([
+				...(["111", "112", "113"] as const).map((id) => ({
+					origin_id: id,
+					origin_parent_id: "110",
+					payload_text: `phone post ${id}`,
+					metadata: { is_reply: true, conversation_id: "110" },
+				})),
+				{ origin_id: "114", payload_text: "phone post 114" },
+				{ origin_id: "115", payload_text: "phone post 115" },
+			]);
+		});
+	}
+
 	test("normalizes phone repost references for shared parsing and home origins", async () => {
 		const original = {
 			__typename: "Tweet",
@@ -2548,9 +2613,10 @@ describe("XConnector home_feed", () => {
 			"alice",
 			"@bob 🎉 cats &amp; dogs https://t.co/abc https://t.co/pic",
 			{
-				display_text_range: [5, 40],
+				display_text_range: [5, 56],
 				in_reply_to_status_id_str: "100",
 				entities: {
+					media: [{ indices: [40, 56], type: "photo" }],
 					urls: [
 						{ url: "https://t.co/abc", expanded_url: "https://example.com/a" },
 					],
@@ -2609,6 +2675,31 @@ describe("XConnector home_feed", () => {
 				homeEntry(
 					tweetResult("333", "carol", "https://t.co/pic", {
 						display_text_range: [0, 0],
+					}),
+				),
+				...["", "hey"].flatMap((caption, i) =>
+					[true, false].map((hasDisplayRange, j) => {
+						const prefix = caption ? `${caption} ` : "";
+						const text = `${prefix}https://t.co/pic`;
+						return homeEntry({
+							rest_id: String(400 + i * 2 + j),
+							...HOME_AUTHOR,
+							details: {
+								full_text: text,
+								created_at_ms: Date.UTC(2025, 5, 4, 12),
+								...(hasDisplayRange
+									? { display_text_range: [0, text.length] }
+									: {}),
+							},
+							media_entities2: [
+								{
+									indices: [prefix.length, text.length],
+									type: "photo",
+									media_url_https:
+										"https://pbs.twimg.com/media/synthetic.jpg",
+								},
+							],
+						});
 					}),
 				),
 			]),

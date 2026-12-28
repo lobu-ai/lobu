@@ -858,16 +858,29 @@ function extractTweetFromGraphqlResult(result: any): XTweet | null {
 function displayedTweetText(node: any): string {
 	const note = node.note_tweet?.note_tweet_results?.result;
 	const legacy = node.legacy;
-	// The range counts code points. It leaves out the leading reply mentions
-	// and the trailing media link.
-	const text: string =
-		note?.text ??
-		Array.from(legacy.full_text as string)
-			.slice(...(legacy.display_text_range ?? []))
-			.join("");
-	const urls = extractGraphqlUrls({
-		entities: note ? note.entity_set : legacy.entities,
-	});
+	const entities = note ? note.entity_set : legacy.entities;
+	const characters = Array.from((note?.text ?? legacy.full_text) as string);
+	const media = [
+		entities?.media,
+		note ? undefined : legacy.extended_entities?.media,
+	].flatMap((rows) => (Array.isArray(rows) ? rows : []));
+	// Media can fall inside the display range. Blank its code points without
+	// shifting the indices used by the range, before decoding or expanding URLs.
+	for (const entity of media) {
+		const [start, end] = entity?.indices ?? [];
+		if (
+			Number.isInteger(start) &&
+			Number.isInteger(end) &&
+			start >= 0 &&
+			end > start
+		) {
+			characters.fill("", start, end);
+		}
+	}
+	const text = (
+		note ? characters : characters.slice(...(legacy.display_text_range ?? []))
+	).join("");
+	const urls = extractGraphqlUrls({ entities });
 	return urls
 		.reduce(
 			(out, { url, expanded_url }) => out.replaceAll(url, () => expanded_url ?? url),
@@ -893,8 +906,18 @@ function extractHomeTweet(result: any): XTweet | null {
 	return tweet && { ...tweet, text: displayedTweetText(shown) };
 }
 
+/** Desktop and phone instructions wrap entries in different containers. */
+function timelineInstructionEntries(instruction: any): any[] {
+	return [
+		instruction?.entries,
+		instruction?.entry ? [instruction.entry] : [],
+		instruction?.moduleItems,
+		instruction?.module_items,
+	].flatMap((entries) => (Array.isArray(entries) ? entries : []));
+}
+
 /**
- * Iterate the `instructions[].entries[]` shape shared by x.com's GraphQL
+ * Iterate the instruction containers shared by x.com's GraphQL
  * timelines (search + home). Entries may be tweet items, conversation modules
  * (a root + its threaded replies), or cursors — we only want tweet items, and
  * recurse one level into module items. Promoted entries are dropped.
@@ -907,8 +930,7 @@ export function extractTweetsFromInstructions(
 	if (!Array.isArray(instructions)) return tweets;
 
 	for (const instruction of instructions) {
-		const entries = instruction.entries ?? instruction.moduleItems ?? [];
-		for (const entry of entries) {
+		for (const entry of timelineInstructionEntries(instruction)) {
 			// Skip promoted entries by entryId prefix (promoted-tweet-…, promotedTweet-…).
 			const entryId: string = entry?.entryId ?? entry?.entry_id ?? "";
 			if (/^promoted/i.test(entryId)) continue;
@@ -1010,14 +1032,7 @@ function summarizeXResponseShape(json: unknown): string {
 export function extractBottomCursor(instructions: any[]): string | undefined {
 	if (!Array.isArray(instructions)) return undefined;
 	for (const instruction of instructions) {
-		const entries = [
-			...(Array.isArray(instruction?.entries) ? instruction.entries : []),
-			...(instruction?.entry ? [instruction.entry] : []),
-			...(Array.isArray(instruction?.moduleItems)
-				? instruction.moduleItems
-				: []),
-		];
-		for (const entry of entries) {
+		for (const entry of timelineInstructionEntries(instruction)) {
 			const content = entry?.content ?? entry?.item?.content ?? entry;
 			const cursorType = content?.cursorType ?? content?.cursor_type;
 			const value = content?.value ?? content?.cursorValue;
