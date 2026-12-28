@@ -37,7 +37,7 @@ describe('connector file authorization and resolution', () => {
       { ...owner, agentId: 'other-agent-test' },
       { ...owner, scopes: ['device_worker:run', 'mcp:write'] },
     ]) {
-      await expect(prepareOperationFiles({ images: [file] }, schema, other, env.artifactStore)).rejects.toThrow('outside this caller');
+      await expect(prepareOperationFiles({ images: [file] }, schema, other, env.artifactStore)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     }
   });
 
@@ -66,7 +66,9 @@ describe('connector file authorization and resolution', () => {
 
   test('enforces connector byte/type limits for stored and inline files', async () => {
     const [large] = await upload('x'.repeat(21));
-    await expect(prepareOperationFiles({ images: [large] }, schema, owner, env.artifactStore)).rejects.toThrow('exceeds the connector limit');
+    await expect(prepareOperationFiles({ images: [large] }, schema, owner, env.artifactStore)).rejects.toThrow('21 bytes, which exceeds the connector limit of 20 bytes');
+    // Only its owner is told a file is too large; anyone else gets the answer for a missing one.
+    await expect(prepareOperationFiles({ images: [large] }, schema, { ...owner, userId: 'other-user-test' }, env.artifactStore)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     for (const input of [
       { base64: Buffer.from('x'.repeat(21)).toString('base64'), filename: 'large.png', content_type: 'image/png' },
       { base64: Buffer.from('x').toString('base64'), filename: 'wrong.txt', content_type: 'text/plain' },

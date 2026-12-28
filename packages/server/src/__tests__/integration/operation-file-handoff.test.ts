@@ -376,8 +376,9 @@ describe('multipart file → operation approval → connector execution', () => 
     } finally {
       write.mockRestore();
     }
-    const [run] = await getTestDb()`SELECT status, error_message FROM runs WHERE id = ${queued.run_id}`;
-    expect(run.status).toBe('failed');
+    const [run] = await getTestDb()`SELECT status, error_message, run_metadata->>'error_code' AS code FROM runs WHERE id = ${queued.run_id}`;
+    const code = condition === 'missing' ? 'NOT_FOUND' : 'PRECONDITION_FAILED';
+    expect(run).toMatchObject({ status: 'failed', code });
     expect(run.error_message).toContain(condition === 'missing' ? 'missing or changed' : 'changed after authorization');
 
     // The waiting caller is given this fingerprint to cite, so it must name a
@@ -386,7 +387,7 @@ describe('multipart file → operation approval → connector execution', () => 
       .split('\n')
       .filter((line) => line.includes('"operation_failure"'))
       .map((line) => JSON.parse(line.slice(line.indexOf('{'))));
-    const { fingerprint } = describeOperationFailure({ connectorKey: CONNECTOR, operationKey: 'upload', errorMessage: run.error_message });
+    const { fingerprint } = describeOperationFailure({ connectorKey: CONNECTOR, operationKey: 'upload', errorMessage: run.error_message, errorCode: code });
     expect(recorded).toEqual([expect.objectContaining({ run_id: queued.run_id, error_fingerprint: fingerprint })]);
   });
 });

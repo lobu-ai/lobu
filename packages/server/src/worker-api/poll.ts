@@ -8,7 +8,7 @@
 import { validateRecoveryDispatch } from '../lib/browser-recovery';
 import { sourceReadScrubAssignments } from '../lib/device-feed-read-protocol';
 import { BROWSER_ACCOUNT_PROBE_METADATA_KEY, connectionBrowserGrant } from '../connectors/browser-resource';
-import { authorizeCapabilities, isKnownPlatform, traceparentHeader } from '@lobu/core';
+import { authorizeCapabilities, executionFailureCode, isKnownPlatform, type ToolErrorCode, traceparentHeader } from '@lobu/core';
 import { Value } from '@sinclair/typebox/value';
 import {
   CONNECTOR_HTTP_AUTH_CAPABILITY,
@@ -95,7 +95,7 @@ import {
   runScopedBrowserActionContext,
   trustedChromeActionInput,
 } from './browser-action-context';
-import { recordOperationFailure } from '../runs/operation-failure';
+import { operationFailureRunMetadata, recordOperationFailure } from '../runs/operation-failure';
 import { GATEWAY_INLINE_OWNER_PREFIX, runClaimFence, runLeaseFence } from '../runs/run-lease';
 import { isShuttingDown } from '../lifecycle-state';
 import { notifyWorkerWork, waitForWorkerWork } from '../runs/worker-wakeup';
@@ -191,6 +191,7 @@ export async function failClaimedWorkerRun(params: {
   runId: number;
   workerId: string;
   errorMessage: string;
+  errorCode?: ToolErrorCode;
   chargeSyncFeed?: boolean;
 }): Promise<boolean> {
   const sql = getDb();
@@ -217,6 +218,7 @@ export async function failClaimedWorkerRun(params: {
           outcome = ${nativeRun?.run_metadata?.cancel_requested_at ? null : DISPATCH_FAILURE_OUTCOME},
           completed_at = current_timestamp,
           error_message = ${params.errorMessage},
+          run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${tx.json(operationFailureRunMetadata({ errorCode: params.errorCode }))}::jsonb,
           ${sourceReadScrubAssignments(tx)}
       WHERE id = ${params.runId}
         ${runLeaseFence(tx, params.workerId)}
@@ -281,6 +283,7 @@ export async function failClaimedWorkerRun(params: {
         connectorKey: row.connector_key,
         operationKey: row.action_key,
         errorMessage: params.errorMessage,
+        errorCode: params.errorCode,
         parentRunId: row.parent_run_id,
       });
     }
@@ -2071,7 +2074,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
       selectedActionInput = await resolveOperationFiles(selectedActionInput, row.run_metadata);
     } catch (error) {
       const message = errorMessage(error);
-      await failClaimedWorkerRun({ runId: row.run_id, workerId: worker_id, errorMessage: message });
+      await failClaimedWorkerRun({ runId: row.run_id, workerId: worker_id, errorMessage: message, errorCode: executionFailureCode(error) });
       return c.json({ ...pollMetadata, next_poll_seconds: 1, skipped_run_id: row.run_id, error: message });
     }
   }

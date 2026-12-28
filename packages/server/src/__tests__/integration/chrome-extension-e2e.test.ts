@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -5,9 +6,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BROWSER_VERIFY_ACTION, BROWSER_VERIFY_OPERATION } from "@lobu/connector-sdk";
 import { chromium, type BrowserContext, type Page } from "playwright-vanilla";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { generateSecureToken, hashToken } from "../../auth/oauth/utils";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
+import { ArtifactStore } from "../../gateway/files/artifact-store";
+import * as lobuGateway from "../../lobu/gateway";
 import { createConnectorOperationRun } from "../../runs/queue-service";
 import { ensureLiveBrowserProfile } from "../../utils/live-browser-profile";
 import { compileConnectorSource, extractConnectorMetadata } from "../../utils/connector-compiler";
@@ -16,7 +19,7 @@ import { requestSourceAttribution } from "../../worker-api/device-source-attribu
 import { parseDependencyUnavailableError } from "../../connectors/dependency-unavailable";
 import { DEVICE_ONLINE_WINDOW_SECONDS } from "../../utils/device-liveness";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
-import { createTestConnection, createTestConnectorDefinition, createTestSession, seedOwnerContext } from "../setup/test-fixtures";
+import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestSession, createTestUser, seedOwnerContext } from "../setup/test-fixtures";
 import { post, testRequest } from "../setup/test-helpers";
 
 declare const chrome: {
@@ -26,6 +29,7 @@ declare const chrome: {
 			get(keys: string[] | null): Promise<Record<string, any>>;
 		};
 	};
+	extension: { isAllowedFileSchemeAccess(): Promise<boolean> };
 	permissions: { contains(request: { origins: string[] }): Promise<boolean> };
 	tabs: {
 		create(options: { url: string; active: boolean }): Promise<{ id: number }>;
@@ -35,9 +39,10 @@ declare const chrome: {
 		get(id: number): Promise<{ id: number }>;
 		update(id: number, options: { active: boolean }): Promise<{ id: number }>;
 	};
-	// chrome://extensions only: the API behind Chrome's own "Site access" UI.
+	// chrome://extensions only: the API behind the settings Chrome shows there.
 	developerPrivate: {
-		updateExtensionConfiguration(update: { extensionId: string; hostAccess: string }): Promise<void>;
+		updateExtensionConfiguration(update: { extensionId: string; hostAccess?: string; fileAccess?: boolean }): Promise<void>;
+		updateProfileConfiguration(update: { inDeveloperMode: boolean }): Promise<void>;
 		addHostPermission(extensionId: string, host: string): Promise<void>;
 		removeHostPermission(extensionId: string, host: string): Promise<void>;
 	};
@@ -822,3 +827,151 @@ it("keeps a connection on its own Chrome profile while another profile is online
 		await gateway.close();
 	}
 }, 300000);
+
+// A Web Store install may not read local files until the user turns that on, so
+// upload_file carries the file itself: uploaded to the workspace, authorized for
+// the caller, and handed to the page as bytes by the extension.
+it("attaches workspace files to a page from a browser that cannot read local files", async () => {
+	const sql = getTestDb();
+	const { org, user } = await seedOwnerContext();
+	await sql`UPDATE organization SET metadata = ${sql.json({ personal_org_for_user_id: user.id })} WHERE id = ${org.id}`;
+	await upsertEntityApprovalPolicy(org.id, {
+		resourceClass: "connector_action", connectorKey: "chrome", effects: { execute: "auto" },
+	});
+	const files = await mkdtemp(join(tmpdir(), "lobu-chrome-upload-test-"));
+	const store = new ArtifactStore(files);
+	const services = vi.spyOn(lobuGateway, "getLobuCoreServices").mockReturnValue({ getArtifactStore: () => store } as never);
+	const site = "https://upload.example";
+	const gateway = await startExtensionGateway({
+		org,
+		user,
+		hostPermissions: [`${site}/*`],
+		routes: (browser) =>
+			browser.route(`${site}/**`, (route) =>
+				route.fulfill({
+					contentType: "text/html",
+					// The composer hides its input, reads the files on change and clears it.
+					body: `<!doctype html><title>Composer</title>
+<input id="single" type="file" aria-label="Photo"><input id="composer" type="file" multiple style="display:none">
+<script>
+window.received = {};
+for (const input of document.querySelectorAll("input")) input.addEventListener("change", () => {
+  received[input.id] = Promise.all([...input.files].map(async (file) => ({
+    name: file.name, type: file.type, size: file.size,
+    sha256: [...new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer()))].map((b) => b.toString(16).padStart(2, "0")).join(""),
+  })));
+  if (input.id === "composer") input.value = "";
+});
+</script>`,
+				}),
+			),
+	});
+	try {
+		const paired = await gateway.pair("upload");
+		const settings = await paired.browser.newPage();
+		await settings.goto("chrome://extensions/");
+		// Chrome reloads the extension to apply this, and an unpacked one only
+		// comes back in developer mode.
+		await settings.evaluate(async (extensionId) => {
+			await chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true });
+			await chrome.developerPrivate.updateExtensionConfiguration({ extensionId, fileAccess: false });
+		}, paired.extensionId);
+		await settings.close();
+		const fileAccess = await gateway.until(async () => {
+			const page = await paired.browser.newPage();
+			try {
+				await page.goto(`chrome-extension://${paired.extensionId}/probe.html`);
+				return await page.evaluate(() => chrome.extension.isAllowedFileSchemeAccess());
+			} catch {
+				return undefined;
+			} finally {
+				await page.close();
+			}
+		}, "the extension is back after its file access changed");
+		expect(fileAccess).toBe(false);
+
+		const connection = await gateway.until(async () => {
+			const [row] = await sql<{ id: number }[]>`SELECT id FROM connections WHERE organization_id = ${org.id}
+        AND connector_key = 'chrome' AND device_worker_id = ${paired.deviceId}::uuid AND status = 'active'`;
+			return row;
+		}, "a connection pinned to the browser");
+		const owner = (await createTestSession(user.id)).cookieHeader;
+		const colleagueUser = await createTestUser();
+		await addUserToOrganization(colleagueUser.id, org.id, "member");
+		const colleague = (await createTestSession(colleagueUser.id)).cookieHeader;
+		/** One browser operation, as an SDK caller makes it. */
+		const operate = async (operation_key: string, input: Record<string, unknown>) => {
+			const response = await post(`/api/${org.slug}/run_sdk`, {
+				cookie: owner,
+				body: { script: `export default async (_ctx, client) => client.operations.execute(${JSON.stringify({ connection_id: Number(connection.id), operation_key, input })})` },
+			});
+			expect(response.status).toBe(200);
+			return response.json();
+		};
+		const output = async (operationKey: string, input: Record<string, unknown>) => {
+			const result = await operate(operationKey, input);
+			expect(result.return_value?.status, JSON.stringify(result.error ?? result.return_value)).toBe("completed");
+			return result.return_value.output;
+		};
+		const sample = (name: string, type: string, size: number) => ({ name, type, bytes: randomBytes(size) });
+		const uploadToWorkspace = async (samples: ReturnType<typeof sample>[], cookie = owner) => {
+			const form = new FormData();
+			for (const { name, type, bytes } of samples) form.append("files", new Blob([bytes], { type }), name);
+			const response = await testRequest("POST", `/api/${org.slug}/files`, { cookie, rawBody: form });
+			expect(response.status).toBe(201);
+			return ((await response.json()) as { files: Record<string, unknown>[] }).files;
+		};
+
+		const { tab_id } = await output("navigate", { url: `${site}/compose`, wait_for_load: true });
+		const { document_epoch, tree } = await output("get_accessibility_tree", { tab_id, filter: "all" });
+		const ref = (id: string) => ({ document_epoch, ref_id: tree.find((node: { id?: string }) => node.id === id).ref_id });
+		const photo = [sample("photo.png", "image/png", 70_000)];
+		const documents = [sample("report.pdf", "application/pdf", 11 * 1024 * 1024), sample("rows.csv", "text/csv", 12)];
+		for (const [id, samples] of [["single", photo], ["composer", documents]] as const) {
+			const attached = await output("upload_file", { tab_id, ref: ref(id), files: await uploadToWorkspace([...samples]) });
+			expect(attached).toMatchObject({ file_count: samples.length, outcome: "confirmed" });
+			expect((await output("evaluate", { tab_id, expression: `received.${id}`, await_promise: true })).value).toEqual(
+				samples.map(({ name, type, bytes }) => ({
+					name, type, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
+				})),
+			);
+		}
+		expect((await output("evaluate", { tab_id, expression: "[single.files.length, composer.files.length]" })).value).toEqual([1, 0]);
+
+		// Every refusal names its cause, and none of them reaches the page.
+		await output("evaluate", { tab_id, expression: "received = {}" });
+		const [mine] = await uploadToWorkspace(photo);
+		const [theirs] = await uploadToWorkspace(photo, colleague);
+		const oversized = await uploadToWorkspace([sample("video.mp4", "video/mp4", 12 * 1024 * 1024 + 1)]);
+		const missing = { $file: "lobu://file/00000000-0000-4000-8000-000000000000" };
+		const refusals = {
+			"over the limit": { ref: ref("single"), files: oversized },
+			"over the limit together": { ref: ref("composer"), files: await uploadToWorkspace([documents[0]!, documents[0]!]) },
+			"another person's file": { ref: ref("single"), files: [theirs] },
+			"no such file": { ref: ref("single"), files: [missing] },
+			"a path on the device": { ref: ref("single"), file_paths: ["/tmp/photo.png"] },
+			"two files for a single-file input": { ref: ref("single"), files: [mine, mine] },
+			"a stale ref": { ref: { ...ref("single"), document_epoch: document_epoch + 1 }, files: [mine] },
+		};
+		const codes: Record<string, unknown> = {};
+		for (const [name, input] of Object.entries(refusals)) {
+			const refused = await operate("upload_file", { tab_id, ...input });
+			codes[name] = refused.error?.code ?? refused.return_value?.error_code;
+		}
+		expect(codes).toEqual({
+			"over the limit": "VALIDATION",
+			"over the limit together": "VALIDATION",
+			"another person's file": "NOT_FOUND",
+			"no such file": "NOT_FOUND",
+			"a path on the device": "VALIDATION",
+			"two files for a single-file input": "ACTION_FAILED",
+			"a stale ref": "STALE_REF",
+		});
+		expect((await output("evaluate", { tab_id, expression: "[Object.keys(received).length, single.files.length]" })).value).toEqual([0, 1]);
+		expect(gateway.transportErrors).toEqual([]);
+	} finally {
+		services.mockRestore();
+		await gateway.close();
+		await rm(files, { recursive: true, force: true });
+	}
+}, 180000);

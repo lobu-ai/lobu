@@ -740,7 +740,12 @@ Within the same identity, human sessions and ordinary OAuth callers share a
 file binding; device-worker grants use a separate binding.
 The existing operation queue records file authorization before approval and
 resolves the same stored bytes at execution; missing or substituted files fail
-before connector dispatch.
+before connector dispatch. An oversized file is refused with `VALIDATION`; one
+that does not exist, or that the caller may not have, with `NOT_FOUND`.
+
+Attach a file to a web page with the `chrome` connector's `upload_file`, whose
+`files` take these references. The browser never reads a path on its own
+computer, so upload a local file first.
 
 ### Auth methods
 

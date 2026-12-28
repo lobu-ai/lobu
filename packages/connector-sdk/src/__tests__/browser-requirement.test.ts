@@ -39,7 +39,7 @@ describe('browser operation allowlist', () => {
   const grant = { origins: ['https://example.test'] };
   const manifestPath = new URL('../../../owletto/apps/chrome/connector-manifests/chrome.json', import.meta.url);
   const NOT_FOR_CONNECTORS: Record<string, string> = {
-    upload_file: 'takes absolute paths on the device, which would let connector code read device files',
+    upload_file: 'takes file references, which are authorized for the caller of a direct operation and never for a connector step',
     close_user_tabs: "closes the user's own tabs, which only the user or an agent with their grant may do",
   };
 

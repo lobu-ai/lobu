@@ -78,10 +78,15 @@ async function rewriteFiles(
   return await visit(input, [], [schema]) as Record<string, unknown>;
 }
 
+const tooLarge = (size: number, maxBytes: number) => new ToolUserError(
+  `File is ${size} bytes, which exceeds the connector limit of ${maxBytes} bytes. Use a smaller file.`, 413, 'VALIDATION');
+
 function readInlineFile(value: Schema, maxBytes: number) {
-  if (typeof value.base64 !== 'string' || typeof value.filename !== 'string' || typeof value.content_type !== 'string') return null;
-  const bytes = Buffer.from(value.base64, 'base64');
-  if (!bytes.length || bytes.length > maxBytes || bytes.toString('base64') !== value.base64) return null;
+  const bytes = typeof value.base64 === 'string' ? Buffer.from(value.base64, 'base64') : null;
+  if (!bytes?.length || typeof value.filename !== 'string' || typeof value.content_type !== 'string' || bytes.toString('base64') !== value.base64) {
+    throw new ToolUserError('File input is not an uploaded file reference.', 422, 'VALIDATION');
+  }
+  if (bytes.length > maxBytes) throw tooLarge(bytes.length, maxBytes);
   return {
     bytes,
     metadata: { artifactId: '', filename: value.filename, contentType: value.content_type, size: bytes.length, sha256: '' },
@@ -127,13 +132,14 @@ async function adoptRunArtifact(params: {
 }): Promise<{ metadata: StoredArtifactMetadata; publish: () => Promise<unknown> } | null> {
   const stored = await params.store.inspect(params.artifactId);
   const runId = stored?.binding ? RUN_BINDING.exec(stored.binding)?.[1] : undefined;
-  if (!runId) return null;
+  if (!stored || !runId) return null;
 
   // The authorization. `handleGetRun` scopes to `ctx.organizationId` and
   // excludes the run types `list_runs` hides, so a run this caller cannot see
   // is "Run not found" here too.
   const run = await handleGetRun({ action: 'get_run', run_id: Number(runId) }, params.ctx);
   if (!('run' in run) || !run.run) return null;
+  if (stored.size > params.maxBytes) throw tooLarge(stored.size, params.maxBytes);
 
   const source = await params.store.read(params.artifactId, {
     binding: runArtifactBinding(Number(runId)),
@@ -200,6 +206,8 @@ export async function prepareOperationFiles(
       ? await storeOrThrow(store).read(artifactId, { binding, maxBytes })
       : readInlineFile(value, maxBytes);
     if (!file && artifactId) {
+      const own = await storeOrThrow(store).inspect(artifactId, { binding });
+      if (own && own.size > maxBytes) throw tooLarge(own.size, maxBytes);
       // Not in the caller's own namespace — it may still be a file produced by
       // a run this caller's ORG can `get_run`, which lands bound to that run.
       // Note the asymmetry: input bindings are principal-scoped, while this
@@ -217,7 +225,8 @@ export async function prepareOperationFiles(
         file = adopted;
       }
     }
-    if (!file) throw new ToolUserError('File is unavailable, outside this caller’s scope, or exceeds the connector limit. Upload it again in this workspace.', 422);
+    // One answer for a file that does not exist and one the caller may not have.
+    if (!file) throw new ToolUserError('File is unavailable or outside this caller’s scope. Upload it again in this workspace.', 422, 'NOT_FOUND');
     accept(file.metadata);
     totalBytes += file.metadata.size;
     if (!artifactId) return value;
@@ -237,7 +246,7 @@ export async function resolveOperationFiles(
   store?: ArtifactStore,
 ): Promise<Record<string, unknown>> {
   const claims = Array.isArray(metadata?.input_files) ? metadata.input_files as FileClaim[] : [];
-  const changed = () => new ToolUserError('Operation file changed after authorization. Create a new operation with the intended file.', 422);
+  const changed = () => new ToolUserError('Operation file changed after authorization. Create a new operation with the intended file.', 422, 'PRECONDITION_FAILED');
   if (!hasFiles(input)) {
     if (claims.length > 0) throw changed();
     return input;
@@ -257,7 +266,7 @@ export async function resolveOperationFiles(
     unresolvedClaims.delete(claim);
     const file = await artifacts.read(artifactId, { binding: claim.binding, maxBytes: claim.maxBytes });
     if (!file || file.metadata.sha256 !== claim.sha256) {
-      throw new ToolUserError('An authorized operation file is missing or changed. Upload it again and create a new operation.', 422);
+      throw new ToolUserError('An authorized operation file is missing or changed. Upload it again and create a new operation.', 422, 'NOT_FOUND');
     }
     totalBytes += file.metadata.size;
     if (totalBytes > MAX_CONNECTOR_FILE_BYTES) throw new ToolUserError('Operation files exceed the 12 MiB connector execution limit. Use smaller files or separate operations.', 413);

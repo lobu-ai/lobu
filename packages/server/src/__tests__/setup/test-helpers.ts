@@ -62,7 +62,7 @@ export async function testRequest(
   options?: {
     body?: any;
     /** Sent verbatim instead of JSON-encoding `body`; pass its content-type in `headers`. */
-    rawBody?: string;
+    rawBody?: string | FormData;
     headers?: Record<string, string>;
     token?: string;
     cookie?: string;
