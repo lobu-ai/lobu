@@ -538,6 +538,8 @@ async function isPre094ChromePanelCredential(
   return rows.length > 0;
 }
 
+type DeepLinkIdentity = Required<SessionOrigin> & { userId: string; organizationId: string | null };
+
 /**
  * Resolve a `?token=…` deep-link credential to its user and organization.
  * Accepts all three credential shapes the deep-link callers hold:
@@ -555,11 +557,7 @@ async function resolveDeepLinkToken(
   c: Context<{ Bindings: Env }>,
   token: string,
   options: { acceptPre094ChromePanel?: boolean } = {}
-): Promise<
-  | (Required<SessionOrigin> & { userId: string; organizationId: string | null })
-  | 'insufficient_scope'
-  | null
-> {
+): Promise<DeepLinkIdentity | 'insufficient_scope' | null> {
   const sql = createDbClientFromEnv(c.env);
   const baseUrl = resolveBaseUrl({ request: c.req.raw });
   const tokens = new OAuthProvider(sql, baseUrl);
@@ -601,6 +599,28 @@ async function resolveDeepLinkToken(
 }
 
 /**
+ * Resolve a deep-link token and mint from it. The new credential counts as a
+ * company sign-in when the token may have come from one, so "require company
+ * sign-in" must either revoke the token first or see what was minted: both
+ * lock the workspace.
+ */
+async function exchangeDeepLinkToken<T>(
+  c: Context<{ Bindings: Env }>,
+  token: string,
+  options: { acceptPre094ChromePanel?: boolean },
+  mint: (identity: DeepLinkIdentity) => Promise<T>
+): Promise<T | 'insufficient_scope' | null> {
+  const identity = await resolveDeepLinkToken(c, token, options);
+  if (!identity || identity === 'insufficient_scope') return identity;
+  if (!identity.ssoWorkspace) return mint(identity);
+  return createDbClientFromEnv(c.env).begin(async (tx) => {
+    await tx`SELECT 1 FROM organization WHERE id = ${identity.ssoWorkspace} FOR SHARE`;
+    const current = await resolveDeepLinkToken(c, token, options);
+    return current && current !== 'insufficient_scope' ? mint(current) : current;
+  });
+}
+
+/**
  * Exchange a deep-link token (PAT or Better Auth session token) for a
  * first-party Better Auth session cookie scoped to the same user, then 302 to
  * `next`.
@@ -632,25 +652,20 @@ async function handleExchangeToken(
   const next = rawNext ?? '/';
   const safeNext = next.startsWith('/') && !next.startsWith('//') ? next : '/';
 
-  const identity = await resolveDeepLinkToken(c, trimmed);
-  if (identity === 'insufficient_scope') {
+  const minted = await exchangeDeepLinkToken(c, trimmed, {}, (identity) =>
+    mintSessionCookieValue(c, identity.userId, identity)
+  );
+  if (minted === 'insufficient_scope') {
     // Not an error for the person clicking the link: send them through the
     // normal sign-in and on to where they were going.
     return c.redirect(`/auth/login?callbackUrl=${encodeURIComponent(safeNext)}`, 302);
   }
-  if (!identity) {
+  if (!minted) {
     return c.json(
       { error: 'invalid_token', error_description: 'token is invalid, expired, or revoked' },
       401
     );
   }
-
-  const minted = await mintSessionCookieValue(c, identity.userId, {
-    tokenDerived: identity.tokenDerived,
-    patPrincipalId: identity.patPrincipalId,
-    ssoWorkspace: identity.ssoWorkspace,
-    ssoStartedAt: identity.ssoStartedAt,
-  });
   if ('error' in minted) {
     return c.json(
       { error: 'session_create_failed', error_description: minted.error },
@@ -694,8 +709,13 @@ credentialRoutes.post('/extension-session', async (c) => {
     );
   }
 
-  const identity = await resolveDeepLinkToken(c, token, { acceptPre094ChromePanel: true });
-  if (identity === 'insufficient_scope') {
+  const minted = await exchangeDeepLinkToken(c, token, { acceptPre094ChromePanel: true }, async (identity) => ({
+    sessionToken: await createSessionToken(c, identity.userId, {
+      ...identity,
+      activeOrganizationId: identity.organizationId,
+    }),
+  }));
+  if (minted === 'insufficient_scope') {
     return c.json(
       {
         error: 'insufficient_scope',
@@ -704,27 +724,19 @@ credentialRoutes.post('/extension-session', async (c) => {
       403
     );
   }
-  if (!identity) {
+  if (!minted) {
     return c.json(
       { error: 'invalid_token', error_description: 'token is invalid, expired, or revoked' },
       401
     );
   }
-
-  const sessionToken = await createSessionToken(c, identity.userId, {
-    activeOrganizationId: identity.organizationId,
-    tokenDerived: identity.tokenDerived,
-    patPrincipalId: identity.patPrincipalId,
-    ssoWorkspace: identity.ssoWorkspace,
-    ssoStartedAt: identity.ssoStartedAt,
-  });
-  if (!sessionToken) {
+  if (!minted.sessionToken) {
     return c.json(
       { error: 'session_create_failed', error_description: 'failed to mint session' },
       500
     );
   }
-  return c.json({ session_token: sessionToken });
+  return c.json({ session_token: minted.sessionToken });
 });
 
 // TTL for SSE tickets — long enough to cover a single agent response (incl.
@@ -756,8 +768,19 @@ credentialRoutes.get('/sse-ticket', async (c) => {
     );
   }
 
-  const identity = await resolveDeepLinkToken(c, bearer);
-  if (identity === 'insufficient_scope') {
+  // platform: 'external' matches the owletto web/cookie session shape so the
+  // agent-ownership check (`verifyOwnedAgentAccess`, which keys on platform)
+  // resolves the SAME owner it would for a first-party web session. No jti →
+  // no revocation lookup needed; the short TTL is the bound.
+  const ticket = await exchangeDeepLinkToken(c, bearer, {}, async (identity) => encrypt(
+    JSON.stringify({
+      userId: identity.userId,
+      platform: 'external',
+      exp: Date.now() + SSE_TICKET_TTL_MS,
+      ...(identity.ssoWorkspace ? { ssoWorkspace: identity.ssoWorkspace } : {}),
+    })
+  ));
+  if (ticket === 'insufficient_scope') {
     return c.json(
       {
         error: 'insufficient_scope',
@@ -766,25 +789,13 @@ credentialRoutes.get('/sse-ticket', async (c) => {
       403
     );
   }
-  if (!identity) {
+  if (!ticket) {
     return c.json(
       { error: 'invalid_token', error_description: 'token is invalid, expired, or revoked' },
       401
     );
   }
 
-  // platform: 'external' matches the owletto web/cookie session shape so the
-  // agent-ownership check (`verifyOwnedAgentAccess`, which keys on platform)
-  // resolves the SAME owner it would for a first-party web session. No jti →
-  // no revocation lookup needed; the short TTL is the bound.
-  const ticket = encrypt(
-    JSON.stringify({
-      userId: identity.userId,
-      platform: 'external',
-      exp: Date.now() + SSE_TICKET_TTL_MS,
-      ...(identity.ssoWorkspace ? { ssoWorkspace: identity.ssoWorkspace } : {}),
-    })
-  );
   return c.json({ ticket });
 });
 

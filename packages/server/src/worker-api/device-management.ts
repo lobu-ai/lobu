@@ -16,7 +16,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { createAuth } from '../auth';
 import { canMintWebSession, patPrincipalOfBearer, tokenDerivedSessionUserAgent } from '../auth/oauth/scopes';
 import { findExistingPersonalOrg } from '../auth/personal-org-provisioning';
-import { confinedWorkspaceOf, ssoProviderIdOf } from '../auth/sso/access';
+import { assertMayGrantWorkspaces, confinedWorkspaceOf, ssoProviderIdOf } from '../auth/sso/access';
 import {
   type AuditedAccessToken,
   PersonalAccessTokenService,
@@ -629,10 +629,16 @@ export async function mintDeviceChildToken(c: Context<{ Bindings: Env }>) {
         // Minted from the caller's bearer, so it is not a person's sign-in. A
         // PAT caller's principal rides along so its allowlist binds the session.
         const ssoWorkspace = await confinedWorkspaceOf(userId);
-        const session = await ctx.internalAdapter.createSession(userId, undefined, {
+        const mint = () => ctx.internalAdapter.createSession(userId, undefined, {
           userAgent: tokenDerivedSessionUserAgent(patPrincipalOfBearer(callerAuth)),
           ...(ssoWorkspace ? { ssoProviderId: ssoProviderIdOf(ssoWorkspace) } : {}),
         });
+        const session = ssoWorkspace
+          ? await sql.begin(async (tx) => {
+              await assertMayGrantWorkspaces(tx, userId, [ssoWorkspace]);
+              return mint();
+            })
+          : await mint();
         sessionToken = session?.token ?? null;
       } catch (err) {
         // Session mint is best-effort — child PAT is the primary credential.

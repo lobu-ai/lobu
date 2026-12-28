@@ -25,7 +25,7 @@ import { insertWorkspaceChangeEventInTransaction, recordWorkspaceChangeEvent } f
 import { organizationLiveSql } from '../../workspace/deletion-state';
 import { getMembershipRole } from '../../workspace/multi-tenant';
 import { OAuthClientsStore } from '../oauth/clients';
-import { isTokenDerivedSession } from '../oauth/scopes';
+import { isTokenDerivedSession, TOKEN_DERIVED_SESSION_USER_AGENT } from '../oauth/scopes';
 import type { RequestSession } from '../organization-delete';
 import { type AuditedAccessToken, recordAccessTokenEvent } from '../tokens';
 import { ssoProviderIdOf, workspaceOfSsoProvider } from './access';
@@ -145,9 +145,13 @@ async function readSettings(sql: DbClient, organizationId: string): Promise<SsoS
   return row ?? null;
 }
 
-/** Serializes setup changes with each other and with tokens being granted. */
+/**
+ * Serializes setup changes with each other and with tokens being granted. The
+ * weaker lock on the workspace lets a sign-in, which holds the provider row,
+ * still insert the session that refers to the workspace.
+ */
 async function lockWorkspace(tx: DbClient, organizationId: string): Promise<void> {
-  await tx`SELECT 1 FROM organization WHERE id = ${organizationId} FOR UPDATE`;
+  await tx`SELECT 1 FROM organization WHERE id = ${organizationId} FOR NO KEY UPDATE`;
   await tx`SELECT 1 FROM "ssoProvider" WHERE "organizationId" = ${organizationId} FOR UPDATE`;
 }
 
@@ -249,6 +253,11 @@ async function setRequired(organizationId: string, required: boolean, actorId: s
     `;
     const tokens = required ? await revokeTokens(tx, organizationId, null) : [];
     if (required) {
+      // Made from the tokens revoked above, so nobody signed in to start them.
+      await tx`
+        DELETE FROM session
+        WHERE "ssoProviderId" = ${ssoProviderIdOf(organizationId)} AND "userAgent" LIKE ${`${TOKEN_DERIVED_SESSION_USER_AGENT}%`}
+      `;
       // Better Auth falls back to the active workspace, so a session that may
       // no longer open this one could not act in its others either.
       await tx`

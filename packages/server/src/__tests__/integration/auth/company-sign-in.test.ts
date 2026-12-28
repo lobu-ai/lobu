@@ -648,6 +648,56 @@ describe('concurrent provider changes', () => {
     expect(await getTestDb()`SELECT id FROM session WHERE "userId" = ${person.id}`).toHaveLength(0);
   });
 
+  it.each(['before', 'during'] as const)('ends a session made from a revoked token %s sign-in is required', async (when) => {
+    const { person } = await employeeWithOwnWorkspace();
+    const { token } = await createTestPAT(person.id, acme.id, { scope: 'mcp:admin' });
+    const exchange = () => testRequest('POST', '/api/extension-session', {
+      rawBody: new URLSearchParams({ token }).toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    });
+    const sessions = () => getTestDb()`SELECT id FROM session WHERE "userId" = ${person.id} AND "userAgent" LIKE 'lobu-token-exchange%'`;
+    if (when === 'before') {
+      expect((await exchange()).status).toBe(200);
+      expect(await sessions()).toHaveLength(1);
+      await requireCompanySignIn();
+    } else {
+      arrived(await idp.signIn({ subject: 'idp-olivia', email: owner.email }, { organizationSlug: 'acme' }));
+      const verify = OAuthProvider.prototype.verifyAccessToken;
+      let required: ReturnType<typeof call> | undefined;
+      let checks = 0;
+      vi.spyOn(OAuthProvider.prototype, 'verifyAccessToken').mockImplementation(async function (value) {
+        const result = await verify.call(this, value);
+        // The last check before the session is made. The requirement must wait.
+        if (value === token && ++checks === 4) {
+          required = call('POST', '/api/auth/sso/set-required', ownerCookie, { organizationId: acme.id, required: true });
+          await Promise.race([required, new Promise((resolve) => setTimeout(resolve, 500))]);
+        }
+        return result;
+      });
+      expect((await exchange()).status).toBe(200);
+      expect(await required).toMatchObject({ status: 200 });
+    }
+    expect(await sessions()).toHaveLength(0);
+  });
+
+  it('lets a sign-in finish while the workspace starts requiring it', async () => {
+    await setUp();
+    arrived(await idp.signIn({ subject: 'idp-olivia', email: owner.email }, { organizationSlug: 'acme' }));
+    let required: ReturnType<typeof call> | undefined;
+    // What the sign-in callback does in one transaction: lock the provider,
+    // then insert a session that refers to the workspace.
+    await getTestDb().begin(async (tx) => {
+      await tx`UPDATE "ssoProvider" SET "providerId" = "providerId" WHERE "organizationId" = ${acme.id}`;
+      required = call('POST', '/api/auth/sso/set-required', ownerCookie, { organizationId: acme.id, required: true });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await tx`
+        INSERT INTO session (id, "userId", token, "expiresAt", "createdAt", "updatedAt", "activeOrganizationId", "ssoProviderId")
+        VALUES ('racing', ${owner.id}, 'racing', NOW() + interval '1 day', NOW(), NOW(), ${acme.id}, ${`sso-${acme.id}`})
+      `;
+    });
+    expect(await required).toMatchObject({ status: 200 });
+    expect(await getTestDb()`SELECT id FROM session WHERE id = 'racing'`).toHaveLength(1);
+  });
+
   it('rechecks required sign-in after the initial update authorization', async () => {
     await setUp();
     arrived(await idp.signIn({ subject: 'idp-olivia', email: owner.email }, { organizationSlug: 'acme' }));
