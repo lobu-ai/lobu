@@ -13,7 +13,6 @@ import { getDb } from '../../db/client';
 import logger from '../../utils/logger';
 import { updateMemberEntityStatus } from '../../utils/member-entity';
 import { addWorkspaceMember } from '../../workspace/add-member';
-import { organizationLiveSql } from '../../workspace/deletion-state';
 
 /** Also the DNS record's name, `_lobu-<provider id>`, which must fit in 63 characters. */
 const DOMAIN_TOKEN_PREFIX = 'lobu';
@@ -24,7 +23,11 @@ export function emailDomain(email: string): string {
   return email.slice(email.lastIndexOf('@') + 1).trim().toLowerCase();
 }
 
-/** Runs on every sign-in, in the transaction that creates the session. */
+/**
+ * Runs on every sign-in, in the transaction that creates the session. Queries
+ * go through `database`: taking a second connection while holding the first can
+ * leave many sign-ins at once waiting for each other.
+ */
 const resolveUser: ResolveUser = async (identity, { database }) => {
   try {
     return await findLobuAccount(identity, database);
@@ -39,13 +42,12 @@ async function findLobuAccount(
   { providerId, accountKey, providerUser }: Parameters<ResolveUser>[0],
   database: Parameters<ResolveUser>[1]['database'],
 ): Promise<SSOUserResolution> {
-  const sql = getDb();
-  const [provider] = await sql<{ domain: string }>`
-    SELECT p.domain FROM "ssoProvider" p
-    JOIN organization o ON o.id = p."organizationId"
-    WHERE p."providerId" = ${providerId} AND p."domainVerified" AND ${sql.unsafe(organizationLiveSql('o'))}
-  `;
-  if (!provider) {
+  const provider = await database.findOne<{ domain: string; domainVerified: boolean }>({
+    model: 'ssoProvider',
+    where: [{ field: 'providerId', value: providerId }],
+    select: ['domain', 'domainVerified'],
+  });
+  if (!provider?.domainVerified) {
     return { action: 'reject', code: 'sso_unavailable', message: 'Company sign-in is not available for this workspace.' };
   }
   // The company proved it owns this domain, so it may speak for no other.

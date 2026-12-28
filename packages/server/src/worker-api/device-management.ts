@@ -629,16 +629,18 @@ export async function mintDeviceChildToken(c: Context<{ Bindings: Env }>) {
         // Minted from the caller's bearer, so it is not a person's sign-in. A
         // PAT caller's principal rides along so its allowlist binds the session.
         const ssoWorkspace = await confinedWorkspaceOf(userId);
-        const mint = () => ctx.internalAdapter.createSession(userId, undefined, {
+        const session = await ctx.internalAdapter.createSession(userId, undefined, {
           userAgent: tokenDerivedSessionUserAgent(patPrincipalOfBearer(callerAuth)),
           ...(ssoWorkspace ? { ssoProviderId: ssoProviderIdOf(ssoWorkspace) } : {}),
         });
-        const session = ssoWorkspace
-          ? await sql.begin(async (tx) => {
-              await assertMayGrantWorkspaces(tx, userId, [ssoWorkspace]);
-              return mint();
-            })
-          : await mint();
+        // Checked once the session exists: "require company sign-in" either ends
+        // it or has already revoked the caller's token.
+        if (ssoWorkspace) {
+          await assertMayGrantWorkspaces(sql, userId, [ssoWorkspace]).catch(async (err) => {
+            await ctx.internalAdapter.deleteSession(session.token);
+            throw err;
+          });
+        }
         sessionToken = session?.token ?? null;
       } catch (err) {
         // Session mint is best-effort — child PAT is the primary credential.

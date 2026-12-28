@@ -462,7 +462,7 @@ async function mintSessionCookieValue(
       hostOnlyExpiryHeader: string | null;
       sessionToken: string;
     }
-  | { error: string }
+  | { error: string; sessionToken?: undefined }
 > {
   if (!c.env.BETTER_AUTH_SECRET) return { error: 'BETTER_AUTH_SECRET not set' };
   const auth = await createAuth(c.env, c.req.raw);
@@ -560,8 +560,7 @@ async function resolveDeepLinkToken(
 ): Promise<DeepLinkIdentity | 'insufficient_scope' | null> {
   const sql = createDbClientFromEnv(c.env);
   const baseUrl = resolveBaseUrl({ request: c.req.raw });
-  const tokens = new OAuthProvider(sql, baseUrl);
-  const authInfo = await tokens.verifyAccessToken(token);
+  const authInfo = await new OAuthProvider(sql, baseUrl).verifyAccessToken(token);
   if (authInfo?.userId) {
     const allowed =
       canMintWebSession(authInfo) ||
@@ -569,9 +568,6 @@ async function resolveDeepLinkToken(
         (await isPre094ChromePanelCredential(sql, authInfo)));
     if (!allowed) return 'insufficient_scope';
     const ssoWorkspace = await ssoWorkspaceOfToken({ ...authInfo, userId: authInfo.userId });
-    // Removing company sign-in revokes its tokens and forgets who used it in one
-    // step, so the lookup above is right only if the token is still valid.
-    if (!(await tokens.verifyAccessToken(token))) return null;
     return {
       userId: authInfo.userId,
       organizationId: authInfo.organizationId,
@@ -599,25 +595,32 @@ async function resolveDeepLinkToken(
 }
 
 /**
- * Resolve a deep-link token and mint from it. The new credential counts as a
- * company sign-in when the token may have come from one, so "require company
- * sign-in" must either revoke the token first or see what was minted: both
- * lock the workspace.
+ * Resolve a deep-link token and mint from it, then hand the result over only if
+ * the token still holds. Requiring or removing company sign-in revokes tokens
+ * and ends the sessions made from them: a session it did not see yet belongs to
+ * a token that this second look finds revoked.
  */
 async function exchangeDeepLinkToken<T>(
   c: Context<{ Bindings: Env }>,
   token: string,
   options: { acceptPre094ChromePanel?: boolean },
-  mint: (identity: DeepLinkIdentity) => Promise<T>
+  mint: (identity: DeepLinkIdentity) => Promise<T & { sessionToken?: string | null }>
 ): Promise<T | 'insufficient_scope' | null> {
   const identity = await resolveDeepLinkToken(c, token, options);
   if (!identity || identity === 'insufficient_scope') return identity;
-  if (!identity.ssoWorkspace) return mint(identity);
-  return createDbClientFromEnv(c.env).begin(async (tx) => {
-    await tx`SELECT 1 FROM organization WHERE id = ${identity.ssoWorkspace} FOR SHARE`;
-    const current = await resolveDeepLinkToken(c, token, options);
-    return current && current !== 'insufficient_scope' ? mint(current) : current;
-  });
+  const minted = await mint(identity);
+  if (identity.ssoWorkspace) {
+    // Waits for such a change to finish. Nothing stays locked, and no
+    // connection is held while another is needed.
+    await createDbClientFromEnv(c.env)`SELECT 1 FROM organization WHERE id = ${identity.ssoWorkspace} FOR SHARE`;
+  }
+  const current = await resolveDeepLinkToken(c, token, options);
+  if (current && current !== 'insufficient_scope') return minted;
+  if (minted.sessionToken) {
+    const auth = await createAuth(c.env, c.req.raw);
+    await (await auth.$context).internalAdapter.deleteSession(minted.sessionToken);
+  }
+  return current;
 }
 
 /**
@@ -772,15 +775,17 @@ credentialRoutes.get('/sse-ticket', async (c) => {
   // agent-ownership check (`verifyOwnedAgentAccess`, which keys on platform)
   // resolves the SAME owner it would for a first-party web session. No jti →
   // no revocation lookup needed; the short TTL is the bound.
-  const ticket = await exchangeDeepLinkToken(c, bearer, {}, async (identity) => encrypt(
-    JSON.stringify({
-      userId: identity.userId,
-      platform: 'external',
-      exp: Date.now() + SSE_TICKET_TTL_MS,
-      ...(identity.ssoWorkspace ? { ssoWorkspace: identity.ssoWorkspace } : {}),
-    })
-  ));
-  if (ticket === 'insufficient_scope') {
+  const minted = await exchangeDeepLinkToken(c, bearer, {}, async (identity) => ({
+    ticket: encrypt(
+      JSON.stringify({
+        userId: identity.userId,
+        platform: 'external',
+        exp: Date.now() + SSE_TICKET_TTL_MS,
+        ...(identity.ssoWorkspace ? { ssoWorkspace: identity.ssoWorkspace } : {}),
+      })
+    ),
+  }));
+  if (minted === 'insufficient_scope') {
     return c.json(
       {
         error: 'insufficient_scope',
@@ -789,14 +794,14 @@ credentialRoutes.get('/sse-ticket', async (c) => {
       403
     );
   }
-  if (!ticket) {
+  if (!minted) {
     return c.json(
       { error: 'invalid_token', error_description: 'token is invalid, expired, or revoked' },
       401
     );
   }
 
-  return c.json({ ticket });
+  return c.json(minted);
 });
 
 /**

@@ -13,6 +13,7 @@ import {
   fetchDiscoveryDocument,
   normalizeDiscoveryUrls,
   selectTokenEndpointAuthMethod,
+  type SSOOptions,
   validateDiscoveryDocument,
 } from '@better-auth/sso';
 import { defineRequestState } from '@better-auth/core/context';
@@ -159,18 +160,32 @@ async function lockWorkspace(tx: DbClient, organizationId: string): Promise<void
 const checkedSettings = defineRequestState<SsoSettings | null>(() => null);
 
 /**
- * The plugin calls this with the provider row locked, just before it writes.
  * Verifying the domain or requiring company sign-in in the meantime changes who
- * may do this, so refuse and let the person try again.
+ * may change the provider, so refuse and let the person try again.
  */
-export async function refuseIfSettingsChanged(sql: DbClient, organizationId: string | null): Promise<void> {
+async function refuseIfSettingsChanged(current: Pick<SsoSettings, 'id' | 'domainVerified' | 'ssoRequiredAt'>): Promise<void> {
   const checked = await checkedSettings.get();
-  const current = organizationId ? await readSettings(sql, organizationId) : null;
-  if (checked?.id !== current?.id || checked?.domainVerified !== current?.domainVerified
-    || checked?.ssoRequiredAt?.getTime() !== current?.ssoRequiredAt?.getTime()) {
+  if (checked?.id !== current.id || checked.domainVerified !== current.domainVerified
+    || checked.ssoRequiredAt?.getTime() !== current.ssoRequiredAt?.getTime()) {
     throw new APIError('CONFLICT', { code: 'SSO_SETTINGS_CHANGED', message: 'Company sign-in was changed at the same time. Try again.' });
   }
 }
+
+/**
+ * The plugin calls this with the provider row locked, just before it writes. It
+ * reads through the plugin's transaction, never a second connection.
+ */
+export const guardProviderMutation: NonNullable<SSOOptions['guardProviderMutation']> = async ({ provider }, { database }) => {
+  const current = await database.findOne<{ domainVerified: boolean }>({
+    model: 'ssoProvider', where: [{ field: 'id', value: provider.id }], select: ['domainVerified'],
+  });
+  const organization = await database.findOne<{ ssoRequiredAt: Date | null }>({
+    model: 'organization', where: [{ field: 'id', value: provider.organizationId }], select: ['ssoRequiredAt'],
+  });
+  await refuseIfSettingsChanged({
+    id: provider.id, domainVerified: current?.domainVerified === true, ssoRequiredAt: organization?.ssoRequiredAt ?? null,
+  });
+};
 
 /**
  * End the access that apps and personal tokens have to a workspace, for these
@@ -207,7 +222,7 @@ async function removeProvider(organizationId: string, actorId: string): Promise<
     const settings = await readSettings(tx, organizationId);
     if (!settings) throw new APIError('NOT_FOUND', { message: 'Company sign-in is not set up' });
     if (settings.ssoRequiredAt) throw stillRequired();
-    await refuseIfSettingsChanged(tx, organizationId);
+    await refuseIfSettingsChanged(settings);
     const people = await tx<{ userId: string }>`
       SELECT DISTINCT "userId" FROM account WHERE "providerId" = ${settings.providerId}
     `;

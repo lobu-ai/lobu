@@ -216,7 +216,10 @@ describe('a company sign-in opens only its own workspace', () => {
 
     const slugs = (list: Array<{ slug: string }>) => list.map((o) => o.slug);
     expect(slugs((await call('GET', '/api/organizations', cookie)).json.organizations)).toEqual(['acme']);
-    expect(slugs((await call('GET', '/api/auth/organization/list', cookie)).json)).toEqual(['acme']);
+    const listed = await call('GET', '/api/auth/organization/list', cookie);
+    expect(slugs(listed.json)).toEqual(['acme']);
+    const session = await call('GET', '/api/auth/get-session', cookie);
+    expect(listed.text + session.text).not.toMatch(/ssoRequiredAt|deletionRequestedAt/);
     for (const [method, path, body] of [
       ['POST', '/api/auth/organization/set-active', { organizationId: side.id }],
       ['GET', `/api/auth/organization/get-full-organization?organizationId=${side.id}`],
@@ -654,6 +657,7 @@ describe('concurrent provider changes', () => {
     const exchange = () => testRequest('POST', '/api/extension-session', {
       rawBody: new URLSearchParams({ token }).toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     });
+    const requireSignIn = () => call('POST', '/api/auth/sso/set-required', ownerCookie, { organizationId: acme.id, required: true });
     const sessions = () => getTestDb()`SELECT id FROM session WHERE "userId" = ${person.id} AND "userAgent" LIKE 'lobu-token-exchange%'`;
     if (when === 'before') {
       expect((await exchange()).status).toBe(200);
@@ -662,21 +666,48 @@ describe('concurrent provider changes', () => {
     } else {
       arrived(await idp.signIn({ subject: 'idp-olivia', email: owner.email }, { organizationSlug: 'acme' }));
       const verify = OAuthProvider.prototype.verifyAccessToken;
-      let required: ReturnType<typeof call> | undefined;
-      let checks = 0;
+      let required = false;
       vi.spyOn(OAuthProvider.prototype, 'verifyAccessToken').mockImplementation(async function (value) {
         const result = await verify.call(this, value);
-        // The last check before the session is made. The requirement must wait.
-        if (value === token && ++checks === 4) {
-          required = call('POST', '/api/auth/sso/set-required', ownerCookie, { organizationId: acme.id, required: true });
-          await Promise.race([required, new Promise((resolve) => setTimeout(resolve, 500))]);
+        if (value === token && !required) {
+          required = true;
+          expect(await requireSignIn()).toMatchObject({ status: 200 });
         }
         return result;
       });
-      expect((await exchange()).status).toBe(200);
-      expect(await required).toMatchObject({ status: 200 });
+      expect((await exchange()).status).toBe(401);
+      expect(required).toBe(true);
     }
     expect(await sessions()).toHaveLength(0);
+  });
+
+  it('waits for a requirement in progress before handing over a session', async () => {
+    const { person } = await employeeWithOwnWorkspace();
+    const { token } = await createTestPAT(person.id, acme.id, { scope: 'mcp:admin' });
+    let exchanged: ReturnType<typeof testRequest> | undefined;
+    // `set-required` after its last statement, before it commits.
+    await getTestDb().begin(async (tx) => {
+      await tx`SELECT 1 FROM organization WHERE id = ${acme.id} FOR NO KEY UPDATE`;
+      await tx`UPDATE personal_access_tokens SET revoked_at = NOW() WHERE user_id = ${person.id}`;
+      exchanged = testRequest('GET', `/api/exchange-token?token=${token}`);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    });
+    expect((await exchanged)?.status).toBe(401);
+    expect(await getTestDb()`SELECT id FROM session WHERE "userId" = ${person.id} AND "userAgent" LIKE 'lobu-token-exchange%'`).toHaveLength(0);
+  });
+
+  it('serves more sign-ins, exchanges and changes at once than there are database connections', async () => {
+    const { person } = await employeeWithOwnWorkspace();
+    const { token } = await createTestPAT(person.id, acme.id, { scope: 'mcp:admin' });
+    const atOnce = <T>(run: () => Promise<T>) => Promise.all(Array.from({ length: 30 }, run));
+
+    for (const signIn of await atOnce(() => idp.signIn(EVE, { organizationSlug: 'acme' }))) arrived(signIn);
+    const exchanges = await atOnce(() => testRequest('GET', `/api/exchange-token?token=${token}`));
+    expect(new Set(exchanges.map(({ status }) => status))).toEqual(new Set([302]));
+    const changes = await atOnce(() => call('POST', '/api/auth/sso/update-provider', ownerCookie, {
+      providerId: `sso-${acme.id}`, oidcConfig: { clientSecret: 'rotated' },
+    }));
+    expect(new Set(changes.map(({ status }) => status))).toEqual(new Set([200]));
   });
 
   it('lets a sign-in finish while the workspace starts requiring it', async () => {
