@@ -96,6 +96,7 @@ async function notifyFileDelivered(
     : worker.messageId;
   await platform.notifyFileDelivered({
     conversationId: worker.conversationId,
+    source: worker.source,
     messageId,
     file,
   });

@@ -356,18 +356,20 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
     }
   });
 
-  // Real publish failure: Postgres refuses a notification this large.
-  it.each([
-    { path: "upload", connected: "elsewhere", delivered: false },
-    { path: "upload-batch", connected: "elsewhere", delivered: false },
-    { path: "upload", connected: "here", delivered: true },
-  ])("reports $path delivered=$delivered when the notice cannot leave the pod and the client is $connected", async ({ path, connected, delivered }) => {
-    const conversationId = `agent_user_unpublished-${path}-${connected}`;
+  // The notice cannot leave the pod: Postgres refuses one this large, or the
+  // pod never managed to LISTEN and so has no fan-out at all.
+  it.each(["too-large", "no-fanout"].flatMap((cause) => [
+    { cause, path: "upload", client: "elsewhere", delivered: false },
+    { cause, path: "upload-batch", client: "elsewhere", delivered: false },
+    { cause, path: "upload", client: "here", delivered: true },
+    { cause, path: "upload", client: "headless", delivered: true },
+  ]))("reports $path delivered=$delivered on $cause when the client is $client", async ({ cause, path, client, delivered }) => {
+    const conversationId = `agent_user_unpublished-${cause}-${path}-${client}`;
     const workerPod = new SseManager();
     const fanout = new SseFanout(workerPod);
-    await fanout.start();
+    if (cause === "too-large") await fanout.start();
     const events: string[] = [];
-    if (connected === "here") {
+    if (client === "here") {
       workerPod.addConnection(conversationId, { writeSSE: ({ event }) => events.push(event) });
     }
     try {
@@ -380,7 +382,7 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
       const app = new Hono();
       app.route("/internal/files", createFileRoutes(
         { get: () => apiPlatform } as never,
-        { publish: async () => ({ artifactId: "artifact-1", downloadUrl: "https://gateway.example.test/f", filename: "x".repeat(8000), size: 4 }) } as never,
+        { publish: async () => ({ artifactId: "artifact-1", downloadUrl: "https://gateway.example.test/f", filename: cause === "too-large" ? "x".repeat(8000) : "report.csv", size: 4 }) } as never,
         "https://gateway.example.test"
       ));
       const form = new FormData();
@@ -389,13 +391,14 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
         method: "POST",
         headers: { authorization: `Bearer ${generateWorkerToken("user", conversationId, "deploy-1", {
           channelId: conversationId, agentId: "agent", organizationId: "org", platform: "api", messageId: "message-file",
+          ...(client === "headless" ? { source: "automation-run" } : {}),
         })}` },
         body: form,
       });
       const body = await res.json().catch(() => ({})) as any;
       const reported = path === "upload" ? res.ok && body.success === true : body.results[0].success;
       expect(reported).toBe(delivered);
-      expect(events).toEqual(delivered ? ["file-uploaded"] : []);
+      expect(events).toEqual(client === "here" ? ["file-uploaded"] : []);
     } finally {
       await fanout.stop();
     }

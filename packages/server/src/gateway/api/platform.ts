@@ -18,6 +18,7 @@ import type { IMessageQueue } from "../infrastructure/queue/index.js";
 import { TERMINAL_DELIVERY_SEND_OPTS } from "../infrastructure/queue/index.js";
 import type { CoreServices, FileDelivery, PlatformAdapter } from "../platform.js";
 import type { ResponseRenderer } from "../platform/response-renderer.js";
+import { isHeadlessSource } from "../automation-run-session.js";
 import {
   buildMessagePayload,
   resolveAgentOptions,
@@ -185,6 +186,7 @@ export class ApiPlatform implements PlatformAdapter {
    * pod claims is retried a second later, and `complete` could overtake it: the
    * client would close its stream without the file. If no pod with the client's
    * connection could be told, the upload fails rather than report a delivery.
+   * A headless turn has no client to miss it.
    */
   async notifyFileDelivered(delivery: FileDelivery): Promise<void> {
     if (!this.services) throw new Error("API platform is not initialized");
@@ -195,7 +197,11 @@ export class ApiPlatform implements PlatformAdapter {
       messageId: delivery.messageId,
       timestamp: Date.now(),
     });
-    if (!published && !sseManager.hasActiveConnection(delivery.conversationId)) {
+    if (
+      !published &&
+      !sseManager.hasActiveConnection(delivery.conversationId) &&
+      !isHeadlessSource(delivery.source)
+    ) {
       throw new Error("The file was stored, but its client could not be notified");
     }
   }

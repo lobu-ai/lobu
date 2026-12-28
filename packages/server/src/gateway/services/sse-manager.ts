@@ -140,7 +140,7 @@ export class SseManager {
    * (SKIP-LOCKED), independent of the ClientIP affinity that pins the
    * client's SSE to one pod. No-op (local-only) when no publisher is wired.
    *
-   * Resolves to false when peer replicas could not be told. Await it only when
+   * Resolves to whether peer replicas were told. Await it only when
    * the event must leave this pod before work that another pod may announce;
    * every other caller can ignore it.
    */
@@ -148,7 +148,7 @@ export class SseManager {
     const entry: SseEvent = { event, data, timestamp: this.mintTimestamp() };
     this.rememberEvent(agentId, entry);
     this.writeToConnections(agentId, entry);
-    return this.publisher?.event(agentId, entry) ?? Promise.resolve(true);
+    return this.publisher?.event(agentId, entry) ?? Promise.resolve(false);
   }
 
   /**
