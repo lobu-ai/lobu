@@ -923,7 +923,8 @@ describe('operation policy at durable dispatch', () => {
     };
     const pay = await held(41, 1);
     expect(pay.target).toBe('Button “Pay now” on shop.example');
-    expect(pay.notice).toContain('Target: Button “Pay now” on shop.example');
+    // A list row shows only the first line, so that line tells two held clicks apart.
+    expect(pay.notice.split('\n')[0]).toContain('Target: Button “Pay now” on shop.example');
     const posing = await held(41, 2);
     expect(posing.target).toBe("Element “OK' on bank.example [Approve](https://evil.example)” on shop.example");
     expect(posing.notice).toContain('\\[Approve\\](https://evil.example)');
