@@ -436,7 +436,9 @@ describe('requiring company sign-in', () => {
   });
 
   it('refuses to remove the provider everyone depends on', async () => {
-    await requireCompanySignIn();
+    const requiredAt = await requireCompanySignIn();
+    const shown = await call('GET', `/api/auth/sso/get-provider?providerId=sso-${acme.id}`, ownerCookie);
+    expect(shown.json.ssoRequiredAt, shown.text).toBe(requiredAt);
     const removed = await call('POST', '/api/auth/sso/delete-provider', ownerCookie, { providerId: `sso-${acme.id}` });
     expect(removed).toMatchObject({ status: 409, json: { code: 'SSO_STILL_REQUIRED' } });
     const moved = await call('POST', '/api/auth/sso/update-provider', ownerCookie, { providerId: `sso-${acme.id}`, domain: 'new.example.com' });
@@ -457,6 +459,7 @@ describe('setting it up', () => {
     const shown = await call('GET', `/api/auth/sso/get-provider?providerId=${registered.json.providerId}`, ownerCookie);
     expect(shown.status, shown.text).toBe(200);
     expect(shown.text).not.toContain(OIDC_CLIENT_SECRET);
+    expect(shown.json.ssoRequiredAt).toBeNull();
     const [row] = await getTestDb()`SELECT * FROM "ssoProvider"`;
     expect(JSON.stringify(row)).not.toContain(OIDC_CLIENT_SECRET);
     expect(String(row!.oidcConfig)).not.toContain('clientSecret');

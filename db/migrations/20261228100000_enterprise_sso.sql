@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS public."ssoProvider" (
 );
 
 -- Two workspaces cannot both vouch for one email domain.
+-- squawk-ignore require-concurrent-index-creation -- new table in the same transaction
 CREATE UNIQUE INDEX IF NOT EXISTS "ssoProvider_verified_domain_key"
     ON public."ssoProvider" (domain) WHERE "domainVerified";
 
@@ -25,8 +26,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS "ssoProvider_verified_domain_key"
 -- provider's workspace, and ends when the provider is removed.
 ALTER TABLE public.session
     ADD COLUMN IF NOT EXISTS "ssoProviderId" text
+        -- squawk-ignore adding-foreign-key-constraint -- a new column with no default is all NULL, so PostgreSQL skips the validation scan
         REFERENCES public."ssoProvider"("providerId") ON DELETE CASCADE;
 
+-- squawk-ignore require-concurrent-index-creation -- no row qualifies yet; the build is one short scan of a small table
 CREATE INDEX IF NOT EXISTS "session_ssoProviderId_idx"
     ON public.session ("ssoProviderId") WHERE "ssoProviderId" IS NOT NULL;
 
@@ -40,4 +43,5 @@ ALTER TABLE public.organization
 DELETE FROM public.session WHERE "ssoProviderId" IS NOT NULL;
 ALTER TABLE public.organization DROP COLUMN IF EXISTS "ssoRequiredAt";
 ALTER TABLE public.session DROP COLUMN IF EXISTS "ssoProviderId";
+-- squawk-ignore ban-drop-table -- rolling back removes company sign-in; each workspace would set it up again
 DROP TABLE IF EXISTS public."ssoProvider";

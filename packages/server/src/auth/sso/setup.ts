@@ -36,9 +36,10 @@ const DELETE_PATH = '/sso/delete-provider';
 const VERIFY_PATH = '/sso/verify-domain';
 const SIGN_IN_PATH = '/sign-in/sso';
 const REQUIRE_PATH = '/sso/set-required';
+const READ_PATH = '/sso/get-provider';
 const MANAGED_PATHS = new Set([
   REGISTER_PATH, UPDATE_PATH, DELETE_PATH, VERIFY_PATH,
-  '/sso/get-provider', '/sso/request-domain-verification',
+  READ_PATH, '/sso/request-domain-verification',
 ]);
 
 /** Endpoints of the plugin that Lobu does not offer. */
@@ -363,6 +364,14 @@ export function ssoSetup(resolveRequestSession: SessionResolver) {
     return ctx.json({ providerId, domain: registeredDomain, domainVerified, redirectURI, domainVerificationToken });
   });
 
+  /** Whether sign-in is required lives on the workspace, not the provider. */
+  const withRequirement = createAuthMiddleware(async (ctx) => {
+    const returned = ctx.context.returned as Record<string, unknown> | undefined;
+    if (!returned || isAPIError(returned)) return undefined;
+    const settings = await readSettings(getDb(), returned.organizationId as string);
+    return ctx.json({ ...returned, ssoRequiredAt: settings?.ssoRequiredAt ?? null });
+  });
+
   const audit = createAuthMiddleware(async (ctx) => {
     if (isAPIError(ctx.context.returned)) return;
     const providerId = ctx.body?.providerId;
@@ -403,6 +412,7 @@ export function ssoSetup(resolveRequestSession: SessionResolver) {
       after: [
         { matcher: (ctx) => ctx.path === REGISTER_PATH || ctx.path === UPDATE_PATH || ctx.path === VERIFY_PATH, handler: audit },
         { matcher: (ctx) => ctx.path === REGISTER_PATH, handler: withoutSecrets },
+        { matcher: (ctx) => ctx.path === READ_PATH, handler: withRequirement },
       ],
     },
   } satisfies BetterAuthPlugin;
