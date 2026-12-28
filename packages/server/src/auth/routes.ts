@@ -35,6 +35,7 @@ import {
   isTokenDerivedSession,
   patPrincipalFromSession,
   patPrincipalOfBearer,
+  TOKEN_DERIVED_SESSION_USER_AGENT,
   tokenDerivedSessionUserAgent,
 } from './oauth/scopes';
 import { PersonalAccessTokenService, recordAccessTokenEvent } from './tokens';
@@ -811,10 +812,16 @@ credentialRoutes.get('/sse-ticket', async (c) => {
  * URL **fragment** (`#token=…&worker=…`) — fragments are never sent to a server
  * and the page strips it from history immediately, so the long-lived token
  * never appears in a request URL, server log, or browser history entry. The
- * page POSTs the token to /api/extension-session (same-origin), stashes the
- * returned Better Auth session token in `sessionStorage` for the SPA to send as
- * `Authorization: Bearer`, then redirects the iframe to the app. No session
- * cookie is involved — a cross-site iframe can't depend on one.
+ * page POSTs the token to /api/extension-session (same-origin) for a Better Auth
+ * session token, then redirects the iframe to the app.
+ *
+ * When this browser is already signed in to the web app as the same person, the
+ * app opens on that sign-in and no token is stored, so the person can make the
+ * decisions a token may not (`isHumanDecision`). Chrome sends the cookie here
+ * only where the extension has access to this site. In every other case (signed
+ * out, someone else, a web session itself made from a token, or a check that
+ * fails) the session token goes to `sessionStorage`, which the SPA sends as
+ * `Authorization: Bearer`.
  */
 credentialRoutes.get('/extension-bootstrap', (c) => {
   c.header('Referrer-Policy', 'no-referrer');
@@ -914,6 +921,36 @@ credentialRoutes.get('/extension-bootstrap', (c) => {
     timer = setTimeout(show, 4000);
     try { window.parent.postMessage({ owletto: "session-rejected" }, "*"); } catch (e) { show(); }
   }
+  function readSignIn(options) {
+    return fetch("/api/auth/get-session", options).then(function (r) {
+      return r.ok ? r.json() : null;
+    });
+  }
+  // Whether this browser's own web sign-in belongs to the panel's person and
+  // was made by them, not exchanged from a token. Any doubt keeps the token.
+  function hasOwnWebSignIn(current, sessionToken) {
+    var signal = current.controller.signal;
+    clearTimeout(current.timer);
+    return new Promise(function (resolve) {
+      current.timer = setTimeout(function () {
+        current.controller.abort();
+        resolve(false);
+      }, 5000);
+      Promise.all([
+        readSignIn({ signal: signal, credentials: "omit", headers: { Authorization: "Bearer " + sessionToken } }),
+        readSignIn({ signal: signal }),
+      ])
+        .then(function (found) {
+          var panel = found[0];
+          var web = found[1];
+          resolve(
+            !!panel && !!web && panel.user.id === web.user.id &&
+              !String(web.session.userAgent).startsWith(${JSON.stringify(TOKEN_DERIVED_SESSION_USER_AGENT)})
+          );
+        })
+        .catch(function () { resolve(false); });
+    });
+  }
   function attempt() {
     if (panelWait) panelWait();
     if (activeAttempt) {
@@ -951,8 +988,14 @@ credentialRoutes.get('/extension-bootstrap', (c) => {
         } else if (data && data.error === "invalid_token") {
           failAfterPanel("Your session may have expired. Re-pair from the extension if this keeps happening.");
         } else if (data && data.session_token) {
-          try { sessionStorage.setItem("owletto.session_token", data.session_token); } catch (e) {}
-          location.replace(next);
+          return hasOwnWebSignIn(current, data.session_token).then(function (own) {
+            if (activeAttempt !== current) return;
+            try {
+              if (own) sessionStorage.removeItem("owletto.session_token");
+              else sessionStorage.setItem("owletto.session_token", data.session_token);
+            } catch (e) {}
+            location.replace(next);
+          });
         } else {
           fail("Your session may have expired. Re-pair from the extension if this keeps happening.");
         }

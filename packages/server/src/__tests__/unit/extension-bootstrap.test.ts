@@ -1,17 +1,19 @@
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'bun:test';
+import { TOKEN_DERIVED_SESSION_USER_AGENT, tokenDerivedSessionUserAgent } from '../../auth/oauth/scopes';
 
 const routes = readFileSync(new URL('../../auth/routes.ts', import.meta.url), 'utf8');
 const start = routes.indexOf("credentialRoutes.get('/extension-bootstrap'");
 let html = '';
 runInNewContext(routes.slice(start, routes.indexOf('\n/**', start)), {
+  TOKEN_DERIVED_SESSION_USER_AGENT,
   credentialRoutes: { get: (_path: string, handler: Function) => handler({ header() {}, html(value: string) { html = value; } }) },
 });
 const script = html.match(/<script>([\s\S]*?)<\/script>/)![1];
 
 function harness(hash = '#token=synthetic-token&worker=synthetic-worker', postMessageThrows = false) {
-  const requests: Array<{ resolve: (value: unknown) => void; reject: (error: Error) => void; options: RequestInit }> = [];
+  const requests: Array<{ url: string; resolve: (value: unknown) => void; reject: (error: Error) => void; options: RequestInit }> = [];
   const timers = new Map<number, () => void>();
   const paragraphs = [{ textContent: '' }, { textContent: '' }];
   const buttons: Record<string, { onclick?: () => void; remove: () => void }> = {};
@@ -25,7 +27,8 @@ function harness(hash = '#token=synthetic-token&worker=synthetic-worker', postMe
     },
   };
   const redirects: string[] = [];
-  const stored: string[] = [];
+  // What an earlier sign-in of this panel left behind.
+  const storage = new Map([['owletto.session_token', 'earlier-session']]);
   const posted: unknown[] = [];
   const delays = new Map<number, number>();
   type Listener = (event: { source?: unknown; data?: unknown }) => void;
@@ -55,7 +58,10 @@ function harness(hash = '#token=synthetic-token&worker=synthetic-worker', postMe
     location,
     history: { replaceState() { fragmentCleared = true; location.hash = ''; } },
     document: { body, querySelectorAll: () => paragraphs, getElementById: (id: string) => buttons[id] },
-    sessionStorage: { setItem: (_key: string, value: string) => stored.push(value) },
+    sessionStorage: {
+      setItem: (key: string, value: string) => { storage.set(key, value); },
+      removeItem: (key: string) => { storage.delete(key); },
+    },
     setTimeout(callback: () => void, ms: number) {
       const id = ++timerId;
       delays.set(id, ms);
@@ -68,17 +74,26 @@ function harness(hash = '#token=synthetic-token&worker=synthetic-worker', postMe
       addEventListener: (type: string, listener: Listener) => listenersOf(type).add(listener),
       removeEventListener: (type: string, listener: Listener) => listenersOf(type).delete(listener),
     },
-    fetch: (_url: string, options: RequestInit) => {
+    fetch: (url: string, options: RequestInit) => {
       expect(fragmentCleared).toBe(true);
-      return new Promise((resolve, reject) => requests.push({ resolve, reject, options }));
+      return new Promise((resolve, reject) => requests.push({ url, resolve, reject, options }));
     },
   });
-  return { requests, timers, paragraphs, buttons, redirects, stored, body, fragmentCleared, posted, delays, listeners, receive, parent, navigateFragment };
+  return { requests, timers, paragraphs, buttons, redirects, storage, body, fragmentCleared, posted, delays, listeners, receive, parent, navigateFragment };
 }
 
 async function flush() { for (let i = 0; i < 10; i++) await Promise.resolve(); }
-function success(request: ReturnType<typeof harness>['requests'][number]) {
+type Request = ReturnType<typeof harness>['requests'][number];
+function success(request: Request) {
   request.resolve({ ok: true, json: async () => ({ session_token: 'synthetic-session' }) });
+}
+const signIn = (userId: string, userAgent: string | null = 'Mozilla/5.0') => ({ user: { id: userId }, session: { userAgent } });
+/** Answer the two sign-in reads: the panel's own session, then the browser's. */
+function answerSignIns(requests: Request[], web: unknown, panel: unknown = signIn('alex', TOKEN_DERIVED_SESSION_USER_AGENT)) {
+  const reads = requests.slice(-2);
+  expect(reads.map(({ url }) => url)).toEqual(['/api/auth/get-session', '/api/auth/get-session']);
+  reads[0].resolve({ ok: true, json: async () => panel });
+  reads[1].resolve({ ok: true, json: async () => web });
 }
 
 describe('extension bootstrap', () => {
@@ -92,14 +107,17 @@ describe('extension bootstrap', () => {
     success(h.requests[0]);
     await flush();
     expect(h.redirects).toEqual([]);
-    expect(h.stored).toEqual([]);
+    expect(h.storage.get('owletto.session_token')).toBe('earlier-session');
   });
 
   it('opens the device after success and strips the fragment before exchange', async () => {
     const h = harness();
     success(h.requests[0]);
     await flush();
+    answerSignIns(h.requests, null);
+    await flush();
     expect(h.redirects).toEqual(['/#worker=synthetic-worker']);
+    expect(h.storage.get('owletto.session_token')).toBe('synthetic-session');
     expect(h.fragmentCleared).toBe(true);
     expect(h.timers.size).toBe(0);
     expect(h.posted).toEqual([]);
@@ -137,9 +155,64 @@ describe('extension bootstrap', () => {
 
     success(h.requests[1]);
     await flush();
+    answerSignIns(h.requests, null);
+    await flush();
     expect(h.redirects).toEqual(['/']);
-    expect(h.stored).toEqual(['synthetic-session']);
+    expect(h.storage.get('owletto.session_token')).toBe('synthetic-session');
     expect(h.timers.size).toBe(0);
+  });
+
+  it('uses the web sign-in of the same person and drops an earlier token', async () => {
+    const h = harness('#token=synthetic-token&run=7');
+    success(h.requests[0]);
+    await flush();
+    // The token's own user is read without the cookie, so the two reads cannot
+    // both describe the browser's session.
+    expect(h.requests[1].options).toMatchObject({ credentials: 'omit', headers: { Authorization: 'Bearer synthetic-session' } });
+    expect(h.requests[2].options.headers).toBeUndefined();
+    answerSignIns(h.requests, signIn('alex'));
+    await flush();
+    expect(h.redirects).toEqual(['/#run=7']);
+    expect(h.storage.has('owletto.session_token')).toBe(false);
+    expect(h.timers.size).toBe(0);
+  });
+
+  const notTheirWebSignIn: Array<[string, unknown]> = [
+    ['nobody is signed in on the web', null],
+    ['someone else is signed in on the web', signIn('sam')],
+    ['the web session came from a token', signIn('alex', TOKEN_DERIVED_SESSION_USER_AGENT)],
+    ['the web session came from an access token', signIn('alex', tokenDerivedSessionUserAgent('pat:7'))],
+  ];
+  for (const [name, web] of notTheirWebSignIn) {
+    it(`keeps the panel token when ${name}`, async () => {
+      const h = harness();
+      success(h.requests[0]);
+      await flush();
+      answerSignIns(h.requests, web);
+      await flush();
+      expect(h.redirects).toEqual(['/#worker=synthetic-worker']);
+      expect(h.storage.get('owletto.session_token')).toBe('synthetic-session');
+    });
+  }
+
+  it('keeps the panel token when the sign-ins cannot be compared', async () => {
+    const failed = harness();
+    success(failed.requests[0]);
+    await flush();
+    failed.requests[1].resolve({ ok: true, json: async () => signIn('alex') });
+    failed.requests[2].reject(new Error('offline'));
+    await flush();
+    expect(failed.redirects).toEqual(['/#worker=synthetic-worker']);
+    expect(failed.storage.get('owletto.session_token')).toBe('synthetic-session');
+
+    const stalled = harness();
+    success(stalled.requests[0]);
+    await flush();
+    [...stalled.timers.values()][0]();
+    await flush();
+    expect(stalled.requests[2].options.signal?.aborted).toBe(true);
+    expect(stalled.redirects).toEqual(['/#worker=synthetic-worker']);
+    expect(stalled.storage.get('owletto.session_token')).toBe('synthetic-session');
   });
 
   it('ignores a fragment change that carries no token', async () => {
