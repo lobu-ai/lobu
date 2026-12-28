@@ -4,6 +4,9 @@
  * - A failure while rendering is not a missing page: it must surface as a
  *   503 with `no-store`, never as a publicly cached 404. That includes a
  *   retryable client error such as a rate limit.
+ * - A rendered page, found or not, is never stored: it names the scripts of the
+ *   release that rendered it, and the next deploy deletes them. An edge that
+ *   replays it hands visitors a page whose scripts are gone.
  * - The sitemap lists only live types (a soft-deleted type's entities used to
  *   stay listed) and dates each workspace by its newest type or entity.
  * - A public workspace left out of `LOBU_DISCOVERABLE_ORGS` is readable by
@@ -227,6 +230,18 @@ describe('public pages > crawler-facing responses', () => {
         expect(legacyWorkspaceViewRedirect(path, sub)).toBeNull();
       }
     });
+  });
+
+  it.each([
+    ['a workspace', '/seo-market', 200],
+    ['an entity type', '/seo-market/city', 200],
+    ['an entity', '/seo-market/city/lisbon', 200],
+    ['a missing entity', '/seo-market/city/atlantis', 404],
+  ])('never lets a cache store the page of %s', async (_case, path, status) => {
+    const response = await app.request(path, { headers: { accept: 'text/html' } }, env);
+    expect(response.status).toBe(status);
+    expect(await response.text()).toContain('__LOBU_PUBLIC_BOOTSTRAP__');
+    expect(response.headers.get('cache-control')).toBe('no-store');
   });
 
   describe('rendering failures', () => {
