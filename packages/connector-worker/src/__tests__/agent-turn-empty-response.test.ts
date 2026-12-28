@@ -62,7 +62,33 @@ test.each([false, true])('preserves an empty turn after a tool result with isErr
   expect(output.firstError).toBe(isError ? 'Synthetic tool failure' : undefined);
 });
 
-test.each(['send_message', 'ask_user'] as const)('preserves a tool-only %s delivery', async (name) => {
+// A cut-off final message is a failed reply, whatever ran before it. Marking it
+// complete would show an empty answer, or pass off earlier narration as one.
+test.each([undefined, 'Let me check.'])('rejects a turn whose reply after a tool hit the output limit, narration=%s', async (content) => {
+  let requests = 0;
+  globalThis.fetch = (async (url) => {
+    if (String(url).includes('/mcp/')) return Response.json({ content: [{ type: 'text', text: 'Tool completed' }] });
+    return ++requests === 1
+      ? response({ role: 'assistant', content, tool_calls: [{ index: 0, id: 'synthetic-call', type: 'function',
+          function: { name: 'synthetic_tool', arguments: '{}' } }] }, 'tool_calls')
+      : response({ role: 'assistant', reasoning_content: 'Still thinking' }, 'length');
+  }) as typeof fetch;
+  await expect(runAgentTurn({ ...input, tools: {
+    gatewayUrl: 'https://gateway.example.test', definitions: [{ mcpId: 'synthetic', name: 'synthetic_tool',
+      description: 'A synthetic tool', inputSchema: { type: 'object', properties: {} } }],
+  } }, () => undefined)).rejects.toThrow('The model reached its output limit before writing a reply.');
+});
+
+test('keeps the text of a reply the output limit cut short', async () => {
+  globalThis.fetch = (async () => response({ role: 'assistant', content: 'Partial answer' }, 'length')) as typeof fetch;
+  const output = await runAgentTurn(input, () => undefined);
+  expect(output.text).toBe('Partial answer');
+  expect(output.stopReason).toBe('length');
+});
+
+test.each([
+  ['send_message', 'stop'], ['ask_user', 'stop'], ['send_message', 'length'],
+] as const)('preserves a tool-only %s delivery ending on %s', async (name, finishReason) => {
   let requests = 0;
   globalThis.fetch = (async (url) => {
     if (String(url).includes('/internal/')) return Response.json({ id: 'synthetic-question', messageId: 'synthetic-message', deliveredInBand: true });
@@ -70,7 +96,7 @@ test.each(['send_message', 'ask_user'] as const)('preserves a tool-only %s deliv
     return ++requests === 1
       ? response({ role: 'assistant', tool_calls: [{ index: 0, id: 'synthetic-call', type: 'function',
           function: { name, arguments: JSON.stringify(args) } }] }, 'tool_calls')
-      : response({ role: 'assistant' });
+      : response({ role: 'assistant' }, finishReason);
   }) as typeof fetch;
   const output = await runAgentTurn({ ...input, tools: {
     gatewayUrl: 'https://gateway.example.test', definitions: [], gateway: [name],
