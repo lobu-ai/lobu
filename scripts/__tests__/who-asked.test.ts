@@ -135,6 +135,7 @@ describe("who-asked", () => {
     git("tag", "api-v7.1.0");
     commit(3);
     commit(10);
+    git("tag", "core-v5.0.0");
     commit(null);
     const undone = commit(11);
     const restored = commit(12);
@@ -260,7 +261,6 @@ if (errors.length) process.exitCode = 1;
       repo: "acme/app",
       from: "app-v1.9.0",
       to: "app-v1.10.0",
-      version: "1.10.0",
     });
     expect(output.counts).toEqual({
       commits: 8,
@@ -285,6 +285,13 @@ if (errors.length) process.exitCode = 1;
       "twin",
     ]);
     expect(people[3].said).toMatchObject([{ issue: 101, opened: true }]);
+  });
+
+  test("names the first version of each package that has the work", () => {
+    const releasedIn = (number: number) =>
+      findIssue(number).shippedIn[0].releasedIn;
+    expect(releasedIn(100)).toEqual(["core-v5.0.0", "app-v1.10.0"]);
+    expect(releasedIn(110)).toEqual(["app-v1.10.0"]);
   });
 
   test("adds an issue that a pull request mentions, if it was open or turned down", () => {

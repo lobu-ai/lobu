@@ -25,8 +25,8 @@ Read `from`, `to` and `counts` first and tell the user which release you're look
 | `issues[].people` | People outside the team who opened or commented, including on duplicates. `afterMerge` marks what they wrote once the first fix was merged |
 | `issues[].stateReason` | `NOT_PLANNED` means these people were told no, and now some of it shipped. Tell them |
 | `issues[].thumbsUp` | How many people reacted. It's a count, so never name or mention them |
-| `issues[].alreadyTold` | A team comment that already names this version |
-| `issues[].shippedIn` | The pull requests and commits. `closes: false` means the pull request only mentions the issue, so it may be part of the request or just related. `revertedBy` lists commits that undid the work, including after the release |
+| `issues[].alreadyTold` | A team comment that already names a version with this work in it |
+| `issues[].shippedIn` | The pull requests and commits. `releasedIn` has the first tag of each package that contains the work. `closes: false` means the pull request only mentions the issue, so it may be part of the request or just related. `revertedBy` lists commits that undid the work, including after the release |
 | `pullRequestsWithoutIssue`, `commitsWithoutPullRequest` | Work with no linked issue. Look for one only when the title names a feature or fix users would notice |
 
 Quotes are cut at 400 characters. Open the issue when you need the rest: `gh issue view <number> --comments`.
@@ -54,7 +54,11 @@ When you can't name the lines, the answer is `check`. Telling someone their bug 
 
 ## 3. Draft
 
-One comment per issue, addressed to the people on it who are `shipped` or `partly`. Say which version has it, what changed for them, and how to use it if that isn't obvious. For `partly`, say plainly what isn't there yet. Two or three sentences, in the tone the maintainers already use in the repository. Don't promise dates.
+One comment per issue, addressed to the people on it who are `shipped` or `partly`. Say which version has it, what changed for them, and how to use it if that isn't obvious.
+
+A tag covers the whole repository, so `releasedIn` can list several packages. Name the package they install, which is the one whose files changed. Work in `src/` that ships in `core@5.0.6` isn't "in `aws-adapter@1.0.4`". If that package has no tag in `releasedIn`, the work isn't out yet, so don't say it is.
+
+For `partly`, say plainly what isn't there yet. Two or three sentences, in the tone the maintainers already use in the repository. Don't promise dates.
 
 > @mira This is in 0.38.10. `skillshare update` now gives you a command that works for a linked checkout, so you don't need the `cd` workaround any more.
 

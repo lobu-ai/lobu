@@ -13,7 +13,7 @@ const TEAM = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const COMMITS_PER_QUERY = 100;
 const PULL_REQUESTS_PER_QUERY = 15;
 const ISSUES_PER_QUERY = 30;
-const QUERIES_AT_ONCE = 4;
+const AT_ONCE = 4;
 const QUOTE_LENGTH = 400;
 const MAX_OUTPUT = 256 * 1024 * 1024;
 
@@ -85,6 +85,37 @@ async function readCommits(range) {
     });
 }
 
+async function forEach(items, work) {
+  const queue = [...items];
+  const next = async () => {
+    while (queue.length > 0) await work(queue.shift());
+  };
+  await Promise.all(Array.from({ length: AT_ONCE }, next));
+}
+
+/** The first version of each package that has the commit. One tag covers the whole repository, not one package. */
+async function findVersions(sha) {
+  const tags = await git(
+    "tag",
+    "--contains",
+    sha,
+    "--sort=creatordate",
+    "--format=%(refname:short)%09%(creatordate:iso-strict)"
+  );
+  const first = new Map();
+  for (const line of tags.split("\n").filter(Boolean)) {
+    const [tag, date] = line.split("\t");
+    const series = seriesOf(tag);
+    if (series === null || first.has(series)) continue;
+    first.set(series, {
+      tag,
+      version: tag.slice(series.length),
+      at: new Date(date).toISOString(),
+    });
+  }
+  return [...first.values()];
+}
+
 async function queryGitHub(repo, query) {
   const [owner, name] = repo.split("/");
   const args = ["-f", `owner=${owner}`, "-f", `name=${name}`];
@@ -119,12 +150,9 @@ async function queryRepository(repo, fields, perQuery) {
     );
   }
   const found = {};
-  const next = async () => {
-    for (let query = queries.shift(); query; query = queries.shift()) {
-      Object.assign(found, await queryGitHub(repo, query));
-    }
-  };
-  await Promise.all(Array.from({ length: QUERIES_AT_ONCE }, next));
+  await forEach(queries, async (query) => {
+    Object.assign(found, await queryGitHub(repo, query));
+  });
   return found;
 }
 
@@ -236,7 +264,7 @@ function quote(text) {
 }
 
 /** One entry per issue: a fix, its follow-up and a release pull request can all point to the same one. */
-function describeIssue({ issue, links }, team, release) {
+function describeIssue({ issue, links }, team, versions) {
   const pullRequests = links.map(({ pr }) => pr);
   const authors = new Set(pullRequests.map((pr) => pr.author?.login));
   const firstMerge = pullRequests.map((pr) => pr.mergedAt).sort()[0];
@@ -272,12 +300,15 @@ function describeIssue({ issue, links }, team, release) {
       people.set(login, person);
     }
   }
-  // The team named this version here, once it was out.
+  // The team named a version that has the work here, once it was out.
+  const released = pullRequests.flatMap((pr) => versions.get(pr.number));
   const announcement = issue.comments.nodes.find(
     (comment) =>
       isTeam(comment) &&
-      comment.createdAt >= release.releasedAt &&
-      comment.bodyText.includes(release.version)
+      released.some(
+        ({ version, at }) =>
+          comment.createdAt >= at && comment.bodyText.includes(version)
+      )
   );
   return {
     number: issue.number,
@@ -312,15 +343,10 @@ async function main() {
   if (repo.split("/").filter(Boolean).length !== 2)
     throw new Error("--repo must look like owner/name.");
   // Later commits matter too: something reverted after the release should not be announced.
-  const [released, since, releasedAt] = await Promise.all([
+  const [released, since] = await Promise.all([
     readCommits(`${from}..${to}`),
     readCommits(`${to}..HEAD`),
-    git("log", "-1", "--format=%cI", to, "--"),
   ]);
-  const release = {
-    version: to.slice(seriesOf(to)?.length ?? 0),
-    releasedAt: new Date(releasedAt).toISOString(),
-  };
   const laterReverts = since.filter(
     (commit) =>
       commit.body.includes("This reverts commit") ||
@@ -357,13 +383,24 @@ async function main() {
       mergedAt: pr.mergedAt,
       closes,
       commits,
+      releasedIn: versions.get(pr.number).map(({ tag }) => tag),
       revertedBy: commits.map((sha) => revertedBy.get(sha)).filter(Boolean),
     };
   };
   const linked = await linkIssues(repo, pullRequests);
+  const versions = new Map();
+  const needed = linked.flatMap(({ links }) =>
+    links.map(({ pr }) => pr.number)
+  );
+  await forEach(new Set(needed), async (number) => {
+    versions.set(
+      number,
+      await findVersions(commitsByPullRequest.get(number)[0])
+    );
+  });
   const issues = linked
     .map((entry) => ({
-      ...describeIssue(entry, team, release),
+      ...describeIssue(entry, team, versions),
       shippedIn: entry.links.map(describeLink),
     }))
     .filter((issue) => issue.people.length > 0 || issue.thumbsUp > 0);
@@ -391,7 +428,6 @@ async function main() {
       repo,
       from,
       to,
-      ...release,
       counts,
       issues,
       pullRequestsWithoutIssue,
