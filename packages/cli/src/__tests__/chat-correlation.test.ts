@@ -1,4 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
+import * as fs from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { chatCommand } from "../commands/chat.js";
@@ -7,7 +16,14 @@ const stdoutWrite = process.stdout.write;
 const stderrWrite = process.stderr.write;
 const token = process.env.LOBU_API_TOKEN;
 const idle = process.env.LOBU_CHAT_IDLE_TIMEOUT_MS;
+beforeEach(() => {
+  // A finished chat is remembered in the developer's own ~/.config/lobu.
+  spyOn(fs, "mkdir").mockResolvedValue(undefined);
+  spyOn(fs, "writeFile").mockResolvedValue(undefined);
+});
+
 afterEach(() => {
+  mock.restore();
   process.stdout.write = stdoutWrite;
   process.stderr.write = stderrWrite;
   process.exitCode = 0;

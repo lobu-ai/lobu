@@ -44,10 +44,11 @@ async function getLastThread(
   }
 }
 
+/** Remember the thread just used; `undefined` is the agent's default conversation. */
 async function setLastThread(
   context: string,
   agent: string,
-  threadId: string
+  threadId: string | undefined
 ): Promise<void> {
   let store: Record<string, string> = {};
   try {
@@ -56,7 +57,10 @@ async function setLastThread(
   } catch {
     // first-write or corrupt; reset
   }
-  store[`${context}|${agent}`] = threadId;
+  const key = `${context}|${agent}`;
+  if (store[key] === threadId) return;
+  if (threadId) store[key] = threadId;
+  else delete store[key];
   await mkdir(LOBU_CONFIG_DIR, { recursive: true });
   await writeFile(THREADS_FILE, JSON.stringify(store, null, 2), {
     mode: 0o600,
@@ -164,7 +168,7 @@ export async function chatCommand(
     if (!threadId) {
       console.error(
         chalk.dim(
-          `\n  No prior thread for ${agentId} in context ${contextName}; starting fresh.\n`
+          `\n  No saved thread for ${agentId} in context ${contextName}; using its default conversation.\n`
         )
       );
     }
@@ -181,12 +185,15 @@ export async function chatCommand(
       org,
     });
   } else {
+    // `forceNew` replaces the session but not its history, which is keyed by
+    // conversation. Only an unused thread starts without earlier messages.
+    const forceNew = options.new && !threadId;
     await sendViaApi(gatewayUrl, authToken, {
       agentId,
       message: prompt,
-      thread: threadId,
+      thread: forceNew ? randomUUID() : threadId,
       dryRun: options.dryRun,
-      forceNew: options.new && !threadId,
+      forceNew,
       json: options.json,
       contextName,
       org,
@@ -295,7 +302,6 @@ interface ApiSendOptions {
 interface ApiSession {
   agentId: string;
   token: string;
-  threadId?: string;
 }
 
 async function createSession(
@@ -337,17 +343,7 @@ async function createSession(
     process.exit(1);
   }
 
-  const session = (await createRes.json()) as {
-    agentId: string;
-    token: string;
-    threadId?: string;
-    thread?: string;
-  };
-  return {
-    agentId: session.agentId,
-    token: session.token,
-    threadId: session.threadId ?? session.thread,
-  };
+  return (await createRes.json()) as ApiSession;
 }
 
 async function sendViaApi(
@@ -400,8 +396,8 @@ async function sendViaApi(
     await streaming;
   }
 
-  if (opts.contextName && session.threadId) {
-    await setLastThread(opts.contextName, session.agentId, session.threadId);
+  if (opts.contextName && opts.agentId) {
+    await setLastThread(opts.contextName, opts.agentId, opts.thread);
   }
 }
 
