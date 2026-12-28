@@ -413,22 +413,23 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 			await_promise: true,
 			source_attribution: { agent_name: "Impersonated owner" },
 		});
-		const statusLine = panel.locator("#status-label");
-		await until(async () => {
-			const text = await statusLine.getAttribute("title");
+		// One row per agent; the one executing now is marked as working.
+		const working = panel.locator('#control-strip li[data-state="working"]');
+		const requester = working.locator(".control-name");
+		const requesterDetail = async () => (await requester.count()) === 1 ? requester.getAttribute("title") : null;
+		const activeText = await until(async () => {
+			const text = await requesterDetail();
 			return text?.includes("Managed agent: Research agent") ? text : undefined;
 		}, "authenticated agent visible in the actual extension sidepanel");
-		expect(await statusLine.textContent()).toContain("Browser in use · evaluate");
-		const activeText = await statusLine.getAttribute("title");
+		expect(await requester.textContent()).toBe("Research agent");
+		expect(await working.locator(".control-now").textContent()).toContain("Evaluate");
+		expect(await working.getByRole("button", { name: "Stop: Research agent" }).isEnabled()).toBe(true);
 		expect(activeText).toContain("via Registered MCP client");
 		expect(activeText).toContain("Executing on Selected browser");
 		expect(activeText).not.toContain("Impersonated owner");
 		expect((await inFlight).status).toBe("completed");
 		await until(
-			async () =>
-				(await statusLine.getAttribute("data-active")) === "false"
-					? true
-					: undefined,
+			async () => ((await working.count()) === 0 ? true : undefined),
 			"completion clears the control indicator",
 		);
 		sourceAttribution = requestSourceAttribution({
@@ -442,7 +443,7 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 			await_promise: true,
 		});
 		await until(async () => {
-			const text = await statusLine.getAttribute("title");
+			const text = await requesterDetail();
 			return text?.includes("MCP client: Registered MCP client") ? text : undefined;
 		}, "MCP-only requester has its own label");
 		expect((await clientFlight).status).toBe("completed");
@@ -812,7 +813,7 @@ it("keeps a connection on its own Chrome profile while another profile is online
 			const panel = await reopened.browser.newPage();
 			await panel.goto(`chrome-extension://${reopened.extensionId}/sidepanel.html`);
 			// renderHealth stamps the status line once it has read stored health.
-			await panel.locator("#status-label[data-active]").waitFor({ state: "attached" });
+			await panel.locator("#status-label[data-clickable]").waitFor({ state: "attached" });
 			const panelAllow = (await panel.locator("#health-action").isVisible())
 				&& (await panel.locator("#health-action").getAttribute("data-action")) === "allow-site";
 			await panel.close();
