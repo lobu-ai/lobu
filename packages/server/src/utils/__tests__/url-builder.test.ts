@@ -5,6 +5,7 @@ import {
   buildEntityUrl,
   buildProviderConnectUrl,
   buildProviderManagementUrl,
+  buildRequesterUrl,
   buildResourcePermalink,
   getPublicWebUrl,
 } from '../url-builder';
@@ -135,6 +136,32 @@ describe('buildAutomationUrl', () => {
     expect(buildAutomationUrl('acme/team', 7, 'https://app.lobu.com/lobu')).toBe(
       'https://app.lobu.com/acme%2Fteam/automations/7'
     );
+  });
+});
+
+describe('buildRequesterUrl', () => {
+  const link = (source: Parameters<typeof buildRequesterUrl>[1]) =>
+    buildRequesterUrl('acme', source, 9, 'https://app.lobu.com');
+  const client = { client_id: 'mcp client/1' };
+  const automation = { automation_id: 7 };
+
+  it('opens the page of the agent, then the MCP client, then the Automation', () => {
+    expect(link({ agent_id: 'agent/one', ...client, ...automation })).toBe(
+      'https://app.lobu.com/acme/agents/agent%2Fone'
+    );
+    expect(link({ agent_id: null, ...client, ...automation })).toBe(
+      'https://app.lobu.com/acme/agents/connected/mcp%20client%2F1'
+    );
+    expect(link({ agent_id: null, client_id: null, ...automation })).toBe(
+      'https://app.lobu.com/acme/automations/7'
+    );
+  });
+
+  it('falls back to the run when nobody is recorded, and needs a workspace', () => {
+    expect(link({ agent_id: null, client_id: null, automation_id: null })).toBe(
+      'https://app.lobu.com/acme/events?run_ids=9'
+    );
+    expect(buildRequesterUrl(null, client, 9, 'https://app.lobu.com')).toBeUndefined();
   });
 });
 
