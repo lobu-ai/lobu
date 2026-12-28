@@ -16,10 +16,20 @@ const stdoutWrite = process.stdout.write;
 const stderrWrite = process.stderr.write;
 const token = process.env.LOBU_API_TOKEN;
 const idle = process.env.LOBU_CHAT_IDLE_TIMEOUT_MS;
+let savedThreads: string | undefined;
 beforeEach(() => {
-  // A finished chat is remembered in the developer's own ~/.config/lobu.
+  savedThreads = undefined;
+  const readFile = fs.readFile;
+  spyOn(fs, "readFile").mockImplementation((async (path, options) => {
+    if (!String(path).endsWith("threads.json")) return readFile(path, options);
+    if (savedThreads === undefined) throw new Error("ENOENT");
+    return savedThreads;
+  }) as typeof fs.readFile);
+  // Keep the thread store across invocations without touching personal config.
   spyOn(fs, "mkdir").mockResolvedValue(undefined);
-  spyOn(fs, "writeFile").mockResolvedValue(undefined);
+  spyOn(fs, "writeFile").mockImplementation(async (_path, data) => {
+    savedThreads = String(data);
+  });
 });
 
 afterEach(() => {
@@ -45,6 +55,7 @@ async function runChat(
     new?: boolean;
     continue?: boolean;
     user?: string;
+    org?: string;
   } = {},
   staleTraffic = false
 ) {
@@ -265,6 +276,69 @@ describe("chat request correlation over HTTP", () => {
     );
     expect(result.stdout).toBe("PLATFORM ANSWER\n");
     expect(result.exitCode).toBe(0);
+  });
+
+  test("saved API threads stay in their organization when resuming or clearing", async () => {
+    const reply = (id: string): Event[] => [
+      { event: "complete", data: { messageId: id } },
+    ];
+    const first = await runChat(reply, { new: true, org: "synthetic-org-a" });
+    const second = await runChat(reply, { new: true, org: "synthetic-org-b" });
+    const threadA = first.requests[0]?.thread;
+    const threadB = second.requests[0]?.thread;
+    expect(threadA).toBeString();
+    expect(threadB).toBeString();
+    expect(threadA).not.toBe(threadB);
+
+    const resumedA = await runChat(reply, {
+      continue: true,
+      org: "synthetic-org-a",
+    });
+    const resumedB = await runChat(reply, {
+      continue: true,
+      org: "synthetic-org-b",
+    });
+    expect(resumedA.requests[0]?.thread).toBe(threadA);
+    expect(resumedB.requests[0]?.thread).toBe(threadB);
+
+    await runChat(reply, { org: "synthetic-org-a" });
+    const clearedA = await runChat(reply, {
+      continue: true,
+      org: "synthetic-org-a",
+    });
+    const preservedB = await runChat(reply, {
+      continue: true,
+      org: "synthetic-org-b",
+    });
+    expect(clearedA.requests[0]?.thread).toBeUndefined();
+    expect(preservedB.requests[0]?.thread).toBe(threadB);
+  });
+
+  test("saved API threads never become Slack destinations", async () => {
+    const reply = (id: string): Event[] => [
+      { event: "complete", data: { messageId: id } },
+    ];
+    const api = await runChat(reply, { new: true });
+    const apiThread = api.requests[0]?.thread;
+    expect(apiThread).toBeString();
+
+    const slack = await runChat(reply, {
+      user: "slack:synthetic-channel",
+      continue: true,
+    });
+    expect(slack.requests[0]?.slack).toEqual({ channel: "synthetic-channel" });
+
+    const threadedSlack = await runChat(reply, {
+      user: "slack:synthetic-channel",
+      continue: true,
+      thread: "1234567890.123456",
+    });
+    expect(threadedSlack.requests[0]?.slack).toEqual({
+      channel: "synthetic-channel",
+      thread: "1234567890.123456",
+    });
+    const resumed = await runChat(reply, { continue: true });
+    expect(resumed.requests[0]?.thread).toBe(apiThread);
   });
 });
 
