@@ -13,6 +13,7 @@
  *   also needs `isAuthenticated` (system/internal calls like reaction scripts).
  */
 
+import { roleForRequest } from '../auth/sso/access';
 import type { DbClient } from '../db/client';
 import type { ToolContext } from '../tools/registry';
 import { ToolUserError } from './errors';
@@ -26,19 +27,27 @@ const NO_RECORD_ACCESS = 'This record was not found in this workspace, or you do
 
 /**
  * Get the user's role in a workspace (organization).
- * Returns null if the user is not a member.
+ * Returns null if the user is not a member, or if they are the person behind
+ * this request and how they signed in does not open that workspace.
  */
 export async function getWorkspaceRole(
   sql: DbClient,
   orgId: string,
   userId: string
 ): Promise<string | null> {
-  const result = await sql`
-    SELECT role FROM "member"
-    WHERE "organizationId" = ${orgId} AND "userId" = ${userId}
+  const [row] = await sql`
+    SELECT m.role, o."ssoRequiredAt" FROM "member" m
+    JOIN organization o ON o.id = m."organizationId"
+    WHERE m."organizationId" = ${orgId} AND m."userId" = ${userId}
     LIMIT 1
   `;
-  return result.length > 0 ? (result[0].role as string) : null;
+  if (!row) return null;
+  return roleForRequest({
+    organizationId: orgId,
+    userId,
+    role: row.role as string,
+    ssoRequired: row.ssoRequiredAt !== null,
+  });
 }
 
 /**

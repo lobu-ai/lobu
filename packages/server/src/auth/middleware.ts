@@ -33,6 +33,8 @@ declare module 'hono' {
       activeOrganizationId?: string | null;
       /** Better Auth's creation-time column; see `isTokenDerivedSession`. */
       userAgent?: string | null;
+      /** Set by company sign-in; see `auth/sso/access.ts`. */
+      ssoProviderId?: string | null;
     } | null;
     organizationId: string | null;
     memberRole: string | null;
@@ -75,13 +77,27 @@ declare module 'hono' {
   }
 }
 
-/**
- * Middleware: Require valid session
- */
+/** Middleware: require a sign-in to the person's own Lobu account. */
 export async function requireAuth(c: Context<{ Bindings: Env }>, next: Next) {
+  return requireSession(c, next, {});
+}
+
+/**
+ * Middleware: require any sign-in, company sign-in included. The route must
+ * check every workspace it touches (`resolveSession`'s `workspaceScoped`).
+ */
+export async function requireWorkspaceAuth(c: Context<{ Bindings: Env }>, next: Next) {
+  return requireSession(c, next, { workspaceScoped: true });
+}
+
+async function requireSession(
+  c: Context<{ Bindings: Env }>,
+  next: Next,
+  options: { workspaceScoped?: boolean }
+) {
   const auth = await createAuth(c.env);
   try {
-    const session = await resolveSession(auth, c.req.raw.headers);
+    const session = await resolveSession(auth, c.req.raw.headers, options);
     if (!session || !session.user) {
       return c.json({ error: 'Unauthorized', message: 'Valid session required' }, 401);
     }
