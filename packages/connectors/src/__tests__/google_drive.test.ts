@@ -128,6 +128,10 @@ const contentBody = (text: string, status = 200): Route => (url) =>
     ? { status, text }
     : undefined;
 
+/** A refusal as Drive words it: a 403 whose meaning is in `reason`. */
+const driveError = (reason: string): string =>
+  JSON.stringify({ error: { code: 403, message: `Refused: ${reason}`, errors: [{ reason }] } });
+
 const fileGet = (file: Record<string, unknown>): Route => (url) =>
   url.pathname.includes('/files/') &&
   !url.pathname.endsWith('/export') &&
@@ -720,12 +724,12 @@ describe('GoogleDriveConnector sync content inlining', () => {
   });
 
   test('a failed content fetch degrades to metadata rather than failing the sync', async () => {
-    // One unreadable file must never take down a whole Drive sync.
+    // A file Drive will not hand over must never take down a whole Drive sync.
     const connector = new GoogleDriveConnector();
     const drive = fakeDrive([
       startToken('T'),
       filesList([{ files: [driveFile('a')] }]),
-      contentBody('nope', 500),
+      contentBody(driveError('cannotDownloadFile'), 403),
     ]);
     connector.client = () => drive.client;
 
@@ -1611,12 +1615,34 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
 });
 
 describe('GoogleDriveConnector content failure visibility', () => {
+  test('a rate-limited content read commits nothing, so the stored text stays', async () => {
+    // Drive answers a per-user rate limit with 403, like a permanent refusal.
+    const connector = new GoogleDriveConnector();
+    const drive = fakeDrive([
+      changesList([
+        { changes: [{ fileId: 'a', file: driveFile('a') }], newStartPageToken: 'T2' },
+      ]),
+      contentBody(driveError('userRateLimitExceeded'), 403),
+    ]);
+    connector.client = () => drive.client;
+
+    await expect(
+      runSync(connector, {
+        feedKey: 'files',
+        config: { include_content: true },
+        checkpoint: { page_token: 'T1' },
+        credentials: { accessToken: 'tok' },
+      })
+    ).rejects.toThrow('rate_limited');
+    expect(drive.trace.filter((call) => call === 'media')).toHaveLength(3);
+  });
+
   test('a failed export is recorded, not silently indistinguishable from no-text', async () => {
     const connector = new GoogleDriveConnector();
     const drive = fakeDrive([
       startToken('TOK'),
       filesList([{ files: [driveFile('doc', { mimeType: DOC_MIME, size: undefined })] }]),
-      contentBody('upstream exploded', 500),
+      contentBody(driveError('exportSizeLimitExceeded'), 403),
     ]);
     connector.client = () => drive.client;
 
@@ -1631,7 +1657,7 @@ describe('GoogleDriveConnector content failure visibility', () => {
     expect(meta.content_included).toBe(false);
     // A file that never changes again is never revisited, so without this the
     // miss is permanent AND invisible.
-    expect(meta.content_error).toContain('500');
+    expect(meta.content_error).toContain('exportSizeLimitExceeded');
   });
 
   test('a file with no text by design carries no content_error', async () => {

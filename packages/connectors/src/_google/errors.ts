@@ -9,7 +9,7 @@
  * so the distinction is read from those enums once, here, and passed on as a
  * code; nothing downstream re-matches message text.
  */
-import type { ActionResult } from '@lobu/connector-sdk';
+import type { ActionResult, HttpClient, HttpRequestInit } from '@lobu/connector-sdk';
 
 export type GoogleErrorCode =
   | 'rate_limited'
@@ -114,4 +114,29 @@ export function classifyGoogleError(status: number, bodyText: string): GoogleErr
   if (status === 400) return result('invalid_request');
   if (status >= 500) return result('server_error', true);
   return result('unknown');
+}
+
+const MAX_RATE_LIMIT_ATTEMPTS = 3;
+
+/**
+ * Send one request and classify a refusal. The SDK client retries 429 and 5xx
+ * itself and throws when that fails. Google also reports per-user rate limits
+ * as 403 `rateLimitExceeded`, which only the body identifies, so those are
+ * retried here.
+ */
+export async function requestGoogle(
+  http: HttpClient,
+  url: string,
+  init?: HttpRequestInit,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))
+): Promise<{ response: Response; error?: undefined } | { response?: undefined; error: GoogleError }> {
+  for (let attempt = 1; ; attempt++) {
+    const response = await http.raw(url, init);
+    if (response.ok) return { response };
+    const error = classifyGoogleError(response.status, await response.text());
+    if (response.status !== 403 || error.code !== 'rate_limited' || attempt === MAX_RATE_LIMIT_ATTEMPTS) {
+      return { error };
+    }
+    await sleep(2 ** attempt * 500);
+  }
 }

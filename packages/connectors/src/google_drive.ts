@@ -45,6 +45,7 @@ import { refusalResult } from './action-refusal';
 import { compileGoogleActions, executeGoogleAction, oauthScopes } from './_google/actions';
 import type { DiscoveryDocument } from './_google/discovery';
 import driveDiscovery from './_google/discovery/drive_v3.json';
+import { requestGoogle } from './_google/errors';
 import { GOOGLE_API_POLICIES } from './_google/policies';
 import { sourceFileAttachment } from './source-file-attachment';
 
@@ -986,12 +987,14 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
       };
     }
 
-    const response = await http.raw(request.url);
-    if (!response.ok) {
-      return {
-        ok: false,
-        error: `Drive ${exportMime ? 'files.export' : 'files.get'} error (${response.status}): ${await response.text()}`,
-      };
+    const { response, error } = await requestGoogle(http, request.url);
+    if (error) {
+      const failure = `Drive ${exportMime ? 'files.export' : 'files.get'} error (${error.status} ${error.code}): ${error.message}`;
+      // Drive refused for now, not for good. Fail the run, which leaves this
+      // page uncommitted for the next one: an envelope without the text would
+      // replace the stored text, and nothing would ever fetch it again.
+      if (error.retryable || error.code === 'quota_exhausted') throw new Error(failure);
+      return { ok: false, error: failure };
     }
 
     const raw = await response.text();
@@ -1108,8 +1111,8 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     let contentTruncated = false;
     let contentError: string | undefined;
 
-    // Content is best-effort: one unreadable file must not fail the whole sync,
-    // so a failed fetch degrades to metadata-only rather than throwing.
+    // Content is best-effort: a file Drive will not hand over must not fail the
+    // whole sync, so a refusal degrades to metadata-only rather than throwing.
     //
     // The failure is RECORDED rather than retried. A file that syncs once and
     // never changes again is never revisited, so a silent miss would be
