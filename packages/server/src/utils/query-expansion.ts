@@ -50,8 +50,7 @@ export function expandSearchQueries(
     maxVariants?: number;
   }
 ): { terms: string[]; namePhrases: string[] } {
-  // Terms keep the typed case: Postgres folds only ASCII in the C locale, so a
-  // lowercased `союз` would no longer equal an entity named `СОЮЗ`.
+  // Terms keep the typed case; the SQL that compares them folds both sides.
   const text = prompt.normalize('NFC');
   const queries: string[] = [text.trim()];
   const namePhrases: string[] = [];

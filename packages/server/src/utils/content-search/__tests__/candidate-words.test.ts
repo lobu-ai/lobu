@@ -113,4 +113,10 @@ describe('tsqueryTokens', () => {
     // A decomposed letter is the same word as its composed form.
     expect(tsqueryTokens('u\u0308ber')).toEqual(tsqueryTokens('über'));
   });
+
+  it('counts a word typed in two cases once', () => {
+    for (const query of ['çağrı ÇAĞRI', 'décision DÉCISION', 'işlem İŞLEM', 'Lobu lobu']) {
+      expect(tsqueryTokens(query), query).toHaveLength(1);
+    }
+  });
 });

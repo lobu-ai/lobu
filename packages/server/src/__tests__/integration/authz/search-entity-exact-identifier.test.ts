@@ -143,11 +143,18 @@ describe('search_memory > exact-identifier entity match', () => {
   });
 
   it('finds an entity with a non-ASCII name mentioned in a question', async () => {
-    for (const [name, question] of [
+    for (const [index, [name, question]] of [
       ['Çağrı Yılmaz', 'Who introduced us to Çağrı Yılmaz last week?'],
       ['ШКОЛА РАССВЕТ', 'When did we last meet ШКОЛА РАССВЕТ about the lease?'],
-    ]) {
-      const entity = await createTestEntity({ name, organization_id: orgId });
+      ['союз', 'Who knows СОЮЗ?'],
+      ['Işık Çınar', 'IŞIK ÇINAR'],
+      ['Ödeme', 'o\u0308deme'],
+    ].entries()) {
+      const entity = await createTestEntity({
+        name,
+        slug: `non-ascii-${index}`,
+        organization_id: orgId,
+      });
       const result = await search(
         { query: question, min_similarity: 1, include_content: false },
         {} as Parameters<typeof search>[1],

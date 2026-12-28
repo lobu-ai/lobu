@@ -57,24 +57,36 @@ export function wordSpellings(word: string): string[] {
     spellings.add(initial.toLocaleUpperCase(locale) + rest.join(''));
     spellings.add(lower.toLocaleUpperCase(locale));
   }
-  // Sorted, so one word typed in two cases yields one entry.
-  return [...spellings].sort();
+  return [...spellings];
 }
 
 /**
  * The words of a free-text query (letters, marks and digits of any script,
  * stopwords removed), each as its `wordSpellings` joined with `|`. One entry is
  * one query word however many spellings it has, so the word limit, the match
- * budget and the ranking count it once. Joined with ` | ` they form a tsquery
- * string callers bind to `to_tsquery('english', $N)`. No character kept inside
- * a spelling is tsquery syntax.
+ * budget and the ranking count it once. A word repeated in another case shares
+ * a spelling with the first and joins its entry. Joined with ` | ` the entries
+ * form a tsquery string callers bind to `to_tsquery('english', $N)`. No
+ * character kept inside a spelling is tsquery syntax.
  */
 export function tsqueryTokens(queryText: string): string[] {
-  return queryText
+  const words = queryText
     .normalize('NFC')
     .split(/[^\p{L}\p{M}\p{N}]+/u)
-    .filter((word) => word.length > 0 && !STOPWORDS_SET.has(word.toLowerCase()))
-    .map((word) => wordSpellings(word).join('|'));
+    .filter((word) => word.length > 0 && !STOPWORDS_SET.has(word.toLowerCase()));
+  const entries = new Set<Set<string>>();
+  const entryBySpelling = new Map<string, Set<string>>();
+  for (const word of words) {
+    const spellings = wordSpellings(word);
+    const known = spellings.find((spelling) => entryBySpelling.has(spelling));
+    const entry = (known !== undefined && entryBySpelling.get(known)) || new Set<string>();
+    entries.add(entry);
+    for (const spelling of spellings) {
+      entry.add(spelling);
+      entryBySpelling.set(spelling, entry);
+    }
+  }
+  return [...entries].map((entry) => [...entry].sort().join('|'));
 }
 
 /**

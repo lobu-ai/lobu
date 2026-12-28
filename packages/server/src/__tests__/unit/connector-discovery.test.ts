@@ -376,6 +376,8 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 					connectors: {
 						entries: [
 							{ id: "ledger", name: "Банковская выписка", description: "Ödeme listesi" },
+							// What is left of a decomposed `Ödeme` once its first letter is dropped.
+							{ id: "decoy", name: "deme" },
 						],
 					},
 				},
@@ -384,6 +386,7 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 		for (const q of ["выписка из банка", "o\u0308deme kaydı"]) {
 			const hits = await searchLiveConnectors(q, env, ctx, deps);
 			expect(hits.some((h) => h.includes("'ledger'"))).toBe(true);
+			expect(hits.some((h) => h.includes("'decoy'"))).toBe(false);
 		}
 	});
 
