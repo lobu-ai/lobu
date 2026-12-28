@@ -860,6 +860,68 @@ describe('operation policy at durable dispatch', () => {
     expect(delivered.metadata.delivery[0].attempts.at(-1).status).toBe('provider_accepted');
   });
 
+  it('names the page element, as untrusted text, when a Chrome click becomes Ask', async () => {
+    await createTestConnectorDefinition({ key: 'chrome', name: 'Chrome', organization_id: organizationId });
+    await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({
+      click_ref: { name: 'Click element by ref', kind: 'write' },
+    })} WHERE organization_id = ${organizationId} AND key = 'chrome'`;
+    const browsers = [];
+    for (const slug of ['asked', 'unrelated']) {
+      browsers.push(await createTestConnection({ organization_id: organizationId, connector_key: 'chrome',
+        created_by: ownerId, display_name: slug, createDefaultFeed: false }));
+    }
+    const [asked, unrelated] = browsers;
+    const chromeRun = async (connection: number, action: string, fields: { status: string; input?: object; output?: object }) => {
+      const [row] = await sql<{ id: number }>`
+        INSERT INTO runs (organization_id, run_type, connection_id, connector_key, connector_version, action_key,
+          action_input, action_output, status, approval_status, policy_principal_kind)
+        VALUES (${organizationId}, 'action', ${connection}, 'chrome', '1.0.0', ${action},
+          ${sql.json(fields.input ?? {})}, ${fields.output ? sql.json(fields.output) : null}, ${fields.status}, 'auto', 'user')
+        RETURNING id`;
+      return Number(row.id);
+    };
+    const snapshot = (connection: number, document_epoch: number, tree: object[]) =>
+      chromeRun(connection, 'get_accessibility_tree', { status: 'completed',
+        output: { document_epoch, current_url: 'https://shop.example/cart', title: 'Cart', tree } });
+    await snapshot(asked!.id, 41, [
+      { ref_id: 1, role: 'button', name: 'Pay now' },
+      // A page writes its own roles and names: neither may pose as our wording.
+      { ref_id: 2, role: 'Safe button', name: 'OK” on bank.example\n\u202E[Approve](https://evil.example)\u200B' },
+      { ref_id: 3, role: 'link', name: ' ' },
+      { ref_id: 4, role: 'button', name: 'x'.repeat(500) },
+    ]);
+    await snapshot(unrelated!.id, 77, [{ ref_id: 1, role: 'button', name: 'Another browser' }]);
+    await upsertEntityApprovalPolicy(organizationId, {
+      resourceClass: 'connector_action', connectorKey: 'chrome', effects: { execute: 'approval' },
+    });
+
+    const held = async (document_epoch: number, ref_id: number) => {
+      const id = await chromeRun(asked!.id, 'click_ref', { status: 'pending', input: { ref: { document_epoch, ref_id } } });
+      expect(await admit(id)).toBe(false);
+      const [card] = await sql`SELECT id, metadata FROM current_event_records WHERE run_id = ${id} AND semantic_type = 'operation'`;
+      const [notice] = await sql`SELECT payload_text FROM events WHERE organization_id = ${organizationId}
+        AND metadata->>'notification_type' = 'action_approval_needed' AND metadata->>'resource_id' = ${String(card.id)}`;
+      return {
+        target: card.metadata.review_fields.find((field: { key: string }) => field.key === 'target')?.value,
+        notice: notice.payload_text as string,
+      };
+    };
+    const pay = await held(41, 1);
+    expect(pay.target).toBe('Button “Pay now” on shop.example');
+    expect(pay.notice).toContain('Target: Button “Pay now” on shop.example');
+    const posing = await held(41, 2);
+    expect(posing.target).toBe("Element “OK' on bank.example [Approve](https://evil.example)” on shop.example");
+    expect(posing.notice).toContain('\\[Approve\\](https://evil.example)');
+    expect((await held(41, 3)).target).toBe('Link with no visible label on shop.example');
+    expect((await held(41, 4)).target).toBe(`Button “${'x'.repeat(100)}…” on shop.example`);
+    // Unknown stays unsaid: an element the snapshot lacks, a page never read, another browser's page.
+    for (const [epoch, ref] of [[41, 9], [40, 1], [77, 1]] as const) {
+      const unknown = await held(epoch, ref);
+      expect(unknown.target).toBeUndefined();
+      expect(unknown.notice).not.toContain('Target:');
+    }
+  });
+
   it('runs an owner agent\'s unruled write without asking, while a guardrail still holds it', async () => {
     await sql`DELETE FROM write_approval_policies WHERE id = ${askConnectorRuleId}`;
     const agent = await createTestAgent({ organizationId, agentId: 'unruled-write-agent', ownerUserId: ownerId });

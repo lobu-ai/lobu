@@ -60,6 +60,7 @@ import {
 	terminalizeInlineOperationRun,
 } from "../../../../operations/operation-run-card";
 import { ownerReviewAdapter, prepareOwnerReview, staleReview } from "../../../../operations/owner-review";
+import { describeReviewTarget } from "../../../../operations/review-target";
 import { executeHttpOperation } from "../../../../operations/execute-http-operation";
 import { prepareOperationFiles, resolveOperationFiles } from "../../../../operations/file-inputs";
 import { validateOperationInput } from "../../../../operations/input-validation";
@@ -1474,6 +1475,11 @@ export async function handleExecute(
 			properties: Object.fromEntries(Object.entries(review.fields).map(([key, value]) =>
 				[key, { type: "string", readOnly: true, "x-multiline": value.includes("\n") || value.length > 80 }])),
 		} : operation.input_schema ?? null;
+		const target = await describeReviewTarget(sql, connection.connector_key, {
+			organizationId: ctx.organizationId,
+			connectionId: connection.id,
+			input,
+		});
 		const { ownerSlug: orgSlug, baseUrl } = await getOrgUrlContext(ctx);
 		// The run, approval card, inbox and delivery task commit together. All writes
 		// run on `tx`; insertEvent threads it via options.sql, and
@@ -1540,6 +1546,7 @@ export async function handleExecute(
 						connection.display_name ?? connection.connector_key,
 						operation,
 						reviewInput,
+						target,
 					),
 					status: "pending_approval",
 					connection_name:
@@ -1572,7 +1579,7 @@ export async function handleExecute(
 				runId: createdRunId,
 				actionKey: operation.operation_key,
 				connectionName: connection.display_name ?? connection.connector_key,
-				operation: { name: operation.name, input: reviewInput },
+				operation: { name: operation.name, input: reviewInput, target },
 				exclusiveOwner: review?.owner,
 				eventId: Number(event.id),
 				approvalUrl,

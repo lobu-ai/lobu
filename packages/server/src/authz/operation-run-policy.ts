@@ -11,6 +11,7 @@ import { getOperationForConnection } from '../operations/connector-operations';
 import { operationCardLabel, supersedeActionEvent } from '../tools/admin/approval-events';
 import { ownerReviewAdapter, ownerReviewMatchesClaim, staleReview } from '../operations/owner-review';
 import { connectorApprovalMetadata } from '../operations/operation-run-card';
+import { describeReviewTarget } from '../operations/review-target';
 import { type ActionApprovalNotificationContext, notifyActionApprovalNeeded } from '../notifications/triggers';
 import { insertEvent } from '../utils/insert-event';
 import { allowlistRefusal, type ConnectorPolicyResult, connectorPolicyNoteSuffix, explainConnectorPolicy, runClearedHold, runsWithoutHold } from './connector-policy';
@@ -373,12 +374,17 @@ export async function applyRunConnectorPolicyAtClaim(params: {
     : null;
   if (!blocked && !resolved) throw new Error('Approval operation became unavailable during policy recheck');
   const connectionName = resolved?.connection.display_name ?? run.connector_key ?? 'Connection';
+  const target = resolved
+    ? await describeReviewTarget(sql, resolved.connection.connector_key, {
+      organizationId, connectionId: resolved.connection.id, input: run.action_input ?? {},
+    })
+    : null;
   const status = blocked ? 'rejected' : 'pending_approval';
   const title = (operation: string) => `${operation} — ${blocked ? 'blocked by policy' : 'pending approval'}`;
   const metadata = {
     policy: explainConnectorPolicy(quotaRefusal || needsReview ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
       { kind: run.policy_principal_kind, id: run.policy_principal_id })),
-    ...(resolved ? connectorApprovalMetadata(connectionName, resolved.operation, run.action_input ?? {}) : {}),
+    ...(resolved ? connectorApprovalMetadata(connectionName, resolved.operation, run.action_input ?? {}, target) : {}),
     ...(quotaCard ? { quota: quotaCard } : {}),
   };
   let cardId = await supersedeActionEvent(runId, organizationId, status, title, message, metadata, null, sql);
@@ -407,7 +413,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
       actionKey: resolved.operation.operation_key,
       connectionName,
       requesterUserId: context?.requesterUserId ?? run.created_by_user_id,
-      operation: { name: resolved.operation.name, input: run.action_input ?? {} },
+      operation: { name: resolved.operation.name, input: run.action_input ?? {}, target },
     }, sql);
   }
   return false;
