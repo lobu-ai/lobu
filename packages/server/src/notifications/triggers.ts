@@ -329,6 +329,7 @@ export function formatActionApprovalBody(params: {
 	connectionName?: string;
 	approvalUrl?: string;
 	details?: ActionApprovalDetails;
+	operation?: { target?: string | null } | null;
 }): string {
 	if (
 		params.details?.kind === "entity_field_change" ||
@@ -346,10 +347,13 @@ export function formatActionApprovalBody(params: {
 	const connLabel = params.connectionName
 		? ` on ${escapeMarkdownText(truncateNotificationLine(params.connectionName))}`
 		: "";
+	const targetLine = params.operation?.target
+		? `\n\nTarget: ${escapeMarkdownText(truncateNotificationLine(params.operation.target))}`
+		: "";
 	const urlLine = params.approvalUrl
 		? `\n\nReview: ${formatReviewLink(params.approvalUrl)}`
 		: "";
-	return `A queued action${connLabel} is waiting for your review.${urlLine}`;
+	return `A queued action${connLabel} is waiting for your review.${targetLine}${urlLine}`;
 }
 
 /**
@@ -511,6 +515,8 @@ export async function notifyActionApprovalNeeded(params: {
 		name: string;
 		/** The operation's input, rendered so the decision can be made from chat. */
 		input: Record<string, unknown>;
+		/** What the input's internal references point at; see `describeReviewTarget`. */
+		target: string | null;
 	} | null;
 }, transaction?: DbClient): Promise<void> {
 	const operation = params.operation ?? null;

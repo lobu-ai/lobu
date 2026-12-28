@@ -1,0 +1,35 @@
+/**
+ * What a held operation acts on, in words the person deciding it can judge.
+ *
+ * Some operations name their target only by an internal reference. The
+ * connector answers through its registered {@link ReviewTargetSource}; this
+ * module only collects the sources and never names a connector.
+ */
+import { chromeReviewTargetSource } from "../connectors/chrome-review-target";
+import type { DbClient } from "../db/client";
+
+export interface ReviewTargetCall {
+	organizationId: string;
+	connectionId: number;
+	input: Record<string, unknown>;
+}
+
+export interface ReviewTargetSource {
+	connectorKey: string;
+	/** One plain-text line, or null when the target is unknown. Reads stored data only: callers may hold a row lock. */
+	reviewTarget(sql: DbClient, call: ReviewTargetCall): Promise<string | null>;
+}
+
+// Read at call time, so importing this module never depends on a source's module having finished loading.
+function sources(): ReviewTargetSource[] {
+	return [chromeReviewTargetSource];
+}
+
+export async function describeReviewTarget(
+	sql: DbClient,
+	connectorKey: string,
+	call: ReviewTargetCall,
+): Promise<string | null> {
+	const source = sources().find((candidate) => candidate.connectorKey === connectorKey);
+	return source ? source.reviewTarget(sql, call) : null;
+}

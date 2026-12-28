@@ -9,6 +9,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { generateSecureToken, hashToken } from "../../auth/oauth/utils";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import { createConnectorOperationRun } from "../../runs/queue-service";
+import { executeTool } from "../../tools/execute";
 import { ensureLiveBrowserProfile } from "../../utils/live-browser-profile";
 import { compileConnectorSource, extractConnectorMetadata } from "../../utils/connector-compiler";
 import { dispatchChromeActionToExtension } from "../../worker-api/dispatch-chrome-action";
@@ -244,7 +245,7 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 			browser.route("https://fixture.example/**", (route) =>
 				route.fulfill({
 					contentType: "text/html",
-					body: '<!doctype html><title>Gateway browser fixture</title><button id="increment" onclick="this.textContent=++window.clicks">Increment</button><script>window.clicks=0</script>',
+					body: '<!doctype html><title>Gateway browser fixture</title><button id="increment" onclick="this.textContent=++window.clicks">Increment</button><button id="pay" onclick="window.paid++">Pay now</button><button id="icon"><svg width="10" height="10"></svg></button><script>window.clicks=0;window.paid=0</script>',
 				}),
 			),
 	});
@@ -351,6 +352,56 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 			"completed",
 		);
 		expect(shared.action_output.value).toBe(1);
+		// A held click names its element only by snapshot reference, so the person
+		// deciding it must be told what that reference points at.
+		const page = (expression: string) => action("evaluate", { tab_id: tabId, expression });
+		const snapshot = async () => (await action("get_accessibility_tree", { tab_id: tabId })).action_output as {
+			document_epoch: number;
+			tree: Array<{ ref_id: number; id?: string }>;
+		};
+		await upsertEntityApprovalPolicy(org.id, {
+			resourceClass: "connector_action", connectionId, operationKey: "chrome::click_ref", effects: { execute: "approval" },
+		});
+		const callAs = (operationInput: Record<string, unknown>, caller: { isAgent: boolean }) =>
+			executeTool("manage_operations", operationInput, {} as never, {
+				organizationId: org.id, userId: user.id, memberRole: "owner", isAuthenticated: true, tokenType: caller.isAgent ? "oauth" : "session", scopedToOrg: true,
+				requestedAgentId: null, clientId: null, baseUrl: "https://gateway.example.test",
+				agentId: caller.isAgent ? "synthetic-controller" : null, scopes: ["mcp:read", "mcp:write", "mcp:admin"],
+			} as never) as Promise<Record<string, any>>;
+		const holdClick = async (seen: Awaited<ReturnType<typeof snapshot>>, elementId: string) => {
+			const ref_id = seen.tree.find((item) => item.id === elementId)!.ref_id;
+			const held = await callAs({ action: "execute", connection_id: connectionId, operation_key: "click_ref",
+				input: { tab_id: tabId, ref: { document_epoch: seen.document_epoch, ref_id } } }, { isAgent: true });
+			expect(held, JSON.stringify(held)).toMatchObject({ status: "pending_approval" });
+			const [card] = await sql`SELECT metadata->'review_fields' AS review_fields FROM current_event_records
+				WHERE run_id = ${held.run_id} AND interaction_type = 'approval'`;
+			const [notice] = await sql`SELECT payload_text FROM events
+				WHERE organization_id = ${org.id} AND metadata->>'resource_id' = ${String(held.event_id)}`;
+			return { runId: held.run_id as number, fields: card.review_fields, notice: notice.payload_text as string };
+		};
+		const settle = (runId: number) => until(async () => {
+			const [row] = await sql`SELECT status, error_message FROM runs WHERE id = ${runId}`;
+			return ["completed", "failed"].includes(row.status) ? row : undefined;
+		}, "approved click completion");
+
+		const pay = await holdClick(await snapshot(), "pay");
+		expect(pay.fields).toContainEqual({ key: "target", value: "Button “Pay now” on fixture.example" });
+		expect(pay.notice).toContain("Button “Pay now” on fixture.example");
+		await callAs({ action: "approve", run_id: pay.runId }, { isAgent: false });
+		expect(await settle(pay.runId)).toMatchObject({ status: "completed" });
+		expect((await page("window.paid")).action_output.value).toBe(1);
+
+		const icon = await holdClick(await snapshot(), "icon");
+		expect(icon.fields).toContainEqual({ key: "target", value: "Button with no visible label on fixture.example" });
+
+		// The page relabels the button while the approval waits: what was approved
+		// is no longer there, so the click must not land.
+		const relabelled = await holdClick(await snapshot(), "pay");
+		await page('document.querySelector("#pay").textContent = "Delete account"');
+		await callAs({ action: "approve", run_id: relabelled.runId }, { isAgent: false });
+		expect((await settle(relabelled.runId)).error_message).toContain("stale ref");
+		expect((await page("window.paid")).action_output.value).toBe(1);
+
 		// The real worker receives server-owned provenance and the real sidepanel
 		// shows it while an admitted tool is executing, then clears on completion.
 		const panel = await selected.browser.newPage();

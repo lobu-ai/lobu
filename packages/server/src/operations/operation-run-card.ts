@@ -18,6 +18,8 @@ export function connectorApprovalMetadata(
 	connectionName: string,
 	operation: Pick<OperationDescriptor, "name" | "annotations">,
 	input: Record<string, unknown>,
+	/** What the input's internal references point at; see `describeReviewTarget`. */
+	target: string | null,
 ) {
 	return {
 		...approvalContext(
@@ -33,6 +35,7 @@ export function connectorApprovalMetadata(
 			{ key: "resource", value: "Connector operation" },
 			{ key: "connection", value: connectionName },
 			{ key: "operation", value: operation.name },
+			...(target ? [{ key: "target", value: target }] : []),
 			...Object.entries(input).map(([key, value]) => ({
 				key: `input_${key}`,
 				value: value != null && isSecretKey(key) ? REDACTED_SENTINEL : deepRedactSecrets(value),
