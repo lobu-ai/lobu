@@ -36,16 +36,45 @@ const STOPWORDS = [
 const STOPWORDS_SET = new Set(STOPWORDS);
 
 /**
- * The clean words of a free-text query (`[a-z0-9]+`, stopwords removed).
- * Joined with ` | ` they form a tsquery string callers bind to
- * `to_tsquery('english', $N)`. The characters kept cannot form tsquery syntax.
+ * The spellings stored text or `events.search_tsv` can hold for a word.
+ *
+ * Clusters use the C locale, where ILIKE and the text-search parser fold ASCII
+ * only: a document's `Договор`, `ÇÖZÜM` and `İşlem` are indexed with those
+ * capitals, and a lowercased query word never equals them. An ASCII word has
+ * one spelling. Any other word is searched as typed, lowercase, capitalized
+ * and uppercase, in the default casing and in Turkish, which pairs i with İ
+ * and ı with I.
+ */
+export function wordSpellings(word: string): string[] {
+  const isAscii = Buffer.byteLength(word) === word.length;
+  if (isAscii) return [word.toLowerCase()];
+  const spellings = new Set([word]);
+  for (const locale of ['en', 'tr']) {
+    // Outside Turkish `İ` lowercases to `i` plus a combining dot.
+    const lower = word.toLocaleLowerCase(locale).replaceAll('i\u0307', 'i');
+    const [initial = '', ...rest] = lower;
+    spellings.add(lower);
+    spellings.add(initial.toLocaleUpperCase(locale) + rest.join(''));
+    spellings.add(lower.toLocaleUpperCase(locale));
+  }
+  // Sorted, so one word typed in two cases yields one entry.
+  return [...spellings].sort();
+}
+
+/**
+ * The words of a free-text query (letters, marks and digits of any script,
+ * stopwords removed), each as its `wordSpellings` joined with `|`. One entry is
+ * one query word however many spellings it has, so the word limit, the match
+ * budget and the ranking count it once. Joined with ` | ` they form a tsquery
+ * string callers bind to `to_tsquery('english', $N)`. No character kept inside
+ * a spelling is tsquery syntax.
  */
 export function tsqueryTokens(queryText: string): string[] {
   return queryText
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]+/g, ' ')
-    .split(/\s+/)
-    .filter((t) => t.length > 0 && !STOPWORDS_SET.has(t));
+    .normalize('NFC')
+    .split(/[^\p{L}\p{M}\p{N}]+/u)
+    .filter((word) => word.length > 0 && !STOPWORDS_SET.has(word.toLowerCase()))
+    .map((word) => wordSpellings(word).join('|'));
 }
 
 /**
@@ -91,7 +120,7 @@ export interface QueryWordFrequency {
   token: string;
   /** The word's english lexemes; empty for a word the parser drops. */
   lexemes: string[];
-  /** Highest share of rows holding one of its lexemes, if any is a most-common element. */
+  /** Summed share of its lexemes if any is a most-common element, others at the default. */
   frequency: number | null;
   /** Lowest share among the most-common elements; null when the column has no statistics. */
   floor_frequency: number | null;
@@ -134,7 +163,7 @@ export function selectCandidateWords(
     seen.add(key);
     estimated.push({
       token: word.token,
-      rows: (word.frequency ?? unlistedFrequency) * stats.total_rows,
+      rows: (word.frequency ?? unlistedFrequency * word.lexemes.length) * stats.total_rows,
       position: estimated.length,
     });
   }

@@ -50,34 +50,39 @@ export function expandSearchQueries(
     maxVariants?: number;
   }
 ): { terms: string[]; namePhrases: string[] } {
-  const queries: string[] = [prompt.trim()];
-  const namePhrases = new Set<string>();
+  // Terms keep the typed case: Postgres folds only ASCII in the C locale, so a
+  // lowercased `союз` would no longer equal an entity named `СОЮЗ`.
+  const text = prompt.normalize('NFC');
+  const queries: string[] = [text.trim()];
+  const namePhrases: string[] = [];
 
-  const properNounMatches = prompt.matchAll(/\b[A-Z][a-z0-9]+(?:\s+[A-Z][a-z0-9]+|-[A-Za-z0-9]+){0,3}\b/g);
+  // Letters of any script: `\b` and `[A-Z]` would cut `Şişecam` or skip `Яндекс`.
+  const properNounMatches = text.matchAll(
+    /(?<![\p{L}\p{M}\p{N}_])\p{Lu}[\p{Ll}\p{M}\p{N}]+(?:\s+\p{Lu}[\p{Ll}\p{M}\p{N}]+|-[\p{L}\p{M}\p{N}]+){0,3}(?![\p{L}\p{M}\p{N}_])/gu
+  );
   for (const { 0: match, index } of properNounMatches) {
     if (QUESTION_WORDS.has(match.toLowerCase())) continue;
     queries.push(match);
     // Sentence-initial capitalization alone is weak evidence of a name.
-    if (index !== 0 || match.includes(' ')) namePhrases.add(match.toLowerCase());
+    if (index !== 0 || match.includes(' ')) namePhrases.push(match);
   }
 
-  const lowerTokens = prompt
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter((token) => token.length >= 3 && !QUESTION_WORDS.has(token));
+  const tokens = text
+    .split(/[^\p{L}\p{M}\p{N}]+/u)
+    .filter((token) => token.length >= 3 && !QUESTION_WORDS.has(token.toLowerCase()));
 
-  if (lowerTokens.length > 0) {
-    namePhrases.add(lowerTokens.join(' '));
+  if (tokens.length > 0) {
+    namePhrases.push(tokens.join(' '));
   }
 
-  for (let i = 0; i < lowerTokens.length - 1; i += 1) {
-    namePhrases.add(`${lowerTokens[i]} ${lowerTokens[i + 1]}`);
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    namePhrases.push(`${tokens[i]} ${tokens[i + 1]}`);
   }
 
   // Proper names, the question stripped of filler and adjacent pairs can
   // identify part of a name. Isolated words left over from a longer question
   // need a complete name or identifier match.
-  const terms = dedupe([...queries, ...namePhrases, ...lowerTokens]).slice(0, options?.maxVariants ?? 8);
-  return { terms, namePhrases: terms.slice(1).filter(term => namePhrases.has(term.toLowerCase())) };
+  const terms = dedupe([...queries, ...namePhrases, ...tokens]).slice(0, options?.maxVariants ?? 8);
+  const phraseKeys = new Set(namePhrases.map((phrase) => phrase.toLowerCase()));
+  return { terms, namePhrases: terms.slice(1).filter(term => phraseKeys.has(term.toLowerCase())) };
 }

@@ -369,6 +369,24 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 		expect(hits.some((h) => h.includes("'google.calendar'"))).toBe(true);
 	});
 
+	it("finds a connector whose name has non-ASCII letters", async () => {
+		const deps = makeDeps({
+			catalog: {
+				catalogs: {
+					connectors: {
+						entries: [
+							{ id: "ledger", name: "Банковская выписка", description: "Ödeme listesi" },
+						],
+					},
+				},
+			},
+		});
+		for (const q of ["выписка из банка", "o\u0308deme kaydı"]) {
+			const hits = await searchLiveConnectors(q, env, ctx, deps);
+			expect(hits.some((h) => h.includes("'ledger'"))).toBe(true);
+		}
+	});
+
 	it("drops stopword-only queries so filler words don't match every connector", async () => {
 		// "connect a source" is all stopwords → no token → no match (else it would
 		// spuriously match on the word 'connect' inside connector descriptions).

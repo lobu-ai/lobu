@@ -238,6 +238,94 @@ describe('recall query budget', () => {
     }
   });
 
+  it('finds words with non-ASCII letters by exact and candidate search, whatever their case', async () => {
+    // Words apart from each other, so only the word index can match them: the
+    // substring arm needs the whole query verbatim.
+    const org = await createTestOrganization({ name: 'Recall Unicode Org' });
+    const documents = {
+      turkish: 'Şirket çalışanlarına ödeme yapıldı. İşlem için sözleşme aranıyor.',
+      russian: 'Договор аренды подписан. Оплата ежемесячно.',
+      german: 'Übersicht der Verträge und die Kündigungsfrist.',
+      hindi: 'किराया समझौता मार्च में नवीनीकृत होगा।',
+      chinese: '合同 编号 甲方',
+      english: 'The lease renewal is due in March.',
+      // Long enough for recall to return the passage around the match.
+      long: `${'Filler sentence. '.repeat(400)}Поставщик изменил тариф.${' More filler.'.repeat(400)}`,
+    };
+    for (const [key, content] of Object.entries(documents)) {
+      await insertEvent({
+        entityIds: [],
+        organizationId: org.id,
+        originId: `recall-unicode-${key}`,
+        title: `Recall ${key}`,
+        content,
+        occurredAt: new Date('2026-01-01T00:00:00Z'),
+        semanticType: 'content',
+        originType: 'content',
+      });
+    }
+    const embedding = Array.from({ length: 768 }, (_, i) => (i === 0 ? 1 : 0));
+    for (const [query, key] of [
+      ['sözleşme ödeme', 'turkish'],
+      ['şirket sözleşme', 'turkish'],
+      ['SÖZLEŞME ÖDEME', 'turkish'],
+      ['işlem', 'turkish'],
+      ['оплата договор', 'russian'],
+      ['ДОГОВОР', 'russian'],
+      ['kündigungsfrist übersicht', 'german'],
+      ['समझौता मार्च', 'hindi'],
+      ['合同', 'chinese'],
+      ['renewal lease', 'english'],
+      ['поставщик', 'long'],
+    ]) {
+      for (const recall of [false, true]) {
+        const result = await searchContentByText(query, {
+          read_restrictions: [],
+          organization_id: org.id,
+          limit: 5,
+          sort_by: 'score',
+          include_total: false,
+          approximate_candidate_search: recall,
+          include_recall_snippet: recall,
+          ...(recall ? { query_embedding: embedding } : {}),
+        });
+        expect.soft(
+          result.content.map((row) => row.origin_id),
+          `${recall ? 'Candidate recall' : 'Exact search'} for ${query}`
+        ).toEqual([`recall-unicode-${key}`]);
+        if (recall && key === 'long') {
+          expect.soft(result.content[0]?.recall_snippet).toContain('Поставщик изменил тариф');
+        }
+      }
+    }
+  });
+
+  it('ranks a word with non-ASCII letters like an equally rare ASCII word', async () => {
+    const org = await createTestOrganization({ name: 'Recall Unicode Rank Org' });
+    for (const word of ['Договор', 'lease']) {
+      await insertEvent({
+        entityIds: [],
+        organizationId: org.id,
+        originId: `recall-unicode-rank-${word}`,
+        title: 'Notes',
+        content: `${word} signed yesterday`,
+        occurredAt: new Date('2026-01-01T00:00:00Z'),
+        semanticType: 'content',
+        originType: 'content',
+      });
+    }
+    const { content } = await searchContentByText('договор lease', {
+      read_restrictions: [],
+      organization_id: org.id,
+      limit: 5,
+      sort_by: 'score',
+      include_total: false,
+    });
+    expect(content).toHaveLength(2);
+    expect(content[0]?.combined_score).toBeGreaterThan(0);
+    expect(content[1]?.combined_score).toBeCloseTo(content[0]?.combined_score ?? 0, 6);
+  });
+
   it('matches substring punctuation literally in exact search and candidate recall', async () => {
     const org = await createTestOrganization({ name: 'Recall Literal Substring Org' });
     const markers = ['%__', '!%__', '\\%__'];

@@ -45,6 +45,7 @@ import {
   connectionLinkedToBusinessEntitySql,
 } from '../authz/channel-about';
 import { entityLinkMatchSql, searchContentByText } from '../utils/content-search';
+import { wordSpellings } from '../utils/content-search/fts';
 import {
   INTERNAL_OPS_EXCLUSION_SQL,
   operationalTrailExclusionSql,
@@ -1789,8 +1790,8 @@ async function readConversationSnippets(
   // "revenue?") survives as an unmatchable term that both defeats the stopword
   // filter and makes the ILIKE miss. Tokens are alphanumeric, so no LIKE
   // metacharacter (`%` `_` `\`) can appear and no escaping is needed.
-  const terms = (query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
-    .filter((t) => t.length > 2 && !RECALL_STOPWORDS.has(t))
+  const terms = (query.normalize('NFC').match(/[\p{L}\p{M}\p{N}]+/gu) ?? [])
+    .filter((t) => t.length > 2 && !RECALL_STOPWORDS.has(t.toLowerCase()))
     .slice(0, 8);
 
   // (connection_id, channel_id) pairs the agent can see. A binding's channel_id
@@ -1805,7 +1806,8 @@ async function readConversationSnippets(
   // No distinctive term → recency fallback (all channels), else AND of ILIKEs.
   let termFilter = sql`TRUE`;
   terms.forEach((t, i) => {
-    const clause = sql`cm.text ILIKE ${`%${t}%`}`;
+    const patterns = pgTextArray(wordSpellings(t).map((spelling) => `%${spelling}%`));
+    const clause = sql`cm.text ILIKE ANY(${patterns}::text[])`;
     termFilter = i === 0 ? clause : sql`${termFilter} AND ${clause}`;
   });
 

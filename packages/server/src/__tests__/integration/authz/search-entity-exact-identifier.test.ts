@@ -142,6 +142,21 @@ describe('search_memory > exact-identifier entity match', () => {
     expect(recovered.matches).toEqual(direct.matches);
   });
 
+  it('finds an entity with a non-ASCII name mentioned in a question', async () => {
+    for (const [name, question] of [
+      ['Çağrı Yılmaz', 'Who introduced us to Çağrı Yılmaz last week?'],
+      ['ШКОЛА РАССВЕТ', 'When did we last meet ШКОЛА РАССВЕТ about the lease?'],
+    ]) {
+      const entity = await createTestEntity({ name, organization_id: orgId });
+      const result = await search(
+        { query: question, min_similarity: 1, include_content: false },
+        {} as Parameters<typeof search>[1],
+        ctxFor(orgId, userId)
+      );
+      expect.soft(result.matches.map((m) => m.id), question).toEqual([entity.id]);
+    }
+  });
+
   it('bounds database round trips on a miss regardless of the number of fuzzy variants', async () => {
     const sql = getDb() as unknown as postgres.Sql;
     const countStatements = async (query: string) => {
