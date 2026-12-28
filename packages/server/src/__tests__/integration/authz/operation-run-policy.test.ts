@@ -46,7 +46,7 @@ let ownerId: string;
 let askConnectorRuleId: number;
 
 async function approvalNotifications() {
-  return sql`SELECT e.id, e.metadata, e.payload_data FROM events e
+  return sql`SELECT e.id, e.title, e.metadata, e.payload_data FROM events e
     JOIN notification_targets t ON t.event_id = e.id
     WHERE e.organization_id = ${organizationId} AND t.user_id = ${ownerId}
       AND e.metadata->>'notification_type' = 'action_approval_needed'`;
@@ -670,6 +670,8 @@ describe('operation policy at durable dispatch', () => {
     expect(await sql`SELECT id FROM events WHERE id = ${original.id}`).toHaveLength(1);
     const notifications = await approvalNotifications();
     expect(notifications).toHaveLength(1);
+    // The declared name, never the operation key.
+    expect(notifications[0].title).toBe('Action "Perform" needs approval');
     expect(notifications[0].metadata).toMatchObject({
       resource_id: String(current.id),
       delivery_request: { context: { decisionRunId: id }, targets: [] },

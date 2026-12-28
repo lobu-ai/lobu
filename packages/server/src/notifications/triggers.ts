@@ -181,7 +181,7 @@ function formatIdentityChangeTitle(
 }
 
 export function formatActionApprovalTitle(
-	actionKey: string,
+	actionName: string,
 	details?: ActionApprovalDetails,
 ): string {
 	if (details?.kind === "entity_field_change") {
@@ -200,7 +200,7 @@ export function formatActionApprovalTitle(
 			? `Review deleting ${entityLabel}`
 			: `Review creating ${entityLabel}`;
 	}
-	return `Action "${actionKey}" needs approval`;
+	return `Action "${actionName}" needs approval`;
 }
 
 /**
@@ -542,7 +542,7 @@ export async function notifyActionApprovalNeeded(params: {
 		});
 		return {
 			type: "action_approval_needed",
-			title: formatActionApprovalTitle(params.actionKey, params.details),
+			title: formatActionApprovalTitle(operation?.name ?? params.actionKey, params.details),
 			body: formatActionApprovalBody(params),
 			// Native decisions retain their structured evidence and server-owned run id.
 			...(operation
