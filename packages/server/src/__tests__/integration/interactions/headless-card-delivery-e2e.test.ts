@@ -27,7 +27,7 @@ import {
 } from "@lobu/core";
 import { TURN_INPUT_RUN_HEADER } from "@lobu/core/agent-tooling";
 import type { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-node";
-import { getDb } from "../../../db/client";
+import { getDb, getDbListener } from "../../../db/client";
 import { agentTurnTokenScope } from "../../../gateway/orchestration/deployment-identity";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ApiPlatform } from "../../../gateway/api/platform";
@@ -299,7 +299,13 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
     clientPod.addConnection(conversationId, {
       writeSSE: ({ event, data }) => events.push({ event, data: JSON.parse(data) }),
     });
+    // Queue wakeups for `complete` reach a pod over the same listener socket.
+    let announceComplete: () => void = () => undefined;
+    const completeAnnounced = new Promise<void>((resolve) => { announceComplete = resolve; });
+    const wakeup = await getDbListener().listen("test_complete_row", () => announceComplete());
     try {
+      // Reply text still being published when the file is uploaded.
+      for (let i = 0; i < 200; i++) void workerPod.broadcast("another-conversation", "output", { i });
       const apiPlatform = new ApiPlatform();
       await apiPlatform.initialize({
         getInteractionService: () => new InteractionService(),
@@ -321,9 +327,10 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
         body: form,
       });
       expect(res.status).toBe(200);
-      // The notice must arrive on its own, before any `thread_response` row is
-      // consumed: `lobu chat` closes its stream on `complete`.
-      await vi.waitFor(() => expect(events).toHaveLength(1));
+      // The turn finishes as soon as the upload returns. `lobu chat` closes its
+      // stream on `complete`, so the notice must already have been published.
+      await sql`SELECT pg_notify('test_complete_row', '')`;
+      await completeAnnounced;
 
       const consumer = new UnifiedThreadResponseConsumer(
         { start: vi.fn(), stop: vi.fn(), createQueue: vi.fn(), work: vi.fn() } as never,
@@ -344,6 +351,7 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
         messageId, platform: "api", fileId: "artifact-1", name: "report.csv", permalink, size: 4,
       });
     } finally {
+      await wakeup.unlisten();
       await Promise.all(fanouts.map((fanout) => fanout.stop()));
     }
   });

@@ -94,7 +94,7 @@ async function notifyFileDelivered(
   const messageId = turn
     ? (await resolveTurnInitiatingInput(turn)).messageId
     : worker.messageId;
-  platform.notifyFileDelivered({
+  await platform.notifyFileDelivered({
     conversationId: worker.conversationId,
     messageId,
     file,

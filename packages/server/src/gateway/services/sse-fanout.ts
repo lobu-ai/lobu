@@ -131,8 +131,8 @@ export class SseFanout {
   }
 
   /** Publish a locally-broadcast event to peer replicas. */
-  private publish(agentId: string, entry: SseEvent): void {
-    this.send({
+  private publish(agentId: string, entry: SseEvent): Promise<void> {
+    return this.send({
       kind: "event",
       origin: this.origin,
       agentId,
@@ -144,23 +144,24 @@ export class SseFanout {
 
   /** Tell peer replicas to purge a closed session's connections + backlog. */
   private publishClose(agentId: string, reason: string): void {
-    this.send({ kind: "close", origin: this.origin, agentId, reason });
+    void this.send({ kind: "close", origin: this.origin, agentId, reason });
   }
 
-  private send(message: FanoutMessage): void {
-    if (this.stopped) return;
+  /** Resolves once this message was sent or given up on; never rejects. */
+  private send(message: FanoutMessage): Promise<void> {
+    if (this.stopped) return Promise.resolve();
     let payload: string;
     try {
       payload = JSON.stringify(message);
     } catch {
-      return; // non-serializable payload; local delivery already happened
+      return Promise.resolve(); // non-serializable payload; local delivery already happened
     }
     if (Buffer.byteLength(payload, "utf8") > MAX_PAYLOAD_BYTES) {
       incrementCounter("lobu_sse_fanout_oversize_total");
       logger.warn(
         `SSE fan-out skipped oversized "${message.kind === "event" ? message.event : "close"}" for ${message.agentId} (local-only delivery)`
       );
-      return;
+      return Promise.resolve();
     }
     // Serialize sends so NOTIFYs leave in broadcast order even over the
     // connection pool; catch per-link so one failure can't poison the chain.
@@ -173,6 +174,7 @@ export class SseFanout {
         logger.debug(`SSE fan-out NOTIFY failed: ${(err as Error).message}`);
       }
     });
+    return this.tail;
   }
 
   /** Apply a peer's message to this pod's local state. */

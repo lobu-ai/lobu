@@ -194,7 +194,7 @@ export interface PlatformAdapter {
    * Tell the conversation's client that a file was delivered. Only a platform
    * whose upload does not itself post the file into the conversation needs it.
    */
-  notifyFileDelivered?(delivery: FileDelivery): void;
+  notifyFileDelivered?(delivery: FileDelivery): Promise<void>;
 
   /**
    * Get the response renderer for this platform.

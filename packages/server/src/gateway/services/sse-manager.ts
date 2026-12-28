@@ -51,7 +51,8 @@ export interface SseEvent {
  * call sites.
  */
 interface SseFanoutPublisher {
-  event(agentId: string, entry: SseEvent): void;
+  /** Resolves once the event was handed to the transport; never rejects. */
+  event(agentId: string, entry: SseEvent): Promise<void>;
   close(agentId: string, reason: string): void;
 }
 
@@ -138,12 +139,15 @@ export class SseManager {
    * thread_response rows are claimed by whichever replica is free
    * (SKIP-LOCKED), independent of the ClientIP affinity that pins the
    * client's SSE to one pod. No-op (local-only) when no publisher is wired.
+   *
+   * Await the result only when the event must leave this pod before later work
+   * that another pod may announce; every other caller can ignore it.
    */
-  broadcast(agentId: string, event: string, data: unknown): void {
+  broadcast(agentId: string, event: string, data: unknown): Promise<void> {
     const entry: SseEvent = { event, data, timestamp: this.mintTimestamp() };
     this.rememberEvent(agentId, entry);
     this.writeToConnections(agentId, entry);
-    this.publisher?.event(agentId, entry);
+    return this.publisher?.event(agentId, entry) ?? Promise.resolve();
   }
 
   /**

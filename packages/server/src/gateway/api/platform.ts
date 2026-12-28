@@ -180,13 +180,14 @@ export class ApiPlatform implements PlatformAdapter {
    * The API client never sees an uploaded file unless it is told: unlike a chat
    * platform, uploading here only stores the file behind a signed link.
    *
-   * Broadcast during the upload call, not queued like a card: a queued row that
-   * a non-owning pod claims is retried a second later, so the turn's `complete`
-   * could overtake it and the client would close its stream without the file.
+   * The upload call waits until this is published, so the notice leaves before
+   * the agent can finish its turn. Queued like a card, a row that a non-owning
+   * pod claims is retried a second later, and `complete` could overtake it: the
+   * client would close its stream without the file.
    */
-  notifyFileDelivered(delivery: FileDelivery): void {
+  async notifyFileDelivered(delivery: FileDelivery): Promise<void> {
     if (!this.services) throw new Error("API platform is not initialized");
-    this.services.getSseManager().broadcast(delivery.conversationId, "file-uploaded", {
+    await this.services.getSseManager().broadcast(delivery.conversationId, "file-uploaded", {
       ...delivery.file,
       platform: this.name,
       messageId: delivery.messageId,
