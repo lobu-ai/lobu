@@ -7,6 +7,7 @@
  * completed turn into a failure or replace a failure's execution evidence.
  */
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as tracing from "@lobu/core";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node";
 import {
@@ -334,6 +335,18 @@ describe("executeAgentTurnRun", () => {
     expect(seen.turn.skills).toEqual([{ name: "triage", content: "# Triage" }]);
     expect(seen.turn.provider.input).toEqual(["text", "image"]);
   });
+
+  // isolated-vm loads under Node only, so this one runs there.
+  test("gives the agent the text of its PDF attachments", async () => {
+    const fixture = fileURLToPath(new URL("./fixtures/agent-pdf-isolate.fixture.ts", import.meta.url));
+    const child = Bun.spawn(["node", "--import", "tsx", "--test", fixture], {
+      env: { PATH: process.env.PATH, TSX_TSCONFIG_PATH: fileURLToPath(new URL("../../tsconfig.json", import.meta.url)) },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    expect({ exitCode, stdout: exitCode ? stdout : "" }).toEqual({ exitCode: 0, stdout: "" });
+    expect(stdout).toContain("pass 1");
+  }, 30_000);
 
   /**
    * The media tools and the memory hooks cross the same wire the gateway tools
