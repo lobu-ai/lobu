@@ -43,19 +43,19 @@ const STOPWORDS_SET = new Set(STOPWORDS);
  * capitals, and a lowercased query word never equals them. An ASCII word has
  * one spelling. Any other word is searched as typed, lowercase, capitalized
  * and uppercase, in the default casing and in Turkish, which pairs i with İ
- * and ı with I. Each is searched with its accents composed and as separate
- * marks, which the parser keeps apart; text that mixes the two is matched as typed.
+ * and ı with I. Each is searched with its accents as typed, composed and as
+ * separate marks, which the parser keeps apart.
  *
  * Spellings that differ in ASCII case only are one spelling to Postgres.
  */
 export function wordSpellings(word: string): string[] {
   const isAscii = Buffer.byteLength(word) === word.length;
   if (isAscii) return [word.toLowerCase()];
-  const composed = word.normalize('NFC');
-  const spellings = [composed];
+  // Outside Turkish `İ` lowercases to `i` plus a combining dot. Software that
+  // lowercases text stores that; people write `i`.
+  const spellings = [word, word.toLowerCase()];
   for (const locale of ['en', 'tr']) {
-    // Outside Turkish `İ` lowercases to `i` plus a combining dot.
-    const lower = composed.toLocaleLowerCase(locale).replaceAll('i\u0307', 'i');
+    const lower = word.toLocaleLowerCase(locale).replaceAll('i\u0307', 'i');
     const [initial = '', ...rest] = lower;
     spellings.push(lower);
     spellings.push(initial.toLocaleUpperCase(locale) + rest.join(''));
@@ -63,7 +63,9 @@ export function wordSpellings(word: string): string[] {
   }
   return [
     ...new Set(
-      [word, ...spellings.flatMap((spelling) => [spelling, spelling.normalize('NFD')])].map(foldAscii)
+      spellings
+        .flatMap((spelling) => [spelling, spelling.normalize('NFC'), spelling.normalize('NFD')])
+        .map(foldAscii)
     ),
   ];
 }

@@ -110,7 +110,9 @@ describe('tsqueryTokens', () => {
     // A decomposed letter is the same word as its composed form.
     expect(tsqueryTokens('u\u0308ber')).toEqual(tsqueryTokens('über'));
     // One that mixes the two forms is also searched as typed.
-    expect(tsqueryTokens('ångstro\u0308m')[0]?.split('|')).toContain('ångstro\u0308m');
+    for (const mixed of ['ångstro\u0308m', 'ÅNGSTRO\u0308M']) {
+      expect(tsqueryTokens(mixed)[0]?.split('|')).toContain('ångstro\u0308m');
+    }
   });
 
   it('counts a word typed in two cases once', () => {
