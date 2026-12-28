@@ -32,6 +32,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ApiPlatform } from "../../../gateway/api/platform";
 import { InteractionService } from "../../../gateway/interactions";
 import { UnifiedThreadResponseConsumer } from "../../../gateway/platform/unified-thread-consumer";
+import { createFileRoutes } from "../../../gateway/routes/internal/files";
 import { createInteractionRoutes } from "../../../gateway/routes/internal/interactions";
 import { cleanupTestDatabase } from "../../setup/test-db";
 
@@ -250,5 +251,56 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
       consumer.handleThreadResponse({ id: "job-2", data: sends[0]!.payload })
     ).rejects.toThrow(/not owned by this gateway instance/);
     expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  // An API client is told about an uploaded file only by this event; without it
+  // the agent says "uploaded" and the client has no file and no link.
+  it.each(["upload", "upload-batch"])("tells an API client about a file its agent delivered through %s", async (path) => {
+    const conversationId = "agent_user_thread-3";
+    const sends: any[] = [];
+    const apiPlatform = new ApiPlatform();
+    await apiPlatform.initialize({
+      getInteractionService: () => new InteractionService(),
+      getQueue: () => ({
+        send: vi.fn(async (_topic: string, payload: any) => { sends.push(payload); }),
+      }),
+      getSseManager: () => ({ broadcast: vi.fn(), hasActiveConnection: vi.fn(() => true) }),
+    } as never);
+    const permalink = "https://gateway.example.test/api/v1/files/artifact-1?token=signed";
+    const app = new Hono();
+    app.route("/internal/files", createFileRoutes(
+      { get: (name: string) => (name === "api" ? apiPlatform : undefined) } as never,
+      { publish: async () => ({ artifactId: "artifact-1", downloadUrl: permalink, filename: "report.csv", size: 4 }) } as never,
+      "https://gateway.example.test"
+    ));
+    const form = new FormData();
+    form.set(path === "upload" ? "file" : "files", new File(["a,b\n"], "report.csv"));
+    const res = await app.request(`/internal/files/${path}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${generateWorkerToken("user", conversationId, "deploy-1", {
+          channelId: conversationId,
+          agentId: "agent",
+          organizationId: "org",
+          platform: "api",
+          messageId: "message-file",
+        })}`,
+      },
+      body: form,
+    });
+    expect(res.status).toBe(200);
+    expect(sends).toHaveLength(1);
+
+    const broadcast = vi.fn();
+    const consumer = new UnifiedThreadResponseConsumer(
+      { start: vi.fn(), stop: vi.fn(), createQueue: vi.fn(), work: vi.fn() } as never,
+      { get: () => ({ getResponseRenderer: () => ({}) }) } as never,
+      { broadcast, hasActiveConnection: () => true } as never
+    ) as any;
+    await consumer.handleThreadResponse({ id: "job-3", data: sends[0] });
+    // `lobu chat` drops an event whose messageId is not the message it sent.
+    expect(broadcast).toHaveBeenCalledWith(conversationId, "file-uploaded", expect.objectContaining({
+      messageId: "message-file", platform: "api", fileId: "artifact-1", name: "report.csv", permalink, size: 4,
+    }));
   });
 });

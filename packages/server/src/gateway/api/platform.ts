@@ -16,7 +16,7 @@ import {
 } from "@lobu/core";
 import type { IMessageQueue } from "../infrastructure/queue/index.js";
 import { TERMINAL_DELIVERY_SEND_OPTS } from "../infrastructure/queue/index.js";
-import type { CoreServices, PlatformAdapter } from "../platform.js";
+import type { CoreServices, FileDelivery, PlatformAdapter } from "../platform.js";
 import type { ResponseRenderer } from "../platform/response-renderer.js";
 import {
   buildMessagePayload,
@@ -141,9 +141,48 @@ export class ApiPlatform implements PlatformAdapter {
     name: string,
     data: Record<string, unknown>
   ): void {
+    void this.enqueueClientEvent(queue, event, randomUUID(), name, {
+      ...data,
+      turnMessageId: event.turnMessageId,
+    }).catch((err) => {
+      logger.error(
+        `Failed to enqueue ${name} interaction card for ${event.conversationId}:`,
+        err
+      );
+    });
+  }
+
+  /**
+   * The API client never sees an uploaded file unless it is told: unlike a chat
+   * platform, uploading here only stores the file behind a signed link.
+   */
+  async notifyFileDelivered(delivery: FileDelivery): Promise<void> {
+    if (!this.services) throw new Error("API platform is not initialized");
+    await this.enqueueClientEvent(
+      this.services.getQueue(),
+      delivery,
+      delivery.messageId ?? randomUUID(),
+      "file-uploaded",
+      { ...delivery.file, platform: this.name }
+    );
+  }
+
+  /** Queue one SSE event for the pod that owns the client's connection. */
+  private async enqueueClientEvent(
+    queue: IMessageQueue,
+    event: {
+      conversationId: string;
+      organizationId?: string;
+      userId?: string;
+      source?: string;
+    },
+    messageId: string,
+    name: string,
+    data: Record<string, unknown>
+  ): Promise<void> {
     const traceparent = getTraceparent(getCurrentSpan() ?? null);
     const payload: ThreadResponsePayload = {
-      messageId: randomUUID(),
+      messageId,
       conversationId: event.conversationId,
       // For the API platform channelId == conversationId == the SSE key.
       channelId: event.conversationId,
@@ -164,16 +203,9 @@ export class ApiPlatform implements PlatformAdapter {
             },
           }
         : {}),
-      customEvent: { name, data: { ...data, turnMessageId: event.turnMessageId }, requireSseOwner: true },
+      customEvent: { name, data, requireSseOwner: true },
     };
-    void queue
-      .send("thread_response", payload, TERMINAL_DELIVERY_SEND_OPTS)
-      .catch((err) => {
-        logger.error(
-          `Failed to enqueue ${name} interaction card for ${event.conversationId}:`,
-          err
-        );
-      });
+    await queue.send("thread_response", payload, TERMINAL_DELIVERY_SEND_OPTS);
   }
 
   /**
