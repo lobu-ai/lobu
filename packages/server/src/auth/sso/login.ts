@@ -13,6 +13,7 @@ import { getDb } from '../../db/client';
 import logger from '../../utils/logger';
 import { updateMemberEntityStatus } from '../../utils/member-entity';
 import { addWorkspaceMember } from '../../workspace/add-member';
+import { carriesDeletionMarker } from '../../workspace/deletion-state';
 
 /** Also the DNS record's name, `_lobu-<provider id>`, which must fit in 63 characters. */
 const DOMAIN_TOKEN_PREFIX = 'lobu';
@@ -42,12 +43,17 @@ async function findLobuAccount(
   { providerId, accountKey, providerUser }: Parameters<ResolveUser>[0],
   database: Parameters<ResolveUser>[1]['database'],
 ): Promise<SSOUserResolution> {
-  const provider = await database.findOne<{ domain: string; domainVerified: boolean }>({
+  const provider = await database.findOne<{ domain: string; domainVerified: boolean; organizationId: string }>({
     model: 'ssoProvider',
     where: [{ field: 'providerId', value: providerId }],
-    select: ['domain', 'domainVerified'],
+    select: ['domain', 'domainVerified', 'organizationId'],
   });
-  if (!provider?.domainVerified) {
+  const organization = provider && await database.findOne<{ metadata: string | null }>({
+    model: 'organization',
+    where: [{ field: 'id', value: provider.organizationId }],
+    select: ['metadata'],
+  });
+  if (!provider?.domainVerified || !organization || carriesDeletionMarker(organization.metadata)) {
     return { action: 'reject', code: 'sso_unavailable', message: 'Company sign-in is not available for this workspace.' };
   }
   // The company proved it owns this domain, so it may speak for no other.

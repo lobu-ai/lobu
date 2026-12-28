@@ -152,7 +152,7 @@ export class IdentityProvider {
   async signIn(
     identity: Identity,
     target: { organizationSlug: string } | { email: string },
-    options: { cookie?: string; tamper?: (xml: string) => string; signedBy?: 'impostor' } = {},
+    options: { cookie?: string; tamper?: (xml: string) => string; signedBy?: 'impostor'; meanwhile?: () => Promise<unknown> } = {},
   ): Promise<SignInResult> {
     const start = await testRequest('POST', '/api/auth/sign-in/sso', {
       body: { ...target, callbackURL: '/welcome', errorCallbackURL: '/auth/login' },
@@ -161,6 +161,7 @@ export class IdentityProvider {
     });
     if (start.status !== 200) throw new Error(`/sign-in/sso answered ${start.status}: ${await start.text()}`);
     const { url } = (await start.json()) as { url: string };
+    await options.meanwhile?.();
     const request = new URL(url);
     if (request.pathname === '/saml/login') return this.answerSaml(request, identity, options);
 

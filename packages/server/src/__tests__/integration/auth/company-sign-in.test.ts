@@ -30,6 +30,7 @@ import {
   type TestUser,
 } from '../../setup/test-fixtures';
 import { testRequest } from '../../setup/test-helpers';
+import { requestWorkspaceDeletion } from '../../../workspace/deletion';
 import * as membership from '../../../workspace/multi-tenant';
 
 const ORIGIN = 'http://localhost';
@@ -144,6 +145,16 @@ describe('who a company may speak for', () => {
       expect(signIn.cookie).not.toContain('session_token');
     }
     expect(await getTestDb()`SELECT 1 FROM "user" WHERE email LIKE '%other%' OR email LIKE 'eve@%'`).toHaveLength(0);
+  });
+
+  it.each(['oidc', 'saml'] as const)('admits nobody over %s to a workspace deleted while they signed in', async (protocol) => {
+    await setUp(protocol);
+    const signIn = await idp.signIn(EVE, { organizationSlug: 'acme' }, {
+      meanwhile: () => requestWorkspaceDeletion(getTestDb(), { organizationId: acme.id, requestedBy: owner.id, actorSource: 'ui' }),
+    });
+    expect(signIn.error).toBe('sso_unavailable');
+    expect(signIn.cookie).not.toContain('session_token');
+    expect(await getTestDb()`SELECT 1 FROM "user" WHERE email = ${EVE.email}`).toHaveLength(0);
   });
 
   it('does not join an account whose email was never confirmed', async () => {
