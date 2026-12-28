@@ -1,0 +1,548 @@
+/**
+ * Company sign-in (SAML and OIDC) through the real app: setup, both protocols,
+ * and every way around its two rules. A company sign-in opens only its own
+ * workspace, and a workspace that requires it admits nobody but its owners any
+ * other way.
+ */
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { clearAuthCacheForTests } from '../../../auth/index';
+import { withRequestPerson } from '../../../auth/sso/access';
+import { UserAgentsStore } from '../../../gateway/auth/user-agents-store';
+import { verifySettingsToken } from '../../../gateway/routes/public/settings-auth';
+import { verifyOwnedAgentAccess } from '../../../gateway/routes/shared/agent-ownership';
+import { cookiesFrom, type Identity, IdentityProvider, OIDC_CLIENT_SECRET, type SignInResult } from '../../setup/identity-provider';
+import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
+import {
+  addUserToOrganization,
+  createTestAccessToken,
+  createTestAgent,
+  createTestDeviceCode,
+  createTestOAuthClient,
+  createTestOrganization,
+  createTestPAT,
+  createTestSession,
+  createTestUser,
+  type TestOrganization,
+  type TestUser,
+} from '../../setup/test-fixtures';
+import { testRequest } from '../../setup/test-helpers';
+
+const ORIGIN = 'http://localhost';
+const DOMAIN = 'acme.example.com';
+const EVE: Identity = { subject: 'idp-eve', email: `eve@${DOMAIN}`, name: 'Eve Employee' };
+
+let idp: IdentityProvider;
+let acme: TestOrganization;
+let owner: TestUser;
+let ownerCookie: string;
+
+async function call(method: string, path: string, cookie?: string, body?: unknown, token?: string) {
+  const response = await testRequest(method, path, { cookie, body, token, headers: { Origin: ORIGIN } });
+  const text = await response.text();
+  let json: any = null;
+  try { json = JSON.parse(text); } catch { /* not every route answers JSON */ }
+  return { status: response.status, headers: response.headers, json, text };
+}
+
+async function register(protocol: 'oidc' | 'saml', cookie = ownerCookie, organizationId = acme.id, domain = DOMAIN) {
+  return call('POST', '/api/auth/sso/register', cookie, {
+    organizationId, domain, ...(protocol === 'oidc' ? idp.oidcSettings : idp.samlSettings),
+  });
+}
+
+async function setUp(protocol: 'oidc' | 'saml' = 'oidc'): Promise<string> {
+  const registered = await register(protocol);
+  expect(registered.status, registered.text).toBe(200);
+  const { providerId, domainVerificationToken } = registered.json;
+  idp.publishTxt(`_lobu-${providerId}.${DOMAIN}`, domainVerificationToken);
+  const verified = await call('POST', '/api/auth/sso/verify-domain', ownerCookie, { providerId });
+  expect(verified.status, verified.text).toBeLessThan(300);
+  return providerId;
+}
+
+function arrived(signIn: SignInResult): string {
+  expect(signIn).toMatchObject({ error: null });
+  expect(signIn.location).toContain('/welcome');
+  return signIn.cookie;
+}
+
+async function roleIn(email: string, organizationId: string): Promise<string | null> {
+  const [row] = await getTestDb()`
+    SELECT m.role FROM member m JOIN "user" u ON u.id = m."userId"
+    WHERE u.email = ${email} AND m."organizationId" = ${organizationId}
+  `;
+  return (row?.role as string) ?? null;
+}
+
+beforeEach(async () => {
+  await cleanupTestDatabase();
+  clearAuthCacheForTests();
+  idp = new IdentityProvider();
+  idp.install();
+  acme = await createTestOrganization({ name: 'Acme', slug: 'acme' });
+  owner = await createTestUser({ email: `olivia@${DOMAIN}` });
+  await addUserToOrganization(owner.id, acme.id, 'owner');
+  ownerCookie = (await createTestSession(owner.id)).cookieHeader;
+});
+
+afterEach(() => idp.uninstall());
+
+describe('signing in', () => {
+  it.each(['oidc', 'saml'] as const)('opens the workspace for a new employee over %s', async (protocol) => {
+    await setUp(protocol);
+    const cookie = arrived(await idp.signIn(EVE, { email: EVE.email }));
+
+    expect(await roleIn(EVE.email, acme.id)).toBe('member');
+    const session = await call('GET', '/api/auth/get-session', cookie);
+    expect(session.json.user).toMatchObject({ email: EVE.email, name: 'Eve Employee', emailVerified: true });
+    expect(session.json.session.activeOrganizationId).toBe(acme.id);
+    const workspaces = await call('GET', '/api/organizations', cookie);
+    expect(workspaces.json.organizations.map((o: { slug: string }) => o.slug)).toEqual(['acme']);
+
+    // The second sign-in is the same person.
+    arrived(await idp.signIn(EVE, { organizationSlug: 'acme' }));
+    const people = await getTestDb()`SELECT id FROM "user" WHERE email = ${EVE.email}`;
+    expect(people).toHaveLength(1);
+  });
+});
+
+/** A person with a workspace of their own, who also works at Acme. */
+async function employeeWithOwnWorkspace(protocol: 'oidc' | 'saml' = 'oidc') {
+  await setUp(protocol);
+  const person = await createTestUser({ email: EVE.email });
+  const side = await createTestOrganization({ name: 'Side project', slug: 'side' });
+  await addUserToOrganization(person.id, side.id, 'owner');
+  const cookie = arrived(await idp.signIn(EVE, { organizationSlug: 'acme' }));
+  return { person, side, cookie };
+}
+
+async function requireCompanySignIn(required = true) {
+  arrived(await idp.signIn({ subject: 'idp-olivia', email: owner.email }, { organizationSlug: 'acme' }));
+  const answer = await call('POST', '/api/auth/sso/set-required', ownerCookie, { organizationId: acme.id, required });
+  expect(answer.status, answer.text).toBe(200);
+  return answer.json.ssoRequiredAt as string | null;
+}
+
+async function auditTrail(organizationId = acme.id): Promise<string[]> {
+  const rows = await getTestDb()`
+    SELECT title, payload_text FROM events WHERE organization_id = ${organizationId} ORDER BY id
+  `;
+  return rows.map((row) => `${row.title ?? ''} ${row.payload_text ?? ''}`);
+}
+
+describe('who a company may speak for', () => {
+  it('refuses an email outside the verified domain, and one that only looks inside it', async () => {
+    await setUp();
+    for (const email of ['ceo@other.example.com', `eve@sub.${DOMAIN}`, `eve@not${DOMAIN}`, `eve@${DOMAIN}@other.example.com`]) {
+      const signIn = await idp.signIn({ subject: 'x', email }, { organizationSlug: 'acme' });
+      expect(signIn.error, email).toBe('sso_email_domain');
+      expect(signIn.cookie).not.toContain('session_token');
+    }
+    expect(await getTestDb()`SELECT 1 FROM "user" WHERE email LIKE '%other%' OR email LIKE 'eve@%'`).toHaveLength(0);
+  });
+
+  it('does not join an account whose email was never confirmed', async () => {
+    await setUp();
+    const squatter = await createTestUser({ email: EVE.email });
+    await getTestDb()`UPDATE "user" SET "emailVerified" = false WHERE id = ${squatter.id}`;
+    const signIn = await idp.signIn(EVE, { organizationSlug: 'acme' });
+    expect(signIn.error).toBe('sso_email_unverified');
+    expect(await roleIn(EVE.email, acme.id)).toBeNull();
+  });
+
+  it('does nothing until the domain is verified', async () => {
+    const registered = await register('oidc');
+    const answer = await call('POST', '/api/auth/sign-in/sso', undefined, {
+      email: EVE.email, callbackURL: '/welcome',
+    });
+    expect(answer).toMatchObject({ status: 404, json: { code: 'SSO_NOT_SET_UP' } });
+    const verify = await call('POST', '/api/auth/sso/verify-domain', ownerCookie, { providerId: registered.json.providerId });
+    expect(verify.status).toBeGreaterThanOrEqual(400);
+    const [row] = await getTestDb()`SELECT "domainVerified" FROM "ssoProvider"`;
+    expect(row!.domainVerified).toBe(false);
+  });
+
+  it('gives an invited person the role they were invited with', async () => {
+    await setUp();
+    await getTestDb()`
+      INSERT INTO invitation (id, "organizationId", email, role, status, "expiresAt", "inviterId", "createdAt")
+      VALUES ('inv-1', ${acme.id}, ${EVE.email}, 'admin', 'pending', NOW() + interval '1 day', ${owner.id}, NOW())
+    `;
+    arrived(await idp.signIn(EVE, { organizationSlug: 'acme' }));
+    expect(await roleIn(EVE.email, acme.id)).toBe('admin');
+    const [invitation] = await getTestDb()`SELECT status FROM invitation WHERE id = 'inv-1'`;
+    expect(invitation!.status).toBe('accepted');
+  });
+
+  it('keeps an existing member\'s role', async () => {
+    await setUp();
+    arrived(await idp.signIn({ subject: 'idp-olivia', email: owner.email }, { organizationSlug: 'acme' }));
+    expect(await roleIn(owner.email, acme.id)).toBe('owner');
+  });
+});
+
+describe('SAML responses', () => {
+  beforeEach(() => setUp('saml'));
+
+  it.each([
+    ['signed by somebody else', { signedBy: 'impostor' as const }],
+    ['changed after signing', { tamper: (xml: string) => xml.replace(EVE.email, owner.email) }],
+    ['with the signature removed', { tamper: (xml: string) => xml.replace(/<Signature[\s\S]*<\/Signature>/, '') }],
+  ])('refuses one %s', async (_name, options) => {
+    const signIn = await idp.signIn(EVE, { organizationSlug: 'acme' }, options);
+    expect(signIn.cookie).not.toContain('session_token');
+    expect(await roleIn(EVE.email, acme.id)).toBeNull();
+  });
+
+  it('accepts one only once', async () => {
+    arrived(await idp.signIn(EVE, { organizationSlug: 'acme' }));
+    const replay = await idp.postSaml(idp.lastSamlPost!);
+    expect(replay.error).toBeTruthy();
+    expect(replay.cookie).not.toContain('session_token');
+  });
+});
+
+describe('a company sign-in opens only its own workspace', () => {
+  it('shows nothing of the person\'s other workspaces', async () => {
+    const { side, cookie } = await employeeWithOwnWorkspace();
+    expect((await call('GET', '/api/acme/tokens', cookie)).status).toBe(200);
+    expect((await call('GET', '/api/side/tokens', cookie)).status).toBe(403);
+    expect((await call('POST', '/api/side/list_feeds', cookie, {})).status).toBe(403);
+
+    const slugs = (list: Array<{ slug: string }>) => list.map((o) => o.slug);
+    expect(slugs((await call('GET', '/api/organizations', cookie)).json.organizations)).toEqual(['acme']);
+    expect(slugs((await call('GET', '/api/auth/organization/list', cookie)).json)).toEqual(['acme']);
+    for (const [method, path, body] of [
+      ['POST', '/api/auth/organization/set-active', { organizationId: side.id }],
+      ['GET', `/api/auth/organization/get-full-organization?organizationId=${side.id}`],
+      ['GET', '/api/auth/organization/get-full-organization?organizationSlug=side'],
+      ['GET', `/api/auth/organization/list-members?organizationId=${side.id}`],
+      ['POST', '/api/auth/organization/invite-member', { organizationId: side.id, email: 'x@example.com', role: 'owner' }],
+      ['POST', '/api/auth/organization/update', { organizationId: side.id, data: { name: 'Taken' } }],
+      ['POST', '/api/auth/organization/delete', { organizationId: side.id }],
+      ['POST', '/api/auth/organization/create', { name: 'New', slug: 'new-one' }],
+    ] as const) {
+      const answer = await call(method, path, cookie, body);
+      expect(answer.status, `${method} ${path}: ${answer.text}`).toBe(403);
+    }
+    expect((await call('GET', '/api/me/logins/any-app', cookie)).status).toBe(403);
+  });
+
+  it('cannot change how the person signs in', async () => {
+    const { person, cookie } = await employeeWithOwnWorkspace();
+    for (const [method, path, body] of [
+      ['GET', '/api/auth/passkey/generate-register-options'],
+      ['POST', '/api/auth/two-factor/enable', {}],
+      ['POST', '/api/auth/two-factor/disable', {}],
+      ['POST', '/api/auth/change-email', { newEmail: 'attacker@example.com' }],
+      ['POST', '/api/auth/change-password', { newPassword: 'a-new-password', currentPassword: 'x' }],
+      ['POST', '/api/auth/set-password', { newPassword: 'a-new-password' }],
+      ['POST', '/api/auth/link-social', { provider: 'google', callbackURL: '/' }],
+      ['POST', '/api/auth/update-user', { name: 'Someone else' }],
+      ['GET', '/api/auth/list-sessions'],
+      ['GET', '/api/auth/list-accounts'],
+      ['POST', '/api/auth/unlink-account', { providerId: `sso-${acme.id}` }],
+    ] as const) {
+      const answer = await call(method, path, cookie, body);
+      expect([401, 403, 404], `${method} ${path}: ${answer.text}`).toContain(answer.status);
+    }
+    const [user] = await getTestDb()`SELECT name, email FROM "user" WHERE id = ${person.id}`;
+    expect(user).toMatchObject({ name: person.name, email: person.email });
+    // Nor may an ordinary sign-in shed the account that limits its tokens.
+    const ordinary = (await createTestSession(person.id)).cookieHeader;
+    const unlink = await call('POST', '/api/auth/unlink-account', ordinary, { providerId: `sso-${acme.id}` });
+    expect(unlink).toMatchObject({ status: 403, json: { code: 'SSO_ACCOUNT_MANAGED' } });
+  });
+
+  it('keeps the limit on every session and token made from it', async () => {
+    const { person, side, cookie } = await employeeWithOwnWorkspace();
+    await getTestDb()`UPDATE member SET role = 'owner' WHERE "userId" = ${person.id} AND "organizationId" = ${acme.id}`;
+    const [session] = await getTestDb()`SELECT token, "createdAt" FROM session WHERE "ssoProviderId" IS NOT NULL`;
+
+    // The session's own token, exchanged for another session.
+    const hop = await testRequest('GET', `/api/exchange-token?token=${session!.token}&next=/`);
+    const hopped = cookiesFrom(hop.headers);
+    expect((await call('GET', '/api/acme/tokens', hopped)).status).toBe(200);
+    expect((await call('GET', '/api/side/tokens', hopped)).status).toBe(403);
+    const starts = await getTestDb()`SELECT DISTINCT "createdAt" FROM session WHERE "ssoProviderId" IS NOT NULL`;
+    expect(starts).toHaveLength(1);
+
+    // A personal token for Acme, exchanged for a session.
+    const minted = await call('POST', '/api/acme/tokens', cookie, { name: 'ci', scope: 'mcp:read mcp:write mcp:admin' });
+    expect(minted.status, minted.text).toBe(201);
+    const pat = minted.json.token.token as string;
+    expect((await call('GET', '/api/side/tokens', undefined, undefined, pat)).status).toBeGreaterThanOrEqual(401);
+    const viaPat = cookiesFrom((await testRequest('GET', `/api/exchange-token?token=${pat}&next=/`)).headers);
+    expect((await call('GET', '/api/acme/tokens', viaPat)).status).toBe(200);
+    expect((await call('GET', '/api/side/tokens', viaPat)).status).toBe(403);
+
+    // A token for the other workspace.
+    expect((await call('POST', '/api/side/tokens', cookie, { name: 'steal' })).status).toBe(403);
+    const tokens = await getTestDb()`SELECT 1 FROM personal_access_tokens WHERE organization_id = ${side.id}`;
+    expect(tokens).toHaveLength(0);
+  });
+
+  it('approves a device or command line for its own workspace only', async () => {
+    const { side, cookie } = await employeeWithOwnWorkspace();
+    const client = await createTestOAuthClient({ grant_types: ['urn:ietf:params:oauth:grant-type:device_code', 'refresh_token'] });
+    const approve = async (organizationIds: string[], as = cookie) => {
+      const { userCode } = await createTestDeviceCode(client.client_id, { resource: `${ORIGIN}/mcp` });
+      const info = await call('GET', `/oauth/device/info?user_code=${userCode}`, as);
+      expect(info.status, info.text).toBe(200);
+      return {
+        info,
+        answer: await call('POST', '/oauth/device/approve', as, {
+          user_code: userCode, approved: true, organization_ids: organizationIds, workspace_access: 'selected',
+        }),
+      };
+    };
+    const refused = await approve([side.id]);
+    expect(refused.answer.status, refused.answer.text).toBe(403);
+    expect(refused.info.text).not.toContain('Side project');
+    const allowed = await approve([acme.id]);
+    expect(allowed.answer.status, allowed.answer.text).toBe(200);
+  });
+
+  it('opens no agent, stream or device elsewhere', async () => {
+    const { person, side, cookie } = await employeeWithOwnWorkspace();
+    const sql = getTestDb();
+    const [session] = await sql`SELECT token FROM session WHERE "ssoProviderId" IS NOT NULL`;
+    const store = new UserAgentsStore();
+    const agents = {
+      acme: await createTestAgent({ organizationId: acme.id, ownerUserId: person.id }),
+      side: await createTestAgent({ organizationId: side.id, ownerUserId: person.id }),
+    };
+    for (const agent of Object.values(agents)) await store.addAgent('external', person.id, agent.agentId, agent.organizationId);
+
+    // The ticket the embedded chat opens its streams with.
+    const ticketed = await call('GET', '/api/sse-ticket', undefined, undefined, session!.token as string);
+    expect(ticketed.status, ticketed.text).toBe(200);
+    const ticket = ticketed.json.ticket as string;
+    const reachable = await withRequestPerson(async () => {
+      const holder = (await verifySettingsToken(ticket))!;
+      const owns = async (agentId: string) => (await verifyOwnedAgentAccess(holder, agentId, { userAgentsStore: store })).authorized;
+      return { acme: await owns(agents.acme.agentId), side: await owns(agents.side.agentId) };
+    });
+    expect(reachable).toEqual({ acme: true, side: false });
+    const stream = async (slug: string) => {
+      const abort = new AbortController();
+      const { status } = await testRequest('GET', `/api/${slug}/events?token=${encodeURIComponent(ticket)}`, { signal: abort.signal });
+      abort.abort();
+      return status;
+    };
+    expect(await stream('acme')).toBe(200);
+    expect(await stream('side')).toBe(401);
+
+    const device = async (organizationId: string, label: string) => {
+      const [row] = await sql`
+        INSERT INTO device_workers (user_id, worker_id, platform, capabilities, label, organization_id)
+        VALUES (${person.id}, ${label}, 'macos', ${sql.json({})}, ${label}, ${organizationId}) RETURNING id
+      `;
+      return String(row!.id);
+    };
+    await device(acme.id, 'work-laptop');
+    const home = await device(side.id, 'home-laptop');
+    const devices = await call('GET', '/api/me/devices', cookie);
+    expect(devices.text).toContain('work-laptop');
+    expect(devices.text).not.toContain('home-laptop');
+    expect((await call('DELETE', `/api/me/devices/${home}`, cookie)).status).toBe(404);
+    expect((await call('PATCH', `/api/me/devices/${home}`, cookie, { organization_id: acme.id })).status).toBe(404);
+  });
+
+  it('leaves the person\'s own two-factor sign-in alone', async () => {
+    const { person } = await employeeWithOwnWorkspace();
+    await getTestDb()`UPDATE "user" SET "twoFactorEnabled" = true WHERE id = ${person.id}`;
+    // The company decides how its people prove who they are, and gets no further with it.
+    const cookie = arrived(await idp.signIn(EVE, { organizationSlug: 'acme' }));
+    expect((await call('GET', '/api/acme/tokens', cookie)).status).toBe(200);
+    expect((await call('GET', '/api/side/tokens', cookie)).status).toBe(403);
+    expect((await call('POST', '/api/auth/two-factor/disable', cookie, {})).status).toBe(403);
+  });
+
+  it('ends a day after it began, through hops too', async () => {
+    const { cookie } = await employeeWithOwnWorkspace();
+    const [{ token }] = await getTestDb()`SELECT token FROM session WHERE "ssoProviderId" IS NOT NULL` as unknown as [{ token: string }];
+    await getTestDb()`UPDATE session SET "createdAt" = NOW() - interval '25 hours' WHERE token = ${token}`;
+    expect((await call('GET', '/api/acme/tokens', cookie)).status).toBe(401);
+    expect((await testRequest('GET', `/api/exchange-token?token=${token}&next=/`)).status).toBe(401);
+    expect((await call('GET', '/api/auth/get-session', cookie)).json).toBeNull();
+  });
+});
+
+describe('requiring company sign-in', () => {
+  let bob: TestUser;
+  let bobCookie: string;
+
+  beforeEach(async () => {
+    await setUp();
+    bob = await createTestUser({ email: `bob@${DOMAIN}` });
+    await addUserToOrganization(bob.id, acme.id, 'admin');
+    bobCookie = (await createTestSession(bob.id)).cookieHeader;
+  });
+
+  it('closes every other way in, and opens again when it is switched off', async () => {
+    const other = await createTestOrganization({ slug: 'other' });
+    await addUserToOrganization(bob.id, other.id, 'owner');
+    const pat = (await createTestPAT(bob.id, acme.id, { scope: 'mcp:read mcp:write mcp:admin' })).token;
+    const client = await createTestOAuthClient();
+    const app = await createTestAccessToken(bob.id, acme.id, client.client_id);
+    const wide = await createTestAccessToken(bob.id, other.id, client.client_id, { grantedOrganizationIds: [other.id, acme.id] });
+    expect((await call('GET', '/api/acme/tokens', undefined, undefined, pat)).status).toBe(200);
+
+    expect(await requireCompanySignIn()).toBeTruthy();
+
+    for (const token of [pat, app.token]) {
+      expect((await call('GET', '/api/acme/tokens', undefined, undefined, token)).status).toBe(401);
+    }
+    expect((await call('GET', '/api/acme/tokens', undefined, undefined, wide.token)).status).toBeGreaterThanOrEqual(401);
+    expect((await testRequest('GET', `/api/exchange-token?token=${pat}&next=/`)).status).toBe(401);
+    const browser = await call('GET', '/api/acme/tokens', bobCookie);
+    expect(browser).toMatchObject({ status: 403, json: { error: 'sso_required' } });
+    const members = await call('GET', `/api/auth/organization/list-members?organizationId=${acme.id}`, bobCookie);
+    expect(members).toMatchObject({ status: 403, json: { code: 'SSO_REQUIRED' } });
+    expect((await call('GET', '/api/other/tokens', bobCookie)).status).toBe(200);
+
+    const company = arrived(await idp.signIn({ subject: 'idp-bob', email: bob.email }, { email: bob.email }));
+    expect((await call('GET', '/api/acme/tokens', company)).status).toBe(200);
+    expect(await roleIn(bob.email, acme.id)).toBe('admin');
+    const minted = await call('POST', '/api/acme/tokens', company, { name: 'ci', scope: 'mcp:read' });
+    expect(minted.status, minted.text).toBe(201);
+    expect((await call('GET', '/api/acme/tokens', undefined, undefined, minted.json.token.token)).status).toBe(200);
+
+    expect(await requireCompanySignIn(false)).toBeNull();
+    expect((await call('GET', '/api/acme/tokens', bobCookie)).status).toBe(200);
+    expect((await call('GET', '/api/acme/tokens', undefined, undefined, pat)).status).toBe(401);
+  });
+
+  it('lets an owner in to fix it, on the record, without handing out tokens', async () => {
+    await requireCompanySignIn();
+    for (let i = 0; i < 3; i++) expect((await call('GET', '/api/acme/tokens', ownerCookie)).status).toBe(200);
+    const token = await call('POST', '/api/acme/tokens', ownerCookie, { name: 'back door', scope: 'mcp:read' });
+    expect(token.status, token.text).toBe(403);
+    const bypasses = (await auditTrail()).filter((entry) => entry.includes('without company sign-in'));
+    expect(bypasses).toHaveLength(1);
+  });
+
+  it('is for owners, and only once it is known to work', async () => {
+    const require = (cookie: string) => call('POST', '/api/auth/sso/set-required', cookie, { organizationId: acme.id, required: true });
+    expect((await require(bobCookie)).status).toBe(403);
+    expect(await require(ownerCookie)).toMatchObject({ status: 409, json: { code: 'SSO_NOT_TESTED' } });
+    const pat = (await createTestPAT(owner.id, acme.id, { scope: 'mcp:read mcp:write mcp:admin' })).token;
+    const viaPat = cookiesFrom((await testRequest('GET', `/api/exchange-token?token=${pat}&next=/`)).headers);
+    expect(await require(viaPat)).toMatchObject({ status: 403, json: { code: 'HUMAN_SESSION_REQUIRED' } });
+    await getTestDb()`UPDATE "ssoProvider" SET "domainVerified" = false`;
+    expect(await require(ownerCookie)).toMatchObject({ status: 409, json: { code: 'SSO_NOT_VERIFIED' } });
+  });
+
+  it('refuses to remove the provider everyone depends on', async () => {
+    await requireCompanySignIn();
+    const removed = await call('POST', '/api/auth/sso/delete-provider', ownerCookie, { providerId: `sso-${acme.id}` });
+    expect(removed).toMatchObject({ status: 409, json: { code: 'SSO_STILL_REQUIRED' } });
+    const moved = await call('POST', '/api/auth/sso/update-provider', ownerCookie, { providerId: `sso-${acme.id}`, domain: 'new.example.com' });
+    expect(moved).toMatchObject({ status: 409, json: { code: 'SSO_STILL_REQUIRED' } });
+    const rotated = await call('POST', '/api/auth/sso/update-provider', ownerCookie, {
+      providerId: `sso-${acme.id}`, oidcConfig: { clientSecret: 'rotated-secret' },
+    });
+    expect(rotated.status, rotated.text).toBe(200);
+    const [row] = await getTestDb()`SELECT "domainVerified" FROM "ssoProvider"`;
+    expect(row!.domainVerified).toBe(true);
+  });
+});
+
+describe('setting it up', () => {
+  it('never shows the secret again, and stores it encrypted', async () => {
+    const registered = await register('oidc');
+    expect(registered.text).not.toContain(OIDC_CLIENT_SECRET);
+    const shown = await call('GET', `/api/auth/sso/get-provider?providerId=${registered.json.providerId}`, ownerCookie);
+    expect(shown.status, shown.text).toBe(200);
+    expect(shown.text).not.toContain(OIDC_CLIENT_SECRET);
+    const [row] = await getTestDb()`SELECT * FROM "ssoProvider"`;
+    expect(JSON.stringify(row)).not.toContain(OIDC_CLIENT_SECRET);
+    expect(String(row!.oidcConfig)).not.toContain('clientSecret');
+    expect((await auditTrail()).join('\n')).not.toContain(OIDC_CLIENT_SECRET);
+  });
+
+  it('is for owners and admins, and for owners alone once the domain is verified', async () => {
+    const admin = await createTestUser();
+    const member = await createTestUser();
+    const stranger = await createTestUser();
+    await addUserToOrganization(admin.id, acme.id, 'admin');
+    await addUserToOrganization(member.id, acme.id, 'member');
+    const cookieOf = async (user: TestUser) => (await createTestSession(user.id)).cookieHeader;
+    const adminCookie = await cookieOf(admin);
+    expect((await register('oidc', '')).status).toBe(401);
+    for (const user of [member, stranger]) expect((await register('oidc', await cookieOf(user))).status).toBe(403);
+    const providerId = `sso-${acme.id}`;
+    for (const user of [member, stranger]) {
+      expect((await call('GET', `/api/auth/sso/get-provider?providerId=${providerId}`, await cookieOf(user))).status).toBe(403);
+    }
+    await getTestDb()`DELETE FROM "ssoProvider"`;
+    expect((await register('oidc', adminCookie)).status).toBe(200);
+    const change = { providerId, oidcConfig: { clientId: 'another' } };
+    expect((await call('POST', '/api/auth/sso/update-provider', adminCookie, change)).status).toBe(200);
+    await getTestDb()`UPDATE "ssoProvider" SET "domainVerified" = true`;
+    expect((await call('POST', '/api/auth/sso/update-provider', adminCookie, change)).status).toBe(403);
+    expect((await call('POST', '/api/auth/sso/delete-provider', adminCookie, { providerId })).status).toBe(403);
+    expect((await call('POST', '/api/auth/sso/update-provider', ownerCookie, change)).status).toBe(200);
+  });
+
+  it('gives a domain to one workspace', async () => {
+    const rival = await createTestOrganization({ slug: 'rival' });
+    await addUserToOrganization(owner.id, rival.id, 'owner');
+    await setUp();
+    const second = await register('oidc', ownerCookie, rival.id);
+    expect(second.status, second.text).toBe(200);
+    const verify = await call('POST', '/api/auth/sso/verify-domain', ownerCookie, { providerId: second.json.providerId });
+    expect(verify).toMatchObject({ status: 409, json: { code: 'SSO_DOMAIN_TAKEN' } });
+    expect(await register('oidc')).toMatchObject({ status: 409, json: { code: 'SSO_ALREADY_SET_UP' } });
+  });
+
+  it('proves a changed domain again', async () => {
+    const providerId = await setUp();
+    const changed = await call('POST', '/api/auth/sso/update-provider', ownerCookie, { providerId, domain: 'victim.example.com' });
+    expect(changed.status, changed.text).toBe(200);
+    const signIn = await call('POST', '/api/auth/sign-in/sso', undefined, { email: 'ceo@victim.example.com', callbackURL: '/' });
+    expect(signIn).toMatchObject({ status: 404, json: { code: 'SSO_NOT_SET_UP' } });
+  });
+
+  it.each([
+    ['a private token address', { token_endpoint: 'https://10.0.0.5/token' }],
+    ['a private key address', { jwks_uri: 'https://169.254.169.254/keys' }],
+    ['another issuer', { issuer: 'https://elsewhere.example.com' }],
+  ])('refuses a provider that names %s', async (_name, discovery) => {
+    idp.discovery = discovery;
+    const answer = await register('oidc');
+    expect(answer.status, answer.text).toBe(400);
+    expect(await getTestDb()`SELECT 1 FROM "ssoProvider"`).toHaveLength(0);
+  });
+
+  it('refuses settings Lobu does not offer', async () => {
+    const answer = await call('POST', '/api/auth/sso/register', ownerCookie, {
+      organizationId: acme.id, domain: DOMAIN, issuer: idp.oidcSettings.issuer,
+      oidcConfig: { ...idp.oidcSettings.oidcConfig, tokenEndpoint: 'https://10.0.0.5/token', skipDiscovery: true },
+    });
+    expect(answer).toMatchObject({ status: 400, json: { code: 'INVALID_SSO_SETTINGS' } });
+  });
+
+  it('ends the sessions and tokens it gave when it is removed', async () => {
+    const { person, side, cookie } = await employeeWithOwnWorkspace();
+    const pat = (await createTestPAT(person.id, acme.id, { scope: 'mcp:read' })).token;
+    const own = (await createTestPAT(person.id, side.id, { scope: 'mcp:read' })).token;
+    const removed = await call('POST', '/api/auth/sso/delete-provider', ownerCookie, { providerId: `sso-${acme.id}` });
+    expect(removed.status, removed.text).toBe(200);
+    expect((await call('GET', '/api/acme/tokens', cookie)).status).toBe(401);
+    expect((await call('GET', '/api/acme/tokens', undefined, undefined, pat)).status).toBe(401);
+    expect((await call('GET', '/api/side/tokens', undefined, undefined, own)).status).toBe(200);
+    expect(await roleIn(EVE.email, acme.id)).toBe('member');
+  });
+
+  it('records each change for the workspace', async () => {
+    await setUp();
+    await requireCompanySignIn();
+    await expect.poll(async () => (await auditTrail()).join('\n')).toContain('Company sign-in is now required');
+    const trail = (await auditTrail()).join('\n');
+    expect(trail).toContain(`Company sign-in set up for ${DOMAIN}`);
+    expect(trail).toContain(`Company sign-in domain ${DOMAIN} verified`);
+  });
+});

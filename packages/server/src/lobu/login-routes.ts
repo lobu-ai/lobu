@@ -3,7 +3,7 @@ import type { Context } from "hono";
 import { deriveAppPrincipalId, isHostedRedirectUri } from "../auth/app-principal";
 import { resolveBaseUrl, safeOrigin } from "../auth/base-url";
 import { mcpAuth } from "../auth/middleware";
-import { OAuthClientsStore, type OAuthMcpLevel } from "../auth/oauth/clients";
+import { OAuthClientsStore, type OAuthMcpLevel, type WidenLoginResult } from "../auth/oauth/clients";
 import { isTokenDerivedSession } from "../auth/oauth/scopes";
 import {
 	findUngrantedMemberWorkspace,
@@ -15,6 +15,7 @@ import {
 import { getDb } from "../db/client";
 import type { Env } from "../index";
 import { isAdminOrOwnerRole } from "../tools/access-control";
+import { ToolUserError } from "../utils/errors";
 
 /**
  * A person's own connected-app logins, read and widened from Lobu's web app.
@@ -138,13 +139,19 @@ routes.post("/:clientId/grant", mcpAuth, async (c) => {
 	}
 
 	const multiple = isMultiWorkspaceGrantIssuanceEnabled(c.env ?? {});
-	const result = await store.widenLogin({
-		clientId,
-		userId,
-		organizationId: workspace.id,
-		level,
-		maxWorkspaces: multiple ? MAX_GRANTED_ORGANIZATIONS : 1,
-	});
+	let result: WidenLoginResult;
+	try {
+		result = await store.widenLogin({
+			clientId,
+			userId,
+			organizationId: workspace.id,
+			level,
+			maxWorkspaces: multiple ? MAX_GRANTED_ORGANIZATIONS : 1,
+		});
+	} catch (error) {
+		if (error instanceof ToolUserError) return c.json({ error: "sso_required", message: error.message }, 403);
+		throw error;
+	}
 	if (result.status === "not_found") return notFound(c);
 	if (result.status === "too_many_workspaces") {
 		return multiple

@@ -15,6 +15,7 @@ import type { Context } from 'hono';
 import { createAuth } from '../auth';
 import { canMintWebSession, patPrincipalOfBearer, tokenDerivedSessionUserAgent } from '../auth/oauth/scopes';
 import { findExistingPersonalOrg } from '../auth/personal-org-provisioning';
+import { confinedWorkspaceOf, ssoProviderIdOf } from '../auth/sso/access';
 import {
   type AuditedAccessToken,
   PersonalAccessTokenService,
@@ -86,7 +87,8 @@ export interface DeviceWorkerSummary {
  * `(user_id, worker_id)` and `organization_id` records where a device is
  * ATTACHED, not who owns it — so an org filter would both hide a user's own
  * unattached devices and expose colleagues' machines (`label` is typically a
- * personal name, `last_seen_at` a presence feed).
+ * personal name, `last_seen_at` a presence feed). A company sign-in is the
+ * exception: it sees only the devices attached to its own workspace.
  *
  * Shared deliberately: `GET /api/me/devices` and the ClientSDK `devices`
  * namespace are two transports over this one query, so a column added here
@@ -96,6 +98,7 @@ export async function queryDeviceWorkers(
   userId: string
 ): Promise<DeviceWorkerSummary[]> {
   const sql = getDb();
+  const confinedTo = await confinedWorkspaceOf(userId);
   const rows = (await sql`
     SELECT
       dw.id,
@@ -150,6 +153,7 @@ export async function queryDeviceWorkers(
     FROM device_workers dw
     LEFT JOIN organization o ON o.id = dw.organization_id
     WHERE dw.user_id = ${userId}
+      AND (${confinedTo}::text IS NULL OR dw.organization_id = ${confinedTo})
     ORDER BY dw.last_seen_at DESC
   `) as unknown as Array<
     Omit<DeviceWorkerSummary, 'agent_kinds' | 'update_required'> & {
@@ -169,11 +173,30 @@ export async function queryDeviceWorkers(
     // nothing". The driver hands text[] back as a raw '{a,b}' literal, so it
     // needs parsing, not Array.isArray.
     agent_kinds: r.agent_kinds == null ? null : parsePgTextArray(r.agent_kinds),
-    connector_count: r.connector_count ?? 0,
-    connector_error_count: r.connector_error_count ?? 0,
-    connectors: Array.isArray(r.connectors) ? r.connectors : [],
+    ...deviceConnections(r, confinedTo !== null),
     update_required: team_home ? updateRequired(connector_manifests, home_definitions ?? []) : [],
   }));
+}
+
+/** A pin can serve another workspace, which a company sign-in may not see. */
+function deviceConnections(
+  device: Pick<DeviceWorkerSummary, 'connectors' | 'connector_count' | 'connector_error_count' | 'organization_slug'>,
+  homeOnly: boolean
+): Pick<DeviceWorkerSummary, 'connectors' | 'connector_count' | 'connector_error_count'> {
+  const connectors = Array.isArray(device.connectors) ? device.connectors : [];
+  if (!homeOnly) {
+    return {
+      connectors,
+      connector_count: device.connector_count ?? 0,
+      connector_error_count: device.connector_error_count ?? 0,
+    };
+  }
+  const home = connectors.filter((connector) => connector.organization_slug === device.organization_slug);
+  return {
+    connectors: home,
+    connector_count: home.length,
+    connector_error_count: home.filter((connector) => connector.status === 'error').length,
+  };
 }
 
 /** The team-home connectors `teamDeviceAction` holds back as `behind`. */
@@ -400,14 +423,8 @@ export async function mintDeviceChildToken(c: Context<{ Bindings: Env }>) {
       existingOrgId: string | null
     ): Promise<string | null> => {
       if (existingOrgId && existingOrgId === parentHomeOrgId) return existingOrgId;
-      if (existingOrgId) {
-        const [member] = (await db`
-          SELECT 1 FROM "member"
-          WHERE "organizationId" = ${existingOrgId} AND "userId" = ${userId}
-          LIMIT 1
-        `) as unknown as Array<unknown>;
-        if (member) return existingOrgId;
-      }
+      if (existingOrgId && (await getWorkspaceRole(db, existingOrgId, userId))) return existingOrgId;
+      if (await confinedWorkspaceOf(userId)) return null;
       return (await findExistingPersonalOrg(userId, db))?.id ?? null;
     };
     let organizationId: string = parentHomeOrgId;
@@ -520,7 +537,7 @@ export async function mintDeviceChildToken(c: Context<{ Bindings: Env }>) {
         // which avoids a cross-transaction deadlock when both touch the same
         // stale reused device at once.
         [device] = await upsertDeviceWorker(tx);
-        const minted = await new PersonalAccessTokenService(tx).create(
+        const minted = await new PersonalAccessTokenService(tx).createInTransaction(
           userId,
           organizationId,
           `device:${platform}:${workerId.slice(0, 8)}`,
@@ -610,8 +627,10 @@ export async function mintDeviceChildToken(c: Context<{ Bindings: Env }>) {
         const ctx = await auth.$context;
         // Minted from the caller's bearer, so it is not a person's sign-in. A
         // PAT caller's principal rides along so its allowlist binds the session.
+        const ssoWorkspace = await confinedWorkspaceOf(userId);
         const session = await ctx.internalAdapter.createSession(userId, undefined, {
           userAgent: tokenDerivedSessionUserAgent(patPrincipalOfBearer(callerAuth)),
+          ...(ssoWorkspace ? { ssoProviderId: ssoProviderIdOf(ssoWorkspace) } : {}),
         });
         sessionToken = session?.token ?? null;
       } catch (err) {
@@ -723,6 +742,7 @@ export async function updateDeviceWorkerOrg(c: Context<{ Bindings: Env }>) {
 
   try {
     const sql = getDb();
+    const confinedTo = await confinedWorkspaceOf(userId);
 
     if (organizationId) {
       const role = await getWorkspaceRole(sql, organizationId, userId);
@@ -735,6 +755,7 @@ export async function updateDeviceWorkerOrg(c: Context<{ Bindings: Env }>) {
       const owned = (await tx`
         SELECT organization_id, label, worker_id FROM device_workers
         WHERE id = ${deviceWorkerId} AND user_id = ${userId}
+          AND (${confinedTo}::text IS NULL OR organization_id = ${confinedTo})
         LIMIT 1
         FOR UPDATE
       `) as unknown as Array<{ organization_id: string | null; label: string | null; worker_id: string }>;
@@ -830,10 +851,12 @@ export async function deleteDeviceWorker(c: Context<{ Bindings: Env }>) {
   }
   try {
     const sql = getDb();
+    const confinedTo = await confinedWorkspaceOf(userId);
     const result = await sql.begin(async (tx) => {
       const owned = (await tx`
         SELECT organization_id, label, worker_id FROM device_workers
         WHERE id = ${deviceWorkerId} AND user_id = ${userId}
+          AND (${confinedTo}::text IS NULL OR organization_id = ${confinedTo})
         LIMIT 1
         FOR UPDATE
       `) as unknown as Array<{

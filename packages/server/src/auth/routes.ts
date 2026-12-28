@@ -14,12 +14,13 @@ import { encrypt } from '@lobu/core';
 import { type Context, Hono } from 'hono';
 import { createDbClientFromEnv } from '../db/client';
 import type { Env } from '../index';
-import { errorMessage } from '../utils/errors';
+import { errorMessage, ToolUserError } from '../utils/errors';
 import { resolveBaseUrl } from './base-url';
 import { createAuth, SESSION_LIFETIME_SECONDS } from './index';
-import { mcpAuth, requireAuth } from './middleware';
+import { mcpAuth, requireAuth, requireWorkspaceAuth } from './middleware';
 import { findExistingPersonalOrg } from './personal-org-provisioning';
-import { organizationIdLiveSql, organizationLiveSql } from '../workspace/deletion-state';
+import { isExpiredSsoSession, ssoProviderIdOf, ssoWorkspaceOfSession, ssoWorkspaceOfToken } from './sso/access';
+import { getMembershipRole, getOrgBySlug, resolveDefaultOrgId } from '../workspace/multi-tenant';
 import { hostOnlyExpiry } from './session-cookie-scope';
 import { OAuthClientsStore } from './oauth/clients';
 import { OAuthProvider } from './oauth/provider';
@@ -79,7 +80,7 @@ credentialRoutes.get('/accounts', requireAuth, async (c) => {
 /**
  * List OAuth agents (clients) for an organization
  */
-credentialRoutes.get('/agents', requireAuth, async (c) => {
+credentialRoutes.get('/agents', requireWorkspaceAuth, async (c) => {
   const user = getAuthenticatedUser(c);
   const orgSlug = c.req.query('org_slug');
 
@@ -88,33 +89,17 @@ credentialRoutes.get('/agents', requireAuth, async (c) => {
   let organizationId: string;
 
   if (orgSlug) {
-    const membership = await sql`
-      SELECT m."organizationId" as organization_id
-      FROM "member" m
-      JOIN "organization" o ON o.id = m."organizationId"
-      WHERE m."userId" = ${user.id}
-        AND o.slug = ${orgSlug}
-        AND ${sql.unsafe(organizationLiveSql('o'))}
-      LIMIT 1
-    `;
-    if (membership.length === 0) {
+    const org = await getOrgBySlug(orgSlug);
+    if (!org || !(await getMembershipRole(org.id, user.id))) {
       return c.json({ error: `Not a member of organization '${orgSlug}'` }, 403);
     }
-    organizationId = membership[0].organization_id as string;
+    organizationId = org.id;
   } else {
-    // Fall back to user's first org membership
-    const defaultOrg = await sql`
-      SELECT m."organizationId" as organization_id
-      FROM "member" m
-      WHERE m."userId" = ${user.id}
-        AND ${sql.unsafe(organizationIdLiveSql('m."organizationId"'))}
-      ORDER BY m."createdAt" ASC
-      LIMIT 1
-    `;
-    if (defaultOrg.length === 0) {
+    const defaultOrgId = await resolveDefaultOrgId(user.id);
+    if (!defaultOrgId) {
       return c.json({ error: 'No organization membership found' }, 404);
     }
-    organizationId = defaultOrg[0].organization_id as string;
+    organizationId = defaultOrgId;
   }
   const clientsStore = new OAuthClientsStore(sql);
   const agents = await clientsStore.listClientsByOrganization(organizationId);
@@ -279,6 +264,9 @@ credentialRoutes.post('/:orgSlug/tokens', mcpAuth, async (c) => {
     );
     return c.json({ token }, 201);
   } catch (error) {
+    if (error instanceof ToolUserError && error.httpStatus === 403) {
+      return c.json({ error: error.message }, 403);
+    }
     return c.json({ error: errorMessage(error) }, 400);
   }
 });
@@ -427,20 +415,34 @@ function assertLoopbackClient(
 async function createSessionToken(
   c: Context<{ Bindings: Env }>,
   userId: string,
-  options: { activeOrganizationId: string | null; tokenDerived: boolean; patPrincipalId?: string | null }
+  options: SessionOrigin & { activeOrganizationId: string | null }
 ): Promise<string | null> {
   const auth = await createAuth(c.env, c.req.raw);
   const ctx = await auth.$context;
   const session = await ctx.internalAdapter.createSession(userId, undefined, {
     ...(options.activeOrganizationId ? { activeOrganizationId: options.activeOrganizationId } : {}),
     ...sessionOriginFields(options),
-  });
+  }, true);
   return session?.token ?? null;
 }
 
-/** See `isTokenDerivedSession`; every session this file mints states its origin. */
-function sessionOriginFields(options: { tokenDerived: boolean; patPrincipalId?: string | null }): { userAgent?: string } {
-  return options.tokenDerived ? { userAgent: tokenDerivedSessionUserAgent(options.patPrincipalId) } : {};
+/** What a session this file mints was made from. */
+interface SessionOrigin {
+  /** See `isTokenDerivedSession`. */
+  tokenDerived: boolean;
+  patPrincipalId?: string | null;
+  /** The one workspace the credential it came from opens (`auth/sso/access.ts`). */
+  ssoWorkspace?: string | null;
+  /** When that company sign-in began, so a hop does not extend it. */
+  ssoStartedAt?: Date | null;
+}
+
+function sessionOriginFields(origin: SessionOrigin) {
+  return {
+    ...(origin.tokenDerived ? { userAgent: tokenDerivedSessionUserAgent(origin.patPrincipalId) } : {}),
+    ...(origin.ssoWorkspace ? { ssoProviderId: ssoProviderIdOf(origin.ssoWorkspace) } : {}),
+    ...(origin.ssoStartedAt ? { createdAt: origin.ssoStartedAt } : {}),
+  };
 }
 
 /**
@@ -453,7 +455,7 @@ function sessionOriginFields(options: { tokenDerived: boolean; patPrincipalId?: 
 async function mintSessionCookieValue(
   c: Context<{ Bindings: Env }>,
   userId: string,
-  options: { tokenDerived: boolean; patPrincipalId?: string | null }
+  options: SessionOrigin
 ): Promise<
   | {
       cookieName: string;
@@ -469,7 +471,8 @@ async function mintSessionCookieValue(
   const session = await authContext.internalAdapter.createSession(
     userId,
     undefined,
-    sessionOriginFields(options)
+    sessionOriginFields(options),
+    true
   );
   const sessionToken = session?.token;
   if (!sessionToken) return { error: 'failed to mint session' };
@@ -554,7 +557,9 @@ async function resolveDeepLinkToken(
   token: string,
   options: { acceptPre094ChromePanel?: boolean } = {}
 ): Promise<
-  { userId: string; organizationId: string | null; tokenDerived: boolean; patPrincipalId: string | null } | 'insufficient_scope' | null
+  | (Required<SessionOrigin> & { userId: string; organizationId: string | null })
+  | 'insufficient_scope'
+  | null
 > {
   const sql = createDbClientFromEnv(c.env);
   const baseUrl = resolveBaseUrl({ request: c.req.raw });
@@ -570,6 +575,8 @@ async function resolveDeepLinkToken(
       organizationId: authInfo.organizationId,
       tokenDerived: true,
       patPrincipalId: patPrincipalOfBearer(authInfo),
+      ssoWorkspace: await ssoWorkspaceOfToken({ ...authInfo, userId: authInfo.userId }),
+      ssoStartedAt: null,
     };
   }
   // Otherwise treat it as a Better Auth session token. Better Auth's adapter
@@ -577,13 +584,15 @@ async function resolveDeepLinkToken(
   const auth = await createAuth(c.env, c.req.raw);
   const ctx = await auth.$context;
   const session = await ctx.internalAdapter.findSession(token);
-  if (!session?.session?.userId) return null;
+  if (!session?.session?.userId || isExpiredSsoSession(session.session)) return null;
   return {
     userId: session.session.userId,
     organizationId: session.session.activeOrganizationId ?? null,
     // A session hop keeps the origin of the session it came from.
     tokenDerived: isTokenDerivedSession(session.session),
     patPrincipalId: patPrincipalFromSession(session.session),
+    ssoWorkspace: ssoWorkspaceOfSession(session.session),
+    ssoStartedAt: ssoWorkspaceOfSession(session.session) ? session.session.createdAt : null,
   };
 }
 
@@ -635,6 +644,8 @@ async function handleExchangeToken(
   const minted = await mintSessionCookieValue(c, identity.userId, {
     tokenDerived: identity.tokenDerived,
     patPrincipalId: identity.patPrincipalId,
+    ssoWorkspace: identity.ssoWorkspace,
+    ssoStartedAt: identity.ssoStartedAt,
   });
   if ('error' in minted) {
     return c.json(
@@ -700,6 +711,8 @@ credentialRoutes.post('/extension-session', async (c) => {
     activeOrganizationId: identity.organizationId,
     tokenDerived: identity.tokenDerived,
     patPrincipalId: identity.patPrincipalId,
+    ssoWorkspace: identity.ssoWorkspace,
+    ssoStartedAt: identity.ssoStartedAt,
   });
   if (!sessionToken) {
     return c.json(
@@ -765,6 +778,7 @@ credentialRoutes.get('/sse-ticket', async (c) => {
       userId: identity.userId,
       platform: 'external',
       exp: Date.now() + SSE_TICKET_TTL_MS,
+      ...(identity.ssoWorkspace ? { ssoWorkspace: identity.ssoWorkspace } : {}),
     })
   );
   return c.json({ ticket });

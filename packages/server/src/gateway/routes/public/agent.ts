@@ -32,6 +32,7 @@ import {
   getMembershipRole,
   getOrgBySlug,
 } from "../../../workspace/multi-tenant.js";
+import { noteBearerHolder } from "../../../auth/sso/bearer.js";
 import type { AgentMetadataStore } from "../../auth/agent-metadata-store.js";
 import { getRevokedTokenStore } from "../../auth/revoked-token-store.js";
 import { AUTOMATION_RUN_SOURCE } from "../../automation-run-session.js";
@@ -766,6 +767,7 @@ export function createAgentApi(config: AgentApiConfig): Hono {
           name?: string;
         };
         if (userInfo?.sub) {
+          await noteBearerHolder(c.req.raw, bearer);
           const synthesized: SettingsTokenPayload = {
             userId: userInfo.sub,
             platform: "external",

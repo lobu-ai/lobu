@@ -10,6 +10,7 @@
  */
 
 import type { Context } from 'hono';
+import { mayOpenWorkspace } from '../auth/sso/access';
 import { getDb } from '../db/client';
 import type { Env } from '../index';
 import { runInWorkerScope } from '../utils/device-claimable-orgs';
@@ -125,7 +126,9 @@ export async function authorizeRunForWorker(
   // Automation runs pinned to a device the worker owns are in scope too (the pin
   // is the owner's consent), so a device can FINISH a cross-org run it claimed —
   // not just claim it. Without this the poll widening would 403 on completion.
-  const inScope = runInWorkerScope(run, { workerUserId, orgIds });
+  const inScope =
+    runInWorkerScope(run, { workerUserId, orgIds }) &&
+    (!workerUserId || (await mayOpenWorkspace(run.organization_id, workerUserId)));
   if (!inScope) {
     return c.json({ error: 'Forbidden' }, 403);
   }

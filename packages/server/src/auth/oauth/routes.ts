@@ -14,7 +14,7 @@ import type { Env } from '../../index';
 import { getClientIP, getRateLimiter, RateLimitPresets } from '../../utils/rate-limiter';
 import { resolveBaseUrl, safeOrigin, safeParseUrl } from '../base-url';
 import { createAuth } from '../index';
-import { requireAuth } from '../middleware';
+import { requireWorkspaceAuth } from '../middleware';
 import { findExistingPersonalOrg } from '../personal-org-provisioning';
 import {
   createAuthorizationIntent,
@@ -59,10 +59,13 @@ import {
 } from './workspace-grants';
 import { getConfiguredPublicOrigin } from '../../utils/public-origin';
 import { resolveSession } from '../resolve-session';
+import { confinedWorkspaceOf, isExpiredSsoSession, ssoWorkspaceOfSession } from '../sso/access';
 import { recordOAuthClient, recordOAuthConsentDecision } from '../span-attributes';
+import { getWorkspaceRole } from '../../utils/organization-access';
 import { organizationLiveSql } from '../../workspace/deletion-state';
 import { isManagedAuthLenderSlug } from '../../workspace/managed-auth-discovery';
 import { routeFailure } from '../../diagnostics';
+import { ToolUserError } from '../../utils/errors';
 
 const oauthRoutes = new Hono<{ Bindings: Env }>();
 const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
@@ -805,8 +808,11 @@ oauthRoutes.get('/oauth/authorize', async (c) => {
     // Check if user has an active session
     const auth = await createAuth(c.env);
     try {
-      const session = await resolveSession(auth, c.req.raw.headers);
+      const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
       if (session?.user) {
+        if (await confinedWorkspaceOf(session.user.id)) {
+          return c.json(createOAuthError('access_denied', 'Company sign-in opens only its own workspace. Sign in to your Lobu account to continue.'), 403);
+        }
         if (isTokenDerivedSession(session.session)) {
           return c.json(createOAuthError('human_session_required', 'Sign in in your browser to authorize a new client'), 403);
         }
@@ -892,7 +898,7 @@ oauthRoutes.get('/oauth/authorize', async (c) => {
  * Called by the consent page after user approves.
  * Requires authenticated session.
  */
-oauthRoutes.post('/oauth/authorize/consent', requireAuth, async (c) => {
+oauthRoutes.post('/oauth/authorize/consent', requireWorkspaceAuth, async (c) => {
   const provider = getProvider(c);
   const user = c.get('user');
   const session = c.get('session');
@@ -1119,6 +1125,9 @@ oauthRoutes.post('/oauth/authorize/consent', requireAuth, async (c) => {
     // This is needed because fetch() doesn't handle cross-origin redirects well
     return c.json({ redirect_url: redirectUrl.toString() });
   } catch (error) {
+    if (error instanceof ToolUserError) {
+      return c.json(createOAuthError('access_denied', error.message), 403);
+    }
     throw routeFailure(c, c.json(createOAuthError('server_error', 'Failed to create authorization code'), 500), error,
       '[OAuth] Failed to create authorization code');
   }
@@ -1349,7 +1358,7 @@ oauthRoutes.post('/oauth/device/email', async (c) => {
  * than approving a blind code. Auth-gated: only the (authenticated) user on the
  * consent page needs this, and it avoids leaking client/scope by user_code.
  */
-oauthRoutes.get('/oauth/device/info', requireAuth, async (c) => {
+oauthRoutes.get('/oauth/device/info', requireWorkspaceAuth, async (c) => {
   const userCode = c.req.query('user_code')?.trim();
   if (!userCode) {
     return c.json(createOAuthError('invalid_request', 'user_code is required'), 400);
@@ -1403,7 +1412,7 @@ async function recordDeviceCodeClient(provider: OAuthProvider, clientId: string)
  *
  * Called by the web app after user authenticates and approves the device code.
  */
-oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
+oauthRoutes.post('/oauth/device/approve', requireWorkspaceAuth, async (c) => {
   const provider = getProvider(c);
   const user = c.get('user');
   const session = c.get('session');
@@ -1535,12 +1544,8 @@ oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
       }
       homeOrgId = personalOrg.id;
     }
-    const memberRow = (await sql`
-      SELECT role FROM "member"
-      WHERE "organizationId" = ${homeOrgId} AND "userId" = ${user.id}
-      LIMIT 1
-    `) as unknown as Array<{ role: string | null }>;
-    if (memberRow.length === 0) {
+    const memberRole = await getWorkspaceRole(sql, homeOrgId, user.id);
+    if (!memberRole) {
       // Never bind a device to a workspace the user can't act on. Unknown and
       // non-member workspaces collapse to one answer (same as the MCP picker),
       // so approval cannot be used as an organization oracle.
@@ -1549,7 +1554,6 @@ oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
         403
       );
     }
-    const memberRole = memberRow[0]?.role ?? null;
     organizationId = homeOrgId;
     grantedOrganizationIds = [homeOrgId];
     let submittedGrantWorkspaces: GrantedMemberWorkspace[] | null = null;
@@ -1625,13 +1629,21 @@ oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
     // NOT request it simply doesn't get it.
   }
 
-  const approvedUserCode = await provider.approveDeviceCode(
-    body.user_code,
-    user.id,
-    organizationId,
-    scopeOverride,
-    grantedOrganizationIds
-  );
+  let approvedUserCode: string | null;
+  try {
+    approvedUserCode = await provider.approveDeviceCode(
+      body.user_code,
+      user.id,
+      organizationId,
+      scopeOverride,
+      grantedOrganizationIds
+    );
+  } catch (error) {
+    if (error instanceof ToolUserError) {
+      return c.json(createOAuthError('access_denied', error.message), 403);
+    }
+    throw error;
+  }
   if (approvedUserCode === null) {
     return c.json(createOAuthError('invalid_grant', INVALID_DEVICE_CODE_MESSAGE), 400);
   }
@@ -1794,8 +1806,11 @@ oauthRoutes.get('/oauth/userinfo', async (c) => {
         if (isAPIError(error) && error.statusCode === 401) return null;
         throw error;
       });
-    if (session?.user?.id && session.session) {
-      const sessionUserInfo = await provider.getUserInfoForSession(session.user.id);
+    if (session?.user?.id && session.session && !isExpiredSsoSession(session.session)) {
+      const sessionUserInfo = await provider.getUserInfoForSession(
+        session.user.id,
+        ssoWorkspaceOfSession(session.session)
+      );
       if (sessionUserInfo !== 'invalid_token') {
         return c.json(sessionUserInfo);
       }

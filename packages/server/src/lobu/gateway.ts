@@ -53,6 +53,7 @@ import logger from "../utils/logger";
 import {
 	getMembershipRole,
 	getOrgBySlug,
+	resolveDefaultOrgId,
 } from "../workspace/multi-tenant";
 import { orgContext } from "./stores/org-context";
 import { PostgresSecretStore } from "./stores/postgres-secret-store";
@@ -60,38 +61,8 @@ import {
 	createPostgresAgentConfigStore,
 	createPostgresAgentConnectionStore,
 } from "./stores/postgres-stores";
-import { getErrorMessage } from "@lobu/core";
 import { resolveSession } from '../auth/resolve-session';
-import { organizationIdLiveSql } from '../workspace/deletion-state';
-
-// The caller's default workspace: their oldest live membership. Read from
-// Postgres on every call (one indexed lookup on member."userId"); a
-// per-replica cache would keep serving a workspace after its deletion was
-// requested, or after the member was removed, on every other replica.
-export async function resolveDefaultOrgId(
-	userId: string,
-): Promise<string | null> {
-	try {
-		const sql = getDb();
-		const rows = await sql`
-      SELECT m."organizationId" AS organization_id
-      FROM "member" m
-      WHERE m."userId" = ${userId}
-        AND ${sql.unsafe(organizationIdLiveSql('m."organizationId"'))}
-      ORDER BY m."createdAt" ASC
-      LIMIT 1
-    `;
-		return (rows[0]?.organization_id as string | undefined) ?? null;
-	} catch (err) {
-		// The DB may not be reachable yet at request time (e.g. boot races);
-		// callers decide how to surface it.
-		logger.warn(
-			{ err: getErrorMessage(err) },
-			"[Lobu] resolveDefaultOrgId: lookup failed",
-		);
-		throw err;
-	}
-}
+import { noteTokenHolder, ssoWorkspaceOfSession } from '../auth/sso/access';
 
 type EmbeddedSettingsSession = {
 	userId: string;
@@ -101,6 +72,7 @@ type EmbeddedSettingsSession = {
 	name?: string;
 	settingsMode?: "admin" | "user";
 	isAdmin?: boolean;
+	ssoWorkspace?: string;
 };
 
 let gateway: any = null;
@@ -195,6 +167,7 @@ export function createLobuAuthBridge() {
 			}
 
 			const { user, patInfo, organizationId } = result;
+			noteTokenHolder({ ...patInfo, userId: user.id });
 			const expiresAt =
 				patInfo.expiresAt === Number.MAX_SAFE_INTEGER
 					? new Date(Date.now() + 86_400_000)
@@ -222,7 +195,7 @@ export function createLobuAuthBridge() {
 		//    Only runs when the request did NOT present an owl_pat_* bearer.
 		try {
 			const auth = await createAuth(c.env, c.req.raw);
-			const session = await resolveSession(auth, c.req.raw.headers);
+			const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
 			if (session?.user && session.session) {
 				c.set("user", session.user);
 				c.set("session", session.session);
@@ -502,7 +475,9 @@ export async function initLobuGateway(options?: {
 				.split(",")
 				.map((s) => s.trim())
 				.filter(Boolean);
-			const platformAdmin = adminIds.includes(user.id);
+			// Company sign-in speaks for one workspace, never for the deployment.
+			const ssoWorkspace = ssoWorkspaceOfSession(session);
+			const platformAdmin = !ssoWorkspace && adminIds.includes(user.id);
 
 			return {
 				userId: user.id,
@@ -515,6 +490,7 @@ export async function initLobuGateway(options?: {
 				name: user.name,
 				settingsMode: platformAdmin ? "admin" : "user",
 				isAdmin: platformAdmin,
+				...(ssoWorkspace ? { ssoWorkspace } : {}),
 			};
 		};
 
