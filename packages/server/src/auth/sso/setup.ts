@@ -319,6 +319,7 @@ export function ssoSetup(resolveRequestSession: SessionResolver) {
     if (path === UPDATE_PATH) {
       const body = parse(updateBody, ctx.body);
       if (body.domain && body.domain !== settings.domain && settings.ssoRequiredAt) throw stillRequired();
+      return { context: { body } };
     }
     if (path === VERIFY_PATH) {
       const taken = await getDb()`

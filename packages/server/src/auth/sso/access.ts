@@ -67,6 +67,8 @@ interface RequestPerson {
   sessionId: string | null;
   /** The workspaces a token was granted, or null for a sign-in. */
   tokenWorkspaces: readonly string[] | null;
+  /** Recheck this exact credential in the transaction that writes a grant. */
+  revalidateToken?: (tx: DbClient) => Promise<TokenReach | null>;
   /** The one workspace this credential opens, or null when it is not limited. */
   ssoWorkspace: () => Promise<string | null>;
 }
@@ -95,7 +97,7 @@ export function noteSignedInPerson(person: {
 }
 
 interface TokenReach {
-  userId: string;
+  userId: string | null;
   organizationId: string | null;
   grantedOrganizationIds?: readonly string[] | null;
 }
@@ -106,14 +108,15 @@ function workspacesOfToken(token: TokenReach): string[] {
   return [...covered];
 }
 
-export function noteTokenHolder(token: TokenReach): void {
+export function noteTokenHolder(token: TokenReach, revalidateToken: (tx: DbClient) => Promise<TokenReach | null>): void {
   const store = requestPerson.getStore();
-  if (!store) return;
+  if (!store || !token.userId) return;
   let limit: Promise<string | null> | undefined;
   store.person = {
     userId: token.userId,
     sessionId: null,
     tokenWorkspaces: workspacesOfToken(token),
+    revalidateToken,
     ssoWorkspace: () => (limit ??= ssoWorkspaceOfToken(token)),
   };
 }
@@ -237,13 +240,24 @@ export async function assertMayGrantWorkspaces(
   if (confinedTo && (organizationIds.length === 0 || organizationIds.some((id) => id !== confinedTo))) {
     throw new ToolUserError('Company sign-in can only give access to its own workspace.', 403);
   }
-  if (organizationIds.length === 0) return;
-  const rows = await tx`
+  const rows = organizationIds.length === 0 ? [] : await tx`
     SELECT id, "ssoRequiredAt" FROM organization
     WHERE id = ANY(${pgTextArray([...organizationIds])}::text[])
     ORDER BY id
     FOR SHARE
   `;
+  // The request may have authenticated before "require company sign-in"
+  // committed. Only the credential's live grants, read after the workspace
+  // lock, may survive that transition; the request's snapshot is stale.
+  let tokenWorkspaces = person.tokenWorkspaces;
+  if (person.revalidateToken) {
+    const token = await person.revalidateToken(tx);
+    if (!token || token.userId !== userId) {
+      throw new ToolUserError('The access token is no longer valid.', 401);
+    }
+    tokenWorkspaces = workspacesOfToken(token);
+  }
+  if (organizationIds.length === 0) return;
   if (confinedTo) {
     const provider = await tx`
       SELECT 1 FROM "ssoProvider" WHERE "providerId" = ${ssoProviderIdOf(confinedTo)}
@@ -251,7 +265,7 @@ export async function assertMayGrantWorkspaces(
     if (provider.length > 0) return;
     throw new ToolUserError('Company sign-in is no longer set up for this workspace.', 403);
   }
-  if (rows.some((row) => row.ssoRequiredAt !== null && !person.tokenWorkspaces?.includes(row.id as string))) {
+  if (rows.some((row) => row.ssoRequiredAt !== null && !tokenWorkspaces?.includes(row.id as string))) {
     throw new ToolUserError('This workspace requires company sign-in. Sign in with SSO to give an app or token access.', 403);
   }
 }

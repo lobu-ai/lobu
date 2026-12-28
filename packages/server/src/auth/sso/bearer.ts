@@ -8,6 +8,7 @@ import { noteTokenHolder } from './access';
  * which names the person but not the workspaces the token covers.
  */
 export async function noteBearerHolder(request: Request, token: string): Promise<void> {
-  const info = await new OAuthProvider(getDb(), resolveBaseUrl({ request })).verifyAccessToken(token);
-  if (info?.userId) noteTokenHolder({ ...info, userId: info.userId });
+  const baseUrl = resolveBaseUrl({ request });
+  const info = await new OAuthProvider(getDb(), baseUrl).verifyAccessToken(token);
+  if (info?.userId) noteTokenHolder(info, (tx) => new OAuthProvider(tx, baseUrl).verifyAccessToken(token));
 }

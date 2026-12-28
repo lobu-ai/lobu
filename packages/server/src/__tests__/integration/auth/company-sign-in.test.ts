@@ -8,6 +8,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { clearAuthCacheForTests } from '../../../auth/index';
 import { withRequestPerson } from '../../../auth/sso/access';
+import { noteBearerHolder } from '../../../auth/sso/bearer';
+import { OAuthProvider } from '../../../auth/oauth/provider';
+import { PersonalAccessTokenService } from '../../../auth/tokens';
 import { UserAgentsStore } from '../../../gateway/auth/user-agents-store';
 import { verifySettingsToken } from '../../../gateway/routes/public/settings-auth';
 import { verifyOwnedAgentAccess } from '../../../gateway/routes/shared/agent-ownership';
@@ -424,6 +427,47 @@ describe('requiring company sign-in', () => {
     expect(bypasses).toHaveLength(1);
   });
 
+  it.each(['pat', 'sso-pat', 'oauth', 'wide-oauth'] as const)('rechecks an in-flight %s before minting a replacement', async (kind) => {
+    const sql = getTestDb();
+    const other = await createTestOrganization({ slug: 'other' });
+    await addUserToOrganization(bob.id, other.id, 'owner');
+    const client = await createTestOAuthClient();
+    if (kind === 'sso-pat') arrived(await idp.signIn({ subject: 'idp-bob', email: bob.email }, { email: bob.email }));
+    const source = kind === 'pat' || kind === 'sso-pat'
+      ? await createTestPAT(bob.id, acme.id)
+      : await createTestAccessToken(bob.id, kind === 'wide-oauth' ? other.id : acme.id, client.client_id, {
+        grantedOrganizationIds: kind === 'wide-oauth' ? [other.id, acme.id] : [acme.id],
+      });
+
+    await withRequestPerson(async () => {
+      await noteBearerHolder(new Request(ORIGIN), source.token);
+      // The request authenticated before the owner locked the workspace and
+      // revoked its grant. Minting must check the credential again after that.
+      await requireCompanySignIn();
+      const provider = new OAuthProvider(sql, ORIGIN);
+      const current = await provider.verifyAccessToken(source.token);
+      if (kind === 'wide-oauth') expect(current?.grantedOrganizationIds).toEqual([other.id]);
+      else expect(current).toBeNull();
+      await expect(new PersonalAccessTokenService(sql).create(bob.id, acme.id, 'replacement'))
+        .rejects.toMatchObject({ httpStatus: kind === 'wide-oauth' ? 403 : 401 });
+    });
+    expect(await sql`
+      SELECT id FROM personal_access_tokens
+      WHERE user_id = ${bob.id} AND organization_id = ${acme.id} AND revoked_at IS NULL
+    `).toHaveLength(0);
+  });
+
+  it('lets a current company-issued PAT mint a device child in its workspace', async () => {
+    await requireCompanySignIn();
+    arrived(await idp.signIn({ subject: 'idp-bob', email: bob.email }, { email: bob.email }));
+    const minted = await createTestPAT(bob.id, acme.id, { scope: 'device_worker:run' });
+    const child = await call('POST', '/api/me/devices/mint-child-token', undefined, { platform: 'headless' }, minted.token);
+    expect(child.status, child.text).toBe(200);
+    const verified = await new PersonalAccessTokenService(getTestDb()).verify(child.json.access_token);
+    expect(verified?.organizationId).toBe(acme.id);
+    expect(verified?.workerId).toBe(child.json.worker_id);
+  });
+
   it('is for owners, and only once it is known to work', async () => {
     const require = (cookie: string) => call('POST', '/api/auth/sso/set-required', cookie, { organizationId: acme.id, required: true });
     expect((await require(bobCookie)).status).toBe(403);
@@ -449,6 +493,17 @@ describe('requiring company sign-in', () => {
     expect(rotated.status, rotated.text).toBe(200);
     const [row] = await getTestDb()`SELECT "domainVerified" FROM "ssoProvider"`;
     expect(row!.domainVerified).toBe(true);
+  });
+
+  it('keeps required sign-in discoverable after a casing-only domain update', async () => {
+    await requireCompanySignIn();
+    const updated = await call('POST', '/api/auth/sso/update-provider', ownerCookie, {
+      providerId: `sso-${acme.id}`, domain: DOMAIN.toUpperCase(),
+    });
+    expect(updated.status, updated.text).toBe(200);
+    const [row] = await getTestDb()`SELECT domain, "domainVerified" FROM "ssoProvider"`;
+    expect(row).toMatchObject({ domain: DOMAIN, domainVerified: true });
+    arrived(await idp.signIn(EVE, { email: EVE.email }));
   });
 });
 

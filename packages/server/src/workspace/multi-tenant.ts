@@ -607,7 +607,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
         );
       }
 
-      noteTokenHolder({ ...authInfo, userId: authInfo.userId });
+      noteTokenHolder(authInfo, (tx) => new OAuthProvider(tx, baseUrl).verifyAccessToken(token));
       if (isAccountRoute && (await confinedWorkspaceOf(authInfo.userId))) {
         return accountRouteRefused();
       }

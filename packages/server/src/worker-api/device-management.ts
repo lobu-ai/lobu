@@ -12,6 +12,7 @@
 
 import { isKnownPlatform } from '@lobu/core';
 import type { Context } from 'hono';
+import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { createAuth } from '../auth';
 import { canMintWebSession, patPrincipalOfBearer, tokenDerivedSessionUserAgent } from '../auth/oauth/scopes';
 import { findExistingPersonalOrg } from '../auth/personal-org-provisioning';
@@ -24,7 +25,7 @@ import {
 import { getDb, parsePgTextArray, pgBigintArray } from '../db/client';
 import type { Env } from '../index';
 import { routeFailure } from '../diagnostics';
-import { errorMessage } from '../utils/errors';
+import { errorMessage, ToolUserError } from '../utils/errors';
 import { recordLifecycleEvent } from '../utils/insert-event';
 import logger from '../utils/logger';
 import { DEVICE_ONLINE_WINDOW_SECONDS } from '../utils/device-liveness';
@@ -664,6 +665,7 @@ export async function mintDeviceChildToken(c: Context<{ Bindings: Env }>) {
       platform,
     });
   } catch (err) {
+    if (err instanceof ToolUserError) return c.json({ error: err.message }, err.httpStatus as ContentfulStatusCode);
     throw routeFailure(c, c.json({ error: errorMessage(err) }, 500), err, '[mintDeviceChildToken] failed');
   }
 }

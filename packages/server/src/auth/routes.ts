@@ -12,6 +12,7 @@
 import { createHmac } from 'node:crypto';
 import { encrypt } from '@lobu/core';
 import { type Context, Hono } from 'hono';
+import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { createDbClientFromEnv } from '../db/client';
 import type { Env } from '../index';
 import { errorMessage, ToolUserError } from '../utils/errors';
@@ -264,9 +265,7 @@ credentialRoutes.post('/:orgSlug/tokens', mcpAuth, async (c) => {
     );
     return c.json({ token }, 201);
   } catch (error) {
-    if (error instanceof ToolUserError && error.httpStatus === 403) {
-      return c.json({ error: error.message }, 403);
-    }
+    if (error instanceof ToolUserError) return c.json({ error: error.message }, error.httpStatus as ContentfulStatusCode);
     return c.json({ error: errorMessage(error) }, 400);
   }
 });

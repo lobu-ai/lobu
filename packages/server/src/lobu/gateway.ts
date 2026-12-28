@@ -13,6 +13,7 @@ import type { Hono } from "hono";
 import { Hono as HonoApp } from "hono";
 import { createAuth } from "../auth";
 import { authenticatePat, extractPatBearer } from "../auth/pat-auth";
+import { PersonalAccessTokenService } from "../auth/tokens";
 import { getDb } from "../db/client";
 import { routeFailure } from "../diagnostics";
 import { ApiPlatform } from "../gateway/api/platform";
@@ -62,7 +63,7 @@ import {
 	createPostgresAgentConnectionStore,
 } from "./stores/postgres-stores";
 import { resolveSession } from '../auth/resolve-session';
-import { noteTokenHolder, ssoWorkspaceOfSession } from '../auth/sso/access';
+import { noteTokenHolder, ssoProviderIdOf, ssoWorkspaceOfSession, ssoWorkspaceOfToken } from '../auth/sso/access';
 
 type EmbeddedSettingsSession = {
 	userId: string;
@@ -167,7 +168,8 @@ export function createLobuAuthBridge() {
 			}
 
 			const { user, patInfo, organizationId } = result;
-			noteTokenHolder({ ...patInfo, userId: user.id });
+			noteTokenHolder(patInfo, (tx) => new PersonalAccessTokenService(tx).verify(bearerValue));
+			const ssoWorkspace = await ssoWorkspaceOfToken(patInfo);
 			const expiresAt =
 				patInfo.expiresAt === Number.MAX_SAFE_INTEGER
 					? new Date(Date.now() + 86_400_000)
@@ -184,6 +186,7 @@ export function createLobuAuthBridge() {
 				token: bearerValue,
 				expiresAt,
 				activeOrganizationId: organizationId,
+				...(ssoWorkspace ? { ssoProviderId: ssoProviderIdOf(ssoWorkspace) } : {}),
 			});
 			c.set("organizationId", organizationId);
 
