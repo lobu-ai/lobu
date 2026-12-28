@@ -1317,6 +1317,13 @@ export const TURN_DELTA_MAX_CHARS = 24_000;
 export const AGENT_TURN_BRIDGE_BYTES = 32 * 1024 * 1024;
 
 /**
+ * JSON-encoded bytes of extracted PDF text the worker may add to one agent
+ * turn, across all its attachments; about 1,000 dense pages. It crosses the
+ * same bridge string, so the server's envelope budget counts it.
+ */
+export const AGENT_TURN_PDF_TEXT_BYTES = 3 * 1024 * 1024;
+
+/**
  * `POST /api/workers/heartbeat`. `progress` is a coarse liveness counter, not an
  * authoritative item count (that arrives on `/stream` + `/complete`).
  */
