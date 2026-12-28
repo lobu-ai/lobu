@@ -183,16 +183,21 @@ export class ApiPlatform implements PlatformAdapter {
    * The upload call waits until this is published, so the notice leaves before
    * the agent can finish its turn. Queued like a card, a row that a non-owning
    * pod claims is retried a second later, and `complete` could overtake it: the
-   * client would close its stream without the file.
+   * client would close its stream without the file. If no pod with the client's
+   * connection could be told, the upload fails rather than report a delivery.
    */
   async notifyFileDelivered(delivery: FileDelivery): Promise<void> {
     if (!this.services) throw new Error("API platform is not initialized");
-    await this.services.getSseManager().broadcast(delivery.conversationId, "file-uploaded", {
+    const sseManager = this.services.getSseManager();
+    const published = await sseManager.broadcast(delivery.conversationId, "file-uploaded", {
       ...delivery.file,
       platform: this.name,
       messageId: delivery.messageId,
       timestamp: Date.now(),
     });
+    if (!published && !sseManager.hasActiveConnection(delivery.conversationId)) {
+      throw new Error("The file was stored, but its client could not be notified");
+    }
   }
 
   /**

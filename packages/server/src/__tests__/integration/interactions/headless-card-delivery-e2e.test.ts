@@ -355,4 +355,49 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
       await Promise.all(fanouts.map((fanout) => fanout.stop()));
     }
   });
+
+  // Real publish failure: Postgres refuses a notification this large.
+  it.each([
+    { path: "upload", connected: "elsewhere", delivered: false },
+    { path: "upload-batch", connected: "elsewhere", delivered: false },
+    { path: "upload", connected: "here", delivered: true },
+  ])("reports $path delivered=$delivered when the notice cannot leave the pod and the client is $connected", async ({ path, connected, delivered }) => {
+    const conversationId = `agent_user_unpublished-${path}-${connected}`;
+    const workerPod = new SseManager();
+    const fanout = new SseFanout(workerPod);
+    await fanout.start();
+    const events: string[] = [];
+    if (connected === "here") {
+      workerPod.addConnection(conversationId, { writeSSE: ({ event }) => events.push(event) });
+    }
+    try {
+      const apiPlatform = new ApiPlatform();
+      await apiPlatform.initialize({
+        getInteractionService: () => new InteractionService(),
+        getQueue: () => ({ send: async () => undefined }),
+        getSseManager: () => workerPod,
+      } as never);
+      const app = new Hono();
+      app.route("/internal/files", createFileRoutes(
+        { get: () => apiPlatform } as never,
+        { publish: async () => ({ artifactId: "artifact-1", downloadUrl: "https://gateway.example.test/f", filename: "x".repeat(8000), size: 4 }) } as never,
+        "https://gateway.example.test"
+      ));
+      const form = new FormData();
+      form.set(path === "upload" ? "file" : "files", new File(["a,b\n"], "report.csv"));
+      const res = await app.request(`/internal/files/${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${generateWorkerToken("user", conversationId, "deploy-1", {
+          channelId: conversationId, agentId: "agent", organizationId: "org", platform: "api", messageId: "message-file",
+        })}` },
+        body: form,
+      });
+      const body = await res.json().catch(() => ({})) as any;
+      const reported = path === "upload" ? res.ok && body.success === true : body.results[0].success;
+      expect(reported).toBe(delivered);
+      expect(events).toEqual(delivered ? ["file-uploaded"] : []);
+    } finally {
+      await fanout.stop();
+    }
+  });
 });
