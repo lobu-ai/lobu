@@ -1790,7 +1790,7 @@ async function readConversationSnippets(
   // "revenue?") survives as an unmatchable term that both defeats the stopword
   // filter and makes the ILIKE miss. Tokens are alphanumeric, so no LIKE
   // metacharacter (`%` `_` `\`) can appear and no escaping is needed.
-  const terms = (query.normalize('NFC').match(/[\p{L}\p{M}\p{N}]+/gu) ?? [])
+  const terms = (query.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [])
     .filter((t) => t.length > 2 && !RECALL_STOPWORDS.has(t.toLowerCase()))
     .slice(0, 8);
 
@@ -2814,7 +2814,7 @@ async function searchWorkspaceImpl(
   // ========================================
 
   // Truncate query for search — long texts break websearch_to_tsquery and don't improve results
-  const query = args.query ? args.query.normalize('NFC').slice(0, 200).trim() || null : null;
+  const query = args.query ? args.query.slice(0, 200).trim() || null : null;
   if (!query && !args.query_embedding?.length) {
     throw new ToolUserError('Must provide a query or query_embedding', 400);
   }
@@ -2999,13 +2999,22 @@ async function queryEntities(
   const querySql = variantsIdx ? 'variant.term' : query ? `$${addParam(query)}` : null;
   // Stored identifiers are matched through their `lower(identifier)` index.
   const lowerQuery = variantsIdx ? 'parsed.lowered' : `LOWER(${querySql})`;
-  const foldedQuery = variantsIdx ? 'parsed.folded' : foldedSql(`${querySql}`);
+  // An accented letter can be one character or a letter and a mark, in the query
+  // and in a stored name, which can also mix the two. Compare names with the
+  // query in either form and as typed.
+  const composed = query?.normalize('NFC') ?? null;
+  const decomposed = query?.normalize('NFD') ?? null;
+  const hasAccents = composed !== decomposed;
+  const foldedQuery = variantsIdx
+    ? 'parsed.folded'
+    : foldedSql(hasAccents ? `NORMALIZE(${querySql}::text, NFC)` : `${querySql}`);
   const foldedName = foldedSql('e.name');
-  // The query is composed. A name can be stored with its marks as separate
-  // characters, so a query with accents is also compared in that form.
   const foldedForms = [foldedQuery];
-  if (query && query !== query.normalize('NFD')) {
+  if (hasAccents) {
     foldedForms.push(variantsIdx ? 'parsed.folded_nfd' : foldedSql(`NORMALIZE(${querySql}::text, NFD)`));
+    if (query !== composed && query !== decomposed) {
+      foldedForms.push(variantsIdx ? 'parsed.folded_typed' : foldedSql(`${querySql}`));
+    }
   }
   const anyForm = (condition: (form: string) => string) =>
     `(${foldedForms.map(condition).join(' OR ')})`;
@@ -3197,9 +3206,9 @@ async function queryEntities(
          SELECT hits.*
          FROM unnest($${variantsIdx}::text[]) WITH ORDINALITY AS variant(term, position)
          CROSS JOIN LATERAL (
-           SELECT lower(variant.term) AS lowered, ${foldedSql('variant.term')} AS folded,
-             ${foldedSql('NORMALIZE(variant.term, NFD)')} AS folded_nfd,
-             tsvector_to_array(to_tsvector('simple', ${foldedSql('variant.term')})) AS words,
+           SELECT lower(variant.term) AS lowered, ${foldedSql('NORMALIZE(variant.term, NFC)')} AS folded,
+             ${foldedSql('NORMALIZE(variant.term, NFD)')} AS folded_nfd, ${foldedSql('variant.term')} AS folded_typed,
+             tsvector_to_array(to_tsvector('simple', ${foldedSql('NORMALIZE(variant.term, NFC)')})) AS words,
              CASE WHEN variant.position = 1 THEN websearch_to_tsquery('english', variant.term) END AS tsquery
            OFFSET 0
          ) parsed

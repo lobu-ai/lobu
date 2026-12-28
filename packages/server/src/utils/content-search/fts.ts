@@ -43,25 +43,28 @@ const STOPWORDS_SET = new Set(STOPWORDS);
  * capitals, and a lowercased query word never equals them. An ASCII word has
  * one spelling. Any other word is searched as typed, lowercase, capitalized
  * and uppercase, in the default casing and in Turkish, which pairs i with İ
- * and ı with I. Stored text can also hold a letter as its base letter and a
- * separate mark, which the parser keeps apart from the composed letter.
+ * and ı with I. Each is searched with its accents composed and as separate
+ * marks, which the parser keeps apart; text that mixes the two is matched as typed.
  *
  * Spellings that differ in ASCII case only are one spelling to Postgres.
  */
 export function wordSpellings(word: string): string[] {
   const isAscii = Buffer.byteLength(word) === word.length;
   if (isAscii) return [word.toLowerCase()];
-  const spellings = [word];
+  const composed = word.normalize('NFC');
+  const spellings = [composed];
   for (const locale of ['en', 'tr']) {
     // Outside Turkish `İ` lowercases to `i` plus a combining dot.
-    const lower = word.toLocaleLowerCase(locale).replaceAll('i\u0307', 'i');
+    const lower = composed.toLocaleLowerCase(locale).replaceAll('i\u0307', 'i');
     const [initial = '', ...rest] = lower;
     spellings.push(lower);
     spellings.push(initial.toLocaleUpperCase(locale) + rest.join(''));
     spellings.push(lower.toLocaleUpperCase(locale));
   }
   return [
-    ...new Set(spellings.flatMap((spelling) => [spelling, spelling.normalize('NFD')]).map(foldAscii)),
+    ...new Set(
+      [word, ...spellings.flatMap((spelling) => [spelling, spelling.normalize('NFD')])].map(foldAscii)
+    ),
   ];
 }
 
@@ -81,7 +84,6 @@ function foldAscii(text: string): string {
  */
 export function tsqueryTokens(queryText: string): string[] {
   const words = queryText
-    .normalize('NFC')
     .split(/[^\p{L}\p{M}\p{N}]+/u)
     .filter((word) => word.length > 0 && !STOPWORDS_SET.has(word.toLowerCase()));
   const entries = new Set<Set<string>>();

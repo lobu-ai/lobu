@@ -173,6 +173,29 @@ describe('search_memory > exact-identifier entity match', () => {
       { query: 'Gülşen Öztürk', min_similarity: 1 },
       { query: 'Öztürk', min_similarity: 1 },
       { query: 'Who introduced us to Gülşen Öztürk last week?', min_similarity: 1 },
+      { query: `Who introduced us to ${name} last week?`, min_similarity: 1 },
+    ]) {
+      const result = await search(
+        { ...args, include_content: false },
+        {} as Parameters<typeof search>[1],
+        ctxFor(orgId, userId)
+      );
+      expect.soft(result.matches.map((m) => m.id), JSON.stringify(args)).toEqual([entity.id]);
+    }
+  });
+
+  it('finds a name and an identifier that mix composed and separate accents, as typed', async () => {
+    const name = 'Café Andre\u0301';
+    const entity = await createTestEntity({ name, slug: 'mixed-accents', organization_id: orgId });
+    const email = 'jose\u0301.café@example.com';
+    await getDb()`
+      INSERT INTO entity_identities (organization_id, entity_id, namespace, identifier)
+      VALUES (${orgId}, ${entity.id}, 'email', ${email})`;
+    for (const args of [
+      { query: name, fuzzy: false },
+      { query: name, min_similarity: 1 },
+      { query: `Who introduced us to ${name} last week?`, min_similarity: 1 },
+      { query: email, fuzzy: false },
     ]) {
       const result = await search(
         { ...args, include_content: false },

@@ -51,12 +51,11 @@ export function expandSearchQueries(
   }
 ): { terms: string[]; namePhrases: string[] } {
   // Terms keep the typed case; the SQL that compares them folds both sides.
-  const text = prompt.normalize('NFC');
-  const queries: string[] = [text.trim()];
+  const queries: string[] = [prompt.trim()];
   const namePhrases: string[] = [];
 
   // Letters of any script: `\b` and `[A-Z]` would cut `Şişecam` or skip `Яндекс`.
-  const properNounMatches = text.matchAll(
+  const properNounMatches = prompt.matchAll(
     /(?<![\p{L}\p{M}\p{N}_])\p{Lu}[\p{Ll}\p{M}\p{N}]+(?:\s+\p{Lu}[\p{Ll}\p{M}\p{N}]+|-[\p{L}\p{M}\p{N}]+){0,3}(?![\p{L}\p{M}\p{N}_])/gu
   );
   for (const { 0: match, index } of properNounMatches) {
@@ -66,7 +65,7 @@ export function expandSearchQueries(
     if (index !== 0 || match.includes(' ')) namePhrases.push(match);
   }
 
-  const tokens = text
+  const tokens = prompt
     .split(/[^\p{L}\p{M}\p{N}]+/u)
     .filter((token) => token.length >= 3 && !QUESTION_WORDS.has(token.toLowerCase()));
 
