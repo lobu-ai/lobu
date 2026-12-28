@@ -45,6 +45,7 @@ import { refusalResult } from './action-refusal';
 import { compileGoogleActions, executeGoogleAction, oauthScopes } from './_google/actions';
 import type { DiscoveryDocument } from './_google/discovery';
 import driveDiscovery from './_google/discovery/drive_v3.json';
+import { type GoogleErrorCode, requestGoogle } from './_google/errors';
 import { GOOGLE_API_POLICIES } from './_google/policies';
 import { sourceFileAttachment } from './source-file-attachment';
 
@@ -107,7 +108,6 @@ interface DriveStartPageTokenResponse {
 interface DriveCheckpoint {
   /** `changes.list` page token. Its absence forces a full re-list. */
   page_token?: string;
-  last_sync_at?: string;
   /**
    * Resumable-bootstrap state.
    *
@@ -162,16 +162,16 @@ const EXPORT_MIME_TYPES: Record<string, string> = {
 const MAX_INLINE_TEXT_BYTES = 256 * 1024;
 
 /**
- * Grace window subtracted from `last_sync_at` before deciding a file's content
- * is unchanged.
- *
- * `modifiedTime` comes from Google's clock and `last_sync_at` from ours. Only a
- * file modified strictly BEFORE the previous sync can be safely skipped, and a
- * few minutes of skew in the wrong direction would otherwise make a genuinely
- * edited file look old and get skipped. Erring by this much only costs a
- * redundant fetch; erring the other way loses an edit.
+ * Refusals of a content read that end on their own or when the user signs in
+ * again, with the HTTP status that says so. The run is classified by status,
+ * and Google sends 403 for a quota, which would read as a sign-in failure.
  */
-const CONTENT_SKEW_GRACE_MS = 5 * 60 * 1000;
+const REFUSED_FOR_NOW_STATUS: Partial<Record<GoogleErrorCode, number>> = {
+  rate_limited: 429,
+  quota_exhausted: 429,
+  auth_expired: 401,
+  server_error: 503,
+};
 
 /** Field mask for files.list / changes.list. Drive v3 returns almost nothing without it. */
 const FILE_FIELDS =
@@ -313,13 +313,11 @@ type DriveCommit = (events: EventEnvelope[], checkpoint: DriveCheckpoint) => Pro
  */
 function bootstrapCheckpoint(
   pendingPageToken: string,
-  listPageToken: string,
-  startedAt: string
+  listPageToken: string
 ): DriveCheckpoint {
   return {
     pending_page_token: pendingPageToken,
     list_page_token: listPageToken,
-    last_sync_at: startedAt,
   };
 }
 
@@ -334,7 +332,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     name: 'Google Drive',
     description:
       'Syncs Google Drive file metadata and text content, and reads a file on demand.',
-    version: '1.0.2',
+    version: '1.0.3',
     faviconDomain: 'drive.google.com',
     authSchema: {
       methods: [
@@ -531,18 +529,11 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
       return this.fullSync(http, config, commit, {
         startToken: checkpoint.pending_page_token,
         listPageToken: checkpoint.list_page_token,
-        startedAt: checkpoint.last_sync_at,
       });
     }
 
     if (checkpoint.page_token) {
-      const result = await this.syncWithPageToken(
-        http,
-        checkpoint.page_token,
-        config,
-        commit,
-        checkpoint.last_sync_at
-      );
+      const result = await this.syncWithPageToken(http, checkpoint.page_token, config, commit);
       if (result) return result;
       // Token rejected (see isPageTokenRejection). Fall through to ONE full
       // re-list, exactly as the Calendar connector does — never a retry loop.
@@ -564,18 +555,11 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     http: HttpClient,
     config: DriveConfig,
     commit: DriveCommit,
-    resume?: { startToken: string; listPageToken: string; startedAt?: string }
+    resume?: { startToken: string; listPageToken: string }
   ): Promise<SyncResult> {
     // A resumed bootstrap keeps the token minted when the traversal STARTED —
     // re-minting here would open a gap covering everything changed since.
     const startToken = resume?.startToken ?? (await this.fetchStartPageToken(http));
-
-    // The whole bootstrap reflects Drive as of the moment it BEGAN, so every
-    // slice carries that one timestamp. Stamping each slice with its own finish
-    // time would push `last_sync_at` past edits made while the bootstrap ran,
-    // and the view-churn guard would then skip re-fetching their content — the
-    // edit would land as metadata with stale text behind it.
-    const bootstrapStartedAt = resume?.startedAt ?? new Date().toISOString();
 
     const maxResults = Math.min(config.max_results ?? 500, 2000);
     const includeContent = config.include_content !== false;
@@ -644,10 +628,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
       // next unread page: a page is consumed whole or not at all, so the list
       // token always addresses the first file not yet stored.
       if (!nextListPageToken) {
-        await commit(events, {
-          ...(hasCustomQuery ? {} : { page_token: startToken }),
-          last_sync_at: bootstrapStartedAt,
-        });
+        await commit(events, hasCustomQuery ? {} : { page_token: startToken });
         return {
           status: 'complete',
           metadata: {
@@ -657,7 +638,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
           },
         };
       }
-      await commit(events, bootstrapCheckpoint(startToken, nextListPageToken, bootstrapStartedAt));
+      await commit(events, bootstrapCheckpoint(startToken, nextListPageToken));
       if (collected >= maxResults || this.now() >= deadline) break;
     }
 
@@ -684,8 +665,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     http: HttpClient,
     pageToken: string,
     config: DriveConfig,
-    commit: DriveCommit,
-    lastSyncAt?: string
+    commit: DriveCommit
   ): Promise<SyncResult | null> {
     const includeContent = config.include_content !== false;
     const includeTrashed = Boolean(config.include_trashed);
@@ -754,36 +734,26 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
           change,
           includeContent,
           includeTrashed,
-          folderId,
-          lastSyncAt
+          folderId
         );
         if (envelope) events.push(envelope);
       }
       collected += events.length;
       if (!resumeCursor) {
         // The stream is caught up: the page that carried `newStartPageToken`
-        // commits it and stamps the run. Rebuilt rather than spread over the
+        // commits it. Rebuilt rather than spread over the
         // previous checkpoint so a run that recovered from a rejected token
         // cannot leave that token behind; without a new token the key is
         // absent and the next run correctly re-lists.
-        await commit(events, {
-          ...(nextPageToken ? { page_token: nextPageToken } : {}),
-          last_sync_at: new Date().toISOString(),
-        });
+        await commit(events, nextPageToken ? { page_token: nextPageToken } : {});
         return {
           status: 'complete',
           metadata: { items_found: collected, bootstrap_complete: true },
         };
       }
       // Mid-stream: commit with the cursor of the next page, a resumable
-      // position in the change stream. `last_sync_at` does NOT advance — the
-      // view-churn guard skips content for files modified before that stamp,
-      // so stamping now would make the next run treat the unread backlog as
-      // already stored and drop its content on the floor.
-      await commit(events, {
-        page_token: resumeCursor,
-        ...(lastSyncAt ? { last_sync_at: lastSyncAt } : {}),
-      });
+      // position in the change stream.
+      await commit(events, { page_token: resumeCursor });
       if (collected >= maxResults || this.now() >= deadline) break;
     }
     if (rejected) return null;
@@ -1029,11 +999,26 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
       };
     }
 
-    const response = await http.raw(request.url);
-    if (!response.ok) {
+    const { response, error } = await requestGoogle(http, request.url);
+    if (error) {
+      const operation = exportMime ? 'files.export' : 'files.get';
+      // Drive refused for now, not for good. Fail the run, which leaves this
+      // page uncommitted for the next one: an envelope without the text would
+      // replace the stored text, and nothing would ever fetch it again.
+      const status = REFUSED_FOR_NOW_STATUS[error.code];
+      if (status !== undefined) {
+        throw new HttpStatusError({
+          prefix: `Drive ${operation}`,
+          method: 'GET',
+          url: request.url,
+          status,
+          statusText: error.code,
+          bodyText: `${error.code}: ${error.message}`,
+        });
+      }
       return {
         ok: false,
-        error: `Drive ${exportMime ? 'files.export' : 'files.get'} error (${response.status}): ${await response.text()}`,
+        error: `Drive ${operation} error (${error.status} ${error.code}): ${error.message}`,
       };
     }
 
@@ -1076,8 +1061,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     change: DriveChange,
     includeContent: boolean,
     includeTrashed: boolean,
-    folderId: string | undefined,
-    lastSyncAt?: string
+    folderId: string | undefined
   ): Promise<EventEnvelope | null> {
     const fileId = change.fileId ?? change.file?.id;
     if (!fileId) return null;
@@ -1135,15 +1119,14 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
       };
     }
 
-    return this.driveFileToEnvelope(http, change.file, includeContent, 'upserted', lastSyncAt);
+    return this.driveFileToEnvelope(http, change.file, includeContent, 'upserted');
   }
 
   private async driveFileToEnvelope(
     http: HttpClient,
     file: DriveFile,
     includeContent: boolean,
-    changeType: string,
-    lastSyncAt?: string
+    changeType: string
   ): Promise<EventEnvelope> {
     const modified = file.modifiedTime || file.createdTime;
     const occurredAt = modified ? new Date(modified) : new Date();
@@ -1153,8 +1136,8 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     let contentTruncated = false;
     let contentError: string | undefined;
 
-    // Content is best-effort: one unreadable file must not fail the whole sync,
-    // so a failed fetch degrades to metadata-only rather than throwing.
+    // Content is best-effort: a file Drive will not hand over must not fail the
+    // whole sync, so a refusal degrades to metadata-only rather than throwing.
     //
     // The failure is RECORDED rather than retried. A file that syncs once and
     // never changes again is never revisited, so a silent miss would be
@@ -1162,7 +1145,12 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     // `content_error` makes the two tellable apart, and the `download_file`
     // action can still fetch on demand — which is the recovery path, not a
     // retry queue whose state would grow without bound.
-    if (includeContent && this.shouldInlineContent(file, lastSyncAt)) {
+    //
+    // Every emitted file carries its content, changed or not: Drive reports a
+    // file somebody merely OPENED, and an envelope without the text would
+    // supersede the stored text with nothing. With it, ingestion sees the
+    // stored version again and writes no row.
+    if (includeContent && this.shouldInlineContent(file)) {
       const fetched = await this.fetchTextContent(http, file, MAX_INLINE_TEXT_BYTES);
       if (fetched.ok) {
         payloadText = fetched.text;
@@ -1226,23 +1214,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
    * files report no size at all, so an exportable Doc always qualifies and its
    * export is bounded by `fetchTextContent`'s own cap instead.
    */
-  private shouldInlineContent(file: DriveFile, lastSyncAt?: string): boolean {
-    // A file can appear in `changes.list` because somebody merely OPENED it —
-    // that bumps `viewedByMeTime` and `version` while leaving `modifiedTime`
-    // untouched (verified against the live API). Re-exporting a document on
-    // every human view is pure waste, so when the file was last modified before
-    // our previous sync, its content is already what we stored.
-    if (lastSyncAt && file.modifiedTime) {
-      const modified = Date.parse(file.modifiedTime);
-      const since = Date.parse(lastSyncAt);
-      if (
-        Number.isFinite(modified) &&
-        Number.isFinite(since) &&
-        modified < since - CONTENT_SKEW_GRACE_MS
-      ) {
-        return false;
-      }
-    }
+  private shouldInlineContent(file: DriveFile): boolean {
     if (exportMimeTypeFor(file.mimeType)) return true;
     if (isGoogleNative(file.mimeType)) return false;
     if (!isTextualMimeType(file.mimeType)) return false;
