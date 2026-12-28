@@ -251,28 +251,33 @@ describe('a company sign-in opens only its own workspace', () => {
     expect((await call('GET', '/api/me/logins/any-app', cookie)).status).toBe(403);
   });
 
-  it('lists the assistants used in its workspace, and no conversation that left it', async () => {
+  it('lists the assistants used in its workspace, and nothing they did elsewhere', async () => {
     const { person, side, cookie } = await employeeWithOwnWorkspace();
     const { client_id: clientId } = await createTestOAuthClient({ client_name: 'ChatGPT', owner_user_id: person.id });
-    for (const [conversation, workspaces] of [
-      ['at-acme', [acme.id]], ['at-both', [acme.id, side.id]], ['at-side', [side.id]],
-    ] as const) {
-      for (const organizationId of workspaces) {
-        await recordMcpConversationActivity({
-          ctx: { organizationId, userId: person.id, tokenType: 'oauth', clientId, mcpConversationId: conversation } as ToolContext,
-          toolName: 'query_sdk', failed: false,
-        });
-      }
-    }
-    const activity = async (query: string, as: string) => {
-      const answer = await call('GET', `/api/me/clients/activity-scopes${query}`, as);
-      return answer.json.scopes?.map((s: { activityId: string }) => s.activityId).sort() ?? answer.status;
-    };
-    expect(await activity(`?organization_id=${acme.id}`, cookie)).toEqual(['at-acme']);
-    expect(await activity(`?organization_id=${side.id}`, cookie)).toBe(403);
-    expect(await activity('', cookie)).toBe(403);
+    const act = (mcpConversationId: string, organizationId: string | null, toolName: string) => recordMcpConversationActivity({
+      ctx: { organizationId, userId: person.id, tokenType: 'oauth', clientId, mcpConversationId } as ToolContext,
+      toolName, failed: false,
+    });
+    await act('at-both', acme.id, 'query_sdk');
+    // The conversation goes on in another workspace, then in the account, which no workspace is recorded for.
+    await act('at-both', side.id, 'side_tool');
+    await act('at-both', null, 'account_tool');
+    await getTestDb()`UPDATE mcp_client_conversations SET title = 'Private plans' WHERE conversation_id = 'at-both'`;
+    await act('at-side', side.id, 'side_tool');
+
+    const activity = (query: string, as: string) => call('GET', `/api/me/clients/activity-scopes${query}`, as);
+    const listed = await activity(`?organization_id=${acme.id}`, cookie);
+    expect(listed.json.scopes).toEqual([{
+      activityId: 'at-both', activityKind: 'conversation', organizationId: acme.id, isLive: false,
+      clientId, clientName: 'ChatGPT', lastCallAt: expect.any(Number), tools: [], lastAction: '',
+      title: null, firstCallAt: null, callCount: null, failedCount: null, unreadNotificationCount: null,
+    }]);
+    expect((await activity(`?organization_id=${side.id}`, cookie)).status).toBe(403);
+    expect((await activity('', cookie)).status).toBe(403);
     const { cookieHeader } = await createTestSession(person.id);
-    expect(await activity(`?organization_id=${acme.id}`, cookieHeader)).toEqual(['at-acme', 'at-both']);
+    expect((await activity(`?organization_id=${acme.id}`, cookieHeader)).json.scopes).toMatchObject([
+      { activityId: 'at-both', title: 'Private plans', callCount: 3 },
+    ]);
   });
 
   it('cannot change how the person signs in', async () => {

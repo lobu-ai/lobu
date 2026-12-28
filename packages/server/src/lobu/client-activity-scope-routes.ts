@@ -157,18 +157,6 @@ routes.get("/", mcpAuth, async (c) => {
 					: sql``
 			}
       AND mc.call_count > 0
-      ${
-				// A conversation has one title and tool list for every workspace it
-				// touched, so company sign-in sees only those that stayed in its own.
-				confinedTo
-					? sql`AND NOT EXISTS (
-              SELECT 1 FROM public.mcp_client_conversation_workspaces elsewhere
-              WHERE elsewhere.user_id = mc.user_id
-                AND elsewhere.client_identity = mc.client_identity
-                AND elsewhere.conversation_id = mc.conversation_id
-                AND elsewhere.organization_id <> ${confinedTo})`
-					: sql``
-			}
       ${activityKind ? sql`AND mc.activity_kind = ${activityKind}` : sql``}
       AND ${lastActivityAt} > now() - make_interval(days => ${ACTIVITY_WINDOW_DAYS})
       ${
@@ -196,6 +184,17 @@ routes.get("/", mcpAuth, async (c) => {
 			failedCount: Number(row.failed_count),
 			tools: stringArray(row.tools),
 			unreadNotificationCount: Number(row.unread_notification_count),
+			// These describe the whole conversation, which may have continued in
+			// the person's other workspaces or their account.
+			...(confinedTo && {
+				title: null,
+				lastAction: "",
+				firstCallAt: null,
+				callCount: null,
+				failedCount: null,
+				tools: [],
+				unreadNotificationCount: null,
+			}),
 		})),
 	});
 });
