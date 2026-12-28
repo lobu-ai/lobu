@@ -765,11 +765,11 @@ const HOME_FEED_SCRAPE_CONFIG = {
       attr: "aria-label",
     },
     comment_count_text: {
-      selector: homeFeedPostOwn('button[aria-label="Comment"]'),
+      selector: homeFeedPostOwn(':is(button, a)[aria-label="Comment"]'),
       take: "text",
     },
     repost_count_text: {
-      selector: homeFeedPostOwn('button[aria-label="Repost"]'),
+      selector: homeFeedPostOwn(':is(button, a)[aria-label="Repost"]'),
       take: "text",
     },
   },

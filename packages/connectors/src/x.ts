@@ -265,7 +265,7 @@ const X_LIKES_INTERCEPT_PATTERN = "/i/api/graphql/[^/]+/[^?]*Like";
 // Exactly the `Following` operation; `Followers` and `FollowersYouKnow` differ.
 const X_FOLLOWING_INTERCEPT_PATTERN = "/i/api/graphql/[^/]+/Following\\?";
 /** HomeTimeline (For you) or HomeLatestTimeline (Following), whichever tab is open. */
-const X_HOME_INTERCEPT_PATTERN = "/i/api/graphql/[^/]+/Home[A-Za-z]*Timeline";
+export const X_HOME_INTERCEPT_PATTERN = "(?:/i/api|//api\\.x\\.com)/graphql/[^/]+/Home[A-Za-z]*Timeline";
 const X_RESPONSE_SHAPE_MAX_PATHS = 20;
 const X_RESPONSE_SHAPE_MAX_DEPTH = 6;
 const X_RESPONSE_SHAPE_MAX_SAMPLES = 3;
@@ -639,10 +639,32 @@ function parseApiListResponse(
 		.filter((tweet): tweet is XTweet => tweet !== null);
 }
 
+/**
+ * The tweet inside a `tweet_results.result`. X's phone web app sends the same
+ * tweet with its `legacy` fields split into `details`, `counts` and `*_entities`;
+ * those are put back so every reader below sees one shape.
+ */
 function unwrapGraphqlTweetResult(result: any): any {
-	return result?.__typename === "TweetWithVisibilityResults"
-		? result.tweet
-		: result;
+	const tweet =
+		result?.__typename === "TweetWithVisibilityResults"
+			? result.tweet
+			: result;
+	const details = tweet?.details;
+	if (!details) return tweet;
+	return {
+		...tweet,
+		quoted_status_result: tweet.quoted_tweet_results,
+		legacy: {
+			...tweet.legacy,
+			...tweet.counts,
+			full_text: details.full_text,
+			display_text_range: details.display_text_range,
+			created_at: details.created_at_ms,
+			in_reply_to_status_id_str: tweet.reply_to_results?.rest_id,
+			is_quote_status: Boolean(tweet.quoted_tweet_results),
+			entities: { urls: tweet.url_entities, media: tweet.media_entities2 },
+		},
+	};
 }
 
 function graphqlReferencedTweetId(result: any): string | undefined {

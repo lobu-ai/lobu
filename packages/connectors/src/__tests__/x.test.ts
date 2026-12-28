@@ -15,6 +15,7 @@ let parseBrowserTimelineResponse: any;
 let parseBrowserTimelinePage: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let extractTweetsFromInstructions: any;
+let X_HOME_INTERCEPT_PATTERN: string;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let finalizeSyncResult: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
@@ -51,6 +52,7 @@ beforeAll(async () => {
 	parseBrowserTimelinePage = mod.parseBrowserTimelinePage;
 	parseBrowserDmResponse = mod.parseBrowserDmResponse;
 	extractTweetsFromInstructions = mod.extractTweetsFromInstructions;
+	X_HOME_INTERCEPT_PATTERN = mod.X_HOME_INTERCEPT_PATTERN;
 	finalizeSyncResult = mod.finalizeSyncResult;
 	finalizeLikedTweetsResult = mod.finalizeLikedTweetsResult;
 	finalizeDmSyncResult = mod.finalizeDmSyncResult;
@@ -67,6 +69,19 @@ beforeAll(async () => {
 });
 
 describe("X GraphQL response matching", () => {
+	test("the home timeline is captured from the desktop and the phone web app", () => {
+		const pattern = new RegExp(X_HOME_INTERCEPT_PATTERN);
+		for (const url of [
+			"https://x.com/i/api/graphql/synthetic-hash/HomeLatestTimeline?variables={}",
+			"https://api.x.com/graphql/synthetic-hash/HomeTimeline",
+		]) {
+			expect(url).toMatch(pattern);
+		}
+		expect("https://api.x.com/graphql/synthetic-hash/Likes").not.toMatch(
+			pattern,
+		);
+	});
+
 	for (const operation of [
 		"Search",
 		"UserTweets",
@@ -2310,6 +2325,58 @@ describe("XConnector home_feed", () => {
 				author_avatar_url:
 					"https://pbs.twimg.com/profile_images/1/synthetic.jpg",
 				create_authors: false,
+			},
+		});
+	});
+
+	test("reads the layout X's phone web app sends", async () => {
+		const browser = homeTimelineBrowser([
+			homeEntry({
+				__typename: "Tweet",
+				rest_id: "111",
+				...HOME_AUTHOR,
+				legacy: { conversation_id_str: "100", lang: "en" },
+				counts: {
+					favorite_count: 1234,
+					retweet_count: 56,
+					reply_count: 7,
+					quote_count: 3,
+				},
+				details: {
+					full_text: "a phone post https://t.co/abc https://t.co/pic",
+					display_text_range: [0, 29],
+					created_at_ms: Date.UTC(2025, 5, 4, 12),
+				},
+				url_entities: [
+					{ url: "https://t.co/abc", expanded_url: "https://example.com/a" },
+				],
+				media_entities2: [
+					{
+						type: "photo",
+						media_url_https: "https://pbs.twimg.com/media/synthetic.jpg",
+					},
+				],
+				quoted_tweet_results: { result: { __typename: "Tweet", rest_id: "50" } },
+			}),
+		]);
+		const res = await syncHomeFeed(browser);
+
+		expect(res.events).toHaveLength(1);
+		expect(res.events[0]).toMatchObject({
+			origin_id: "111",
+			payload_text: "a phone post https://example.com/a",
+			occurred_at: new Date("2025-06-04T12:00:00.000Z"),
+			attachments: [
+				{ kind: "image", url: "https://pbs.twimg.com/media/synthetic.jpg" },
+			],
+			metadata: {
+				upvotes: 1234,
+				retweet_count: 56,
+				reply_count: 7,
+				quote_count: 3,
+				is_quote: true,
+				quoted_tweet_id: "50",
+				conversation_id: "100",
 			},
 		});
 	});
