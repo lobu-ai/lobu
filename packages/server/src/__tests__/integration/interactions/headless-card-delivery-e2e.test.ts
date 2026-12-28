@@ -25,16 +25,21 @@ import {
   initTracing,
   shutdownTracing,
 } from "@lobu/core";
+import { TURN_INPUT_RUN_HEADER } from "@lobu/core/agent-tooling";
 import type { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-node";
 import { getDb } from "../../../db/client";
 import { agentTurnTokenScope } from "../../../gateway/orchestration/deployment-identity";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ApiPlatform } from "../../../gateway/api/platform";
+import { ApiResponseRenderer } from "../../../gateway/api/response-renderer";
 import { InteractionService } from "../../../gateway/interactions";
 import { UnifiedThreadResponseConsumer } from "../../../gateway/platform/unified-thread-consumer";
 import { createFileRoutes } from "../../../gateway/routes/internal/files";
 import { createInteractionRoutes } from "../../../gateway/routes/internal/interactions";
+import { SseFanout } from "../../../gateway/services/sse-fanout";
+import { SseManager } from "../../../gateway/services/sse-manager";
 import { cleanupTestDatabase } from "../../setup/test-db";
+import { insertAgentTurnRun } from "../../setup/test-fixtures";
 
 describe("F12 headless interaction-card delivery (e2e)", () => {
   const prevKey = process.env.ENCRYPTION_KEY;
@@ -56,6 +61,7 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
 
   afterAll(async () => {
     await shutdownTracing();
+    await cleanupTestDatabase();
     if (prevKey === undefined) delete process.env.ENCRYPTION_KEY;
     else process.env.ENCRYPTION_KEY = prevKey;
   });
@@ -255,52 +261,90 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
 
   // An API client is told about an uploaded file only by this event; without it
   // the agent says "uploaded" and the client has no file and no link.
-  it.each(["upload", "upload-batch"])("tells an API client about a file its agent delivered through %s", async (path) => {
+  it.each(["upload", "upload-batch"].flatMap((path) =>
+    ["legacy", "owner", "steered"].map((input) => ({ path, input }))
+  ))("tells an API client about a file delivered through $path for the $input input", async ({ path, input }) => {
     const conversationId = "agent_user_thread-3";
-    const sends: any[] = [];
-    const apiPlatform = new ApiPlatform();
-    await apiPlatform.initialize({
-      getInteractionService: () => new InteractionService(),
-      getQueue: () => ({
-        send: vi.fn(async (_topic: string, payload: any) => { sends.push(payload); }),
-      }),
-      getSseManager: () => ({ broadcast: vi.fn(), hasActiveConnection: vi.fn(() => true) }),
-    } as never);
-    const permalink = "https://gateway.example.test/api/v1/files/artifact-1?token=signed";
-    const app = new Hono();
-    app.route("/internal/files", createFileRoutes(
-      { get: (name: string) => (name === "api" ? apiPlatform : undefined) } as never,
-      { publish: async () => ({ artifactId: "artifact-1", downloadUrl: permalink, filename: "report.csv", size: 4 }) } as never,
-      "https://gateway.example.test"
-    ));
-    const form = new FormData();
-    form.set(path === "upload" ? "file" : "files", new File(["a,b\n"], "report.csv"));
-    const res = await app.request(`/internal/files/${path}`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${generateWorkerToken("user", conversationId, "deploy-1", {
-          channelId: conversationId,
-          agentId: "agent",
-          organizationId: "org",
-          platform: "api",
-          messageId: "message-file",
-        })}`,
-      },
-      body: form,
+    const organizationId = `test-org-file-${path}-${input}`;
+    const messageId = "message-file";
+    const sql = getDb();
+    let token: string;
+    const headers: Record<string, string> = {};
+    if (input === "legacy") {
+      token = generateWorkerToken("user", conversationId, "deploy-1", {
+        channelId: conversationId, agentId: "agent", organizationId, platform: "api", messageId,
+      });
+    } else {
+      await sql`INSERT INTO organization (id, name, slug)
+        VALUES (${organizationId}, ${organizationId}, ${organizationId})`;
+      const ownerMessageId = input === "steered" ? "message-owner" : messageId;
+      const identity = { organizationId, agentId: "agent", conversationId };
+      const runId = await insertAgentTurnRun({ ...identity, messageId: ownerMessageId });
+      token = generateWorkerToken("user", conversationId, agentTurnTokenScope(ownerMessageId), {
+        channelId: conversationId, agentId: "agent", organizationId, platform: "api", messageId: ownerMessageId, runId,
+      });
+      await sql`UPDATE runs SET action_input = action_input || ${sql.json({ credential: token })}::jsonb WHERE id = ${runId}`;
+      if (input === "steered") {
+        const follower = await insertAgentTurnRun({ ...identity, messageId });
+        await sql`UPDATE runs SET run_metadata = jsonb_build_object('consumed_by_run_id', ${runId}::bigint) WHERE id = ${follower}`;
+        headers[TURN_INPUT_RUN_HEADER] = String(follower);
+      }
+    }
+    // The upload runs on one pod while the client is connected to another.
+    const workerPod = new SseManager();
+    const clientPod = new SseManager();
+    const fanouts = [new SseFanout(workerPod), new SseFanout(clientPod)];
+    await Promise.all(fanouts.map((fanout) => fanout.start()));
+    const events: Array<{ event: string; data: any }> = [];
+    clientPod.addConnection(conversationId, {
+      writeSSE: ({ event, data }) => events.push({ event, data: JSON.parse(data) }),
     });
-    expect(res.status).toBe(200);
-    expect(sends).toHaveLength(1);
+    try {
+      const apiPlatform = new ApiPlatform();
+      await apiPlatform.initialize({
+        getInteractionService: () => new InteractionService(),
+        getQueue: () => ({ send: async () => undefined }),
+        getSseManager: () => workerPod,
+      } as never);
+      const permalink = "https://gateway.example.test/api/v1/files/artifact-1?token=signed";
+      const app = new Hono();
+      app.route("/internal/files", createFileRoutes(
+        { get: (name: string) => (name === "api" ? apiPlatform : undefined) } as never,
+        { publish: async () => ({ artifactId: "artifact-1", downloadUrl: permalink, filename: "report.csv", size: 4 }) } as never,
+        "https://gateway.example.test"
+      ));
+      const form = new FormData();
+      form.set(path === "upload" ? "file" : "files", new File(["a,b\n"], "report.csv"));
+      const res = await app.request(`/internal/files/${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, ...headers },
+        body: form,
+      });
+      expect(res.status).toBe(200);
+      // The notice must arrive on its own, before any `thread_response` row is
+      // consumed: `lobu chat` closes its stream on `complete`.
+      await vi.waitFor(() => expect(events).toHaveLength(1));
 
-    const broadcast = vi.fn();
-    const consumer = new UnifiedThreadResponseConsumer(
-      { start: vi.fn(), stop: vi.fn(), createQueue: vi.fn(), work: vi.fn() } as never,
-      { get: () => ({ getResponseRenderer: () => ({}) }) } as never,
-      { broadcast, hasActiveConnection: () => true } as never
-    ) as any;
-    await consumer.handleThreadResponse({ id: "job-3", data: sends[0] });
-    // `lobu chat` drops an event whose messageId is not the message it sent.
-    expect(broadcast).toHaveBeenCalledWith(conversationId, "file-uploaded", expect.objectContaining({
-      messageId: "message-file", platform: "api", fileId: "artifact-1", name: "report.csv", permalink, size: 4,
-    }));
+      const consumer = new UnifiedThreadResponseConsumer(
+        { start: vi.fn(), stop: vi.fn(), createQueue: vi.fn(), work: vi.fn() } as never,
+        { get: () => ({ getResponseRenderer: () => new ApiResponseRenderer(clientPod) }) } as never,
+        clientPod
+      ) as any;
+      await consumer.handleThreadResponse({
+        id: "job-3",
+        data: {
+          messageId, conversationId, channelId: conversationId, userId: "user",
+          platform: "api", teamId: "api", timestamp: Date.now(),
+          processedMessageIds: [messageId], finalText: "Uploaded report.csv.",
+        },
+      });
+      expect(events.map(({ event }) => event)).toEqual(["file-uploaded", "complete"]);
+      // `lobu chat` drops an event whose messageId is not the message it sent.
+      expect(events[0]!.data).toMatchObject({
+        messageId, platform: "api", fileId: "artifact-1", name: "report.csv", permalink, size: 4,
+      });
+    } finally {
+      await Promise.all(fanouts.map((fanout) => fanout.stop()));
+    }
   });
 });

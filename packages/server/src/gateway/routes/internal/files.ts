@@ -3,8 +3,14 @@
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { createLogger, type WorkerTokenData } from "@lobu/core";
-import { Hono } from "hono";
+import { TURN_INPUT_RUN_HEADER } from "@lobu/core/agent-tooling";
+import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import {
+  agentTurnIdentityFromClaims,
+  resolveTurnInitiatingInput,
+  withTurnInputRun,
+} from "../../../tools/turn-write-idempotency.js";
 import {
   type ArtifactStore,
   MAX_ARTIFACT_BYTES,
@@ -71,19 +77,26 @@ async function resolveFileHandler(
   );
 }
 
-/** Report a stored file to the client of the turn the worker token names. */
+/** Report a stored file to the verified input this call answers, including steering. */
 async function notifyFileDelivered(
+  c: Context,
   platformRegistry: PlatformRegistry,
   worker: WorkerTokenData,
   file: FileDelivery["file"]
 ): Promise<void> {
   if (!worker.platform) return;
-  await platformRegistry.get(worker.platform)?.notifyFileDelivered?.({
+  const platform = platformRegistry.get(worker.platform);
+  if (!platform?.notifyFileDelivered) return;
+  const turn = withTurnInputRun(
+    agentTurnIdentityFromClaims(worker),
+    c.req.header(TURN_INPUT_RUN_HEADER)
+  );
+  const messageId = turn
+    ? (await resolveTurnInitiatingInput(turn)).messageId
+    : worker.messageId;
+  platform.notifyFileDelivered({
     conversationId: worker.conversationId,
-    organizationId: worker.organizationId,
-    userId: worker.userId,
-    source: worker.source,
-    messageId: worker.messageId,
+    messageId,
     file,
   });
 }
@@ -234,7 +247,7 @@ export function createFileRoutes(
             delivery: result.delivery || ("platform-upload" as const),
             artifactId: result.artifactId,
           };
-          await notifyFileDelivered(platformRegistry, worker, delivered);
+          await notifyFileDelivered(c, platformRegistry, worker, delivered);
           return c.json({ success: true, ...delivered });
         }
       );
@@ -342,7 +355,7 @@ export function createFileRoutes(
           delivery: "artifact-url" as const,
           artifactId: artifact.artifactId,
         };
-        await notifyFileDelivered(platformRegistry, worker, delivered);
+        await notifyFileDelivered(c, platformRegistry, worker, delivered);
         return delivered;
       });
 

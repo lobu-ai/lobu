@@ -75,11 +75,7 @@ export interface CoreServices {
 /** A file an agent delivered into a conversation. */
 export interface FileDelivery {
   conversationId: string;
-  organizationId?: string;
-  userId: string;
-  /** Turn origin from the worker token; absent for interactive turns. */
-  source?: string;
-  /** The turn's input message, which clients match their events on. */
+  /** The input message this delivery answers, which clients match their events on. */
   messageId?: string;
   file: {
     fileId: string;
@@ -198,7 +194,7 @@ export interface PlatformAdapter {
    * Tell the conversation's client that a file was delivered. Only a platform
    * whose upload does not itself post the file into the conversation needs it.
    */
-  notifyFileDelivered?(delivery: FileDelivery): Promise<void>;
+  notifyFileDelivered?(delivery: FileDelivery): void;
 
   /**
    * Get the response renderer for this platform.
