@@ -32,10 +32,13 @@ const issue = (
   number: number,
   person: Person,
   comments: ReturnType<typeof said>[] = [],
-  extra = {}
+  extra = {},
+  repository = "acme/app"
 ) => ({
   ...said(person, "2026-01-01T00:00:00Z", `Request ${number}`),
   number,
+  repository: { nameWithOwner: repository },
+  url: `https://example.test/${repository}/issues/${number}`,
   title: `Issue ${number}`,
   stateReason: "COMPLETED",
   reactions: { totalCount: 0 },
@@ -46,12 +49,16 @@ const issue = (
 const duplicate = (
   number: number,
   person: Person,
-  duplicateOf: number | null
+  duplicateOf: number | null,
+  canonicalRepository = "acme/app"
 ) => ({
   source: {
     ...issue(number, person),
     stateReason: "DUPLICATE",
-    duplicateOf: duplicateOf && { number: duplicateOf },
+    duplicateOf: duplicateOf && {
+      number: duplicateOf,
+      repository: { nameWithOwner: canonicalRepository },
+    },
   },
 });
 const pullRequest = (
@@ -128,6 +135,19 @@ describe("who-asked", () => {
     };
 
     git("init", "-q");
+    git("commit", "--allow-empty", "-m", "Start");
+    git("tag", "nightly");
+    for (const version of [
+      "0.9.0",
+      "1.0.0-rc.1",
+      "1.0.0-rc.2",
+      "1.0.0",
+      "1.0.1-rc.1",
+      "1.0.1",
+    ]) {
+      commit(null);
+      git("tag", `range-v${version}`);
+    }
     commit(1);
     git("tag", "api-v7.0.0");
     git("tag", "app-v1.9.0");
@@ -140,7 +160,11 @@ describe("who-asked", () => {
     const undone = commit(11);
     const restored = commit(12);
     commit(13);
+    git("tag", "core-v5.1.0");
+    git("tag", "app-v1.10.0-rc.1");
     commit(14);
+    commit(15);
+    commit(16);
     git("tag", "app-v1.10.0");
     commit(20, `This reverts commit ${undone}.`);
     const revert = commit(21, `This reverts commit ${restored}.`);
@@ -177,10 +201,52 @@ describe("who-asked", () => {
           nodes: [
             duplicate(101, { login: "twin" }, null),
             duplicate(102, { login: "stranger" }, 999),
+            duplicate(105, { login: "wrong-repo" }, 100, "acme/other"),
+            {
+              canonical: {
+                number: 100,
+                repository: { nameWithOwner: "acme/app" },
+              },
+              duplicate: duplicate(101, { login: "twin" }, 100).source,
+            },
           ],
         },
       }
     );
+    const nativeDuplicate = {
+      ...duplicate(104, { login: "native-asker" }, 103).source,
+      comments: {
+        totalCount: 1,
+        nodes: [
+          said({ login: "native-commenter" }, "2026-01-02T00:00:00Z", "Me too"),
+        ],
+      },
+    };
+    const native = issue(103, maintainer, [], {
+      timelineItems: {
+        nodes: [
+          {
+            canonical: {
+              number: 103,
+              repository: { nameWithOwner: "acme/app" },
+            },
+            duplicate: nativeDuplicate,
+          },
+          {
+            canonical: {
+              number: 103,
+              repository: { nameWithOwner: "acme/app" },
+            },
+            duplicate: {
+              ...nativeDuplicate,
+              number: 106,
+              stateReason: null,
+              author: author({ login: "reopened" }),
+            },
+          },
+        ],
+      },
+    });
     const pullRequests = [
       pullRequest(2, []),
       {
@@ -188,7 +254,7 @@ describe("who-asked", () => {
         bodyText:
           "First part of #140.\nAfter #141, #9999 and other/library#142.\nTurned down in #143.",
       },
-      pullRequest(10, [main], { login: "contributor" }),
+      pullRequest(10, [main, native], { login: "contributor" }),
       pullRequest(11, [issue(110, { login: "undone-asker" })]),
       pullRequest(12, [issue(120, { login: "restored-asker" })]),
       pullRequest(13, [
@@ -200,8 +266,21 @@ describe("who-asked", () => {
         ...pullRequest(14, [main], { login: "release-bot", bot: true }),
         mergedAt: "2026-02-25T00:00:00Z",
       },
+      {
+        ...pullRequest(15, [
+          issue(42, { login: "alpha-asker" }, [], {}, "acme/alpha"),
+        ]),
+        bodyText: "Also part of #42.",
+      },
+      {
+        ...pullRequest(16, [
+          issue(42, { login: "beta-asker" }, [], {}, "acme/beta"),
+        ]),
+        bodyText: "Also part of #42.",
+      },
     ];
     const mentioned = [
+      issue(42, { login: "app-asker" }, [], { closedAt: null }),
       issue(140, { login: "partly-served" }, [], {
         closedAt: null,
         stateReason: null,
@@ -223,13 +302,20 @@ const links = ${JSON.stringify(links)};
 const pullRequests = ${JSON.stringify(pullRequests)};
 const issues = ${JSON.stringify(mentioned)};
 const query = process.argv.find((arg) => arg.startsWith("query=")) ?? "";
+const queriedIssue = (issue) => ({
+  ...issue,
+  timelineItems: { nodes: issue.timelineItems.nodes.filter((event) =>
+    query.includes(event.source ? "CROSS_REFERENCED_EVENT" : "MARKED_AS_DUPLICATE_EVENT")) },
+});
 const repository = {};
 for (const [sha, number] of Object.entries(links)) {
   if (query.includes('oid: "' + sha + '"')) repository["c" + sha] = { associatedPullRequests: { nodes: [{ number, mergedAt: "2026-02-01T00:00:00Z" }, { number: 900, mergedAt: null }] } };
 }
-for (const pr of pullRequests) if (query.includes("pullRequest(number: " + pr.number + ")")) repository["p" + pr.number] = pr;
+for (const pr of pullRequests) if (query.includes("pullRequest(number: " + pr.number + ")")) repository["p" + pr.number] = {
+  ...pr, closingIssuesReferences: { nodes: pr.closingIssuesReferences.nodes.map(queriedIssue) },
+};
 const errors = [];
-for (const number of [140, 141, 142, 143, 9999]) {
+for (const number of [...issues.map((issue) => issue.number), 9999]) {
   if (!query.includes("issueOrPullRequest(number: " + number + ")")) continue;
   repository["i" + number] = issues.find((issue) => issue.number === number) ?? null;
   if (!repository["i" + number]) errors.push({ type: "NOT_FOUND" });
@@ -241,6 +327,8 @@ if (errors.length) process.exitCode = 1;
     chmodSync(join(root, "bin", "gh"), 0o755);
     environment = {
       ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
       PATH: `${join(root, "bin")}${delimiter}${process.env.PATH}`,
     };
 
@@ -263,11 +351,11 @@ if (errors.length) process.exitCode = 1;
       to: "app-v1.10.0",
     });
     expect(output.counts).toEqual({
-      commits: 8,
-      pullRequests: 7,
-      issues: 6,
+      commits: 10,
+      pullRequests: 9,
+      issues: 10,
       issuesOnlyTheTeamAskedFor: 1,
-      people: 9,
+      people: 14,
     });
     expect(output.pullRequestsWithoutIssue).toEqual([
       { number: 2, title: "PR 2" },
@@ -285,13 +373,63 @@ if (errors.length) process.exitCode = 1;
       "twin",
     ]);
     expect(people[3].said).toMatchObject([{ issue: 101, opened: true }]);
+    expect(people[3].said).toHaveLength(1);
+  });
+
+  test("reads requesters and comments from native duplicate events, excluding reopened issues", () => {
+    expect(findIssue(103).people.map((person: any) => person.login)).toEqual([
+      "native-asker",
+      "native-commenter",
+    ]);
+    expect(findIssue(103).people[0].said).toMatchObject([
+      { issue: 104, opened: true },
+    ]);
+  });
+
+  test("keeps cross-repository issue numbers separate and still reads local mentions", () => {
+    const matching = output.issues.filter((item: any) => item.number === 42);
+    expect(matching).toHaveLength(3);
+    for (const [repository, login, links] of [
+      ["alpha", "alpha-asker", [{ number: 15, closes: true }]],
+      ["beta", "beta-asker", [{ number: 16, closes: true }]],
+      [
+        "app",
+        "app-asker",
+        [
+          { number: 15, closes: false },
+          { number: 16, closes: false },
+        ],
+      ],
+    ] as const) {
+      const request = matching.find(
+        (item: any) =>
+          item.url === `https://example.test/acme/${repository}/issues/42`
+      );
+      expect(request).toMatchObject({ people: [{ login }], shippedIn: links });
+      expect(request.shippedIn).toHaveLength(links.length);
+    }
+  });
+
+  test.each([
+    ["range-v1.0.1", "range-v1.0.0", 2],
+    ["range-v1.0.1-rc.1", "range-v1.0.0", 1],
+    ["range-v1.0.0", "range-v0.9.0", 3],
+    ["range-v1.0.0-rc.2", "range-v1.0.0-rc.1", 1],
+  ])("selects the preceding release for %s", (to, from, commits) => {
+    const result = run("--to", to);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      from,
+      to,
+      counts: { commits },
+    });
   });
 
   test("names the first version of each package that has the work", () => {
     const releasedIn = (number: number) =>
       findIssue(number).shippedIn[0].releasedIn;
     expect(releasedIn(100)).toEqual(["core-v5.0.0", "app-v1.10.0"]);
-    expect(releasedIn(110)).toEqual(["app-v1.10.0"]);
+    expect(releasedIn(110)).toEqual(["core-v5.1.0", "app-v1.10.0"]);
   });
 
   test("adds an issue that a pull request mentions, if it was open or turned down", () => {
@@ -327,8 +465,11 @@ if (errors.length) process.exitCode = 1;
     expect(revertsOf(100)).toEqual([]);
   });
 
-  test("explains what to pass for the first release of a package", () => {
-    const result = run("--to", "app-v1.9.0");
+  test.each([
+    "app-v1.9.0",
+    "HEAD",
+  ])("explains what to pass when nothing comes before %s", (to) => {
+    const result = run("--to", to);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("Pass --from");
   });

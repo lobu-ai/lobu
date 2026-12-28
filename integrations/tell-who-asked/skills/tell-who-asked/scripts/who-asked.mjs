@@ -50,6 +50,9 @@ function seriesOf(tag) {
   return start === -1 ? null : tag.slice(0, start);
 }
 
+/** "v2.0.0-rc.1" comes before "v2.0.0", and is a test of it. */
+const isPrerelease = (tag) => tag.slice(seriesOf(tag)?.length).includes("-");
+
 async function pickRange({ from, to }) {
   if (from && to) return { from, to };
   const end = to ?? "HEAD";
@@ -63,10 +66,21 @@ async function pickRange({ from, to }) {
     );
   if (from) return { from, to: target };
   const byVersion = (
-    await git("tag", "--merged", target, "--sort=-version:refname")
+    // Without the suffix setting, Git sorts 1.0.0-rc.1 above 1.0.0.
+    await git(
+      "-c",
+      "versionsort.suffix=-",
+      "tag",
+      "--merged",
+      target,
+      "--sort=-version:refname"
+    )
   ).split("\n");
   const series = byVersion.filter((tag) => seriesOf(tag) === seriesOf(target));
-  const previous = series[series.indexOf(target) + 1];
+  // People waiting for 2.0.0 want everything since 1.9.0, not since 2.0.0-rc.1.
+  const previous = series
+    .slice(series.indexOf(target) + 1)
+    .find((tag) => isPrerelease(target) || !isPrerelease(tag));
   if (!series.includes(target) || !previous)
     throw new Error(
       `No earlier tag in the same series as ${target}. Pass --from.`
@@ -93,7 +107,10 @@ async function forEach(items, work) {
   await Promise.all(Array.from({ length: AT_ONCE }, next));
 }
 
-/** The first version of each package that has the commit. One tag covers the whole repository, not one package. */
+/**
+ * The first version of each package that has the commit, or its first prerelease if that's all there is.
+ * One tag covers the whole repository, not one package.
+ */
 async function findVersions(sha) {
   const tags = await git(
     "tag",
@@ -102,11 +119,15 @@ async function findVersions(sha) {
     "--sort=creatordate",
     "--format=%(refname:short)%09%(creatordate:iso-strict)"
   );
+  const oldestFirst = tags
+    .split("\n")
+    .map((line) => line.split("\t"))
+    .filter(([tag]) => seriesOf(tag) !== null)
+    .sort(([a], [b]) => isPrerelease(a) - isPrerelease(b));
   const first = new Map();
-  for (const line of tags.split("\n").filter(Boolean)) {
-    const [tag, date] = line.split("\t");
+  for (const [tag, date] of oldestFirst) {
     const series = seriesOf(tag);
-    if (series === null || first.has(series)) continue;
+    if (first.has(series)) continue;
     first.set(series, {
       tag,
       version: tag.slice(series.length),
@@ -190,17 +211,25 @@ function findReverted(repo, commits) {
   return revertedBy;
 }
 
-const POST_FIELDS = `number title url bodyText createdAt authorAssociation
+const ISSUE_IDENTITY_FIELDS = "number repository { nameWithOwner }";
+const POST_FIELDS = `${ISSUE_IDENTITY_FIELDS} title url bodyText createdAt authorAssociation
   stateReason(enableDuplicate: true) author { login __typename }`;
 const COMMENT_FIELDS = `totalCount nodes {
   url createdAt bodyText authorAssociation author { login __typename } }`;
+const DUPLICATE_FIELDS = `${POST_FIELDS}
+  duplicateOf { ${ISSUE_IDENTITY_FIELDS} }
+  comments(last: 20) { ${COMMENT_FIELDS} }`;
 const ISSUE_FIELDS = `${POST_FIELDS} closedAt
   reactions(content: THUMBS_UP) { totalCount }
   comments(last: 100) { ${COMMENT_FIELDS} }
-  timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 50) { nodes {
+  timelineItems(itemTypes: [CROSS_REFERENCED_EVENT, MARKED_AS_DUPLICATE_EVENT], last: 50) { nodes {
     ... on CrossReferencedEvent { source { ... on Issue {
-      ${POST_FIELDS} duplicateOf { number }
-      comments(last: 20) { ${COMMENT_FIELDS} } } } } } }`;
+      ${DUPLICATE_FIELDS} } } }
+    ... on MarkedAsDuplicateEvent {
+      canonical {
+        ... on Issue { ${ISSUE_IDENTITY_FIELDS} }
+        ... on PullRequest { ${ISSUE_IDENTITY_FIELDS} } }
+      duplicate { ... on Issue { ${DUPLICATE_FIELDS} } } } } }`;
 const PULL_REQUEST_FIELDS = `number title url bodyText mergedAt
   author { login } mergedBy { login }
   closingIssuesReferences(first: 20) { nodes { ${ISSUE_FIELDS} } }`;
@@ -218,21 +247,29 @@ function numbersMentioned(text) {
   });
 }
 
+const issueKey = (repo, number) => `${repo.toLowerCase()}#${number}`;
+const identityOf = (issue) =>
+  issueKey(issue.repository.nameWithOwner, issue.number);
+
 /** Pairs each issue with the pull requests that closed it or only mention it. */
 async function linkIssues(repo, pullRequests) {
   const linked = new Map();
   const link = (issue, pr, closes) => {
-    const entry = linked.get(issue.number) ?? { issue, links: [] };
+    const key = identityOf(issue);
+    const entry = linked.get(key) ?? { issue, links: [] };
     entry.links.push({ pr, closes });
-    linked.set(issue.number, entry);
+    linked.set(key, entry);
   };
   const mentions = [];
   for (const pr of pullRequests) {
     const closing = pr.closingIssuesReferences.nodes;
     for (const issue of closing) link(issue, pr, true);
-    const known = [...closing, ...pullRequests].map(({ number }) => number);
+    const known = new Set([
+      ...closing.map(identityOf),
+      ...pullRequests.map(({ number }) => issueKey(repo, number)),
+    ]);
     for (const number of new Set(numbersMentioned(pr.bodyText))) {
-      if (!known.includes(number)) mentions.push({ number, pr });
+      if (!known.has(issueKey(repo, number))) mentions.push({ number, pr });
     }
   }
   const fields = [...new Set(mentions.map(({ number }) => number))].map(
@@ -276,15 +313,20 @@ function describeIssue({ issue, links }, team, versions) {
     !authors.has(entry.author.login) &&
     !isTeam(entry);
 
-  const duplicates = issue.timelineItems.nodes
-    .map((event) => event.source)
-    .filter(
-      (source) =>
-        source?.stateReason === "DUPLICATE" &&
-        (source.duplicateOf?.number ?? issue.number) === issue.number
-    );
+  const duplicates = new Map();
+  for (const event of issue.timelineItems.nodes) {
+    const source = event.duplicate ?? event.source;
+    const canonical = source?.duplicateOf ?? event.canonical;
+    if (
+      source?.stateReason === "DUPLICATE" &&
+      identityOf(source) !== identityOf(issue) &&
+      (!canonical || identityOf(canonical) === identityOf(issue))
+    ) {
+      duplicates.set(identityOf(source), source);
+    }
+  }
   const people = new Map();
-  for (const source of [issue, ...duplicates]) {
+  for (const source of [issue, ...duplicates.values()]) {
     for (const entry of [source, ...source.comments.nodes]) {
       if (!isOutside(entry)) continue;
       const { login } = entry.author;

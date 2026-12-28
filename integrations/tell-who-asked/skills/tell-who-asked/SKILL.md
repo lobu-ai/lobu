@@ -16,7 +16,7 @@ Run this from the repository. It needs `git`, Node 20 or newer, and a signed-in 
 node <this skill's folder>/scripts/who-asked.mjs > "${TMPDIR:-/tmp}/who-asked.json"
 ```
 
-By default it compares the newest tag with the one before it in the same series. Pass `--from <tag> --to <tag>` for another range, and `--repo owner/name` when `gh` would pick the wrong repository, such as a fork.
+By default it compares the newest tag with the one before it in the same series. A final release is compared with the last final release, not with its own candidates. Pass `--from <tag> --to <tag>` for another range, and `--repo owner/name` when `gh` would pick the wrong repository, such as a fork.
 
 Read `from`, `to` and `counts` first and tell the user which release you're looking at. In a repository with several packages, the newest tag may belong to a different package than the one they mean. A large release gives a large file, so read `issues` a few at a time.
 
@@ -26,7 +26,7 @@ Read `from`, `to` and `counts` first and tell the user which release you're look
 | `issues[].stateReason` | `NOT_PLANNED` means these people were told no, and now some of it shipped. Tell them |
 | `issues[].thumbsUp` | How many people reacted. It's a count, so never name or mention them |
 | `issues[].alreadyTold` | A team comment that already names a version with this work in it |
-| `issues[].shippedIn` | The pull requests and commits. `releasedIn` has the first tag of each package that contains the work. `closes: false` means the pull request only mentions the issue, so it may be part of the request or just related. `revertedBy` lists commits that undid the work, including after the release |
+| `issues[].shippedIn` | The pull requests and commits. `releasedIn` has the first tag of each package that contains the work, or a prerelease tag if there's no final one yet. `closes: false` means the pull request only mentions the issue, so it may be part of the request or just related. `revertedBy` lists commits that undid the work, including after the release |
 | `pullRequestsWithoutIssue`, `commitsWithoutPullRequest` | Work with no linked issue. Look for one only when the title names a feature or fix users would notice |
 
 Quotes are cut at 400 characters. Open the issue when you need the rest: `gh issue view <number> --comments`.
