@@ -914,114 +914,35 @@ describe('GoogleDriveConnector live read', () => {
   });
 });
 
-describe('GoogleDriveConnector view-churn guard', () => {
-  const HOUR = 3600 * 1000;
-  const iso = (ms: number) => new Date(ms).toISOString();
-
-  test('a view-only change does NOT re-fetch content', async () => {
+describe('GoogleDriveConnector view-only changes', () => {
+  test('a file reported again without an edit keeps its text', async () => {
     // Verified against the live API: opening a Doc bumps viewedByMeTime and
     // version but leaves modifiedTime alone, so the file reappears in
-    // changes.list with content we already have.
-    const now = Date.now();
+    // changes.list. The envelope supersedes the stored one, text included.
     const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      changesList([
-        {
-          changes: [
-            { fileId: 'viewed', file: driveFile('viewed', { modifiedTime: iso(now - 48 * HOUR) }) },
-          ],
-          newStartPageToken: 'T2',
-        },
-      ]),
-      contentBody('should not be fetched'),
-    ]);
-    connector.client = () => drive.client;
+    const viewed = driveFile('viewed', { modifiedTime: '2026-01-01T00:00:00Z' });
+    const sync = async (steps: Parameters<typeof fakeDrive>[0], checkpoint: object) => {
+      connector.client = () => fakeDrive([...steps, contentBody('Unique content')]).client;
+      return runSync(connector, {
+        feedKey: 'files',
+        config: { include_content: true },
+        credentials: { accessToken: 'tok' },
+        checkpoint,
+      });
+    };
 
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { include_content: true },
-      credentials: { accessToken: 'tok' },
-      checkpoint: { page_token: 'T1', last_sync_at: iso(now - HOUR) },
-    });
+    const first = await sync([startToken('T1'), filesList([{ files: [viewed] }])], {});
+    const again = await sync(
+      [
+        changesList([
+          { changes: [{ fileId: 'viewed', file: viewed }], newStartPageToken: 'T2' },
+        ]),
+      ],
+      first.checkpoint
+    );
 
-    expect(result.events).toHaveLength(1);
-    expect(result.events[0].metadata.content_included).toBe(false);
-    expect(drive.trace).not.toContain('media');
-    expect(drive.trace).not.toContain('export');
-  });
-
-  test('a genuine edit after the last sync DOES re-fetch content', async () => {
-    const now = Date.now();
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      changesList([
-        {
-          changes: [
-            { fileId: 'edited', file: driveFile('edited', { modifiedTime: iso(now) }) },
-          ],
-          newStartPageToken: 'T2',
-        },
-      ]),
-      contentBody('fresh content'),
-    ]);
-    connector.client = () => drive.client;
-
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { include_content: true },
-      credentials: { accessToken: 'tok' },
-      checkpoint: { page_token: 'T1', last_sync_at: iso(now - HOUR) },
-    });
-
-    expect(result.events[0].metadata.content_included).toBe(true);
-    expect(result.events[0].payload_text).toBe('fresh content');
-  });
-
-  test('clock skew inside the grace window still re-fetches', async () => {
-    // modifiedTime one minute before last_sync_at is inside the 5-minute grace,
-    // so it must NOT be treated as stale — skew must never lose an edit.
-    const now = Date.now();
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      changesList([
-        {
-          changes: [
-            { fileId: 'skew', file: driveFile('skew', { modifiedTime: iso(now - 60 * 1000) }) },
-          ],
-          newStartPageToken: 'T2',
-        },
-      ]),
-      contentBody('edge content'),
-    ]);
-    connector.client = () => drive.client;
-
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { include_content: true },
-      credentials: { accessToken: 'tok' },
-      checkpoint: { page_token: 'T1', last_sync_at: iso(now) },
-    });
-
-    expect(result.events[0].metadata.content_included).toBe(true);
-  });
-
-  test('a full sync has no last_sync_at and always fetches', async () => {
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      startToken('T'),
-      filesList([{ files: [driveFile('old', { modifiedTime: '2020-01-01T00:00:00Z' })] }]),
-      contentBody('bootstrap content'),
-    ]);
-    connector.client = () => drive.client;
-
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { include_content: true },
-      credentials: { accessToken: 'tok' },
-      checkpoint: {},
-    });
-
-    expect(result.events[0].metadata.content_included).toBe(true);
+    expect(first.events[0].payload_text).toBe('Unique content');
+    expect(again.events).toEqual(first.events);
   });
 });
 
@@ -1223,7 +1144,7 @@ describe('GoogleDriveConnector time budget', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { max_results: 2000, include_content: false },
-      checkpoint: { page_token: 'C1', last_sync_at: '2026-01-01T00:00:00.000Z' },
+      checkpoint: { page_token: 'C1' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1508,7 +1429,7 @@ describe('GoogleDriveConnector feed scope on the incremental axis', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { folder_id: 'FOLDER1', include_content: false },
-      checkpoint: { page_token: 'T1', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'T1' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1536,7 +1457,7 @@ describe('GoogleDriveConnector feed scope on the incremental axis', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { folder_id: 'FOLDER1', include_content: false },
-      checkpoint: { page_token: 'T1', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'T1' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1565,7 +1486,7 @@ describe('GoogleDriveConnector feed scope on the incremental axis', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { folder_id: 'FOLDER1', include_content: false },
-      checkpoint: { page_token: 'T1', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'T1' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1620,7 +1541,7 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { max_results: 3, include_content: false },
-      checkpoint: { page_token: 'START', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'START' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1631,27 +1552,7 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
     expect(drive.trace).not.toContain('startPageToken');
   });
 
-  test('a partial run does NOT advance last_sync_at', async () => {
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      changesList([{ changes: manyChanges('z', 4), nextPageToken: 'CHANGES-P2' }]),
-    ]);
-    connector.client = () => drive.client;
-
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { max_results: 3, include_content: false },
-      checkpoint: { page_token: 'START', last_sync_at: '2026-01-01T00:00:00Z' },
-      credentials: { accessToken: 'tok' },
-    });
-
-    // Advancing the stamp would make the view-churn guard treat the unread
-    // backlog as already-stored and silently skip its content next run.
-    expect(result.checkpoint.last_sync_at).toBe('2026-01-01T00:00:00Z');
-    expect(result.metadata?.changes_pending).toBe(true);
-  });
-
-  test('a drained change stream advances the stamp and clears the pending flag', async () => {
+  test('a drained change stream clears the pending flag', async () => {
     const connector = new GoogleDriveConnector();
     const drive = fakeDrive([
       changesList([{ changes: manyChanges('w', 2), newStartPageToken: 'FINAL' }]),
@@ -1661,16 +1562,15 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { max_results: 100, include_content: false },
-      checkpoint: { page_token: 'START', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'START' },
       credentials: { accessToken: 'tok' },
     });
 
     expect(result.checkpoint.page_token).toBe('FINAL');
-    expect(result.checkpoint.last_sync_at).not.toBe('2026-01-01T00:00:00Z');
     expect(result.metadata?.changes_pending).toBeUndefined();
   });
 
-  test('a completed bootstrap keeps its stamp WITHOUT claiming changes are pending', async () => {
+  test('a completed bootstrap does not claim changes are pending', async () => {
     const connector = new GoogleDriveConnector();
     const drive = fakeDrive([
       startToken('TOK-1'),
@@ -1685,10 +1585,8 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
       credentials: { accessToken: 'tok' },
     });
 
-    // A bootstrap pins `last_sync_at` to the moment it began so the view-churn
-    // guard cannot skip edits made while it ran. That is a stamp decision, not
-    // a backlog: nothing is left unread, so the pending flag must stay off or
-    // an operator reads a finished feed as perpetually behind.
+    // Nothing is left unread, so the pending flag must stay off or an operator
+    // reads a finished feed as perpetually behind.
     expect(result.checkpoint.page_token).toBe('TOK-1');
     expect(result.metadata?.bootstrap_complete).toBe(true);
     expect(result.metadata?.changes_pending).toBeUndefined();
@@ -1704,7 +1602,7 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
     await runSync(connector, {
       feedKey: 'files',
       config: { max_results: 100, include_content: false },
-      checkpoint: { page_token: 'CHANGES-P2', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'CHANGES-P2' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1754,59 +1652,6 @@ describe('GoogleDriveConnector content failure visibility', () => {
     const meta = result.events[0].metadata;
     expect(meta.content_included).toBe(false);
     expect(meta.content_error).toBeUndefined();
-  });
-});
-
-describe('GoogleDriveConnector bootstrap window', () => {
-  const manyFiles = (prefix: string, n: number) =>
-    Array.from({ length: n }, (_, i) => driveFile(`${prefix}${i}`));
-
-  test('every bootstrap slice carries the SAME start timestamp', async () => {
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      startToken('TOK-1'),
-      filesList([{ files: manyFiles('a', 5), nextPageToken: 'PAGE-2' }]),
-    ]);
-    connector.client = () => drive.client;
-
-    const pinned = '2026-01-01T00:00:00.000Z';
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { max_results: 3, include_content: false },
-      checkpoint: {
-        pending_page_token: 'TOK-1',
-        list_page_token: 'PAGE-EARLIER',
-        last_sync_at: pinned,
-      },
-      credentials: { accessToken: 'tok' },
-    });
-
-    // Advancing this per-slice would push the stamp past edits made while the
-    // bootstrap ran, and the view-churn guard would skip their content.
-    expect(result.checkpoint.last_sync_at).toBe(pinned);
-  });
-
-  test('a completed bootstrap keeps the start stamp, not the finish time', async () => {
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([filesList([{ files: manyFiles('b', 2) }])]);
-    connector.client = () => drive.client;
-
-    const pinned = '2026-01-01T00:00:00.000Z';
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { max_results: 10, include_content: false },
-      checkpoint: {
-        pending_page_token: 'TOK-1',
-        list_page_token: 'PAGE-2',
-        last_sync_at: pinned,
-      },
-      credentials: { accessToken: 'tok' },
-    });
-
-    expect(result.checkpoint.page_token).toBe('TOK-1');
-    // An edit made DURING the bootstrap is newer than this stamp, so the first
-    // incremental run re-fetches its content instead of trusting stale text.
-    expect(result.checkpoint.last_sync_at).toBe(pinned);
   });
 });
 
