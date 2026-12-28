@@ -148,6 +148,15 @@ describe("who-asked", () => {
       commit(null);
       git("tag", `range-v${version}`);
     }
+    git("tag", "metadata-v0.9.0");
+    commit(30);
+    git("tag", "metadata-v1.0.0-rc.1+build-1");
+    commit(null);
+    git("tag", "metadata-v1.0.0+build-1");
+    commit(null);
+    git("tag", "metadata-v1.0.1-rc.1+build-2");
+    commit(null);
+    git("tag", "metadata-v1.0.1");
     commit(1);
     git("tag", "api-v7.0.0");
     git("tag", "app-v1.9.0");
@@ -248,6 +257,7 @@ describe("who-asked", () => {
       },
     });
     const pullRequests = [
+      pullRequest(30, [issue(300, { login: "metadata-asker" })]),
       pullRequest(2, []),
       {
         ...pullRequest(3, []),
@@ -415,6 +425,10 @@ if (errors.length) process.exitCode = 1;
     ["range-v1.0.1-rc.1", "range-v1.0.0", 1],
     ["range-v1.0.0", "range-v0.9.0", 3],
     ["range-v1.0.0-rc.2", "range-v1.0.0-rc.1", 1],
+    ["metadata-v1.0.1", "metadata-v1.0.0+build-1", 2],
+    ["metadata-v1.0.1-rc.1+build-2", "metadata-v1.0.0+build-1", 1],
+    ["metadata-v1.0.0+build-1", "metadata-v0.9.0", 2],
+    ["metadata-v1.0.0-rc.1+build-1", "metadata-v0.9.0", 1],
   ])("selects the preceding release for %s", (to, from, commits) => {
     const result = run("--to", to);
     expect(result.status).toBe(0);
@@ -423,6 +437,22 @@ if (errors.length) process.exitCode = 1;
       to,
       counts: { commits },
     });
+  });
+
+  test("attributes work to the first final release with hyphenated build metadata", () => {
+    const result = run("--from", "metadata-v0.9.0", "--to", "metadata-v1.0.1");
+    expect(result.status).toBe(0);
+    const request = JSON.parse(result.stdout).issues.find(
+      (item: any) => item.number === 300
+    );
+    const releasedIn = request.shippedIn[0].releasedIn;
+    expect(releasedIn).toContain("metadata-v1.0.0+build-1");
+    expect(releasedIn).not.toContain("metadata-v1.0.1");
+    expect(releasedIn).not.toContain("metadata-v1.0.0-rc.1+build-1");
+
+    const nextRelease = run("--to", "metadata-v1.0.1");
+    expect(nextRelease.status).toBe(0);
+    expect(JSON.parse(nextRelease.stdout).issues).toEqual([]);
   });
 
   test("names the first version of each package that has the work", () => {

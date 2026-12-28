@@ -51,7 +51,8 @@ function seriesOf(tag) {
 }
 
 /** "v2.0.0-rc.1" comes before "v2.0.0", and is a test of it. */
-const isPrerelease = (tag) => tag.slice(seriesOf(tag)?.length).includes("-");
+const isPrerelease = (tag) =>
+  tag.slice(seriesOf(tag)?.length).split("+", 1)[0].includes("-");
 
 async function pickRange({ from, to }) {
   if (from && to) return { from, to };
