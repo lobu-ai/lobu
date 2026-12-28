@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "tell-who-asked",
+  "version": "0.1.0",
+  "description": "After a release, find the people who asked for what shipped, check that they really got it, and draft a reply to each one for you to approve.",
+  "author": {
+    "name": "Lobu.ai",
+    "url": "https://lobu.ai"
+  },
+  "homepage": "https://github.com/lobu-ai/lobu/tree/main/integrations/tell-who-asked",
+  "repository": "https://github.com/lobu-ai/lobu",
+  "license": "Apache-2.0",
+  "keywords": [
+    "release",
+    "changelog",
+    "issues",
+    "feedback",
+    "maintainers",
+    "github"
+  ]
+}
