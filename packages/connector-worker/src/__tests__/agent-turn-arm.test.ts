@@ -314,10 +314,10 @@ describe("executeAgentTurnRun", () => {
     const turn = (job.payload as { turn: Record<string, unknown> }).turn;
     turn.message_images = [{ mime_type: "image/png", data: "aGVsbG8=" }];
     turn.message_files = [{
-      name: "report.pdf",
-      mime_type: "application/pdf",
+      name: "report.zip",
+      mime_type: "application/zip",
       size: 2048,
-      data: "JVBERg==",
+      data: "UEsDBA==",
     }];
     turn.skills = [{ name: "triage", content: "# Triage" }];
     (turn.provider as Record<string, unknown>).input = ["text", "image"];
@@ -327,10 +327,10 @@ describe("executeAgentTurnRun", () => {
     if (seen?.mode !== "agent_turn") throw new Error("expected an agent_turn job");
     expect(seen.turn.images).toEqual([{ mimeType: "image/png", data: "aGVsbG8=" }]);
     expect(seen.turn.files).toEqual([{
-      name: "report.pdf",
-      mimeType: "application/pdf",
+      name: "report.zip",
+      mimeType: "application/zip",
       size: 2048,
-      data: "JVBERg==",
+      data: "UEsDBA==",
     }]);
     expect(seen.turn.skills).toEqual([{ name: "triage", content: "# Triage" }]);
     expect(seen.turn.provider.input).toEqual(["text", "image"]);
@@ -345,7 +345,7 @@ describe("executeAgentTurnRun", () => {
     });
     const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
     expect({ exitCode, stdout: exitCode ? stdout : "" }).toEqual({ exitCode: 0, stdout: "" });
-    expect(stdout).toContain("pass 1");
+    expect(stdout).toContain("pass 2");
   }, 30_000);
 
   /**
@@ -371,10 +371,10 @@ describe("executeAgentTurnRun", () => {
     const turn = (job.payload as { turn: Record<string, unknown> }).turn;
     turn.message_images = [{ mime_type: "image/png", data: "aGVsbG8=" }];
     turn.message_files = [{
-      name: "report.pdf",
-      mime_type: "application/pdf",
+      name: "report.zip",
+      mime_type: "application/zip",
       size: 2048,
-      data: "JVBERg==",
+      data: "UEsDBA==",
     }];
     (turn.provider as Record<string, unknown>).input = ["text", "image"];
     turn.tools = {
@@ -391,10 +391,10 @@ describe("executeAgentTurnRun", () => {
     if (seen?.mode !== "agent_turn") throw new Error("expected an agent_turn job");
     expect(seen.turn.images).toEqual([{ mimeType: "image/png", data: "aGVsbG8=" }]);
     expect(seen.turn.files).toEqual([{
-      name: "report.pdf",
-      mimeType: "application/pdf",
+      name: "report.zip",
+      mimeType: "application/zip",
       size: 2048,
-      data: "JVBERg==",
+      data: "UEsDBA==",
     }]);
     expect(seen.turn.provider.input).toEqual(["text", "image"]);
     expect(seen.turn.tools).toEqual({

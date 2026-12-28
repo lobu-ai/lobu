@@ -30,6 +30,29 @@ class BundledCMaps {
   }
 }
 
+/**
+ * The agent's `read` tool shows whole lines up to 50 KiB and skips a longer
+ * one, so a page that is a single line is broken up. Three bytes is the most a
+ * UTF-16 unit takes.
+ */
+const MAX_LINE_LENGTH = 16_000;
+
+function breakLongLines(text: string): string {
+  return text.split('\n').map((line) => {
+    const parts: string[] = [];
+    let start = 0;
+    while (line.length - start > MAX_LINE_LENGTH) {
+      const space = line.lastIndexOf(' ', start + MAX_LINE_LENGTH);
+      let end = space > start ? space : start + MAX_LINE_LENGTH;
+      // Keep the two halves of a character outside the basic plane together.
+      if (line.codePointAt(end - 1)! > 0xffff) end -= 1;
+      parts.push(line.slice(start, end));
+      start = end;
+    }
+    return [...parts, line.slice(start)].join('\n');
+  }).join('\n');
+}
+
 export async function extractPdfText(base64: string, maxBytes: number): Promise<PdfTextOutput> {
   const pdf = await getDocumentProxy(new Uint8Array(Buffer.from(base64, 'base64')), {
     BinaryDataFactory: BundledCMaps,
@@ -46,7 +69,7 @@ export async function extractPdfText(base64: string, maxBytes: number): Promise<
   while (pagesRead < pdf.numPages) {
     const page = pagesRead + 1;
     const { text: pageText } = await extractText(pdf, { pages: [page], mergePages: true });
-    const section = `--- Page ${page} of ${pdf.numPages} ---\n${pageText}\n\n`;
+    const section = `--- Page ${page} of ${pdf.numPages} ---\n${breakLongLines(pageText)}\n\n`;
     bytesLeft -= Buffer.byteLength(JSON.stringify(section));
     if (bytesLeft < 0) break;
     if (pageText.trim() !== '') hasText = true;

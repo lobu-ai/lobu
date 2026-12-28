@@ -19,8 +19,13 @@ const PDF_TEXT_TIMEOUT_MS = 20_000;
 /** Same heap as the turn that follows. The two never run at once. */
 const PDF_TEXT_MEMORY_MB = 256;
 
-/** Base64 of `%PDF-`, less the last character, whose bits depend on the next byte. */
-const PDF_SIGNATURE_BASE64 = 'JVBERi';
+/** A file declared as a PDF, or one that starts like a PDF under another type. */
+function isPdf(file: AgentTurnFile): boolean {
+  if (!file.data) return false;
+  // `trimStart` also drops a byte-order mark.
+  return file.mimeType === 'application/pdf' ||
+    Buffer.from(file.data.slice(0, 64), 'base64').toString().trimStart().startsWith('%PDF-');
+}
 
 type PdfText = Pick<AgentTurnFile, 'text' | 'textNote'>;
 
@@ -30,21 +35,18 @@ export async function withPdfText(files: AgentTurnFile[], signal: AbortSignal): 
   let bytesLeft = AGENT_TURN_PDF_TEXT_BYTES;
   const read: AgentTurnFile[] = [];
   for (const file of files) {
-    if (!file.data?.startsWith(PDF_SIGNATURE_BASE64) || signal.aborted) {
+    if (!file.data || !isPdf(file) || signal.aborted) {
       read.push(file);
       continue;
     }
-    const pdf = await readPdf(file.data, bytesLeft, deadline - Date.now(), signal);
+    const pdf = await readPdf(file.data, bytesLeft, deadline, signal);
     if (pdf.text) bytesLeft -= Buffer.byteLength(JSON.stringify(pdf.text));
     read.push({ ...file, ...pdf });
   }
   return read;
 }
 
-async function readPdf(data: string, maxBytes: number, timeoutMs: number, signal: AbortSignal): Promise<PdfText> {
-  if (timeoutMs <= 0) {
-    return { textNote: "its text was not extracted, because this message's other PDFs took too long to read" };
-  }
+async function readPdf(data: string, maxBytes: number, deadline: number, signal: AbortSignal): Promise<PdfText> {
   let host: IsolateHost | undefined;
   const stop = () => host?.dispose();
   try {
@@ -60,11 +62,17 @@ async function readPdf(data: string, maxBytes: number, timeoutMs: number, signal
       async: {},
     });
     signal.addEventListener('abort', stop, { once: true });
+    // The turn may have been cancelled during the setup above.
+    if (signal.aborted) return {};
+    const timeoutMs = deadline - Date.now();
+    if (timeoutMs <= 0) {
+      return { textNote: "its text was not extracted, because this message's other PDFs took too long to read" };
+    }
     const output = (await host.run(
       `var module = { exports: {} }, exports = module.exports;\n${code}\n;module.exports.extractPdfText(__lobuHost.sync('takePdf'), ${maxBytes});`,
       { timeoutMs, filename: 'pdf-text.js' }
     )) as PdfTextOutput;
-    if (output.pages > 0 && output.pagesRead === 0) {
+    if (!output.text && output.pagesRead < output.pages) {
       return { textNote: 'its text was not extracted, because it is over the limit for one message' };
     }
     if (!output.text) return { textNote: 'it has no text layer, so it is probably a scan and its text cannot be read' };
@@ -75,7 +83,8 @@ async function readPdf(data: string, maxBytes: number, timeoutMs: number, signal
         : {}),
     };
   } catch (error) {
-    if (!signal.aborted) log.warn('[agent-turn] could not read a PDF attachment:', error);
+    if (signal.aborted) return {};
+    log.warn('[agent-turn] could not read a PDF attachment:', error);
     // The host ended the run (time or memory); any other error is pdf.js refusing the file.
     if (error instanceof IsolateHostError) return { textNote: 'its text could not be extracted, because the PDF is too complex' };
     return { textNote: 'its text could not be extracted; the PDF may be damaged or password-protected' };
