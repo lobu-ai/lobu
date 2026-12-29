@@ -77,12 +77,13 @@ function foldAscii(text: string): string {
 
 /**
  * The words of a free-text query (letters, marks and digits of any script,
- * stopwords removed), each as its `wordSpellings` joined with `|`. One entry is
- * one query word however many spellings it has, so the word limit, the match
- * budget and the ranking count it once. Words that share a spelling, such as
- * one word typed in two cases, are one entry. Joined with ` | ` the entries
- * form a tsquery string callers bind to `to_tsquery('english', $N)`. No
- * character kept inside a spelling is tsquery syntax.
+ * stopwords removed), each as its `wordSpellings` joined with `|`, the one typed
+ * first. One entry is one query word however many spellings it has, so the word
+ * limit, the match budget and the ranking count it once. Words that share a
+ * spelling, such as one word typed in two cases, are one entry. Joined with
+ * ` | ` the entries form a tsquery string callers bind to
+ * `to_tsquery('english', $N)`. No character kept inside a spelling is tsquery
+ * syntax.
  */
 export function tsqueryTokens(queryText: string): string[] {
   const words = queryText
@@ -102,7 +103,7 @@ export function tsqueryTokens(queryText: string): string[] {
       entryBySpelling.set(spelling, entry);
     }
   }
-  return [...entries].map((entry) => [...entry].sort().join('|'));
+  return [...entries].map((entry) => [...entry].join('|'));
 }
 
 /**
