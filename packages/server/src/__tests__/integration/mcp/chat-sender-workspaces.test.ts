@@ -367,7 +367,10 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
       SELECT id, organization_id, status FROM runs
       WHERE connection_id = ${connection.id} AND action_key = 'echo'
     `;
-    expect(asked.text).toContain(`/${personal.slug}/events?run_ids=`);
+    // The link opens this request, not the Activity list it waits in.
+    expect(asked.text).toContain(
+      `/${personal.slug}/events?run_ids=${run.id}&peek=1&peek_run_id=${run.id}`,
+    );
     expect(run).toMatchObject({ organization_id: personal.id, status: 'pending' });
 
     const blocked = await execute('wipe');
