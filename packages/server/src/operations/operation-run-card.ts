@@ -8,6 +8,7 @@ import { deepRedactSecrets, isSecretKey, REDACTED_SENTINEL, type ToolErrorCode }
 import type { ConnectorExecutionDiagnostics } from "@lobu/connector-worker/executor/interface";
 import { getDb } from "../db/client";
 import { ApprovalKind, approvalContext, highApprovalImpact, normalApprovalImpact } from "../utils/approval-context";
+import type { ReviewTarget } from "./review-target";
 import type { OperationDescriptor } from "./types";
 import { operationFailureRunMetadata, recordOperationFailure } from "../runs/operation-failure";
 import { runLeaseFence } from "../runs/run-lease";
@@ -25,7 +26,7 @@ export function connectorApprovalMetadata(
 	operation: Pick<OperationDescriptor, "name" | "annotations" | "input_schema">,
 	input: Record<string, unknown>,
 	/** What the input's internal references point at; see `describeReviewTarget`. */
-	target: string | null,
+	target: ReviewTarget | null,
 ) {
 	// `x-hidden` marks a field as the connector's own plumbing. It stays in the
 	// card's stored input, out of the fields a person is asked to review.
@@ -40,11 +41,13 @@ export function connectorApprovalMetadata(
 				)
 				: normalApprovalImpact(),
 		),
+		// Reserved, so no caller can set it and no generic view lists the page's title.
+		...(target?.page ? { _lobu_review_page: target.page } : {}),
 		review_fields: [
 			{ key: "resource", value: "Connector operation" },
 			{ key: "connection", value: connectionName },
 			{ key: "operation", value: operation.name },
-			...(target ? [{ key: "target", value: target }] : []),
+			...(target ? [{ key: "target", value: target.label }] : []),
 			...Object.entries(input).filter(([key]) => properties[key]?.["x-hidden"] !== true).map(([key, value]) => ({
 				key: `input_${key}`,
 				value: value != null && isSecretKey(key) ? REDACTED_SENTINEL : deepRedactSecrets(value),

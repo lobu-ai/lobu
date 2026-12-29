@@ -945,7 +945,7 @@ describe('operation policy at durable dispatch', () => {
     }
   });
 
-  it('says which site a held Chrome action is for, and nothing else about the page', async () => {
+  it('says which site a held Chrome action is for, and shows its page title on the card alone', async () => {
     const { asked, unrelated, chromeRun } = await chromeBrowsers();
     await upsertEntityApprovalPolicy(organizationId, {
       resourceClass: 'connector_action', connectorKey: 'chrome', effects: { execute: 'approval' }, note: 'Ask before [anything](https://evil.example) runs.',
@@ -958,8 +958,9 @@ describe('operation policy at durable dispatch', () => {
       const [card] = await sql`SELECT id, metadata FROM current_event_records WHERE run_id = ${id} AND semantic_type = 'operation'`;
       const [notice] = await sql`SELECT payload_text FROM events WHERE organization_id = ${organizationId}
         AND metadata->>'notification_type' = 'action_approval_needed' AND metadata->>'resource_id' = ${String(card.id)}`;
-      const target = card.metadata.review_fields.find((field: { key: string }) => field.key === 'target')?.value;
-      return { target, card: JSON.stringify(card.metadata), notice: notice.payload_text as string };
+      const { _lobu_review_page: page, ...rest } = card.metadata;
+      const target = rest.review_fields.find((field: { key: string }) => field.key === 'target')?.value;
+      return { target, page, card: JSON.stringify(rest), notice: notice.payload_text as string };
     };
     const script = (tab_id?: number) => held('evaluate', { expression: 'go()', ...(tab_id === undefined ? {} : { tab_id }) });
 
@@ -967,6 +968,7 @@ describe('operation policy at durable dispatch', () => {
     await opened(7, 'https://alice:hunter2@app.shop.example:8443/reset/alice%40mail.example?token=s3cret#frag', 'Coder', asked.id, 'get_accessibility_tree');
     const run = await script(7);
     expect(run.target).toBe('Page last seen on app.shop.example:8443');
+    expect(run.page).toEqual({ site: 'app.shop.example:8443', title: 'Reset for Alice', element: null });
     // A list row shows only the first paragraph: where, who asks, and which rule held it.
     expect(run.notice.split('\n')[0]).toBe('Page last seen on app.shop.example:8443. Coder wants to do this on asked. '
       + 'Rule: Ask before \\[anything\\](https://evil.example) runs.');
@@ -987,6 +989,7 @@ describe('operation policy at durable dispatch', () => {
     // Opening a page is about the page it opens, not the one the tab was on.
     const open = await held('navigate', { url: 'https://pay.example/invoice?key=s3cret', tab_id: 7 });
     expect(open.target).toBe('Page on pay.example');
+    expect(open.page).toBeUndefined();
     expect(open.notice).not.toContain('s3cret');
     // The end of a long address says whose it is, so that end is what stays.
     await opened(8, `https://www.bank.example.${'a'.repeat(60)}.evil.example/`);
@@ -1016,6 +1019,7 @@ describe('operation policy at durable dispatch', () => {
     for (const tab of [10, 11, 12, 13, 14, 15, 16, 17, undefined]) {
       const unknown = await script(tab);
       expect(unknown.target).toBeUndefined();
+      expect(unknown.page).toBeUndefined();
       expect(unknown.notice).toMatch(/^Coder wants to do this on asked\./);
       expect(unknown.card).not.toContain('private');
     }

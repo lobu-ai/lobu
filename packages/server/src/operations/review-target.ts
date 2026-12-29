@@ -24,6 +24,24 @@ export interface ReviewTargetRequester {
 	userId: string | null;
 }
 
+/** The web page a held call is about, for its card alone: a title can hold private words. */
+export interface ReviewPage {
+	site: string;
+	title: string;
+	/** The part of the page it acts on, or null when it names none. */
+	element: string | null;
+}
+
+/** What a held call is about, in words. */
+export interface ReviewTarget {
+	/**
+	 * One plain-text line. Notices carry it and the requester can read it too, so
+	 * it says nothing they have not already been shown.
+	 */
+	label: string;
+	page: ReviewPage | null;
+}
+
 /** What a call acts on. A fact Lobu doesn't know is null. */
 export interface CallTarget {
 	label: string | null;
@@ -36,11 +54,10 @@ export interface ReviewTargetSource {
 	connectorKey: string;
 	/** Input fields that hold code to run, which a reviewer reads last. */
 	codeInputs?: readonly string[];
-	/**
-	 * One plain-text line, or null when the target is unknown. The requester can
-	 * read it too, so it says nothing they have not already been shown.
-	 */
-	reviewTarget(sql: DbClient, call: ReviewTargetCall, requester: ReviewTargetRequester): Promise<string | null>;
+	/** Null when the target is unknown. */
+	reviewTarget(sql: DbClient, call: ReviewTargetCall, requester: ReviewTargetRequester): Promise<ReviewTarget | null>;
+	/** The read that photographs the target's page, or null when the call doesn't say where that page is open. */
+	pictureRead(input: Record<string, unknown>): { operationKey: string; input: Record<string, unknown> } | null;
 	/** The facts, or null when the call names no target. */
 	callTarget(sql: DbClient, call: ReviewTargetCall): Promise<CallTarget | null>;
 }
@@ -57,8 +74,13 @@ export async function describeReviewTarget(
 	connectorKey: string,
 	call: ReviewTargetCall,
 	requester: ReviewTargetRequester,
-): Promise<string | null> {
+): Promise<ReviewTarget | null> {
 	return (await sourceFor(connectorKey)?.reviewTarget(sql, call, requester)) ?? null;
+}
+
+/** Only for a page the requester has seen: its card, picture included, is theirs to read. */
+export function reviewPictureRead(connectorKey: string, target: ReviewTarget | null, input: Record<string, unknown>) {
+	return (target?.page && sourceFor(connectorKey)?.pictureRead(input)) || null;
 }
 
 /** An operation's input schema for the review form, with its code fields marked as code. */

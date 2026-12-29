@@ -7,7 +7,7 @@
  * there, so the element an approval names is the element it can reach.
  */
 import type { DbClient } from "../db/client";
-import type { ReviewTargetCall, ReviewTargetRequester, ReviewTargetSource } from "../operations/review-target";
+import type { ReviewPage, ReviewTarget, ReviewTargetCall, ReviewTargetRequester, ReviewTargetSource } from "../operations/review-target";
 
 /** Each snapshot of a page replaces its references, so a live one is recent. */
 const RECENT_SNAPSHOTS = 20;
@@ -50,11 +50,13 @@ function plainLabel(text: string): string {
 	return visible.split(" ").filter(Boolean).join(" ");
 }
 
-/** A label for display inside our own quotes, with no quote that could close ours. */
-function quotableLabel(text: string): string {
-	const chars = Array.from(plainLabel(text), (char) => (DOUBLE_QUOTES.has(char) ? "'" : char));
+function shortLabel(text: string): string {
+	const chars = Array.from(plainLabel(text));
 	return chars.length > MAX_LABEL_CHARS ? `${chars.slice(0, MAX_LABEL_CHARS).join("")}…` : chars.join("");
 }
+
+/** A label for display inside our own quotes, with no quote that could close ours. */
+const quotableLabel = (text: string): string => Array.from(shortLabel(text), (char) => (DOUBLE_QUOTES.has(char) ? "'" : char)).join("");
 
 /**
  * The site of a web page, and nothing else about it: the rest of an address can
@@ -73,15 +75,22 @@ interface PageElement {
 	role: unknown;
 	name: unknown;
 	url: unknown;
+	title: unknown;
 }
 
-export function describePageElement(element: PageElement): string {
+function pageOf(url: unknown, title: unknown, element: string | null): ReviewPage | null {
+	const site = siteOf(url);
+	return site ? { site, title: typeof title === "string" ? shortLabel(title) : "", element } : null;
+}
+
+function describePageElement(element: PageElement): ReviewTarget {
 	const kind = typeof element.role === "string" && Object.hasOwn(ELEMENT_WORDS, element.role)
 		? ELEMENT_WORDS[element.role]
 		: "Element";
 	const label = typeof element.name === "string" ? quotableLabel(element.name) : "";
-	const site = siteOf(element.url);
-	return `${kind} ${label ? `“${label}”` : "with no visible label"}${site ? ` on ${site}` : ""}`;
+	const described = `${kind} ${label ? `“${label}”` : "with no visible label"}`;
+	const page = pageOf(element.url, element.title, described);
+	return { label: page ? `${described} on ${page.site}` : described, page };
 }
 
 /**
@@ -98,9 +107,10 @@ async function findPageElement(
 	const ref = input.ref as { document_epoch?: unknown; ref_id?: unknown };
 	if (!Number.isSafeInteger(ref.document_epoch) || !Number.isSafeInteger(ref.ref_id)) return null;
 	const [element] = await sql<PageElement>`
-		SELECT found.item->'role' AS role, found.item->'name' AS name, found.url
+		SELECT found.item->'role' AS role, found.item->'name' AS name, found.url, found.title
 		FROM (
 			SELECT snapshot.action_output->'current_url' AS url,
+			       snapshot.action_output->'title' AS title,
 			       jsonb_path_query_first(snapshot.action_output, '$.tree[*] ? (@.ref_id == $ref_id)', ${sql.json({ ref_id: ref.ref_id })}) AS item
 			FROM (
 				SELECT action_output FROM runs
@@ -117,22 +127,22 @@ async function findPageElement(
 }
 
 /**
- * The site a tab showed when this requester last opened, read or listed it, or
- * "" when it never did. A tab's number is easy to guess, so what others saw
+ * The page a tab showed when this requester last opened, read or listed it, or
+ * null when it never did. A tab's number is easy to guess, so what others saw
  * doesn't count. The page may have changed since: the extension doesn't check it.
  */
-async function siteLastSeen(
+async function pageLastSeen(
 	sql: DbClient,
 	{ organizationId, connectionId, input }: ReviewTargetCall,
 	{ principalKind, principalId, userId }: ReviewTargetRequester,
-): Promise<string> {
-	if (!Number.isSafeInteger(input.tab_id)) return "";
-	const [visit] = await sql<{ url: unknown }>`
-		SELECT url FROM (
+): Promise<ReviewPage | null> {
+	if (!Number.isSafeInteger(input.tab_id)) return null;
+	const [visit] = await sql<{ url: unknown; title: unknown }>`
+		SELECT page->'url' AS url, page->'title' AS title FROM (
 			SELECT id, CASE
-				WHEN action_key = 'list_tabs' THEN jsonb_path_query_first(action_output, '$.tabs[*] ? (@.tab_id == $tab_id).url', ${sql.json({ tab_id: input.tab_id })})
-				WHEN action_output->>'tab_id' = ${String(input.tab_id)} THEN action_output->'current_url'
-			END AS url
+				WHEN action_key = 'list_tabs' THEN jsonb_path_query_first(action_output, '$.tabs[*] ? (@.tab_id == $tab_id)', ${sql.json({ tab_id: input.tab_id })})
+				WHEN action_output->>'tab_id' = ${String(input.tab_id)} THEN jsonb_build_object('url', action_output->'current_url', 'title', action_output->'title')
+			END AS page
 			FROM (
 				SELECT id, action_key, action_output, policy_principal_kind, policy_principal_id, created_by_user_id FROM runs
 				WHERE connection_id = ${connectionId} AND organization_id = ${organizationId}
@@ -143,10 +153,10 @@ async function siteLastSeen(
 			  AND policy_principal_id IS NOT DISTINCT FROM ${principalId}
 			  AND created_by_user_id IS NOT DISTINCT FROM ${userId}
 		) visit
-		WHERE url IS NOT NULL
+		WHERE page->>'url' IS NOT NULL
 		ORDER BY id DESC LIMIT 1
 	`;
-	return siteOf(visit?.url);
+	return pageOf(visit?.url, visit?.title, null);
 }
 
 const knownText = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
@@ -161,11 +171,12 @@ export const chromeReviewTargetSource: ReviewTargetSource = {
 		// An address in the call is where it goes, wherever the tab was before.
 		if (Object.hasOwn(declared, "url")) {
 			const site = siteOf(call.input.url);
-			return site ? `Page on ${site}` : null;
+			return site ? { label: `Page on ${site}`, page: null } : null;
 		}
-		const site = Object.hasOwn(declared, "tab_id") ? await siteLastSeen(sql, call, requester) : "";
-		return site ? `Page last seen on ${site}` : null;
+		const page = Object.hasOwn(declared, "tab_id") ? await pageLastSeen(sql, call, requester) : null;
+		return page ? { label: `Page last seen on ${page.site}`, page } : null;
 	},
+	pictureRead: (input) => Number.isSafeInteger(input.tab_id) ? { operationKey: "screenshot", input: { tab_id: input.tab_id } } : null,
 	async callTarget(sql, call) {
 		const element = await findPageElement(sql, call);
 		if (element === undefined) return null;

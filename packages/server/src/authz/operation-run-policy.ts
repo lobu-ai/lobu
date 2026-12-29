@@ -417,7 +417,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
       actionKey: resolved.operation.operation_key,
       connectionName,
       requesterUserId: context?.requesterUserId ?? run.created_by_user_id,
-      operation: { name: resolved.operation.name, input: run.action_input ?? {}, target, policy: policyExplanation, requestTitle },
+      operation: { name: resolved.operation.name, input: run.action_input ?? {}, target: target?.label ?? null, policy: policyExplanation, requestTitle },
     }, sql);
   }
   return false;
