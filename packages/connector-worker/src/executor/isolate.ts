@@ -383,6 +383,7 @@ const GUEST_RUNNER = String.raw`
       };
     }
 
+    var pdfTail = Promise.resolve();
     var syncResult = await instance.sync({
       feedKey: job.feedKey,
       feedId: job.feedId,
@@ -394,7 +395,11 @@ const GUEST_RUNNER = String.raw`
       sessionState: Object.assign({}, job.sessionState || {}),
       commit: commit,
       extractPdfText: function (data, options) {
-        return H.async('extractPdfText', data, options && options.maxBytes);
+        // Calls wait here, not in the host: a call copies its file across, and
+        // this heap has a limit while the worker process is shared.
+        var read = pdfTail.then(function () { return H.async('extractPdfText', data, options && options.maxBytes); });
+        pdfTail = read.catch(function () {});
+        return read;
       }
     });
     // A commit the connector fired without awaiting still belongs to this pass.
@@ -938,16 +943,19 @@ export class IsolateExecutor implements SyncExecutor {
     };
 
     // One read at a time: each holds a parser heap of its own beside the run's.
-    let pdfReads: Promise<unknown> = Promise.resolve();
+    // The guest queues its calls, so an overlapping one bypassed that queue.
+    let readingPdf = false;
     const extractPdfText = async (data: unknown, maxBytes: unknown) => {
       if (job.mode !== 'sync') throw new Error('ctx.extractPdfText is available to a sync only');
       if (!(data instanceof Uint8Array)) throw new TypeError('ctx.extractPdfText(data): data must be a Uint8Array');
       if (data.byteLength > MAX_CONNECTOR_DOWNLOAD_BYTES) {
         throw new RangeError(`the PDF is over the ${MAX_CONNECTOR_DOWNLOAD_BYTES}-byte limit`);
       }
-      const read = pdfReads.then(() => {
-        runAbort.signal.throwIfAborted();
-        return readPdfText(Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64'), {
+      if (readingPdf) throw new Error('another PDF is still being read');
+      runAbort.signal.throwIfAborted();
+      readingPdf = true;
+      try {
+        return await readPdfText(Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64'), {
           maxBytes:
             typeof maxBytes === 'number' && maxBytes > 0
               ? Math.min(Math.floor(maxBytes), SYNC_PDF_TEXT_BYTES)
@@ -955,9 +963,9 @@ export class IsolateExecutor implements SyncExecutor {
           deadline: Date.now() + PDF_READ_TIMEOUT_MS,
           signal: runAbort.signal,
         });
-      });
-      pdfReads = read.catch(() => undefined);
-      return read;
+      } finally {
+        readingPdf = false;
+      }
     };
 
     const mergedConfig = job.mode === 'authenticate' ? job.config : buildConnectorConfig(job);

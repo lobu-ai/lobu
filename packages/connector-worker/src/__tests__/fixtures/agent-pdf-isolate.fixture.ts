@@ -173,3 +173,34 @@ test('a sync reads PDFs within its limits, and a refused one does not end the ru
   assert.ok(Buffer.byteLength(large!.text) <= 256 * 1024);
   assert.equal(notBytes, 'ctx.extractPdfText(data): data must be a Uint8Array');
 });
+
+test('PDFs waiting to be read stay in the connector heap, not in the shared worker', async () => {
+  const size = 8 * 1024 * 1024;
+  const code = `module.exports.default = class {
+    execute() {}
+    async sync(ctx) {
+      // Padding ahead of the final pointer leaves every offset in the file valid.
+      const report = Buffer.from(ctx.config.report, 'base64');
+      const end = report.lastIndexOf('startxref');
+      const data = new Uint8Array(${size}).fill(32);
+      data.set(report.subarray(0, end));
+      data.set(report.subarray(end), ${size} - (report.length - end));
+      const attempt = (read) => read.then((pdf) => pdf.text.includes('Revenue was 4200'), (error) => error.message);
+      const queued = await Promise.all(Array.from({ length: 16 }, () => attempt(ctx.extractPdfText(data))));
+      // Straight to the host, around the queue.
+      const direct = await Promise.all([1, 2].map(() => attempt(__lobuHost.async('extractPdfText', data))));
+      return { status: 'complete', metadata: { queued, direct } };
+    }
+  };`;
+  const before = process.memoryUsage().arrayBuffers;
+  let peak = 0;
+  const sampler = setInterval(() => { peak = Math.max(peak, process.memoryUsage().arrayBuffers - before); }, 2);
+  const result = await new IsolateExecutor({ timeoutMs: 60_000, memoryMb: 32 }).execute(code, {
+    mode: 'sync', feedKey: 'files', checkpoint: null, entityIds: [], credentials: null, sessionState: null, env: {},
+    config: { report: pdf(line('Revenue was 4200')) },
+  }).finally(() => clearInterval(sampler));
+  const { queued, direct } = (result as { metadata: { queued: unknown[]; direct: unknown[] } }).metadata;
+  assert.deepEqual(queued, Array.from({ length: 16 }, () => true));
+  assert.ok(peak < 6 * size, `the worker held ${peak} bytes`);
+  assert.deepEqual(direct, [true, 'another PDF is still being read']);
+});
