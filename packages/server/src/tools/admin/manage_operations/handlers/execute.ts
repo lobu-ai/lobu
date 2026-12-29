@@ -61,7 +61,8 @@ import {
 	terminalizeInlineOperationRun,
 } from "../../../../operations/operation-run-card";
 import { ownerReviewAdapter, prepareOwnerReview, staleReview } from "../../../../operations/owner-review";
-import { describeReviewTarget } from "../../../../operations/review-target";
+import { publishReviewPicture, takeReviewPicture } from "../../../../operations/review-picture";
+import { describeReviewTarget, reviewInputSchema, reviewPictureRead } from "../../../../operations/review-target";
 import { executeHttpOperation } from "../../../../operations/execute-http-operation";
 import { prepareOperationFiles, resolveOperationFiles } from "../../../../operations/file-inputs";
 import { validateOperationInput } from "../../../../operations/input-validation";
@@ -1278,12 +1279,12 @@ export async function handleExecute(
 	const classify: PolicyClassifyLookup = { live: true, results: [] };
 	// Code conditions run here too, on the facts the run stores; its claim
 	// re-reads them and evaluates again only if they changed.
-	const code: PolicyCodeLookup = {
+	const codeLookup = (operationKey: string, input: Record<string, unknown>): PolicyCodeLookup => ({
 		mode: "live",
 		results: [],
 		facts: async () => ({
 			connector: connection.connector_key,
-			operation: operation.operation_key,
+			operation: operationKey,
 			connection_id: connection.id,
 			input,
 			caller: { kind: actor.kind, id: actor.id },
@@ -1291,21 +1292,28 @@ export async function handleExecute(
 			conversation: await readPolicyConversation(sql, ctx.organizationId, conversation),
 		}),
 		evaluate: (requests, facts) => evaluatePolicyCodeConditions(ctx.organizationId, requests, facts),
-	};
+	});
+	const code = codeLookup(operation.operation_key, input);
+	const policyFor = (
+		operation: OperationDescriptor,
+		input: Record<string, unknown>,
+		classify: PolicyClassifyLookup,
+		code: PolicyCodeLookup,
+	) => resolveConnectorPolicy({
+		organizationId: ctx.organizationId,
+		connectionId: connection.id,
+		operation,
+		actor,
+		appPrincipalId: ctx.appPrincipalId ?? null,
+		person,
+		input,
+		destination: { live: true, seen: [] },
+		classify,
+		code,
+		sql,
+	});
 	const [policy, principal] = await Promise.all([
-		resolveConnectorPolicy({
-			organizationId: ctx.organizationId,
-			connectionId: connection.id,
-			operation,
-			actor,
-			appPrincipalId: ctx.appPrincipalId ?? null,
-			person,
-			input,
-			destination: { live: true, seen: [] },
-			classify,
-			code,
-			sql,
-		}),
+		policyFor(operation, input, classify, code),
 		resolvePolicyPrincipal(sql, ctx.organizationId, actor),
 	]);
 	if (policy.effect === "deny") {
@@ -1368,17 +1376,21 @@ export async function handleExecute(
 	const turnOrigin = await operationTurnOrigin(ctx);
 	const patPrincipalId = ctx.appPrincipalId?.startsWith("pat:") ? ctx.appPrincipalId : null;
 	const requestTitle = normalizeMcpConversationTitle(ctx.sdkInvocation?.title ?? "") || null;
-	runMetadata = {
-		...runMetadata,
-		...(requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: requestTitle } : {}),
+	// Who asks and what policy found out: a run's claim decides again from these alone.
+	const policyMetadata = (classify: PolicyClassifyLookup, code: PolicyCodeLookup) => ({
 		...(patPrincipalId ? { [POLICY_PAT_PRINCIPAL_METADATA_KEY]: patPrincipalId } : {}),
 		...(person ? { [POLICY_PERSON_METADATA_KEY]: true } : {}),
 		...(personId ? { [POLICY_PERSON_ID_METADATA_KEY]: personId } : {}),
 		...(conversation ? { [POLICY_CONVERSATION_METADATA_KEY]: conversation } : {}),
 		...(classify.results.length > 0 ? { [POLICY_CLASSIFY_METADATA_KEY]: classify.results } : {}),
 		...(code.results.length > 0 ? { [POLICY_CODE_METADATA_KEY]: latestPolicyCodeResults(code.results) } : {}),
-		approval_notification: notificationContext,
 		source_attribution: requestSourceAttribution(ctx),
+	});
+	runMetadata = {
+		...runMetadata,
+		...(requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: requestTitle } : {}),
+		...policyMetadata(classify, code),
+		approval_notification: notificationContext,
 		...(turnOrigin ? { turn_origin: turnOrigin } : {}),
 	};
 	if (connection.connector_manifest_backed && connection.device_platform === 'chrome-extension') {
@@ -1465,7 +1477,7 @@ export async function handleExecute(
 		const adapter = ownerReviewAdapter(connection.connector_key, operation.operation_key);
 		// A replay must still return its receipt if the provider is down. The
 		// queue transaction checks the key's principal and original input.
-		const replay = adapter && args.idempotency_key && (await sql`
+		const replay = args.idempotency_key && (await sql`
 			SELECT 1 FROM runs WHERE organization_id = ${ctx.organizationId}
 			  AND run_type = 'action' AND action_idempotency_key = ${args.idempotency_key}
 		`).length > 0;
@@ -1480,13 +1492,37 @@ export async function handleExecute(
 			type: "object",
 			properties: Object.fromEntries(Object.entries(review.fields).map(([key, value]) =>
 				[key, { type: "string", readOnly: true, "x-multiline": value.includes("\n") || value.length > 80 }])),
-		} : operation.input_schema ?? null;
+		} : reviewInputSchema(connection.connector_key, operation.input_schema) ?? null;
 		const target = await describeReviewTarget(sql, connection.connector_key, {
 			organizationId: ctx.organizationId,
 			connectionId: connection.id,
 			inputSchema: operation.input_schema,
 			input,
-		});
+		}, { principalKind: actor.kind, principalId: actor.id, userId: activation ? visibilityUserId : ctx.userId });
+		const pictureRead = replay || !executesOnDevice || deviceAccess !== "run" ? null : reviewPictureRead(connection.connector_key, target, input);
+		const pictureOperation = pictureRead
+			&& (await getOperationForConnection(ctx.organizationId, connection.id, pictureRead.operationKey))?.operation;
+		const pictureClassify: PolicyClassifyLookup = { live: true, results: [] };
+		const pictureCode = pictureRead && codeLookup(pictureRead.operationKey, pictureRead.input);
+		// A requester who may not take this picture without asking must not get one taken either.
+		const mayTakePicture = pictureCode && pictureOperation && !validateOperationInput(pictureOperation, pictureRead.input)
+			&& runsWithoutHold((await policyFor(pictureOperation, pictureRead.input, pictureClassify, pictureCode)).effect);
+		const picture = mayTakePicture
+			? await takeReviewPicture({
+				organizationId: ctx.organizationId,
+				connectionId: connection.id,
+				connectorKey: connection.connector_key,
+				operationKey: pictureOperation.operation_key,
+				operationInput: pictureRead.input,
+				requireCompiledCode: pictureOperation.backend === "local_action",
+				policyPrincipalKind: actor.kind,
+				policyPrincipalId: actor.id,
+				createdByUserId: ctx.userId,
+				automationId: ctx.actingAutomationId,
+				parentRunId: ctx.actingRunId,
+				runMetadata: policyMetadata(pictureClassify, pictureCode),
+			}, ctx.abortSignal)
+			: null;
 		const { ownerSlug: orgSlug, baseUrl } = await getOrgUrlContext(ctx);
 		// The run, approval card, inbox and delivery task commit together. All writes
 		// run on `tx`; insertEvent threads it via options.sql, and
@@ -1525,11 +1561,15 @@ export async function handleExecute(
 			if (adapter && !review) throw new ToolUserError(staleReview, 409, "VALIDATION");
 			const createdRunId = createdRun.runId;
 			const initiator = resolveRunInitiator(ctx);
+			const cardOriginId = `run_${createdRunId}_pending`;
 			const event = await insertEvent(
 				{
 				entityIds: cardEntityIds,
 				organizationId: ctx.organizationId,
-				originId: `run_${createdRunId}_pending`,
+				originId: cardOriginId,
+				attachments: await publishReviewPicture(picture, {
+					organizationId: ctx.organizationId, connectionId: args.connection_id, originId: cardOriginId,
+				}),
 				title: `${operation.name} — pending approval`,
 				content: `Agent requested operation: ${operation.name}`,
 				semanticType: "operation",
@@ -1587,7 +1627,7 @@ export async function handleExecute(
 				runId: createdRunId,
 				actionKey: operation.operation_key,
 				connectionName: connection.display_name ?? connection.connector_key,
-				operation: { name: operation.name, input: reviewInput, target },
+				operation: { name: operation.name, input: reviewInput, target: target?.label ?? null, policy: policyExplanation, requestTitle },
 				exclusiveOwner: review?.owner,
 				eventId: Number(event.id),
 				approvalUrl,

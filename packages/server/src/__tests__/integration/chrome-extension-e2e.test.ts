@@ -1,4 +1,4 @@
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,8 @@ import { chromium, type BrowserContext, type Page } from "playwright-vanilla";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { generateSecureToken, hashToken } from "../../auth/oauth/utils";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
+import { ArtifactStore, eventArtifactBinding } from "../../gateway/files/artifact-store";
+import * as gatewayServices from "../../lobu/gateway";
 import { createConnectorOperationRun } from "../../runs/queue-service";
 import { executeTool } from "../../tools/execute";
 import { ensureLiveBrowserProfile } from "../../utils/live-browser-profile";
@@ -374,21 +376,54 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 				requestedAgentId: null, clientId: null, baseUrl: "https://gateway.example.test",
 				agentId: caller.isAgent ? "synthetic-controller" : null, scopes: ["mcp:read", "mcp:write", "mcp:admin"],
 			} as never) as Promise<Record<string, any>>;
-		const holdClick = async (seen: Awaited<ReturnType<typeof snapshot>>, elementId: string) => {
-			const ref_id = seen.tree.find((item) => item.id === elementId)!.ref_id;
-			const held = await callAs({ action: "execute", connection_id: connectionId, operation_key: "click_ref",
-				input: { tab_id: tabId, ref: { document_epoch: seen.document_epoch, ref_id } } }, { isAgent: true });
+		const execute = (operation_key: string, input: Record<string, unknown>) =>
+			callAs({ action: "execute", connection_id: connectionId, operation_key, input }, { isAgent: true });
+		const hold = async (operationKey: string, input: Record<string, unknown>) => {
+			const held = await execute(operationKey, input);
 			expect(held, JSON.stringify(held)).toMatchObject({ status: "pending_approval" });
-			const [card] = await sql`SELECT metadata->'review_fields' AS review_fields FROM current_event_records
+			const [card] = await sql`SELECT metadata->'review_fields' AS review_fields, metadata->'_lobu_review_page' AS page, attachments, origin_id, interaction_input_schema AS form FROM current_event_records
 				WHERE run_id = ${held.run_id} AND interaction_type = 'approval'`;
 			const [notice] = await sql`SELECT payload_text FROM events
 				WHERE organization_id = ${org.id} AND metadata->>'resource_id' = ${String(held.event_id)}`;
-			return { runId: held.run_id as number, fields: card.review_fields, notice: notice.payload_text as string };
+			return { runId: held.run_id as number, fields: card.review_fields, page: card.page, pictures: card.attachments, originId: card.origin_id as string, form: card.form, notice: notice.payload_text as string };
 		};
+		const holdClick = (seen: Awaited<ReturnType<typeof snapshot>>, elementId: string) => hold("click_ref", {
+			tab_id: tabId, ref: { document_epoch: seen.document_epoch, ref_id: seen.tree.find((item) => item.id === elementId)!.ref_id },
+		});
 		const settle = (runId: number) => until(async () => {
 			const [row] = await sql`SELECT status, error_message FROM runs WHERE id = ${runId}`;
 			return ["completed", "failed"].includes(row.status) ? row : undefined;
 		}, "approved click completion");
+
+		// The card shows the page as it was held. Only the card's own copy is stored.
+		const pictures = await mkdtemp(join(tmpdir(), "lobu-review-pictures-"));
+		const store = new ArtifactStore(pictures);
+		const services = vi.spyOn(gatewayServices, "getLobuCoreServices").mockReturnValue({ getArtifactStore: () => store } as never);
+		const decideScreenshots = (execute: "approval" | "auto") => upsertEntityApprovalPolicy(org.id, {
+			resourceClass: "connector_action", connectionId, operationKey: "chrome::screenshot", effects: { execute },
+		});
+		const screenshots = async () => (await sql`SELECT status, approval_status FROM runs WHERE organization_id = ${org.id} AND action_key = 'screenshot' ORDER BY id`).map((run) => ({ ...run }));
+		try {
+			const pictured = await holdClick(await snapshot(), "pay");
+			expect(pictured.page).toEqual({ site: "fixture.example", title: "Gateway browser fixture", element: "Button “Pay now”" });
+			expect(pictured.notice).not.toContain("Gateway browser fixture");
+			expect(pictured.pictures).toHaveLength(1);
+			const picture = await store.read(pictured.pictures[0].artifact_id, {
+				binding: eventArtifactBinding({ organizationId: org.id, connectionId, originId: pictured.originId }),
+			});
+			expect(picture?.bytes.subarray(1, 4).toString()).toBe("PNG");
+			expect(picture?.metadata.expiresAt).toBeGreaterThan(Date.now());
+			expect((await readdir(pictures)).filter((name) => !name.startsWith("."))).toEqual([pictured.pictures[0].artifact_id]);
+			expect(await screenshots()).toEqual([{ status: "completed", approval_status: "auto" }]);
+			// Holding one call never asks about, or takes, a picture its requester may not take.
+			await decideScreenshots("approval");
+			expect((await holdClick(await snapshot(), "pay")).pictures).toEqual([]);
+			expect(await screenshots()).toHaveLength(1);
+			await decideScreenshots("auto");
+		} finally {
+			services.mockRestore();
+			await rm(pictures, { recursive: true, force: true });
+		}
 
 		const pay = await holdClick(await snapshot(), "pay");
 		expect(pay.fields).toContainEqual({ key: "target", value: "Button “Pay now” on fixture.example" });
@@ -399,6 +434,27 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 
 		const icon = await holdClick(await snapshot(), "icon");
 		expect(icon.fields).toContainEqual({ key: "target", value: "Button with no visible label on fixture.example" });
+
+		// An action on a whole tab names the site its own agent last saw there.
+		await upsertEntityApprovalPolicy(org.id, {
+			resourceClass: "connector_action", connectionId, operationKey: "chrome::focus_tab", effects: { execute: "approval" },
+		});
+		expect((await hold("focus_tab", { tab_id: tabId })).fields).not.toContainEqual(expect.objectContaining({ key: "target" }));
+		expect(await execute("list_tabs", {})).toMatchObject({ status: "completed" });
+		const focus = await hold("focus_tab", { tab_id: tabId });
+		expect(focus.fields).toContainEqual({ key: "target", value: "Page last seen on fixture.example" });
+		expect(focus.notice).toMatch(/^Page last seen on fixture\.example\. /);
+		// A script's card marks its code as code, so the reviewer reads what it is for first.
+		const decideScripts = (execute: "approval" | "auto") => upsertEntityApprovalPolicy(org.id, {
+			resourceClass: "connector_action", connectionId, operationKey: "chrome::evaluate", effects: { execute },
+		});
+		await decideScripts("approval");
+		const script = await hold("evaluate", { tab_id: tabId, expression: "window.clicks" });
+		expect(script.form.properties.expression).toMatchObject({ type: "string", contentMediaType: "text/javascript" });
+		expect(script.form.properties.tab_id.contentMediaType).toBeUndefined();
+		await decideScripts("auto");
+		await callAs({ action: "approve", run_id: script.runId }, { isAgent: false });
+		expect(await settle(script.runId)).toMatchObject({ status: "completed" });
 
 		// The page relabels the button while the approval waits: what was approved
 		// is no longer there, so the click must not land.

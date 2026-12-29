@@ -13,7 +13,8 @@ import { MCP_PROTOCOL_VERSION, REDACTED_SENTINEL } from "@lobu/core";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Env } from "../../index";
 import * as dbClient from "../../db/client";
-import { createAutomationRun } from "../../runs/queue-service";
+import { createAutomationRun, createConnectorOperationRun } from "../../runs/queue-service";
+import * as classifier from "../../gateway/inference/predict-classifier";
 import { BROWSER_GROUP_TITLE_PREFIX } from "../../worker-api/browser-action-context";
 import { manageConnections } from "../../tools/admin/manage_connections";
 import { manageOperations } from "../../tools/admin/manage_operations";
@@ -1577,6 +1578,100 @@ describe("operations.execute backend lifecycle", () => {
 			expect(heldRun.action_input).not.toHaveProperty("require_empty");
 		} finally {
 			await upsertEntityApprovalPolicy(orgId, { resourceClass: "connector_action", operationKey: "chrome::type_ref", effects: { execute: "auto" } });
+		}
+	});
+
+	it.each(["org_shared", "classified"] as const)("respects %s admission when taking an approval review picture", async (mode) => {
+		const sql = getTestDb();
+		const workerId = `review-picture-${mode}`;
+		const [worker] = await sql`INSERT INTO device_workers (
+			user_id, worker_id, platform, app_version, capabilities, label, organization_id, last_seen_at
+		) VALUES (${userId}, ${workerId}, 'chrome-extension', '0.9.27', ${sql.json(["browser.tabs", "browser.debugger"])},
+			'Review picture browser', ${orgId}, NOW()) RETURNING id`;
+		await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({
+			click_ref: { name: "Click", kind: "write", input_schema: { type: "object", properties: {
+				tab_id: { type: "integer" }, ref: { type: "object" },
+			} } },
+			screenshot: { name: "Screenshot", kind: "read", input_schema: { type: "object", properties: { tab_id: { type: "integer" } } } },
+		})} WHERE organization_id = ${orgId} AND key = 'chrome'`;
+		const connection = await createTestConnection({
+			organization_id: orgId, connector_key: "chrome", created_by: userId,
+			visibility: "private",
+		});
+		await sql`UPDATE connections SET device_worker_id = ${worker.id}::uuid WHERE id = ${connection.id}`;
+		await upsertEntityApprovalPolicy(orgId, {
+			resourceClass: "connector_action", connectionId: connection.id, effects: { execute: "auto" },
+		});
+		await upsertEntityApprovalPolicy(orgId, {
+			resourceClass: "connector_action", connectionId: connection.id, operationKey: "chrome::click_ref", effects: { execute: "approval" },
+		});
+		if (mode === "classified") await upsertEntityApprovalPolicy(orgId, {
+			resourceClass: "connector_action", connectionId: connection.id, operationKey: "chrome::screenshot",
+			kind: "guardrail", effects: { execute: "approval" },
+			condition: [{ classify: "review-page", field: "/tab_id", is: ["private"], model: "fixture/model" }],
+		});
+		const snapshot = await createConnectorOperationRun({
+			organizationId: orgId, connectionId: connection.id, connectorKey: "chrome",
+			operationKey: "get_accessibility_tree", operationInput: { tab_id: 1 }, approvalMode: "device",
+			policyPrincipalKind: "user", policyPrincipalId: userId, createdByUserId: userId,
+		});
+		await sql`UPDATE runs SET status = 'completed', action_output = ${sql.json({
+			document_epoch: 1, tab_id: 1, current_url: "https://example.test/", title: "Review fixture",
+			tree: [{ ref_id: 2, role: "button", name: "Submit" }],
+		})} WHERE id = ${snapshot.runId}`;
+		const directory = await mkdtemp(join(tmpdir(), "lobu-review-picture-test-"));
+		const store = new ArtifactStore(directory);
+		const services = vi.spyOn(gateway, "getLobuCoreServices").mockReturnValue({ getArtifactStore: () => store });
+		// Only inference is synthetic; admission, persistence, claim and completion use the real paths.
+		const prediction = vi.spyOn(classifier, "predictClassifier").mockResolvedValue({
+			ok: true, value: "public", reasoning: "", model: "fixture/model", classifierHash: "fixture-classifier",
+		});
+		try {
+			const executing = manageOperations({
+				action: "execute", connection_id: connection.id, operation_key: "click_ref",
+				input: { tab_id: 1, ref: { document_epoch: 1, ref_id: 2 } },
+			}, {} as Env, mode === "org_shared" ? {
+				...ctx, sourceContext: { platform: "slack", chatAccess: "org_shared" },
+			} as ToolContext : ctx) as Promise<{ status: string; run_id: number }>;
+			await serveWorkerJobs({
+				until: executing, deadlineMs: 10_000,
+				poll: async () => (await post("/api/workers/poll", { body: {
+					worker_id: workerId, platform: "chrome-extension", app_version: "0.9.27",
+					capabilities: { "browser.debugger": true, "browser.tabs": true },
+				} })).json(),
+				handle: async (job) => {
+					expect(job.operation_key).toBe("screenshot");
+					const artifact = await store.publish({
+						binding: runArtifactBinding(job.run_id), contentType: "image/png", buffer: Buffer.from("review picture"),
+						filename: "page.png", publicGatewayUrl: "https://gateway.test/lobu",
+					});
+					const completion = await post("/api/workers/complete-action", { body: {
+						run_id: job.run_id, worker_id: workerId, status: "success",
+						action_output: { attachments: [{ artifact_id: artifact.artifactId }] },
+					} });
+					expect(completion.status).toBe(200);
+					return undefined;
+				},
+			});
+			const result = await executing;
+			expect(result.status).toBe("pending_approval");
+			const pictures = await sql`SELECT status, approval_status, run_metadata FROM runs
+				WHERE connection_id = ${connection.id} AND action_key = 'screenshot'`;
+			const [card] = await sql`SELECT attachments FROM current_event_records
+				WHERE run_id = ${result.run_id} AND interaction_type = 'approval'`;
+			if (mode === "org_shared") {
+				expect(pictures).toEqual([]);
+				expect(card.attachments).toEqual([]);
+			} else {
+				expect(pictures).toMatchObject([{ status: "completed", approval_status: "auto",
+					run_metadata: { policy_classify: [{ result: "not" }], policy_person_id: userId },
+				}]);
+				expect(card.attachments).toHaveLength(1);
+			}
+		} finally {
+			prediction.mockRestore();
+			services.mockRestore();
+			await rm(directory, { recursive: true, force: true });
 		}
 	});
 
