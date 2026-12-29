@@ -35,7 +35,7 @@ import type { Env } from "../../../../index";
 import {
 	isDelegatedBrowserAffinityConnector,
 } from "../../../../utils/connector-execution-placement";
-import { currentMcpActivityAttribution, currentMcpActivityEventMetadata } from "../../../../lobu/stores/mcp-client-conversations";
+import { currentMcpActivityAttribution, currentMcpActivityEventMetadata, normalizeMcpConversationTitle } from "../../../../lobu/stores/mcp-client-conversations";
 import { callTool as callProxyTool } from "../../../../mcp-proxy/client";
 import { resolveActionOrigin } from "../../../../notifications/action-origin";
 import { type ActionApprovalNotificationContext, notifyActionApprovalNeeded } from "../../../../notifications/triggers";
@@ -57,6 +57,7 @@ import {
 	AUTO_APPROVED_CARD_STATUS,
 	autoOperationCardOriginId,
 	connectorApprovalMetadata,
+	REQUEST_TITLE_METADATA_KEY,
 	terminalizeInlineOperationRun,
 } from "../../../../operations/operation-run-card";
 import { ownerReviewAdapter, prepareOwnerReview, staleReview } from "../../../../operations/owner-review";
@@ -846,6 +847,8 @@ export async function insertDispatchCard(
 		policy: ConnectorPolicyResult & { check?: { statement: string; confirmed_at: string } };
 		/** Who the policy decided for, so the card's rule buttons act for that caller. */
 		principal: ConnectorPolicyPrincipal;
+		/** The caller's own heading for the request, as its run stores it. */
+		requestTitle: string | null;
 		/** Set when the run was born failed. */
 		failedMessage: string | null;
 		/**
@@ -900,6 +903,7 @@ export async function insertDispatchCard(
 				status: bornFailed ? "failed" : AUTO_APPROVED_CARD_STATUS,
 				policy,
 				...(p.failedMessage ? { error_message: p.failedMessage } : {}),
+				...(p.requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: p.requestTitle } : {}),
 				connection_name: connection.display_name ?? connection.connector_key,
 				run_id: runId,
 				initiator: {
@@ -1363,8 +1367,10 @@ export async function handleExecute(
 	// (operations/operation-outcome-followup.ts).
 	const turnOrigin = await operationTurnOrigin(ctx);
 	const patPrincipalId = ctx.appPrincipalId?.startsWith("pat:") ? ctx.appPrincipalId : null;
+	const requestTitle = normalizeMcpConversationTitle(ctx.sdkInvocation?.title ?? "") || null;
 	runMetadata = {
 		...runMetadata,
+		...(requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: requestTitle } : {}),
 		...(patPrincipalId ? { [POLICY_PAT_PRINCIPAL_METADATA_KEY]: patPrincipalId } : {}),
 		...(person ? { [POLICY_PERSON_METADATA_KEY]: true } : {}),
 		...(personId ? { [POLICY_PERSON_ID_METADATA_KEY]: personId } : {}),
@@ -1550,6 +1556,7 @@ export async function handleExecute(
 						target,
 					),
 					status: "pending_approval",
+					...(requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: requestTitle } : {}),
 					connection_name:
 						connection.display_name ?? connection.connector_key,
 					run_id: createdRunId,
@@ -1679,6 +1686,7 @@ export async function handleExecute(
 		await insertDispatchCard(tx, {
 			ctx, connection, operation, input, cardEntityIds, policy, principal,
 			runId: createdRunId,
+			requestTitle,
 			failedMessage: createdRun.status === "failed" ? createdRun.errorMessage ?? "" : null,
 			automationId: ctx.actingAutomationId ?? null,
 		});
