@@ -418,30 +418,37 @@ export async function selectQueryTsqueries(
 // slice of the source.
 // A word with several spellings is matched by the ones `rankedParam` lists,
 // since the literal query holds only the spelling that was typed.
-// When only words stored without their accents match (weight D), english_unaccent
-// folds the words of the text as it reads them. A folded word it cannot find in the
-// body, such as one from the title, leaves the row without a fragment.
+// When only words stored without their accents match (weight D), the headline looks
+// for the body's own spelling of them. body_accents is read only as far as the last
+// one found, and folds a word once however many query words look for it.
 const recallSnippetSql = (rankedParam: string) => `CASE WHEN f.content_length > ${CONTENT_RECALL_SNIPPET_CHARS} AND length($1) > 0 THEN (
   WITH body_words AS MATERIALIZED (
     SELECT tsvector_to_array(ts_filter(f.search_tsv, '{B}'::"char"[])) AS words,
       tsvector_to_array(ts_filter(f.search_tsv, '{D}'::"char"[])) AS folded_words
+  ), body_accents AS MATERIALIZED (
+    SELECT to_tsvector('english', a.folded) AS folded, plainto_tsquery('english', a.word) AS written
+    FROM public.accented_words(f.payload_text) a
   ), matched_words AS MATERIALIZED (
     SELECT string_agg(quote_literal(q.word), ' & ') FILTER (WHERE q.word = ANY(b.words))::tsquery AS written,
-      string_agg(quote_literal(q.word), ' & ') FILTER (WHERE q.word = ANY(b.folded_words))::tsquery AS folded
+      array_agg(quote_literal(q.word)::tsquery) FILTER (WHERE q.word = ANY(b.folded_words)) AS folded
     FROM unnest(tsvector_to_array(to_tsvector('english', concat_ws(' ', $1, (
       SELECT string_agg(word, ' ') FROM string_to_table(${rankedParam}::text, ' | ') word
       WHERE strpos(word, '|') > 0
     ))))) q(word), body_words b
   ), matched_query AS MATERIALIZED (
-    SELECT COALESCE(w.written, w.folded) AS query,
-      CASE WHEN w.written IS NULL THEN 'public.english_unaccent' ELSE 'english' END::regconfig AS config
+    SELECT COALESCE(w.written, (
+      SELECT string_agg(accents.written::text, ' & ')::tsquery
+      FROM unnest(w.folded) q(word) CROSS JOIN LATERAL (
+        SELECT a.written FROM body_accents a WHERE a.folded @@ q.word AND numnode(a.written) > 0 LIMIT 1
+      ) accents
+    )) AS query
     FROM matched_words w
   ), marker AS MATERIALIZED (
     SELECT gen_random_uuid()::text AS value
   ), headline_input AS MATERIALIZED (
     SELECT translate(f.payload_text, '<>', '  ') AS text
   ), headline AS MATERIALIZED (
-    SELECT ts_headline(q.config, i.text, q.query,
+    SELECT ts_headline('english', i.text, q.query,
       'MaxFragments=1,MaxWords=45,MinWords=10,StartSel="' || m.value || '",StopSel=""') AS text,
       m.value AS marker
     FROM matched_query q, marker m, headline_input i
@@ -873,9 +880,8 @@ export async function searchContentBySingleQuery(
               FROM string_to_table(COALESCE($${baseParamIdx}::text, ''), ' | ') AS word
               CROSS JOIN LATERAL (
                 SELECT string_agg(quote_literal(lexeme), ' | ')::tsquery AS query,
-                  array_agg(quote_literal(lexeme)::tsquery ORDER BY
-                    to_tsvector('english', $1::text) @@ quote_literal(lexeme)::tsquery DESC, lexeme) AS spellings
-                FROM unnest(tsvector_to_array(to_tsvector('english', word))) AS lexeme
+                  array_agg(quote_literal(lexeme)::tsquery ORDER BY positions[1], lexeme) AS spellings
+                FROM unnest(to_tsvector('english', word)) AS spelling(lexeme, positions, weights)
               ) word_query
               WHERE word_query.query IS NOT NULL
             ) l

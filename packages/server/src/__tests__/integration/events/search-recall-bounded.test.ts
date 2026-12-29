@@ -329,6 +329,9 @@ describe('recall query budget', () => {
       accentRun: `Kötü a${'\u0301'.repeat(100_000)}${'\u0323'.repeat(100_000)}`,
       // Folding changes the length of this text before the match.
       long: `Straße… ${filler.repeat(400)}Güncelleme yapıldı.${filler.repeat(400)}`,
+      // Each preview shows its own passage of this text.
+      passages: ['Straße', '«Ödül» töreni', 'Майонез свежий', 'Satıcı/Ödeyen <b>imzası</b>', 'Pâté maison'.normalize('NFD')]
+        .join(` ${filler.repeat(100)}`),
       // Two texts whose words fill most of the 1 MB a search entry can hold, and
       // one that alone is past it. The accent-free words do not fit in any.
       large: `Çerçeve ${Array.from({ length: 65_000 }, (_, i) => `ş${i.toString(36)}`).join(' ')} zebrafish`,
@@ -370,7 +373,7 @@ describe('recall query budget', () => {
         ['hop thue', 'vietnamese'],
         ['счет', 'cyrillic'],
         ['계약서', 'korean'],
-        ['gesperrt strasse', 'german', 'long'],
+        ['gesperrt strasse', 'german', 'long', 'passages'],
         ['lodz', 'polish'],
         ['иогурт', 'russian'],
         ['muller', 'quoted'],
@@ -394,8 +397,20 @@ describe('recall query budget', () => {
       }
     };
     await expectAccentsFound();
-    const { content } = await find('guncelleme', true);
-    expect(content[0]?.recall_snippet).toContain('Güncelleme yapıldı');
+    for (const [query, passage] of [
+      ['guncelleme', 'Güncelleme yapıldı'],
+      ['odul', '«Ödül» töreni'],
+      ['odul toreni', '«Ödül» töreni'],
+      ['маионез', 'Майонез свежий'],
+      ['odeyen', 'Satıcı/Ödeyen <b>imzası</b>'],
+      ['pate', 'Pâté maison'.normalize('NFD')],
+    ] as const) {
+      const { content } = await find(query, true);
+      expect.soft(content[0]?.recall_snippet, `Preview for ${query}`).toContain(passage);
+    }
+    // The words of this query alone are past what a search entry can hold.
+    const longQuery = `ihale ${Array.from({ length: 200_000 }, (_, i) => `w${i.toString(36)}`).join(' ')}`;
+    expect((await find(longQuery, false)).content.map((row) => row.origin_id)).toContain('accents-plain');
 
     // Rows written before the words without accents were stored.
     const db = getDb();
@@ -406,7 +421,7 @@ describe('recall query budget', () => {
     const afterId = String(ids.plain - 1);
     const options = { db, afterId, batchSize: 50, sleepMs: 0 };
     const count = await backfillFoldedSearchWords(options);
-    expect(count).toMatchObject({ folded: 16, done: true });
+    expect(count).toMatchObject({ folded: 17, done: true });
     expect((await find('resume', true)).content).toEqual([]);
     expect(await backfillFoldedSearchWords({ ...options, execute: true })).toEqual(count);
     expect(await entries()).toEqual(written);
