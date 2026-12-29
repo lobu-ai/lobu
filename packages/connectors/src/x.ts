@@ -2998,6 +2998,9 @@ async function syncHomeFeedViaExtension(
 			// The first response holds more posts than the largest budget.
 			maxScrolls: 0,
 			responseTimeoutMs: 8000,
+			// Home includes full author and media objects. A single response can
+			// exceed the 1 MiB default, cutting the JSON before it can be parsed.
+			maxBodyBytes: 4 * 1024 * 1024,
 		},
 		url: "https://x.com/home",
 		parseResponse: (_url, json) => {
