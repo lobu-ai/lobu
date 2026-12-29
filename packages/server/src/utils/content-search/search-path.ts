@@ -126,6 +126,11 @@ const SUBSTRING_RECALL_TIMEOUT_MS = 1200;
 // word in a third of the rows took 4.3s through the index and 20ms this way. The bound
 // is what a common word this workspace or caller never sees costs on top.
 const NEWEST_ROWS = 40_000;
+// A workspace or time window up to this size is read whole for text the trigram
+// index cannot look up; a larger one only in its newest rows. In one process a
+// large production workspace took 0.3s for 40K rows, 0.7-1.0s for 100K and
+// 1.3-1.4s, past the arm's limit, for 200K.
+const WHOLE_READ_ROWS = 100_000;
 // Checking the text of the rows that may hold the query is nearly all of the
 // arm's work, but the planner expects few such rows for a phrase that is not in
 // its statistics. All three costs have to go for it to use parallel workers
@@ -413,6 +418,29 @@ export async function selectQueryTsqueries(
   };
 }
 
+/**
+ * Whether the trigram index has nothing to look the literal query up by. The
+ * index holds only what the cluster's locale calls a letter or digit, which
+ * under C is ASCII. For `кофейне понимания` or `合同编号` it returns every row of
+ * the workspace: on a large one the arm spent its whole budget on two scans,
+ * found nothing and reported partial recall, on every retry. PostgreSQL decides,
+ * so a cluster whose locale has those letters keeps its index lookup. The first
+ * character is left out because a lone one there follows the pattern's wildcard
+ * and makes no trigram.
+ */
+async function hasNoTrigrams(
+  query: string,
+  rankedWords: string | null,
+  read: BoundedSearchRead
+): Promise<boolean> {
+  const isAscii = Buffer.byteLength(query) === query.length;
+  if (isAscii && rankedWords !== null) return false;
+  const [row] = (await read(`SELECT show_trgm(substr($1::text, 2)) = '{}' AS none`, [
+    query,
+  ])) as Array<{ none: boolean }>;
+  return row?.none === true;
+}
+
 /** Most of a query's characters read for a preview: their words fit in one tsvector. */
 const PREVIEW_QUERY_CHARS = 100_000;
 
@@ -560,6 +588,8 @@ export async function searchContentBySingleQuery(
     read,
   });
   const fulltextTsquery = queryTsqueries.candidates;
+  const noTrigrams = hasSubstringCandidates && !queryTsqueries.phraseWords &&
+    await hasNoTrigrams(trimmedQuery, queryTsqueries.ranked, read);
   const collapseIdentical =
     options.collapse_identical_content === true &&
     !useDateFeed &&
@@ -1187,20 +1217,31 @@ export async function searchContentBySingleQuery(
           ? `WITH ${vectorScopeCtes('f.id')}
           ${textCandidates('f.id::text', match, 'f.id + 0 DESC')}`
           : indexSource('f.id::text AS id', match, candidateTail('f.id + 0 DESC'));
-        // The newest rows holding the word are the arm's answer once they reach
-        // its cap. Otherwise the index lookup runs as it does for any query. A
-        // time window can hold older rows only, so it always uses the lookup.
-        // OFFSET 0 keeps the word from being checked in rows the caller cannot
+        // OFFSET 0 keeps the text from being checked in rows the caller cannot
         // see, which costs far more than the filters that drop them.
-        if (queryTsqueries.commonWord && !windowed) {
-          substringCandidateSql = `WITH newest AS MATERIALIZED (
-            SELECT f.id FROM (${indexSource('f.id, f.payload_text', 'TRUE', ' ORDER BY f.id DESC OFFSET 0', `(
-              SELECT f.* FROM current_event_records f WHERE TRUE ${orgScope.sql}
-              ORDER BY f.id DESC LIMIT ${NEWEST_ROWS}
+        const newestHits = (idSql: string, window = '', newestFirst = 'f.id', rows = `${NEWEST_ROWS}`) => `
+            SELECT ${idSql} FROM (${indexSource('f.id, f.payload_text', 'TRUE', ' ORDER BY f.id DESC OFFSET 0', `(
+              SELECT f.* FROM current_event_records f WHERE TRUE ${orgScope.sql} ${window}
+              ORDER BY ${newestFirst} DESC LIMIT ${rows}
             )`)}) f
             WHERE ${match}
             ORDER BY f.id DESC
-            LIMIT ${CANDIDATE_VECTOR_LIMIT}
+            LIMIT ${CANDIDATE_VECTOR_LIMIT}`;
+        if (noTrigrams) {
+          // The word index and the vectors still search a large workspace whole.
+          const window = windowed ? windowSql : '';
+          substringCandidateSql = newestHits('f.id::text', window, windowed ? EFFECTIVE_AT_SQL : 'f.id', `(
+                SELECT CASE WHEN COUNT(*) > ${WHOLE_READ_ROWS} THEN ${NEWEST_ROWS} ELSE ${WHOLE_READ_ROWS} END
+                FROM (
+                  SELECT 1 FROM current_event_records f WHERE TRUE ${orgScope.sql} ${window}
+                  LIMIT ${WHOLE_READ_ROWS + 1}
+                ) counted
+              )`);
+        } else if (queryTsqueries.commonWord && !windowed) {
+          // The newest rows holding the word are the arm's answer once they reach
+          // its cap. Otherwise the index lookup runs as it does for any query. A
+          // time window can hold older rows only, so it always uses the lookup.
+          substringCandidateSql = `WITH newest AS MATERIALIZED (${newestHits('f.id')}
           )
           SELECT id::text FROM newest WHERE (SELECT COUNT(*) FROM newest) = ${CANDIDATE_VECTOR_LIMIT}
           UNION ALL
@@ -1459,7 +1500,8 @@ export async function searchContentBySingleQuery(
   let partialRecall = false;
   if (substringCandidateSql && recallSignal) {
     const words = queryTsqueries.phraseWords;
-    let ids = await options.federatedPhrase?.candidates(
+    // The shared lookup reads the trigram index too.
+    let ids = noTrigrams ? undefined : await options.federatedPhrase?.candidates(
       sql, trimmedQuery, options.organization_id!, words, recallSignal
     );
     if (ids === undefined) {

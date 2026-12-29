@@ -1142,4 +1142,58 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(unwindowed.ids).toEqual(Array.from({ length: 10 }, (_, i) => `window-${4501 + i}`));
     expect(unwindowed.largestScopeRead).toBeLessThanOrEqual(4_097);
   }, 120_000);
+
+  it('reads a bounded number of rows for text the trigram index cannot hold', async () => {
+    const sql = getTestDb();
+    const org = await createTestOrganization({ name: 'No trigrams' });
+    const insert = async (text: string, daysAgo: number) => {
+      const [row] = await sql`INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, origin_id)
+        VALUES (${org.id}, 'content', ${text}, now() - (${daysAgo} * interval '1 day'), ${text}) RETURNING id`;
+      return Number(row.id);
+    };
+    const fill = (count: number, prefix: string) => sql`
+      INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, origin_id)
+      SELECT ${org.id}, 'content', 'r' || g, now() - interval '1 day', ${prefix} || g FROM generate_series(1, ${count}::int) g`;
+    const search = async (query: string, window: { since?: string; until?: string } = {}) => {
+      const captured: CapturedQuery[] = [];
+      const result = await searchContentBySingleQuery(capturingClient(sql, captured), query, {
+        read_restrictions: [],
+        organization_id: org.id,
+        sort_by: 'score',
+        limit: 5,
+        approximate_candidate_search: true,
+        query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+        federatedPhrase: new FederatedPhrase(query, [org.id, feedOrgId]),
+        ...window,
+      });
+      expect(result.partial_recall, query).not.toBe(true);
+      let checked = 0;
+      for (const lookup of captured.filter((c) => c.query.includes('payload_text ILIKE') && !c.query.includes('result_set'))) {
+        checked += (await planOf(lookup, true))
+          .filter((node) => /payload_text ~~\*/.test(`${node.Filter} ${node['Recheck Cond']}`))
+          .reduce((rows, node) => rows + Number(node['Actual Loops'])
+            * (Number(node['Actual Rows']) + Number(node['Rows Removed by Filter'] ?? 0)
+              + Number(node['Rows Removed by Index Recheck'] ?? 0)), 0);
+      }
+      return { ids: result.content.map((row) => Number(row.id)), checked };
+    };
+    // Every text searched for is inside a longer word, so only the literal check
+    // can find it.
+    const oldest = await insert('旧版合同模板在此', 400);
+    await fill(50_000, 'fill-a-');
+    expect((await search('合同模板')).ids).toEqual([oldest]);
+
+    // Past the size read whole, only the newest rows are.
+    await fill(50_000, 'fill-b-');
+    const newest = await insert('新版合同编号在此 субдоговоры 5月合同编', 0);
+    // A lone ASCII digit at the start makes no trigram either.
+    for (const query of ['合同编号', 'договор', '5月合同']) {
+      const { ids, checked } = await search(query);
+      expect.soft(ids, query).toEqual([newest]);
+      expect.soft(checked, query).toBeGreaterThan(0);
+      expect.soft(checked, query).toBeLessThanOrEqual(40_000);
+    }
+    const daysAgo = (count: number) => new Date(Date.now() - count * 86_400_000).toISOString();
+    expect((await search('合同模板', { since: daysAgo(500), until: daysAgo(300) })).ids).toEqual([oldest]);
+  });
 });
