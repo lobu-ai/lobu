@@ -1927,6 +1927,36 @@ describe("operations.execute backend lifecycle", () => {
 		]);
 	});
 
+	it("keeps the caller's own heading on the card of a held and of an admitted request, and none when it gave none", async () => {
+		const { runSdkScript } = await import("../../tools/sdk_run");
+		const cardOf = async (runId: number) => (await getTestDb()`
+			SELECT metadata FROM current_event_records
+			WHERE organization_id = ${orgId} AND run_id = ${runId} AND interaction_type = 'approval'
+		`)[0].metadata as Record<string, unknown>;
+		const outcome = (await runSdkScript({
+			title: "  Send the\nsynthetic report ",
+			script: `export default async (_ctx, client) => {
+				const run = (operation_key, input) => client.operations.execute({ connection_id: ${localConnectionId}, operation_key, input });
+				return [await run("needs_approval", {}), await run("echo", { value: "titled" })].map((result) => result.run_id);
+			}`,
+		}, {} as Env, ctx)) as { return_value: [number, number] };
+		const [heldId, admittedId] = outcome.return_value;
+		const held = await cardOf(heldId);
+		expect(held).toMatchObject({
+			status: "pending_approval",
+			request_title: "Send the synthetic report",
+			operation_name: "Needs approval",
+		});
+		// The heading is the caller's claim, so it never joins the fields that say what the request does.
+		expect(JSON.stringify(held.review_fields)).not.toContain("synthetic report");
+		expect((await cardOf(admittedId)).request_title).toBe("Send the synthetic report");
+
+		const direct = await manageOperations({
+			action: "execute", connection_id: localConnectionId, operation_key: "needs_approval", input: {},
+		}, {} as Env, ctx) as { run_id: number };
+		expect(await cardOf(direct.run_id)).not.toHaveProperty("request_title");
+	});
+
 	it("keeps connector inputs that collide with review headers visible", async () => {
 		const result = await manageOperations(
 			{
