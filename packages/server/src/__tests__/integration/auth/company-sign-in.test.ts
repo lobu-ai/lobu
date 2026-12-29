@@ -14,6 +14,8 @@ import { PersonalAccessTokenService } from '../../../auth/tokens';
 import { UserAgentsStore } from '../../../gateway/auth/user-agents-store';
 import { verifySettingsToken } from '../../../gateway/routes/public/settings-auth';
 import { verifyOwnedAgentAccess } from '../../../gateway/routes/shared/agent-ownership';
+import { recordMcpConversationActivity } from '../../../lobu/stores/mcp-client-conversations';
+import type { ToolContext } from '../../../tools/registry';
 import { cookiesFrom, type Identity, IdentityProvider, OIDC_CLIENT_SECRET, type SignInResult } from '../../setup/identity-provider';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -173,7 +175,9 @@ describe('who a company may speak for', () => {
     });
     expect(answer).toMatchObject({ status: 404, json: { code: 'SSO_NOT_SET_UP' } });
     const verify = await call('POST', '/api/auth/sso/verify-domain', ownerCookie, { providerId: registered.json.providerId });
-    expect(verify.status).toBeGreaterThanOrEqual(400);
+    // Not a 5xx: Cloudflare replaces those with a page of its own, and the admin
+    // would never learn that the DNS record is missing.
+    expect(verify).toMatchObject({ status: 409, json: { code: 'DOMAIN_VERIFICATION_FAILED' } });
     const [row] = await getTestDb()`SELECT "domainVerified" FROM "ssoProvider"`;
     expect(row!.domainVerified).toBe(false);
   });
@@ -245,6 +249,40 @@ describe('a company sign-in opens only its own workspace', () => {
       expect(answer.status, `${method} ${path}: ${answer.text}`).toBe(403);
     }
     expect((await call('GET', '/api/me/logins/any-app', cookie)).status).toBe(403);
+  });
+
+  it('lists the assistants used in its workspace, and nothing they did elsewhere', async () => {
+    const { person, side, cookie } = await employeeWithOwnWorkspace();
+    const { client_id: clientId } = await createTestOAuthClient({ client_name: 'ChatGPT', owner_user_id: person.id });
+    const act = (mcpConversationId: string, organizationId: string | null, toolName: string) => recordMcpConversationActivity({
+      ctx: { organizationId, userId: person.id, tokenType: 'oauth', clientId, mcpConversationId } as ToolContext,
+      toolName, failed: false,
+    });
+    await act('at-both', acme.id, 'query_sdk');
+    // The conversation goes on in another workspace, then in the account, which no workspace is recorded for.
+    await act('at-both', side.id, 'side_tool');
+    await act('at-both', null, 'account_tool');
+    await getTestDb()`UPDATE mcp_client_conversations SET title = 'Private plans' WHERE conversation_id = 'at-both'`;
+    await act('at-side', side.id, 'side_tool');
+    await getTestDb()`
+      INSERT INTO mcp_sessions (session_id, user_id, client_id, organization_id, expires_at)
+      VALUES ('side-transport', ${person.id}, ${clientId}, ${side.id}, NOW() + interval '1 hour')
+    `;
+    await getTestDb()`UPDATE mcp_client_conversations SET transport_session_ids = '["side-transport"]' WHERE conversation_id = 'at-both'`;
+
+    const activity = (query: string, as: string) => call('GET', `/api/me/clients/activity-scopes${query}`, as);
+    const listed = await activity(`?organization_id=${acme.id}`, cookie);
+    expect(listed.json.scopes).toEqual([{
+      activityId: 'at-both', activityKind: 'conversation', organizationId: acme.id, isLive: null,
+      clientId, clientName: 'ChatGPT', lastCallAt: expect.any(Number), tools: [], lastAction: '',
+      title: null, firstCallAt: null, callCount: null, failedCount: null, unreadNotificationCount: null,
+    }]);
+    expect((await activity(`?organization_id=${side.id}`, cookie)).status).toBe(403);
+    expect((await activity('', cookie)).status).toBe(403);
+    const { cookieHeader } = await createTestSession(person.id);
+    expect((await activity(`?organization_id=${acme.id}`, cookieHeader)).json.scopes).toMatchObject([
+      { activityId: 'at-both', title: 'Private plans', callCount: 3, isLive: true },
+    ]);
   });
 
   it('cannot change how the person signs in', async () => {

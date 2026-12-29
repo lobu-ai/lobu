@@ -164,10 +164,11 @@ export class MultiTenantProvider implements WorkspaceProvider {
     const isUnscopedRoute =
       UNSCOPED_PATH_PREFIXES.some((prefix) => requestPath.startsWith(prefix)) ||
       requestPath === '/mcp';
-    // Account-wide data, which company sign-in may not read. The device routes
-    // stay open: their handlers limit themselves to one workspace's devices.
+    // Account-wide data, which company sign-in may not read. The device and
+    // activity routes stay open: their handlers limit themselves to one workspace.
     const isAccountRoute =
       requestPath.startsWith('/api/me/') &&
+      requestPath !== '/api/me/clients/activity-scopes' &&
       requestPath !== '/api/me/devices' &&
       !requestPath.startsWith('/api/me/devices/');
     const accountRouteRefused = () =>
