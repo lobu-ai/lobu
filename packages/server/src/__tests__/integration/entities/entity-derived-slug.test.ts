@@ -138,6 +138,73 @@ describe('derived entity slugs and tombstones', () => {
     expect(updated.slug).toBe('acme-corp-2');
   });
 
+  // `slugify` keeps only a-z and 0-9, so each pair shares one slug.
+  it.each([
+    ['合同', '发票', ''],
+    ['Договор 5', 'Школа 5', '5'],
+    ['Gül', 'Göl', 'g-l'],
+    ['Школа 5', '5', '5'],
+  ])('creates %s and %s side by side, once each', async (first, second, shared) => {
+    const { org, user } = await seedOwnerContext({ orgName: 'Lost letters org' });
+    await createTestEntity({ name: 'Seed', organization_id: org.id });
+    const create = (name: string) =>
+      createEntity({ entity_type: 'brand', name, organization_id: org.id, created_by: user.id });
+
+    const a = await create(first);
+    const b = await create(second);
+    // A slug that was free before stays exactly what it was.
+    if (shared) expect(a.slug).toBe(shared);
+    expect(a.slug).not.toBe('');
+    expect(b.slug).not.toBe(a.slug);
+    for (const name of [first, second, first.toUpperCase(), second.normalize('NFC')]) {
+      await expect(create(name)).rejects.toThrow('Entity already exists with this name');
+    }
+  });
+
+  it('creates different names that share a slug at the same moment', async () => {
+    const { org, user } = await seedOwnerContext({ orgName: 'Concurrent letters org' });
+    await createTestEntity({ name: 'Seed', organization_id: org.id });
+    const create = (name: string) =>
+      createEntity({ entity_type: 'brand', name, organization_id: org.id, created_by: user.id });
+
+    const created = await Promise.all(['Договор 5', 'Школа 5', 'Счёт 5'].map(create));
+    expect(new Set(created.map((row) => row.slug)).size).toBe(3);
+  });
+
+  it('renames between names that share a slug, and still rejects a namesake', async () => {
+    const { org, user, ctx } = await seedOwnerContext({ orgName: 'Rename letters org' });
+    const other = await createTestEntity({ name: 'Placeholder', organization_id: org.id });
+    const create = (name: string) =>
+      createEntity({ entity_type: 'brand', name, organization_id: org.id, created_by: user.id });
+    const school = await create('Школа 5');
+    const contract = await create('Договор 5');
+
+    const renamed = await updateEntity(other.id, { name: 'Счёт 5' }, env, ctx);
+    expect(renamed.slug).not.toBe(contract.slug);
+    // Saving a record under the name it already has does not move its page.
+    expect((await updateEntity(contract.id, { name: 'Договор 5' }, env, ctx)).slug).toBe(
+      contract.slug
+    );
+    await expect(
+      updateEntity(other.id, { name: 'Договор 5' }, env, ctx)
+    ).rejects.toMatchObject({ code: '23505' });
+
+    // The shared slug being free again must not let a second namesake in.
+    await updateEntity(school.id, { name: 'Library' }, env, ctx);
+    await expect(create('Договор 5')).rejects.toThrow('Entity already exists with this name');
+  });
+
+  it('keeps an explicit slug claimed whatever its record is called', async () => {
+    const { org, user } = await seedOwnerContext({ orgName: 'Claimed slug org' });
+    await createTestEntity({ name: 'Seed', organization_id: org.id });
+    const base = { entity_type: 'brand', organization_id: org.id, created_by: user.id };
+    await createEntity({ ...base, name: 'Акме', slug: 'acme-corp' });
+
+    await expect(createEntity({ ...base, name: 'Acme Corp' })).rejects.toThrow(
+      'Entity already exists with this name'
+    );
+  });
+
   it("refuses the view path marker '-' as an explicit slug on create and rename", async () => {
     const { org, user, ctx } = await seedOwnerContext({ orgName: 'Slug marker org' });
     const record = await createTestEntity({ name: 'Launch', organization_id: org.id });

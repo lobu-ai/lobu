@@ -6,6 +6,7 @@
  * Organization scoping ensures data isolation.
  */
 
+import { createHash } from "node:crypto";
 import { deriveToolActorSource } from './apply-context';
 import { recordKey, recordKeyColumn } from '@lobu/core/contracts/entity-reference';
 import { isAssertedManualEdit, isManualUserEdit, type ManualEditRefusal, manualEditRefusal } from '../auth/direct-user-context';
@@ -592,22 +593,64 @@ export function tryInsertEntityRow(params: {
 /** Total candidates, including the base, before using a caller's fallback. */
 const DERIVED_SLUG_ATTEMPTS = 20;
 
-interface DerivedSlugScope {
+type DerivedSlugScope = {
 	organizationId: string;
 	parentId: number | null;
-	baseSlug: string;
-	/**
-	 * A live holder is a duplicate for name-derived slugs, including a suffix
-	 * assigned after a tombstone. Return its slug for the unique index to reject.
-	 * `suffix` skips live holders when a cosmetic slug is not the row's identity.
-	 */
-	liveCollision: "reject" | "suffix";
+} & (
+	| {
+			/**
+			 * The name is the row's identity: a live namesake is a duplicate, including
+			 * one holding a suffix assigned after a tombstone. Its slug is returned for
+			 * the unique index to reject.
+			 */
+			liveCollision: "reject";
+			name: string;
+	  }
+	| {
+			/** A cosmetic slug: live holders are skipped like tombstones. */
+			liveCollision: "suffix";
+			baseSlug: string;
+	  }
+);
+
+/**
+ * What a name-derived slug would be if URLs could hold every script: `slugify`
+ * keeps only a-z and 0-9, so "Договор 5" and "Школа 5" both become "5", "Gül"
+ * and "Göl" both "g-l", and a name in Chinese becomes nothing at all. Two names
+ * are the same name when their keys match, whatever their slugs do.
+ */
+function nameKey(name: string): string {
+	const key = name
+		.normalize("NFC")
+		.toLowerCase()
+		.replace(/[^\p{L}\p{M}\p{N}]+/gu, "-")
+		.replace(/^-+|-+$/g, "");
+	return key || name.trim();
+}
+
+/** The slugs a scope may take, best first. */
+function derivedSlugCandidates(scope: DerivedSlugScope): {
+	candidates: string[];
+	/** Only this name produces it. Null when `slugify` kept every letter. */
+	ownSlug: string | null;
+} {
+	const baseSlug = scope.liveCollision === "reject" ? slugify(scope.name) : scope.baseSlug;
+	const key = scope.liveCollision === "reject" ? nameKey(scope.name) : baseSlug;
+	const ownSlug =
+		key === baseSlug
+			? null
+			: `${baseSlug || "record"}-${createHash("sha256").update(key).digest("hex").slice(0, 8)}`;
+	const candidates = [baseSlug, ownSlug].filter((slug): slug is string => !!slug);
+	const stem = ownSlug ?? baseSlug;
+	for (let n = 2; candidates.length < DERIVED_SLUG_ATTEMPTS; n++) candidates.push(`${stem}-${n}`);
+	return { candidates, ownSlug };
 }
 
 /**
- * Find a free candidate or a live collision the caller must reject.
+ * Find a free candidate or a live namesake the caller must reject.
  * `entities_slug_parent_unique` includes tombstones, so derived slugs skip
- * them. Null when every readable candidate is taken and may be skipped.
+ * them, and skip a live record whose different name merely slugifies the same.
+ * Null when every readable candidate is taken and may be skipped.
  */
 async function pickDerivedSlug(
 	tx: DbClient,
@@ -615,19 +658,39 @@ async function pickDerivedSlug(
 	from: number,
 	excludeEntityId: number | null,
 ): Promise<{ slug: string; attempt: number } | null> {
-	for (let attempt = from; attempt <= DERIVED_SLUG_ATTEMPTS; attempt++) {
-		const slug = attempt === 1 ? scope.baseSlug : `${scope.baseSlug}-${attempt}`;
-		const holder = await tx<{ live: boolean }>`
-      SELECT (deleted_at IS NULL) AS live FROM entities
+	const { candidates, ownSlug } = derivedSlugCandidates(scope);
+	const findHolder = async (slug: string) => {
+		const rows = await tx<{ live: boolean; name: string }>`
+      SELECT (deleted_at IS NULL) AS live, name FROM entities
       WHERE organization_id = ${scope.organizationId}
         AND COALESCE(parent_id, 0) = ${scope.parentId ?? 0}
         AND slug = ${slug}
         AND id IS DISTINCT FROM ${excludeEntityId}
     `;
-		if (holder.length === 0) return { slug, attempt };
-		if (holder[0].live && scope.liveCollision === "reject") {
-			return { slug, attempt };
+		return rows[0];
+	};
+	const isNamesake = (holder: { live: boolean; name: string }) =>
+		scope.liveCollision === "reject" &&
+		holder.live &&
+		// A holder whose own name does not lead here was given this slug
+		// explicitly, which claims it whatever the record is called.
+		(slugify(holder.name) !== slugify(scope.name) || nameKey(holder.name) === nameKey(scope.name));
+
+	for (let attempt = from; attempt <= candidates.length; attempt++) {
+		const slug = candidates[attempt - 1] as string;
+		const holder = await findHolder(slug);
+		if (holder) {
+			if (isNamesake(holder)) return { slug, attempt };
+			continue;
 		}
+		if (ownSlug && slug !== ownSlug) {
+			// The shared slug is free again, but a namesake may still hold its own.
+			const namesake = await findHolder(ownSlug);
+			if (namesake && isNamesake(namesake)) {
+				return { slug: ownSlug, attempt: candidates.indexOf(ownSlug) + 1 };
+			}
+		}
+		return { slug, attempt };
 	}
 	return null;
 }
@@ -653,6 +716,7 @@ export async function insertEntityRowWithDerivedSlug(params: {
 			insertEntityRow({ tx: sp, row: await params.validate(sp, slug) }),
 		);
 	let from = 1;
+	let refusedSlug: string | null = null;
 	for (;;) {
 		const picked = await pickDerivedSlug(tx, scope, from, null);
 		if (!picked) break;
@@ -660,14 +724,19 @@ export async function insertEntityRowWithDerivedSlug(params: {
 			return await insertWithSlug(picked.slug);
 		} catch (err) {
 			if (!isUniqueViolation(err, "entities_slug_parent_unique")) throw err;
-			// A concurrent namesake must not create a second live entity.
-			if (scope.liveCollision === "reject") throw err;
+			if (scope.liveCollision === "reject") {
+				// Look again at who won: a namesake offers the same slug and is a
+				// duplicate; a different name sharing it leaves the next one free.
+				if (picked.slug === refusedSlug) throw err;
+				refusedSlug = picked.slug;
+				continue;
+			}
 			from = picked.attempt + 1;
 		}
 	}
 	if (params.fallbackSlug) return insertWithSlug(params.fallbackSlug);
 	throw new Error(
-		`No free slug for '${scope.baseSlug}' after ${DERIVED_SLUG_ATTEMPTS} attempts`,
+		`No free slug for '${derivedSlugCandidates(scope).candidates[0]}' after ${DERIVED_SLUG_ATTEMPTS} attempts`,
 	);
 }
 
@@ -1135,7 +1204,7 @@ export async function createEntity(
 						scope: {
 							organizationId: createData.organization_id as string,
 							parentId: createData.parent_id || null,
-							baseSlug: slugify(createData.name),
+							name: createData.name,
 							liveCollision: "reject",
 						},
 						validate,
@@ -1204,9 +1273,6 @@ export async function updateEntity(
 	if (!opts?.viewAction) await requireWriteAccess(sql, entityId, ctx);
 
 	assertSlugIsNotViewMarker(data.slug);
-
-	// Generate new slug if provided or name is being updated
-	const newSlug = data.slug ?? (data.name ? slugify(data.name) : null);
 
 	const metadataUpdates = { ...data.metadata };
 	const hasMetadataUpdates = Object.keys(metadataUpdates).length > 0;
@@ -1539,7 +1605,7 @@ export async function updateEntity(
 		}
 		if (!opts?.preserveSlug && data.slug != null) {
 			rowPatch.slug = data.slug;
-		} else if (!opts?.preserveSlug && applyName && newSlug !== null) {
+		} else if (!opts?.preserveSlug && applyName && data.name) {
 			// A name-derived slug steps past tombstones, exactly as on create.
 			const parentId = applyParent ? data.parent_id ?? null : current[0].parent_id;
 			const picked = await pickDerivedSlug(
@@ -1547,13 +1613,14 @@ export async function updateEntity(
 				{
 					organizationId: current[0].organization_id as string,
 					parentId: parentId === null ? null : Number(parentId),
-					baseSlug: newSlug,
+					name: data.name,
 					liveCollision: "reject",
 				},
 				1,
 				entityId,
 			);
-			rowPatch.slug = picked?.slug ?? newSlug;
+			if (!picked) throw new ToolUserError("Entity already exists with this name or unique field", 400, "VALIDATION");
+			rowPatch.slug = picked.slug;
 		}
 		if (applyParent) rowPatch.parentId = data.parent_id ?? null;
 		if (hasMetadataUpdates && fieldMerge?.applied.length) rowPatch.metadata = mergedMetadata;
