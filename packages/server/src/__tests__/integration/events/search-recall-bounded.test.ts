@@ -317,7 +317,13 @@ describe('recall query budget', () => {
       vietnamese: 'Hợp đồng thuê nhà',
       cyrillic: 'Счёт оплачен',
       korean: '한국어 계약서',
-      long: `${filler.repeat(400)}Güncelleme yapıldı.${filler.repeat(400)}`,
+      german: 'Straße gesperrt',
+      polish: 'Umowa Łódź',
+      russian: 'Йогурт свежий',
+      quoted: 'Sent “Müller’s” invoice',
+      dash: 'Nothing to fold — here',
+      // Folding changes the length of this text before the match.
+      long: `Straße… ${filler.repeat(400)}Güncelleme yapıldı.${filler.repeat(400)}`,
       // Two texts whose words fill most of the 1 MB a search entry can hold, and
       // one that alone is past it. The accent-free words do not fit in any.
       large: `Çerçeve ${Array.from({ length: 65_000 }, (_, i) => `ş${i.toString(36)}`).join(' ')} zebrafish`,
@@ -359,6 +365,10 @@ describe('recall query budget', () => {
         ['hop thue', 'vietnamese'],
         ['счет', 'cyrillic'],
         ['계약서', 'korean'],
+        ['gesperrt strasse', 'german', 'long'],
+        ['lodz', 'polish'],
+        ['иогурт', 'russian'],
+        ['muller', 'quoted'],
         ['guncelleme', 'long'],
         ['cerceve', 'large'],
         // The last word of a large text keeps its place in the index.
@@ -387,7 +397,7 @@ describe('recall query budget', () => {
     const afterId = String(ids.plain - 1);
     const options = { db, afterId, batchSize: 50, sleepMs: 0 };
     const count = await backfillFoldedSearchWords(options);
-    expect(count).toMatchObject({ folded: 9, done: true });
+    expect(count).toMatchObject({ folded: 13, done: true });
     expect((await find('resume', true)).content).toEqual([]);
     expect(await backfillFoldedSearchWords({ ...options, execute: true })).toEqual(count);
     expect(await entries()).toEqual(written);

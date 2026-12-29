@@ -41,19 +41,19 @@ export interface BackfillFoldedSearchWordsReport {
   done: boolean;
 }
 
-// The text is compared as the trigger folds it: up to its first 1M characters.
+// A row already folded has words at weight D. One whose text folds to no new word,
+// such as a lone dash, is not written.
 const TODO_SQL = `
   WITH page AS MATERIALIZED (
-    SELECT id, search_tsv, left(COALESCE(title, '') || ' ' || COALESCE(payload_text, ''), 1000000) AS text
+    SELECT id, COALESCE(search_tsv, '') AS words, title, payload_text
     FROM events
     WHERE id > $1::bigint AND superseded_by IS NULL
     ORDER BY id
     LIMIT $2::int
   ), todo AS MATERIALIZED (
     SELECT id FROM page
-    WHERE octet_length(text) <> length(text)
-      AND ts_filter(COALESCE(search_tsv, ''), '{D}'::"char"[]) = ''::tsvector
-      AND public.fold_accents(text) <> text
+    WHERE ts_filter(words, '{D}'::"char"[]) = ''::tsvector
+      AND public.add_folded_search_words(words, title, payload_text) <> words
   )`;
 const COUNT_SQL = `${TODO_SQL}
   SELECT (SELECT MAX(id) FROM page)::text AS last_id, (SELECT COUNT(*) FROM page)::int AS scanned,

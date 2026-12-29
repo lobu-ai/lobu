@@ -418,9 +418,8 @@ export async function selectQueryTsqueries(
 // slice of the source.
 // A word with several spellings is matched by the ones `rankedParam` lists,
 // since the literal query holds only the spelling that was typed.
-// When only words stored without their accents match (weight D), the fragment is
-// located in the folded text. That needs the same 1:1 positions, so a text whose
-// accents are separate characters gets no fragment.
+// When only words stored without their accents match (weight D), english_unaccent
+// reads the words of the text without them too.
 const recallSnippetSql = (rankedParam: string) => `CASE WHEN f.content_length > ${CONTENT_RECALL_SNIPPET_CHARS} AND length($1) > 0 THEN (
   WITH body_words AS MATERIALIZED (
     SELECT tsvector_to_array(ts_filter(f.search_tsv, '{B}'::"char"[])) AS words,
@@ -434,15 +433,14 @@ const recallSnippetSql = (rankedParam: string) => `CASE WHEN f.content_length > 
     ))))) q(word), body_words b
   ), matched_query AS MATERIALIZED (
     SELECT COALESCE(w.written, w.folded) AS query,
-      CASE WHEN w.written IS NULL THEN public.fold_accents(f.payload_text) ELSE f.payload_text END AS text
+      CASE WHEN w.written IS NULL THEN 'public.english_unaccent' ELSE 'english' END::regconfig AS config
     FROM matched_words w
   ), marker AS MATERIALIZED (
     SELECT gen_random_uuid()::text AS value
   ), headline_input AS MATERIALIZED (
-    SELECT translate(q.text, '<>', '  ') AS text FROM matched_query q
-    WHERE length(q.text) = length(f.payload_text)
+    SELECT translate(f.payload_text, '<>', '  ') AS text
   ), headline AS MATERIALIZED (
-    SELECT ts_headline('english', i.text, q.query,
+    SELECT ts_headline(q.config, i.text, q.query,
       'MaxFragments=1,MaxWords=45,MinWords=10,StartSel="' || m.value || '",StopSel=""') AS text,
       m.value AS marker
     FROM matched_query q, marker m, headline_input i
