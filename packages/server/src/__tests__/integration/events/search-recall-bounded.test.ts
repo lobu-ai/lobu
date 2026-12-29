@@ -407,10 +407,11 @@ describe('recall query budget', () => {
       ['маионез', 'Майонез свежий'],
       ['odeyen', 'Satıcı/Ödeyen <b>imzası</b>'],
       ['ornek', 'Örnek «ş0»'],
+      [`${'the '.repeat(25_001)}guncelleme`, 'Güncelleme yapıldı'],
       ['pate', 'Pâté maison'.normalize('NFD')],
     ] as const) {
       const { content } = await find(query, true);
-      expect.soft(content[0]?.recall_snippet, `Preview for ${query}`).toContain(passage);
+      expect.soft(content[0]?.recall_snippet, `Preview for ${query.slice(-20)}`).toContain(passage);
     }
     // The words of this query alone are past what a search entry can hold.
     const longQuery = `guncelleme ${Array.from({ length: 200_000 }, (_, i) => `w${i.toString(36)}`).join(' ')}`;

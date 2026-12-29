@@ -405,6 +405,9 @@ export async function selectQueryTsqueries(
   };
 }
 
+/** Most of a query's characters read for a preview: their words fit in one tsvector. */
+const PREVIEW_QUERY_CHARS = 100_000;
+
 // This projection runs after result_set's limit, never while finding/ranking
 // candidates. A body-weight intersection keeps absent or title-only query terms
 // from making the headline's AND query fall back to the document head.
@@ -417,8 +420,8 @@ export async function selectQueryTsqueries(
 // word. Locate the fragment in that 1:1 copy, then take a bounded verbatim
 // slice of the source.
 // A word with several spellings is matched by the ones `rankedParam` lists,
-// since the literal query holds only the spelling that was typed. The query is
-// cut because its words have to fit in one tsvector.
+// since the literal query holds only the spelling that was typed. When the
+// query is cut, every ranked word is added, so one past the cut is still found.
 // When only words stored without their accents match (weight D), the headline looks
 // for the body's own spelling of them. body_accents is read only as far as the last
 // one found, and folds a word once however many query words look for it.
@@ -432,9 +435,9 @@ const recallSnippetSql = (rankedParam: string) => `CASE WHEN f.content_length > 
   ), matched_words AS MATERIALIZED (
     SELECT string_agg(quote_literal(q.word), ' & ') FILTER (WHERE q.word = ANY(b.words))::tsquery AS written,
       array_agg(quote_literal(q.word)::tsquery) FILTER (WHERE q.word = ANY(b.folded_words)) AS folded
-    FROM unnest(tsvector_to_array(to_tsvector('english', concat_ws(' ', left($1::text, 100000), (
+    FROM unnest(tsvector_to_array(to_tsvector('english', concat_ws(' ', left($1::text, ${PREVIEW_QUERY_CHARS}), (
       SELECT string_agg(word, ' ') FROM string_to_table(${rankedParam}::text, ' | ') word
-      WHERE strpos(word, '|') > 0
+      WHERE strpos(word, '|') > 0 OR length($1) > ${PREVIEW_QUERY_CHARS}
     ))))) q(word), body_words b
   ), matched_query AS MATERIALIZED (
     SELECT COALESCE(w.written, (
