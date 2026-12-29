@@ -478,3 +478,135 @@ describe('LinkedIn direct_messages (real connector rules)', () => {
     expect(await syncRuns()).toBe(1);
   });
 });
+
+/**
+ * The connections feed through the real ingestion path and connector rules: a
+ * known person is found by slug, the headline lands on their record, and only
+ * a changed headline stores a new version.
+ */
+describe('LinkedIn connections (real connector rules)', () => {
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+    clearEntityLinkRulesCache();
+  });
+
+  it('fills the headline on the known person, stores nothing for an unchanged list, and keeps the earlier headline when it changes', async () => {
+    const sql = getTestDb();
+    const organization = await createTestOrganization({ name: 'LinkedIn Connections Org' });
+    const owner = await createTestUser();
+    await addUserToOrganization(owner.id, organization.id, 'owner');
+    await sql`
+      INSERT INTO entity_types (organization_id, slug, name, created_at, updated_at)
+      VALUES
+        (${organization.id}, 'person', 'Person', current_timestamp, current_timestamp),
+        (${organization.id}, 'company', 'Company', current_timestamp, current_timestamp)
+    `;
+    await createTestConnectorDefinition({
+      key: connectorKey,
+      name: 'LinkedIn',
+      organization_id: organization.id,
+      feeds_schema: declaredFeedsSchema(new LinkedInConnector().definition),
+    });
+    clearEntityLinkRulesCache();
+    const connection = await createTestConnection({
+      organization_id: organization.id,
+      connector_key: connectorKey,
+      created_by: owner.id,
+      createDefaultFeed: false,
+    });
+    const [feed] = await sql<{ id: number }[]>`
+      INSERT INTO feeds (organization_id, connection_id, feed_key, status, schedule, next_run_at)
+      VALUES (${organization.id}, ${connection.id}, 'connections', 'active', NULL, NULL)
+      RETURNING id
+    `;
+    // Işıl is already known from the home feed, by her encoded slug only.
+    const slug = 'i%c5%9f%c4%b1l-%c3%b6rnek';
+    await applyEventAttributions({
+      connectorKey,
+      feedKey,
+      orgId: organization.id,
+      items: [
+        {
+          origin_type: 'post',
+          author_name: 'Işıl Örnek',
+          metadata: { author: 'Işıl Örnek', author_linkedin_slug: slug },
+        },
+      ],
+    });
+
+    const items = (headline: string) => [
+      {
+        id: 'li_connection_ACoAASyntheticA',
+        origin_type: 'connection',
+        title: 'Işıl Örnek',
+        payload_text: headline || 'Işıl Örnek',
+        occurred_at: '2023-11-14T22:13:20.000Z',
+        metadata: {
+          member_id: 'ACoAASyntheticA',
+          slug,
+          profile_url: `https://www.linkedin.com/in/${slug}`,
+          headline,
+          connected_at: '2023-11-14T22:13:20.000Z',
+        },
+      },
+      {
+        id: 'li_connection_ACoAASyntheticB',
+        origin_type: 'connection',
+        title: 'Sam Sample',
+        payload_text: 'Sam Sample',
+        occurred_at: '2023-11-13T22:13:20.000Z',
+        metadata: { member_id: 'ACoAASyntheticB', headline: '', connected_at: '2023-11-13T22:13:20.000Z' },
+      },
+    ];
+    const ingest = (headline: string) =>
+      ingestConnectorItems(
+        sql,
+        {
+          runId: null,
+          workerId: null,
+          organizationId: organization.id,
+          connectionId: connection.id,
+          connectorKey,
+          feedId: Number(feed.id),
+          feedKey: 'connections',
+          entityIds: [],
+          dryRun: false,
+        },
+        items(headline),
+        null,
+      );
+    const people = () => sql<{ name: string; metadata: Record<string, unknown> }[]>`
+      SELECT e.name, e.metadata
+      FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
+      WHERE e.organization_id = ${organization.id} AND et.slug = 'person' AND e.deleted_at IS NULL
+      ORDER BY e.name
+    `;
+    const versions = async () =>
+      (
+        await sql<{ headline: string | null }[]>`
+          SELECT metadata->>'headline' AS headline FROM events
+          WHERE connection_id = ${connection.id} ORDER BY id
+        `
+      ).map((row) => row.headline);
+
+    await ingest('CTO at Example');
+    const first = await people();
+    expect(first.map((person) => person.name)).toEqual(['Işıl Örnek', 'Sam Sample']);
+    expect(first[0].metadata).toMatchObject({
+      linkedin_headline: 'CTO at Example',
+      linkedin_connected_at: '2023-11-14T22:13:20.000Z',
+    });
+    expect(first[1].metadata.linkedin_headline).toBe('');
+
+    await ingest('CTO at Example');
+    expect(await versions()).toHaveLength(2);
+
+    await ingest('Founder at Sample');
+    expect((await people())[0].metadata.linkedin_headline).toBe('Founder at Sample');
+    expect((await versions()).filter(Boolean)).toEqual(['CTO at Example', 'Founder at Sample']);
+
+    // A removed headline must not leave the old employer on the record.
+    await ingest('');
+    expect((await people())[0].metadata.linkedin_headline).toBe('');
+  });
+});

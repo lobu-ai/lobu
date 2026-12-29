@@ -62,6 +62,10 @@ import {
   type LinkedInInboxCheckpoint,
 } from "./linkedin-inbox.js";
 import {
+  LINKEDIN_CONNECTION_ATTRIBUTIONS,
+  syncLinkedInConnections,
+} from "./linkedin-connections.js";
+import {
   prepareActivatedDraft,
   runDraftPageProgram,
 } from "./page-activated-draft.js";
@@ -3022,8 +3026,8 @@ export default class LinkedInConnector extends ConnectorRuntime<
     key: "linkedin",
     name: "LinkedIn",
     description:
-      "Read LinkedIn feeds, notifications, and recent inbox messages through paired Chrome. Subscribe to source changes, store 1:1 message history on the people you talk to, answer direct messages, manage your network (connection requests, follows), and prepare message, post, or comment drafts for human submission.",
-    version: "3.29.2",
+      "Read LinkedIn feeds, notifications, and recent inbox messages through paired Chrome. Subscribe to source changes, store 1:1 message history on the people you talk to, store your connections and their headlines, answer direct messages, manage your network (connection requests, follows), and prepare message, post, or comment drafts for human submission.",
+    version: "3.30.0",
     faviconDomain: "linkedin.com",
     // Live feeds bind a signed-in Chrome account.
     browser: {
@@ -3100,6 +3104,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
           "Catch-up reached the end of what LinkedIn exposes, so earlier changes at this conversation or notification position may be missing.",
       },
       { key: "message", label: "Direct Message" },
+      { key: "connection", label: "Connection" },
       { key: "post", label: "Post" },
       { key: "comment", label: "Comment" },
       { key: "job_posting", label: "Job Posting" },
@@ -3176,6 +3181,36 @@ export default class LinkedInConnector extends ConnectorRuntime<
                 },
                 counterpart_slug: { type: "string" },
                 counterpart_name: { type: "string" },
+              },
+            },
+          },
+        },
+      },
+      connections: {
+        sync: (ctx) => syncLinkedInConnections(ctx),
+        key: "connections",
+        name: "Connections",
+        description:
+          "Store your 1st-degree connections, with their current headline and the date you connected, on each person. Leave the feed without a schedule and trigger it when you need a fresh list. Each pass reads the whole connection list without opening any profile, 100 people at a time. A changed headline, name or profile link is stored as a new version of that connection and the earlier version is kept, so comparing them shows who may have changed jobs; unchanged connections store nothing. Headlines are written by each person, so they may be out of date or name no employer. Removed connections stay stored.",
+        eventKinds: {
+          connection: {
+            description: "A 1st-degree LinkedIn connection",
+            attributions: LINKEDIN_CONNECTION_ATTRIBUTIONS,
+            metadataSchema: {
+              type: "object",
+              properties: {
+                member_id: { type: "string" },
+                slug: { type: "string" },
+                profile_url: { type: "string" },
+                headline: {
+                  type: "string",
+                  description: "The headline the person shows; empty when they show none.",
+                },
+                connected_at: {
+                  type: "string",
+                  format: "date-time",
+                  description: "When you connected.",
+                },
               },
             },
           },
