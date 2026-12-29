@@ -377,13 +377,14 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   const target = resolved
     ? await describeReviewTarget(sql, resolved.connection.connector_key, {
       organizationId, connectionId: resolved.connection.id, inputSchema: resolved.operation.input_schema, input: run.action_input ?? {},
-    })
+    }, { principalKind: run.policy_principal_kind, principalId: run.policy_principal_id, userId: run.created_by_user_id })
     : null;
   const status = blocked ? 'rejected' : 'pending_approval';
   const title = (operation: string) => `${operation} — ${blocked ? 'blocked by policy' : 'pending approval'}`;
+  const policyExplanation = explainConnectorPolicy(quotaRefusal || needsReview ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
+    { kind: run.policy_principal_kind, id: run.policy_principal_id }));
   const metadata = {
-    policy: explainConnectorPolicy(quotaRefusal || needsReview ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
-      { kind: run.policy_principal_kind, id: run.policy_principal_id })),
+    policy: policyExplanation,
     ...(resolved ? connectorApprovalMetadata(connectionName, resolved.operation, run.action_input ?? {}, target) : {}),
     ...(quotaCard ? { quota: quotaCard } : {}),
   };
@@ -413,7 +414,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
       actionKey: resolved.operation.operation_key,
       connectionName,
       requesterUserId: context?.requesterUserId ?? run.created_by_user_id,
-      operation: { name: resolved.operation.name, input: run.action_input ?? {}, target },
+      operation: { name: resolved.operation.name, input: run.action_input ?? {}, target, policy: policyExplanation },
     }, sql);
   }
   return false;

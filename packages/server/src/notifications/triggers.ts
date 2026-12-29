@@ -1,4 +1,5 @@
 import { buildEventChatMessage } from "./event-card";
+import { connectorPolicyNote, type ConnectorPolicyExplanation } from "../authz/connector-policy";
 import { findExistingPersonalOrg } from "../auth/personal-org-provisioning";
 import { type DbClient, getDb } from "../db/client";
 import { emit } from "../events/emitter";
@@ -329,7 +330,7 @@ export function formatActionApprovalBody(params: {
 	connectionName?: string;
 	approvalUrl?: string;
 	details?: ActionApprovalDetails;
-	operation?: { target?: string | null } | null;
+	operation?: { target?: string | null; policy?: ConnectorPolicyExplanation | null } | null;
 }): string {
 	if (
 		params.details?.kind === "entity_field_change" ||
@@ -349,13 +350,20 @@ export function formatActionApprovalBody(params: {
 		: "";
 	// First, because a list row shows only the start of the first paragraph: two
 	// held clicks differ in nothing else.
-	const targetLead = params.operation?.target
-		? `Target: ${escapeMarkdownText(truncateNotificationLine(params.operation.target))}. `
+	const target = params.operation?.target
+		? `${escapeMarkdownText(truncateNotificationLine(params.operation.target))}. `
 		: "";
+	const policy = params.operation?.policy;
+	const asker = policy?.principal.label;
+	const request = asker
+		? `${escapeMarkdownText(truncateNotificationLine(asker))} wants to do this${connLabel}.`
+		: `A queued action${connLabel} is waiting for your review.`;
+	const note = policy ? connectorPolicyNote(policy) : "";
+	const rule = note ? ` Rule: ${escapeMarkdownText(truncateNotificationLine(note))}` : "";
 	const urlLine = params.approvalUrl
 		? `\n\nReview: ${formatReviewLink(params.approvalUrl)}`
 		: "";
-	return `${targetLead}A queued action${connLabel} is waiting for your review.${urlLine}`;
+	return `${target}${request}${rule}${urlLine}`;
 }
 
 /**
@@ -519,6 +527,8 @@ export async function notifyActionApprovalNeeded(params: {
 		input: Record<string, unknown>;
 		/** What the input's internal references point at; see `describeReviewTarget`. */
 		target: string | null;
+		/** Who asked, and the rules that held it. */
+		policy: ConnectorPolicyExplanation;
 	} | null;
 }, transaction?: DbClient): Promise<void> {
 	const operation = params.operation ?? null;

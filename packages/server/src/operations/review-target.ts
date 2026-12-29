@@ -17,6 +17,13 @@ export interface ReviewTargetCall {
 	input: Record<string, unknown>;
 }
 
+/** Who made a call, as its run stores them. */
+export interface ReviewTargetRequester {
+	principalKind: string | null;
+	principalId: string | null;
+	userId: string | null;
+}
+
 /** What a call acts on. A fact Lobu doesn't know is null. */
 export interface CallTarget {
 	label: string | null;
@@ -27,8 +34,11 @@ export interface CallTarget {
 /** Both methods read stored data only: callers may hold a row lock. */
 export interface ReviewTargetSource {
 	connectorKey: string;
-	/** One plain-text line, or null when the target is unknown. */
-	reviewTarget(sql: DbClient, call: ReviewTargetCall): Promise<string | null>;
+	/**
+	 * One plain-text line, or null when the target is unknown. The requester can
+	 * read it too, so it says nothing they have not already been shown.
+	 */
+	reviewTarget(sql: DbClient, call: ReviewTargetCall, requester: ReviewTargetRequester): Promise<string | null>;
 	/** The facts, or null when the call names no target. */
 	callTarget(sql: DbClient, call: ReviewTargetCall): Promise<CallTarget | null>;
 }
@@ -44,8 +54,9 @@ export async function describeReviewTarget(
 	sql: DbClient,
 	connectorKey: string,
 	call: ReviewTargetCall,
+	requester: ReviewTargetRequester,
 ): Promise<string | null> {
-	return (await sourceFor(connectorKey)?.reviewTarget(sql, call)) ?? null;
+	return (await sourceFor(connectorKey)?.reviewTarget(sql, call, requester)) ?? null;
 }
 
 export async function resolveCallTarget(

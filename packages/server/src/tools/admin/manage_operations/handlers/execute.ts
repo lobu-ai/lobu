@@ -1486,7 +1486,7 @@ export async function handleExecute(
 			connectionId: connection.id,
 			inputSchema: operation.input_schema,
 			input,
-		});
+		}, { principalKind: actor.kind, principalId: actor.id, userId: activation ? visibilityUserId : ctx.userId });
 		const { ownerSlug: orgSlug, baseUrl } = await getOrgUrlContext(ctx);
 		// The run, approval card, inbox and delivery task commit together. All writes
 		// run on `tx`; insertEvent threads it via options.sql, and
@@ -1587,7 +1587,7 @@ export async function handleExecute(
 				runId: createdRunId,
 				actionKey: operation.operation_key,
 				connectionName: connection.display_name ?? connection.connector_key,
-				operation: { name: operation.name, input: reviewInput, target },
+				operation: { name: operation.name, input: reviewInput, target, policy: policyExplanation },
 				exclusiveOwner: review?.owner,
 				eventId: Number(event.id),
 				approvalUrl,

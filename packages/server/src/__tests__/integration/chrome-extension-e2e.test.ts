@@ -374,10 +374,10 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 				requestedAgentId: null, clientId: null, baseUrl: "https://gateway.example.test",
 				agentId: caller.isAgent ? "synthetic-controller" : null, scopes: ["mcp:read", "mcp:write", "mcp:admin"],
 			} as never) as Promise<Record<string, any>>;
-		const holdClick = async (seen: Awaited<ReturnType<typeof snapshot>>, elementId: string) => {
-			const ref_id = seen.tree.find((item) => item.id === elementId)!.ref_id;
-			const held = await callAs({ action: "execute", connection_id: connectionId, operation_key: "click_ref",
-				input: { tab_id: tabId, ref: { document_epoch: seen.document_epoch, ref_id } } }, { isAgent: true });
+		const execute = (operation_key: string, input: Record<string, unknown>) =>
+			callAs({ action: "execute", connection_id: connectionId, operation_key, input }, { isAgent: true });
+		const hold = async (operationKey: string, input: Record<string, unknown>) => {
+			const held = await execute(operationKey, input);
 			expect(held, JSON.stringify(held)).toMatchObject({ status: "pending_approval" });
 			const [card] = await sql`SELECT metadata->'review_fields' AS review_fields FROM current_event_records
 				WHERE run_id = ${held.run_id} AND interaction_type = 'approval'`;
@@ -385,6 +385,9 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 				WHERE organization_id = ${org.id} AND metadata->>'resource_id' = ${String(held.event_id)}`;
 			return { runId: held.run_id as number, fields: card.review_fields, notice: notice.payload_text as string };
 		};
+		const holdClick = (seen: Awaited<ReturnType<typeof snapshot>>, elementId: string) => hold("click_ref", {
+			tab_id: tabId, ref: { document_epoch: seen.document_epoch, ref_id: seen.tree.find((item) => item.id === elementId)!.ref_id },
+		});
 		const settle = (runId: number) => until(async () => {
 			const [row] = await sql`SELECT status, error_message FROM runs WHERE id = ${runId}`;
 			return ["completed", "failed"].includes(row.status) ? row : undefined;
@@ -399,6 +402,16 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 
 		const icon = await holdClick(await snapshot(), "icon");
 		expect(icon.fields).toContainEqual({ key: "target", value: "Button with no visible label on fixture.example" });
+
+		// An action on a whole tab names the site its own agent last saw there.
+		await upsertEntityApprovalPolicy(org.id, {
+			resourceClass: "connector_action", connectionId, operationKey: "chrome::focus_tab", effects: { execute: "approval" },
+		});
+		expect((await hold("focus_tab", { tab_id: tabId })).fields).not.toContainEqual(expect.objectContaining({ key: "target" }));
+		expect(await execute("list_tabs", {})).toMatchObject({ status: "completed" });
+		const focus = await hold("focus_tab", { tab_id: tabId });
+		expect(focus.fields).toContainEqual({ key: "target", value: "Page last seen on fixture.example" });
+		expect(focus.notice).toMatch(/^Page last seen on fixture\.example\. /);
 
 		// The page relabels the button while the approval waits: what was approved
 		// is no longer there, so the click must not land.

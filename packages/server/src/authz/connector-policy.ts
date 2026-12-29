@@ -149,22 +149,29 @@ function sentence(text: string): string {
 	return ".!?".includes(text.slice(-1)) ? text : `${text}.`;
 }
 
+type NotedPolicy = Pick<ConnectorPolicyResult, "rules"> & {
+	reason?: ConnectorPolicyExplanation["reason"];
+};
+
 /**
- * Ends a policy sentence exactly once: `: <note>` from the first deciding rule
- * that carries one, with a period unless the note already ends a sentence, or
- * just "." when no note explains the decision. A deciding rule whose code
- * condition could not be evaluated adds "Rule '<note or #id>' could not be
- * evaluated: <error>." A device owner's hold is not explained by policy: its
- * rules are the Auto grants that allowed the run, so their notes never
- * explain the hold.
+ * The first deciding rule's note, or "" when no note explains the decision. A
+ * device owner's hold is not explained by policy: its rules are the Auto grants
+ * that allowed the run, so their notes never explain the hold.
  */
-export function connectorPolicyNoteSuffix(
-	policy: Pick<ConnectorPolicyResult, "rules"> & {
-		reason?: ConnectorPolicyExplanation["reason"];
-	},
-): string {
+export function connectorPolicyNote(policy: NotedPolicy): string {
+	if (policy.reason === "device_owner") return "";
+	return policy.rules.find((rule) => rule.note?.trim())?.note?.trim() ?? "";
+}
+
+/**
+ * Ends a policy sentence exactly once: `: <note>`, with a period unless the note
+ * already ends a sentence, or just "." when no note explains the decision. A
+ * deciding rule whose code condition could not be evaluated adds "Rule '<note or
+ * #id>' could not be evaluated: <error>."
+ */
+export function connectorPolicyNoteSuffix(policy: NotedPolicy): string {
 	if (policy.reason === "device_owner") return ".";
-	const note = policy.rules.find((rule) => rule.note?.trim())?.note?.trim();
+	const note = connectorPolicyNote(policy);
 	const suffix = note ? `: ${sentence(note)}` : ".";
 	const failed = policy.rules.find((rule) => rule.error);
 	if (!failed) return suffix;

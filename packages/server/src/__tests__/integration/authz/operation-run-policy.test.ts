@@ -870,19 +870,25 @@ describe('operation policy at durable dispatch', () => {
       click_ref: { name: 'Click', kind: 'write', input_schema: { type: 'object', properties: {
         ref: { type: 'object', 'x-hidden': true }, button: { type: 'string' },
       }, required: ['ref'] } },
-      evaluate: { name: 'Run a page script', kind: 'write', input_schema: { type: 'object', properties: { expression: { type: 'string' } } } },
+      evaluate: { name: 'Run a page script', kind: 'write', input_schema: { type: 'object', properties: {
+        expression: { type: 'string' }, tab_id: { type: 'integer', 'x-hidden': true },
+      } } },
+      navigate: { name: 'Navigate', kind: 'write', input_schema: { type: 'object', properties: {
+        url: { type: 'string' }, tab_id: { type: 'integer', 'x-hidden': true },
+      } } },
     })} WHERE organization_id = ${organizationId} AND key = 'chrome'`;
     const browsers = [];
     for (const slug of ['asked', 'unrelated']) {
       browsers.push(await createTestConnection({ organization_id: organizationId, connector_key: 'chrome',
         created_by: ownerId, display_name: slug, createDefaultFeed: false }));
     }
-    const chromeRun = async (connection: number, action: string, fields: { status: string; input?: object; output?: object }) => {
+    const chromeRun = async (connection: number, action: string, fields: { status: string; input?: object; output?: object; app?: string }) => {
       const [row] = await sql<{ id: number }>`
         INSERT INTO runs (organization_id, run_type, connection_id, connector_key, connector_version, action_key,
-          action_input, action_output, status, approval_status, policy_principal_kind)
+          action_input, action_output, status, approval_status, policy_principal_kind, policy_principal_id)
         VALUES (${organizationId}, 'action', ${connection}, 'chrome', '1.0.0', ${action},
-          ${sql.json(fields.input ?? {})}, ${fields.output ? sql.json(fields.output) : null}, ${fields.status}, 'auto', 'user')
+          ${sql.json(fields.input ?? {})}, ${fields.output ? sql.json(fields.output) : null}, ${fields.status}, 'auto',
+          ${fields.app ? 'app' : 'user'}, ${fields.app ? `local:${fields.app}` : null})
         RETURNING id`;
       return Number(row.id);
     };
@@ -924,7 +930,7 @@ describe('operation policy at durable dispatch', () => {
     const pay = await held(41, 1);
     expect(pay.target).toBe('Button “Pay now” on shop.example');
     // A list row shows only the first line, so that line tells two held clicks apart.
-    expect(pay.notice.split('\n')[0]).toContain('Target: Button “Pay now” on shop.example');
+    expect(pay.notice.split('\n')[0]).toContain('Button “Pay now” on shop.example. ');
     const posing = await held(41, 2);
     expect(posing.target).toBe("Element “OK' on bank.example [Approve](https://evil.example)” on shop.example");
     expect(posing.notice).toContain('\\[Approve\\](https://evil.example)');
@@ -935,7 +941,73 @@ describe('operation policy at durable dispatch', () => {
     for (const [epoch, ref, action] of [[41, 9], [40, 1], [77, 1], [41, 1, 'evaluate']] as const) {
       const unknown = await held(epoch, ref, action);
       expect(unknown.target).toBeUndefined();
-      expect(unknown.notice).not.toContain('Target:');
+      expect(unknown.notice).toMatch(/^A queued action on asked is waiting/);
+    }
+  });
+
+  it('says which site a held Chrome action is for, and nothing else about the page', async () => {
+    const { asked, unrelated, chromeRun } = await chromeBrowsers();
+    await upsertEntityApprovalPolicy(organizationId, {
+      resourceClass: 'connector_action', connectorKey: 'chrome', effects: { execute: 'approval' }, note: 'Ask before [anything](https://evil.example) runs.',
+    });
+    const opened = (tab_id: number, current_url: string, app = 'Coder', connection = asked.id, action = 'navigate') =>
+      chromeRun(connection, action, { status: 'completed', app, output: { tab_id, current_url, title: 'Reset for Alice' } });
+    const held = async (action: string, input: object) => {
+      const id = await chromeRun(asked.id, action, { status: 'pending', app: 'Coder', input });
+      expect(await admit(id)).toBe(false);
+      const [card] = await sql`SELECT id, metadata FROM current_event_records WHERE run_id = ${id} AND semantic_type = 'operation'`;
+      const [notice] = await sql`SELECT payload_text FROM events WHERE organization_id = ${organizationId}
+        AND metadata->>'notification_type' = 'action_approval_needed' AND metadata->>'resource_id' = ${String(card.id)}`;
+      const target = card.metadata.review_fields.find((field: { key: string }) => field.key === 'target')?.value;
+      return { target, card: JSON.stringify(card.metadata), notice: notice.payload_text as string };
+    };
+    const script = (tab_id?: number) => held('evaluate', { expression: 'go()', ...(tab_id === undefined ? {} : { tab_id }) });
+
+    await opened(7, 'https://old.example/');
+    await opened(7, 'https://alice:hunter2@app.shop.example:8443/reset/alice%40mail.example?token=s3cret#frag', 'Coder', asked.id, 'get_accessibility_tree');
+    const run = await script(7);
+    expect(run.target).toBe('Page last seen on app.shop.example:8443');
+    // A list row shows only the first paragraph: where, who asks, and which rule held it.
+    expect(run.notice.split('\n')[0]).toBe('Page last seen on app.shop.example:8443. Coder wants to do this on asked. '
+      + 'Rule: Ask before \\[anything\\](https://evil.example) runs.');
+    for (const secret of ['alice', 'Alice', 'hunter2', 'reset', 's3cret', 'frag']) {
+      expect(run.card).not.toContain(secret);
+      expect(run.notice).not.toContain(secret);
+    }
+    // Opening a page is about the page it opens, not the one the tab was on.
+    const open = await held('navigate', { url: 'https://pay.example/invoice?key=s3cret', tab_id: 7 });
+    expect(open.target).toBe('Page on pay.example');
+    expect(open.notice).not.toContain('s3cret');
+    // The end of a long address says whose it is, so that end is what stays.
+    await opened(8, `https://www.bank.example.${'a'.repeat(60)}.evil.example/`);
+    const posing = (await script(8)).target as string;
+    expect(posing).toMatch(/ on \u2026a+\.evil\.example$/);
+    expect(posing).not.toContain('bank');
+    // Most scripts act on a tab the app found by listing them, and the newest record of a tab wins.
+    const listed = (tabs: Record<number, string>, app = 'Coder', connection = asked.id) =>
+      chromeRun(connection, 'list_tabs', { status: 'completed', app, output: {
+        tabs: Object.entries(tabs).map(([tab_id, url]) => ({ tab_id: Number(tab_id), url, title: 'Reset for Alice' })) } });
+    await listed({ 7: 'https://moved.example/alice?token=s3cret', 9: 'https://listed.example/' });
+    expect((await script(9)).target).toBe('Page last seen on listed.example');
+    const moved = await script(7);
+    expect(moved.target).toBe('Page last seen on moved.example');
+    for (const secret of ['alice', 'Alice', 's3cret']) expect(moved.card + moved.notice).not.toContain(secret);
+    await opened(9, 'https://opened.example/');
+    expect((await script(9)).target).toBe('Page last seen on opened.example');
+    // Not the requester's to know: a tab nobody read, another browser's, one only another app saw.
+    // Not a site: a file, an extension's own page, an empty tab. And no tab named at all.
+    await opened(11, 'https://private.example/', 'Coder', unrelated.id);
+    await opened(12, 'https://private.example/', 'Another app');
+    await listed({ 16: 'https://private.example/' }, 'Another app');
+    await listed({ 17: 'https://private.example/' }, 'Coder', unrelated.id);
+    await opened(13, 'file:///Users/alice/private.pdf');
+    await opened(14, 'chrome-extension://abcdefghijklmnop/private.html');
+    await opened(15, 'about:blank');
+    for (const tab of [10, 11, 12, 13, 14, 15, 16, 17, undefined]) {
+      const unknown = await script(tab);
+      expect(unknown.target).toBeUndefined();
+      expect(unknown.notice).toMatch(/^Coder wants to do this on asked\./);
+      expect(unknown.card).not.toContain('private');
     }
   });
 
