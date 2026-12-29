@@ -21,16 +21,16 @@ import { isPublicRoutableHost } from '@better-auth/core/utils/host';
 import { APIError, type BetterAuthPlugin } from 'better-auth';
 import { createAuthEndpoint, createAuthMiddleware, isAPIError } from 'better-auth/api';
 import { z } from 'zod';
-import { type DbClient, getDb, pgTextArray } from '../../db/client';
+import { type DbClient, getDb } from '../../db/client';
 import { insertWorkspaceChangeEventInTransaction, recordWorkspaceChangeEvent } from '../../utils/insert-event';
 import { organizationLiveSql } from '../../workspace/deletion-state';
 import { getMembershipRole } from '../../workspace/multi-tenant';
-import { OAuthClientsStore } from '../oauth/clients';
 import { isTokenDerivedSession, TOKEN_DERIVED_SESSION_USER_AGENT } from '../oauth/scopes';
 import type { RequestSession } from '../organization-delete';
-import { type AuditedAccessToken, recordAccessTokenEvent } from '../tokens';
+import { recordAccessTokenEvent } from '../tokens';
 import { ssoProviderIdOf, workspaceOfSsoProvider } from './access';
 import { emailDomain } from './login';
+import { deleteCompanySignIn, lockWorkspace, revokeTokens } from './removal';
 
 const REGISTER_PATH = '/sso/register';
 const UPDATE_PATH = '/sso/update-provider';
@@ -146,16 +146,6 @@ async function readSettings(sql: DbClient, organizationId: string): Promise<SsoS
   return row ?? null;
 }
 
-/**
- * Serializes setup changes with each other and with tokens being granted. The
- * weaker lock on the workspace lets a sign-in, which holds the provider row,
- * still insert the session that refers to the workspace.
- */
-async function lockWorkspace(tx: DbClient, organizationId: string): Promise<void> {
-  await tx`SELECT 1 FROM organization WHERE id = ${organizationId} FOR NO KEY UPDATE`;
-  await tx`SELECT 1 FROM "ssoProvider" WHERE "organizationId" = ${organizationId} FOR UPDATE`;
-}
-
 /** What `manage` read when it decided that this request may change the provider. */
 const checkedSettings = defineRequestState<SsoSettings | null>(() => null);
 
@@ -187,35 +177,6 @@ export const guardProviderMutation: NonNullable<SSOOptions['guardProviderMutatio
   });
 };
 
-/**
- * End the access that apps and personal tokens have to a workspace, for these
- * people or for everyone. Returns the personal tokens, to record once committed.
- */
-async function revokeTokens(tx: DbClient, organizationId: string, userIds: string[] | null): Promise<AuditedAccessToken[]> {
-  const people = userIds ? tx`AND user_id = ANY(${pgTextArray(userIds)}::text[])` : tx``;
-  const covered = tx`(organization_id = ${organizationId} OR granted_organization_ids @> ${pgTextArray([organizationId])}::text[])`;
-  const tokens = await tx<AuditedAccessToken>`
-    UPDATE personal_access_tokens SET revoked_at = NOW(), updated_at = NOW()
-    WHERE organization_id = ${organizationId} AND revoked_at IS NULL ${people}
-    RETURNING id, organization_id, name, worker_id
-  `;
-  // Ordered, so two of these never wait on each other's client locks.
-  const grants = await tx<{ client_id: string; user_id: string | null }>`
-    SELECT DISTINCT client_id, ${userIds ? tx`user_id` : tx`NULL::text AS user_id`} FROM (
-      SELECT client_id, user_id FROM oauth_tokens WHERE revoked_at IS NULL AND ${covered} ${people}
-      UNION ALL SELECT client_id, user_id FROM oauth_authorization_codes WHERE ${covered} ${people}
-      UNION ALL SELECT client_id, user_id FROM oauth_device_codes WHERE ${covered} ${people}
-      UNION ALL SELECT client_id, user_id FROM mcp_sessions WHERE client_id IS NOT NULL AND organization_id = ${organizationId} ${people}
-    ) grants
-    ORDER BY 1, 2
-  `;
-  const clients = new OAuthClientsStore(tx);
-  for (const grant of grants) {
-    await clients.revokeClientForOrganization(grant.client_id, organizationId, grant.user_id, tx);
-  }
-  return tokens;
-}
-
 async function removeProvider(organizationId: string, actorId: string): Promise<void> {
   const revoked = await getDb().begin(async (tx) => {
     await lockWorkspace(tx, organizationId);
@@ -223,14 +184,7 @@ async function removeProvider(organizationId: string, actorId: string): Promise<
     if (!settings) throw new APIError('NOT_FOUND', { message: 'Company sign-in is not set up' });
     if (settings.ssoRequiredAt) throw stillRequired();
     await refuseIfSettingsChanged(settings);
-    const people = await tx<{ userId: string }>`
-      SELECT DISTINCT "userId" FROM account WHERE "providerId" = ${settings.providerId}
-    `;
-    // `ssoWorkspaceOfToken` recognises a limited token by its holder's account
-    // with the provider, so the tokens go before the accounts do.
-    const tokens = await revokeTokens(tx, organizationId, people.map((row) => row.userId));
-    await tx`DELETE FROM account WHERE "providerId" = ${settings.providerId}`;
-    await tx`DELETE FROM "ssoProvider" WHERE id = ${settings.id}`;
+    const tokens = await deleteCompanySignIn(tx, organizationId);
     await insertWorkspaceChangeEventInTransaction({
       organizationId, resourceKind: 'organization', resourceId: organizationId, op: 'updated',
       summary: 'Company sign-in removed',
