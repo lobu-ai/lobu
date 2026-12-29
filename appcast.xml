@@ -6,6 +6,15 @@
         <description>In-app updates for Lobu for Mac, signed with EdDSA.</description>
         <language>en</language>
         <item>
+            <title>Version 29.2.0</title>
+            <pubDate>Tue, 29 Dec 2026 05:53:48 GMT</pubDate>
+            <sparkle:version>29.2.0</sparkle:version>
+            <sparkle:shortVersionString>29.2.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:releaseNotesLink>https://github.com/lobu-ai/lobu/releases/tag/lobu-v29.2.0</sparkle:releaseNotesLink>
+            <enclosure url="https://github.com/lobu-ai/lobu/releases/download/lobu-v29.2.0/Lobu.dmg" sparkle:edSignature="Zi52DHtDDdulJrkrgreJTenHP0UeJOZwXYfHYXovnqf+wnRe3/OmbyH5VjhgwIuvUy0cns5q3zeqFa41kMQ0Cg==" length="101861028" type="application/octet-stream" />
+        </item>
+        <item>
             <title>Version 29.1.0</title>
             <pubDate>Wed, 23 Dec 2026 03:57:18 GMT</pubDate>
             <sparkle:version>29.1.0</sparkle:version>
