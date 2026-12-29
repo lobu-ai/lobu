@@ -12,6 +12,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Env } from '../../../index';
 import { createEntity, deleteEntity, updateEntity } from '../../../utils/entity-management';
+import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { createTestEntity, seedOwnerContext } from '../../setup/test-fixtures';
 
@@ -208,6 +209,37 @@ describe('derived entity slugs and tombstones', () => {
       await createEntity({ ...data, entity_type: 'person', name: 'Library' }, { sql: tx });
     });
     expect(await rename).toMatchObject({ code: '23505' });
+  });
+
+  it('lets a member create and a rename to the same name finish', async () => {
+    const { org, user, ctx } = await seedOwnerContext({ orgName: 'Member lock org' });
+    const other = await createTestEntity({ name: 'Placeholder', organization_id: org.id });
+    await ensureMemberEntityType(org.id);
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 300));
+
+    let writes: Promise<unknown>[] = [];
+    await getTestDb().begin(async (tx) => {
+      // The member hook and the rename both need this row; queue the hook first.
+      await tx`SELECT 1 FROM organization WHERE id = ${org.id} FOR UPDATE`;
+      const member = createEntity(
+        {
+          entity_type: '$member',
+          name: 'Договор 5',
+          organization_id: org.id,
+          created_by: user.id,
+        },
+        { hookContext: { organizationId: org.id, userId: user.id, principal: ctx, env } }
+      ).catch((error) => error);
+      await pause();
+      const rename = updateEntity(other.id, { name: 'Договор 5' }, env, ctx).catch(
+        (error) => error
+      );
+      await pause();
+      writes = [member, rename];
+    });
+    const [member, rename] = await Promise.all(writes);
+    expect(member).toMatchObject({ name: 'Договор 5' });
+    expect(rename).toMatchObject({ code: '23505' });
   });
 
   it('renames between names that share a slug, and still rejects a namesake', async () => {

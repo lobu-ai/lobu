@@ -635,8 +635,9 @@ function numberedSlugs(stem: string): string[] {
 /**
  * Makes writers of one name, and of names that share its slug, take turns until
  * they commit: namesakes can hold different slugs, which the unique index
- * allows. Take it before any row lock. An update holds the record's type row,
- * which a create needs for its foreign key.
+ * allows. Take it before any row lock, including those of lifecycle hooks: an
+ * update waiting here must not hold the type row a create needs, and a create
+ * waiting here must not hold the organization row an update needs.
  */
 async function lockEntityName(tx: DbClient, organizationId: string, name: string): Promise<void> {
 	const lockKey = `entity-name:${organizationId}:${slugify(name) || nameKey(name)}`;
@@ -1136,6 +1137,7 @@ export async function createEntity(
 	let created: InsertedEntityRow & { entity_type: string };
 	try {
 		created = await withEntityWriteTransaction(sql, async (tx) => {
+			if (!data.slug) await lockEntityName(tx, data.organization_id as string, data.name);
 			let createData = data;
 			if (!opts?.skipHooks && opts?.hookContext) {
 				const hooks = getEntityHooks(createData.entity_type);
@@ -1145,10 +1147,6 @@ export async function createEntity(
 						sql: tx,
 					});
 				}
-			}
-
-			if (!createData.slug) {
-				await lockEntityName(tx, createData.organization_id as string, createData.name);
 			}
 
 			// Resolve entity_type slug → entity_types(id) via the schema search path:
