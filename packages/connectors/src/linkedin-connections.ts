@@ -98,7 +98,8 @@ function connectionEvent(row: ConnectionRow): EventEnvelope {
       member_id: row.member_id,
       ...(row.slug ? { slug: row.slug } : {}),
       ...(row.profile_url ? { profile_url: row.profile_url } : {}),
-      ...(row.headline ? { headline: row.headline } : {}),
+      // Always present: an empty value clears a headline the person removed.
+      headline: row.headline ?? "",
       connected_at: connectedAt.toISOString(),
     },
   };

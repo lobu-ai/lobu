@@ -2381,7 +2381,7 @@ describe("LinkedIn direct messages", () => {
             title: "Sam",
             payload_text: "Sam",
             occurred_at: new Date(1700000000000),
-            metadata: { member_id: "ACoAASyntheticB", connected_at: "2023-11-14T22:13:20.000Z" },
+            metadata: { member_id: "ACoAASyntheticB", headline: "", connected_at: "2023-11-14T22:13:20.000Z" },
           },
         ]);
         expect(state.checkpoint).toEqual({ linkedin_connections: { account: SELF } });
@@ -2414,9 +2414,24 @@ describe("LinkedIn direct messages", () => {
       }
     });
 
+    test("advances past a page that lists only closed accounts", async () => {
+      const { dom, sync, state } = harness([
+        ...Array.from({ length: 100 }, (_, index) => person(index)),
+        connection("ACoAASyntheticClosed", null),
+      ]);
+      try {
+        const { result } = await sync();
+        expect(result).toEqual({ status: "complete", metadata: { items_found: 100, items_skipped: 1 } });
+        expect(state.checkpoint).toEqual({ linkedin_connections: { account: SELF } });
+      } finally {
+        dom.window.close();
+      }
+    });
+
     test("refuses another signed-in account and a changed list format", async () => {
       const other = harness([person(1)], { member: "urn:li:fsd_profile:synthetic-other" });
       const changed = harness([{ createdAt: 1 }]);
+      const unresolved = harness(Array.from({ length: 100 }, (_, index) => connection(`ACoAAClosed${index}`, null)));
       const unnamed = harness([connection("ACoAASyntheticD", { displayName: "Renamed field" })]);
       try {
         await expect(other.sync()).rejects.toThrow("does not match the connection's saved account");
@@ -2424,8 +2439,9 @@ describe("LinkedIn direct messages", () => {
         await expect(changed.sync()).rejects.toThrow("identity or date is unavailable");
         await expect(unnamed.sync()).rejects.toThrow("source format changed");
         expect(unnamed.state.checkpoint).toBeNull();
+        await expect(unresolved.sync()).rejects.toThrow("source format changed");
       } finally {
-        for (const { dom } of [other, changed, unnamed]) dom.window.close();
+        for (const { dom } of [other, changed, unnamed, unresolved]) dom.window.close();
       }
     });
   });

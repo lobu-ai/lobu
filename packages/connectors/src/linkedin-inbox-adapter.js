@@ -1698,6 +1698,7 @@ export function linkedInInboxProgram() {
     ).json();
     if (!Array.isArray(source?.elements)) fail("Connections source format changed");
     const rows = [];
+    let profiles = 0;
     for (const element of source.elements) {
       const memberId = memberIdOf(element?.connectedMember);
       if (!memberId || !Number.isFinite(element.createdAt))
@@ -1705,6 +1706,7 @@ export function linkedInInboxProgram() {
       const profile = element.connectedMemberResolutionResult;
       const name = clean(`${profile?.firstName ?? ""} ${profile?.lastName ?? ""}`);
       // A closed or hidden account stays listed without a profile.
+      if (profile) profiles++;
       if (!name) continue;
       // Vanity names never contain "%", so decoding first makes an encoded and
       // a plain non-ASCII name the same slug.
@@ -1719,7 +1721,12 @@ export function linkedInInboxProgram() {
         connected_at: element.createdAt,
       });
     }
-    if (source.elements.length && !rows.length)
+    // Any page may hold only closed accounts, but a full first page of them, or
+    // profiles without a single name, means the list is no longer understood.
+    if (
+      !rows.length &&
+      (profiles || (start === 0 && source.elements.length === CONNECTIONS_PAGE))
+    )
       fail("Connections source format changed");
     if ((await account()) !== member)
       fail("LinkedIn account changed during the connections read");

@@ -3204,7 +3204,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
                 profile_url: { type: "string" },
                 headline: {
                   type: "string",
-                  description: "The headline the person shows; absent when blank.",
+                  description: "The headline the person shows; empty when they show none.",
                 },
                 connected_at: {
                   type: "string",

@@ -539,7 +539,7 @@ describe('LinkedIn connections (real connector rules)', () => {
         id: 'li_connection_ACoAASyntheticA',
         origin_type: 'connection',
         title: 'Işıl Örnek',
-        payload_text: headline,
+        payload_text: headline || 'Işıl Örnek',
         occurred_at: '2023-11-14T22:13:20.000Z',
         metadata: {
           member_id: 'ACoAASyntheticA',
@@ -555,7 +555,7 @@ describe('LinkedIn connections (real connector rules)', () => {
         title: 'Sam Sample',
         payload_text: 'Sam Sample',
         occurred_at: '2023-11-13T22:13:20.000Z',
-        metadata: { member_id: 'ACoAASyntheticB', connected_at: '2023-11-13T22:13:20.000Z' },
+        metadata: { member_id: 'ACoAASyntheticB', headline: '', connected_at: '2023-11-13T22:13:20.000Z' },
       },
     ];
     const ingest = (headline: string) =>
@@ -596,7 +596,7 @@ describe('LinkedIn connections (real connector rules)', () => {
       linkedin_headline: 'CTO at Example',
       linkedin_connected_at: '2023-11-14T22:13:20.000Z',
     });
-    expect(first[1].metadata).not.toHaveProperty('linkedin_headline');
+    expect(first[1].metadata.linkedin_headline).toBe('');
 
     await ingest('CTO at Example');
     expect(await versions()).toHaveLength(2);
@@ -604,5 +604,9 @@ describe('LinkedIn connections (real connector rules)', () => {
     await ingest('Founder at Sample');
     expect((await people())[0].metadata.linkedin_headline).toBe('Founder at Sample');
     expect((await versions()).filter(Boolean)).toEqual(['CTO at Example', 'Founder at Sample']);
+
+    // A removed headline must not leave the old employer on the record.
+    await ingest('');
+    expect((await people())[0].metadata.linkedin_headline).toBe('');
   });
 });
