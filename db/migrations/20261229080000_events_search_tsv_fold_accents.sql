@@ -25,18 +25,18 @@ CREATE EXTENSION IF NOT EXISTS unaccent WITH SCHEMA public;
 -- adds become spaces before the result is parsed.
 -- The unaccent rules know some letters only as a base letter and a separate
 -- accent (NFD), such as `й`. NFC puts back together what is not an accent, such
--- as Korean. Normalizing takes the square of a run of accents (80,000 took 12s),
--- so a word over 2046 bytes, which a tsvector cannot hold anyway, is only
--- unaccented.
+-- as Korean. A word over 2046 bytes stays out, as a tsvector cannot hold it.
+-- Normalizing one could also take long: the time is the square of a run of
+-- accents, and 80,000 took 12s.
 CREATE OR REPLACE FUNCTION public.accented_words(value text)
 RETURNS TABLE (place bigint, word text, folded text) LANGUAGE sql STABLE PARALLEL SAFE AS $$
-  SELECT parsed.place, parsed.word, translate(CASE
-      WHEN octet_length(parsed.word) > 2046 THEN public.unaccent('public.unaccent'::regdictionary, parsed.word)
-      ELSE normalize(public.unaccent('public.unaccent'::regdictionary, normalize(parsed.word, NFD)), NFC)
-    END, '<>', '  ')
+  SELECT parsed.place, parsed.word, translate(
+      normalize(public.unaccent('public.unaccent'::regdictionary, normalize(parsed.word, NFD)), NFC),
+      '<>', '  ')
   FROM ts_parse('default', value) WITH ORDINALITY parsed(kind, word, place)
   WHERE octet_length(value) > length(value)
     AND octet_length(parsed.word) > length(parsed.word)
+    AND octet_length(parsed.word) <= 2046
     AND parsed.kind NOT IN (SELECT tokid FROM ts_token_type('default') WHERE alias IN ('tag', 'blank'))
 $$;
 
