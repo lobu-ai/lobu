@@ -189,6 +189,27 @@ describe('derived entity slugs and tombstones', () => {
     });
   });
 
+  it('lets a create finish while a rename to the same name waits for it', async () => {
+    const { org, user, ctx } = await seedOwnerContext({ orgName: 'Lock order org' });
+    await createTestEntity({ name: 'Seed', organization_id: org.id });
+    const person = await createTestEntity({
+      name: 'Placeholder',
+      entity_type: 'person',
+      organization_id: org.id,
+    });
+    const data = { organization_id: org.id, created_by: user.id };
+
+    let rename: Promise<unknown> | undefined;
+    await getTestDb().begin(async (tx) => {
+      await createEntity({ ...data, entity_type: 'brand', name: 'Договор 5' }, { sql: tx });
+      rename = updateEntity(person.id, { name: 'Договор 5' }, env, ctx).catch((error) => error);
+      await Promise.race([rename, new Promise((resolve) => setTimeout(resolve, 500))]);
+      // Needs the `person` type row, which the waiting rename must not hold.
+      await createEntity({ ...data, entity_type: 'person', name: 'Library' }, { sql: tx });
+    });
+    expect(await rename).toMatchObject({ code: '23505' });
+  });
+
   it('renames between names that share a slug, and still rejects a namesake', async () => {
     const { org, user, ctx } = await seedOwnerContext({ orgName: 'Rename letters org' });
     const other = await createTestEntity({ name: 'Placeholder', organization_id: org.id });

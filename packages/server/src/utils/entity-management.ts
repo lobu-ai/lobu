@@ -632,6 +632,17 @@ function numberedSlugs(stem: string): string[] {
 	return Array.from({ length: DERIVED_SLUG_ATTEMPTS }, (_, i) => (i === 0 ? stem : `${stem}-${i + 1}`));
 }
 
+/**
+ * Makes writers of one name, and of names that share its slug, take turns until
+ * they commit: namesakes can hold different slugs, which the unique index
+ * allows. Take it before any row lock. An update holds the record's type row,
+ * which a create needs for its foreign key.
+ */
+async function lockEntityName(tx: DbClient, organizationId: string, name: string): Promise<void> {
+	const lockKey = `entity-name:${organizationId}:${slugify(name) || nameKey(name)}`;
+	await tx`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+}
+
 /** The slugs a scope may take, best first, and every slug a namesake may hold. */
 function derivedSlugCandidates(scope: DerivedSlugScope): { candidates: string[]; family: string[] } {
 	if (scope.liveCollision === "suffix") {
@@ -667,12 +678,6 @@ async function pickDerivedSlug(
 	excludeEntityId: number | null,
 ): Promise<{ slug: string; attempt: number } | null> {
 	const { candidates, family } = derivedSlugCandidates(scope);
-	if (scope.liveCollision === "reject") {
-		// Namesakes can take different slugs, which the unique index allows, so
-		// writers of names that share a slug take turns until they commit.
-		const lockKey = `entity-slug:${scope.organizationId}:${scope.parentId ?? 0}:${slugify(scope.name)}`;
-		await tx`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
-	}
 	const holders = await tx<{ slug: string; name: string; live: boolean }>`
     SELECT slug, name, (deleted_at IS NULL) AS live FROM entities
     WHERE organization_id = ${scope.organizationId}
@@ -1142,6 +1147,10 @@ export async function createEntity(
 				}
 			}
 
+			if (!createData.slug) {
+				await lockEntityName(tx, createData.organization_id as string, createData.name);
+			}
+
 			// Resolve entity_type slug → entity_types(id) via the schema search path:
 			// tenant-local types win, then public catalog types.
 			const typeRow = await tx<{ id: number; backing_sql: string | null }>`
@@ -1332,6 +1341,9 @@ export async function updateEntity(
 	// approval path's postCommitEffects drain.
 	const postCommitEffects: Array<() => Promise<void>> = [];
 	const result = await withEntityWriteTransaction(sql, async (tx) => {
+		if (data.name && data.slug == null && !opts?.preserveSlug) {
+			await lockEntityName(tx, ctx.organizationId, data.name);
+		}
 		if (data.parent_id != null) await lockHierarchy(tx, entityId);
 		// Resolve the type before any lock: `beforeUpdate` exists so a hook can
 		// claim a coarser lock (e.g. the organization row) ahead of the entity
