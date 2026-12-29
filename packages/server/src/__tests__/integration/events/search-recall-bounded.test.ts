@@ -414,7 +414,7 @@ describe('recall query budget', () => {
       expect.soft(content[0]?.recall_snippet, `Preview for ${query.slice(-20)}`).toContain(passage);
     }
     // The words of this query alone are past what a search entry can hold.
-    const longQuery = `guncelleme ${Array.from({ length: 200_000 }, (_, i) => `w${i.toString(36)}`).join(' ')}`;
+    const longQuery = `guncelleme ${Array.from({ length: 600 }, (_, i) => `w${i}`.padEnd(2_000, 'x')).join(' ')}`;
     for (const recall of [false, true]) {
       expect((await find(longQuery, recall)).content.map((row) => row.origin_id)).toContain('accents-long');
     }
@@ -461,6 +461,10 @@ describe('recall query budget', () => {
     for (const word of spellings) expect((await save(word)).change).toBe('unchanged');
 
     const db = getDb();
+    // A UTF-8 locale lowercases `İ` to `i`, so there both are the same word as typed.
+    const [{ same }] = await db`SELECT to_tsvector('english', 'İhale') = to_tsvector('english', 'ihale') AS same`;
+    const plain = same ? ['ihale', 'IHALE', 'İhale'] : ['ihale', 'IHALE'];
+    const dotted = same ? ['I\u0307hale'] : ['İhale', 'I\u0307hale'];
     const embedding = Array.from({ length: 768 }, (_, i) => (i === 0 ? 1 : 0));
     const find = async (query: string, recall: boolean) =>
       (
@@ -478,8 +482,8 @@ describe('recall query budget', () => {
     const expectFolded = async (state: string) => {
       for (const recall of [false, true]) {
         for (const [query, exact, folded] of [
-          ['ihale', ['ihale', 'IHALE'], ['İhale', 'I\u0307hale']],
-          ['IHALE', ['ihale', 'IHALE'], ['İhale', 'I\u0307hale']],
+          ['ihale', plain, dotted],
+          ['IHALE', plain, dotted],
           ['ilik', ['ilik'], ['ılık']],
         ] as const) {
           const label = `${state}, ${recall ? 'candidate recall' : 'exact search'}: ${query}`;
@@ -499,7 +503,7 @@ describe('recall query budget', () => {
     await expectFolded('new rows');
 
     await db`UPDATE events SET search_tsv = ts_filter(search_tsv, '{A,B}') WHERE organization_id = ${org.id}`;
-    expect((await find('ihale', true)).sort()).toEqual(['IHALE', 'ihale']);
+    expect((await find('ihale', true)).sort()).toEqual([...plain].sort());
     const rows = await db<{ id: string; origin_id: string; payload_text: string; superseded_by: string | null }>`
       SELECT id, origin_id, payload_text, superseded_by FROM events WHERE organization_id = ${org.id} ORDER BY id`;
     expect(rows.map((row) => row.origin_id)).toEqual(spellings);
@@ -507,16 +511,16 @@ describe('recall query budget', () => {
 
     // A row another transaction holds makes the batch time out and shrink.
     lockTx = db.begin(async (tx) => {
-      await tx`SELECT 1 FROM events WHERE id = ${rows[1].id} FOR UPDATE`;
+      await tx`SELECT 1 FROM events WHERE id = ${rows[2].id} FOR UPDATE`;
       await new Promise<void>((resolve) => {
         releaseLock = resolve;
+        setTimeout(resolve, 1500);
       });
     }) as unknown as Promise<void>;
     await vi.waitFor(() => expect(releaseLock).not.toBeNull());
-    setTimeout(() => releaseLock?.(), 1500);
     expect(
       await backfillFoldedSearchWords({ db, afterId: String(Number(rows[0].id) - 1), sleepMs: 0, execute: true })
-    ).toMatchObject({ scanned: 6, folded: 3, done: true });
+    ).toMatchObject({ scanned: 6, folded: dotted.length + 1, done: true });
     await expectFolded('backfilled rows');
     // The text and the identity of every record are as they were.
     expect(
