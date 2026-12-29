@@ -19,6 +19,7 @@ import type { Env } from '../../../index';
 import { formatToolResult } from '../../../formatting/markdown-formatter';
 import { getContent } from '../../../tools/get_content';
 import { getTool, type ToolContext } from '../../../tools/registry';
+import { search as searchMemory } from '../../../tools/search';
 import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
 import { listContentInternal } from '../../../utils/content-search/list-path';
 import { FederatedPhrase, runBoundedRecallQuery, searchContentBySingleQuery } from '../../../utils/content-search/search-path';
@@ -1143,7 +1144,7 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(unwindowed.largestScopeRead).toBeLessThanOrEqual(4_097);
   }, 120_000);
 
-  it('reads a bounded number of rows for text the trigram index cannot hold', async () => {
+  it('reports older rows it did not check for text the trigram index cannot hold', async () => {
     const sql = getTestDb();
     const org = await createTestOrganization({ name: 'No trigrams' });
     const insert = async (text: string, daysAgo: number) => {
@@ -1153,7 +1154,8 @@ describe('activity feed queries stay organization-bounded', () => {
     };
     const fill = (count: number, prefix: string) => sql`
       INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, origin_id)
-      SELECT ${org.id}, 'content', 'r' || g, now() - interval '1 day', ${prefix} || g FROM generate_series(1, ${count}::int) g`;
+      SELECT ${org.id}, 'content', 'заметка' || g, now() - interval '1 day', ${prefix} || g FROM generate_series(1, ${count}::int) g`;
+    const embedding = Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0);
     const search = async (query: string, window: { since?: string; until?: string } = {}) => {
       const captured: CapturedQuery[] = [];
       const result = await searchContentBySingleQuery(capturingClient(sql, captured), query, {
@@ -1162,11 +1164,10 @@ describe('activity feed queries stay organization-bounded', () => {
         sort_by: 'score',
         limit: 5,
         approximate_candidate_search: true,
-        query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+        query_embedding: embedding,
         federatedPhrase: new FederatedPhrase(query, [org.id, feedOrgId]),
         ...window,
       });
-      expect(result.partial_recall, query).not.toBe(true);
       let checked = 0;
       for (const lookup of captured.filter((c) => c.query.includes('payload_text ILIKE') && !c.query.includes('result_set'))) {
         checked += (await planOf(lookup, true))
@@ -1175,25 +1176,53 @@ describe('activity feed queries stay organization-bounded', () => {
             * (Number(node['Actual Rows']) + Number(node['Rows Removed by Filter'] ?? 0)
               + Number(node['Rows Removed by Index Recheck'] ?? 0)), 0);
       }
-      return { ids: result.content.map((row) => Number(row.id)), checked };
+      return { ids: result.content.map((row) => Number(row.id)), partial: result.partial_recall === true, checked };
     };
-    // Every text searched for is inside a longer word, so only the literal check
-    // can find it.
-    const oldest = await insert('旧版合同模板在此', 400);
-    await fill(50_000, 'fill-a-');
-    expect((await search('合同模板')).ids).toEqual([oldest]);
+    const daysAgo = (count: number) => new Date(Date.now() - count * 86_400_000).toISOString();
+    const oldWindow = { since: daysAgo(500), until: daysAgo(300) };
 
-    // Past the size read whole, only the newest rows are.
-    await fill(50_000, 'fill-b-');
+    // `合同模板` is inside a longer word, so only the literal check can find it.
+    // `протокол` is a whole word, which the word index finds.
+    const oldest = await insert('旧版合同模板在此 протокол', 400);
+    await fill(50_000, 'fill-a-');
+    expect(await search('合同模板')).toMatchObject({ ids: [oldest], partial: false });
+
+    // Past the size read whole, only the newest rows are, and the search says so.
+    await fill(100_000, 'fill-b-');
     const newest = await insert('新版合同编号在此 субдоговоры 5月合同编', 0);
     // A lone ASCII digit at the start makes no trigram either.
     for (const query of ['合同编号', 'договор', '5月合同']) {
-      const { ids, checked } = await search(query);
-      expect.soft(ids, query).toEqual([newest]);
+      const { ids, partial, checked } = await search(query);
+      expect.soft({ ids, partial }, query).toEqual({ ids: [newest], partial: true });
       expect.soft(checked, query).toBeGreaterThan(0);
       expect.soft(checked, query).toBeLessThanOrEqual(40_000);
     }
-    const daysAgo = (count: number) => new Date(Date.now() - count * 86_400_000).toISOString();
-    expect((await search('合同模板', { since: daysAgo(500), until: daysAgo(300) })).ids).toEqual([oldest]);
-  });
+    expect(await search('合同模板')).toMatchObject({ ids: [], partial: true });
+    expect((await search('протокол')).ids).toEqual([oldest]);
+    // A window small enough to read whole finds the old row and is complete.
+    expect(await search('合同模板', oldWindow)).toMatchObject({ ids: [oldest], partial: false });
+    // The newest matches alone fill the arm, so no older row could change the answer.
+    expect((await search('аметк')).partial).toBe(false);
+
+    // search_memory passes the gap on instead of presenting a finished search.
+    const user = await createTestUser();
+    await addUserToOrganization(user.id, org.id, 'owner');
+    const ctx: ToolContext = {
+      organizationId: org.id,
+      userId: user.id,
+      memberRole: 'owner',
+      isAuthenticated: true,
+      tokenType: 'oauth',
+      scopedToOrg: true,
+      allowCrossOrg: false,
+      scopes: ['mcp:read'],
+    };
+    const recall = { query_embedding: embedding, include_content: true };
+    const missed = await searchMemory({ query: '合同模板', ...recall }, {} as Env, ctx);
+    expect(missed).toMatchObject({ coverage: { status: 'partial' }, discovery_status: 'discovering' });
+    expect(missed.suggestion).toContain('since');
+    const found = await searchMemory({ query: '合同编号', ...recall }, {} as Env, ctx);
+    expect(found.content?.map((row) => row.id)).toEqual([newest]);
+    expect(found.coverage?.status).toBe('partial');
+  }, 120_000);
 });

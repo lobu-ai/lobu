@@ -127,10 +127,10 @@ const SUBSTRING_RECALL_TIMEOUT_MS = 1200;
 // is what a common word this workspace or caller never sees costs on top.
 const NEWEST_ROWS = 40_000;
 // A workspace or time window up to this size is read whole for text the trigram
-// index cannot look up; a larger one only in its newest rows. In one process a
-// large production workspace took 0.3s for 40K rows, 0.7-1.0s for 100K and
-// 1.3-1.4s, past the arm's limit, for 200K.
-const WHOLE_READ_ROWS = 100_000;
+// index cannot look up. A larger one is read only in its newest rows and reports
+// partial recall. In one process a large production workspace took 0.3s for 40K
+// rows, 0.7-1.0s for 100K and 1.3-1.4s, past the arm's limit, for 200K.
+const WHOLE_READ_ROWS = 150_000;
 // Checking the text of the rows that may hold the query is nearly all of the
 // arm's work, but the planner expects few such rows for a phrase that is not in
 // its statistics. All three costs have to go for it to use parallel workers
@@ -179,6 +179,15 @@ export async function runBoundedRecallQuery(
     recordRecallFailure(error);
     throw error;
   }
+}
+
+// Uses the date index's expression. Both range bounds stay even on one-sided
+// windows: PostgreSQL estimates a lone inequality on this partial index
+// expression at 1/3 of the rows and scans the workspace.
+function effectiveWindowSql(since: string, until: string): string {
+  return `AND f.occurred_at IS NOT NULL AND ${EFFECTIVE_AT_SQL}
+             BETWEEN COALESCE(${since}::timestamptz, '-infinity'::timestamptz)
+                 AND COALESCE(${until}::timestamptz, 'infinity'::timestamptz)`;
 }
 
 async function readSubstringCandidates<T extends { id: string } = { id: string }>(
@@ -441,6 +450,30 @@ async function hasNoTrigrams(
   return row?.none === true;
 }
 
+/**
+ * Whether a workspace, or its time window, has more rows than the literal check
+ * can read. Counted apart from that check: on a large production workspace the
+ * count took up to 0.6s, which would come out of the check's own time limit.
+ */
+async function exceedsWholeRead(
+  organizationId: string,
+  window: { since: Date | null; until: Date | null },
+  read: BoundedSearchRead
+): Promise<boolean> {
+  const windowed = window.since != null || window.until != null;
+  const [row] = (await read(
+    `SELECT COUNT(*) > ${WHOLE_READ_ROWS} AS large FROM (
+      SELECT 1 FROM current_event_records f
+      WHERE f.organization_id = $1::text ${windowed ? effectiveWindowSql('$2', '$3') : ''}
+      LIMIT ${WHOLE_READ_ROWS + 1}
+    ) counted`,
+    windowed
+      ? [organizationId, window.since?.toISOString() ?? null, window.until?.toISOString() ?? null]
+      : [organizationId]
+  )) as Array<{ large: boolean }>;
+  return row?.large === true;
+}
+
 /** Most of a query's characters read for a preview: their words fit in one tsvector. */
 const PREVIEW_QUERY_CHARS = 100_000;
 
@@ -615,6 +648,10 @@ export async function searchContentBySingleQuery(
   const runIdsArray =
     options.run_ids && options.run_ids.length > 0 ? options.run_ids : null;
 
+  // Older rows the literal check will not read.
+  const skipsOlderRows = noTrigrams &&
+    await exceedsWholeRead(options.organization_id!, { since: sinceDate, until: untilDate }, read);
+
   const needClassifications =
     options.include_classifications ||
     (options.classification_filters && options.classification_filters.length > 0);
@@ -756,13 +793,8 @@ export async function searchContentBySingleQuery(
   const rowWindowSql = `AND ($4::timestamptz IS NULL OR f.occurred_at >= $4::timestamptz)
           AND ($5::timestamptz IS NULL OR f.occurred_at <= $5::timestamptz)`;
   // A statement that must read the window uses the date index's expression.
-  // Keep both range bounds even on one-sided windows: PostgreSQL estimates a
-  // lone inequality on this partial index expression at 1/3 of the rows and
-  // scans the workspace.
   const windowSql = entityId == null && orgScope.sql && (sinceDate || untilDate)
-    ? `AND f.occurred_at IS NOT NULL AND ${EFFECTIVE_AT_SQL}
-             BETWEEN COALESCE($4::timestamptz, '-infinity'::timestamptz)
-                 AND COALESCE($5::timestamptz, 'infinity'::timestamptz)`
+    ? effectiveWindowSql('$4', '$5')
     : rowWindowSql;
   const filtersSql = (window: string) => `${entityFilterSQL}
           AND ${connectionCondition}
@@ -1219,7 +1251,7 @@ export async function searchContentBySingleQuery(
           : indexSource('f.id::text AS id', match, candidateTail('f.id + 0 DESC'));
         // OFFSET 0 keeps the text from being checked in rows the caller cannot
         // see, which costs far more than the filters that drop them.
-        const newestHits = (idSql: string, window = '', newestFirst = 'f.id', rows = `${NEWEST_ROWS}`) => `
+        const newestHits = (idSql: string, window = '', newestFirst = 'f.id', rows = NEWEST_ROWS) => `
             SELECT ${idSql} FROM (${indexSource('f.id, f.payload_text', 'TRUE', ' ORDER BY f.id DESC OFFSET 0', `(
               SELECT f.* FROM current_event_records f WHERE TRUE ${orgScope.sql} ${window}
               ORDER BY ${newestFirst} DESC LIMIT ${rows}
@@ -1227,16 +1259,14 @@ export async function searchContentBySingleQuery(
             WHERE ${match}
             ORDER BY f.id DESC
             LIMIT ${CANDIDATE_VECTOR_LIMIT}`;
-        if (noTrigrams) {
-          // The word index and the vectors still search a large workspace whole.
-          const window = windowed ? windowSql : '';
-          substringCandidateSql = newestHits('f.id::text', window, windowed ? EFFECTIVE_AT_SQL : 'f.id', `(
-                SELECT CASE WHEN COUNT(*) > ${WHOLE_READ_ROWS} THEN ${NEWEST_ROWS} ELSE ${WHOLE_READ_ROWS} END
-                FROM (
-                  SELECT 1 FROM current_event_records f WHERE TRUE ${orgScope.sql} ${window}
-                  LIMIT ${WHOLE_READ_ROWS + 1}
-                ) counted
-              )`);
+        if (noTrigrams && windowed) {
+          // The lookup above would read the whole workspace, not just the window.
+          substringCandidateSql = newestHits(
+            'f.id::text', windowSql, EFFECTIVE_AT_SQL, skipsOlderRows ? NEWEST_ROWS : WHOLE_READ_ROWS
+          );
+        } else if (skipsOlderRows) {
+          // The word index and the vectors still search the workspace whole.
+          substringCandidateSql = newestHits('f.id::text');
         } else if (queryTsqueries.commonWord && !windowed) {
           // The newest rows holding the word are the arm's answer once they reach
           // its cap. Otherwise the index lookup runs as it does for any query. A
@@ -1512,7 +1542,10 @@ export async function searchContentBySingleQuery(
       );
       ids = rows?.map(row => row.id) ?? null;
     }
-    partialRecall = ids === null;
+    // The arm keeps the newest matches, so once those fill its cap the older rows
+    // could not have added one. A window reads by date, where they still could.
+    partialRecall = ids === null || (skipsOlderRows &&
+      (sinceDate != null || untilDate != null || ids.length < CANDIDATE_VECTOR_LIMIT));
     queryParams.push(pgTextArray(ids ?? []));
   }
 
