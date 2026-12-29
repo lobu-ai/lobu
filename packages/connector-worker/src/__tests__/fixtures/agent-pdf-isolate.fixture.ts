@@ -6,6 +6,7 @@ import { withPdfText } from '../../agent-turn/pdf-text.js';
 import { executeAgentTurnRun } from '../../daemon/agent-turn.js';
 import type { ExecutorClient } from '../../daemon/client.js';
 import type { ExecutorConfig } from '../../daemon/executor.js';
+import { IsolateExecutor } from '../../executor/isolate.js';
 
 /** A PDF with one page per content stream, drawn in Helvetica (F1) and a Japanese font (F2). */
 function pdf(...pages: string[]): string {
@@ -129,4 +130,46 @@ test('a turn cancelled while its PDFs are being read gets no text', async () => 
   const read = withPdfText([file], cancel.signal);
   cancel.abort();
   assert.deepEqual(await read, [file]);
+});
+
+test('a sync reads PDFs within its limits, and a refused one does not end the run', async () => {
+  const dense = pdf(...Array.from({ length: 6 }, () => line('word '.repeat(12_000), 0.01)));
+  const code = `module.exports.default = class {
+    execute() {}
+    async sync(ctx) {
+      const bytes = (name) => new Uint8Array(Buffer.from(ctx.config[name], 'base64'));
+      const read = (data, options) => ctx.extractPdfText(data, options).catch((error) => error.message);
+      const results = await Promise.all([
+        read(bytes('report')),
+        read(bytes('damaged')),
+        read(new Uint8Array(10 * 1024 * 1024 + 1)),
+        read(bytes('dense'), { maxBytes: 100000 }),
+        read(bytes('dense'), { maxBytes: 50 * 1024 * 1024 }),
+        read(ctx.config.report),
+      ]);
+      return { status: 'complete', metadata: { results } };
+    }
+  };`;
+  const result = await new IsolateExecutor({ timeoutMs: 60_000 }).execute(code, {
+    mode: 'sync', feedKey: 'files', checkpoint: null, entityIds: [], credentials: null, sessionState: null, env: {},
+    config: {
+      report: pdf(line('Revenue was 4200'), line('Costs were 3100')),
+      damaged: Buffer.from('%PDF-1.4\nnothing else').toString('base64'),
+      dense,
+    },
+  });
+  const results = (result as { metadata: { results: unknown[] } }).metadata.results;
+  const [report, damaged, tooLarge, small, large, notBytes] = results as [
+    ...{ text: string; pages: number; pagesRead: number }[]
+  ];
+  assert.equal(report!.pages, 2);
+  assert.equal(report!.pagesRead, 2);
+  assert.ok(report!.text.includes('Costs were 3100'));
+  assert.equal(damaged, 'the PDF is damaged or password-protected');
+  assert.equal(tooLarge, 'the PDF is over the 10485760-byte limit');
+  // Pages hold about 60 KB each, and only whole pages are returned.
+  assert.equal(small!.pagesRead, 1);
+  assert.equal(large!.pagesRead, 4);
+  assert.ok(Buffer.byteLength(large!.text) <= 256 * 1024);
+  assert.equal(notBytes, 'ctx.extractPdfText(data): data must be a Uint8Array');
 });

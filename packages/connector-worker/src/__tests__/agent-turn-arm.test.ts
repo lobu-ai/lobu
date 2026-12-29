@@ -345,7 +345,7 @@ describe("executeAgentTurnRun", () => {
     });
     const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
     expect({ exitCode, stdout: exitCode ? stdout : "" }).toEqual({ exitCode: 0, stdout: "" });
-    expect(stdout).toContain("pass 2");
+    expect(stdout).toContain("pass 3");
   }, 30_000);
 
   /**

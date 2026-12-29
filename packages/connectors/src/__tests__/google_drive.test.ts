@@ -699,7 +699,8 @@ describe('GoogleDriveConnector sync content inlining', () => {
     ['image/svg+xml', true],
     ['application/rtf', true],
     ['application/x-javascript', true],
-    // Still excluded: a binary type must never be inlined as text.
+    // Still excluded: a binary type must never be inlined as text. A PDF's
+    // text needs a reader, which an older worker does not supply.
     ['application/pdf', false],
     ['image/png', false],
   ])('sync inlines %s as payload_text: %s', async (mimeType, inlined) => {
@@ -831,6 +832,86 @@ describe('GoogleDriveConnector sync content inlining', () => {
     expect(byId.get('notes')).not.toHaveProperty('attachments');
     // Listing a file never fetches it.
     expect(drive.trace).not.toContain('media');
+  });
+});
+
+describe('GoogleDriveConnector PDF text', () => {
+  const pdfs = (n: number) =>
+    Array.from({ length: n }, (_, i) =>
+      driveFile(`pdf${i}`, { name: `${i}.pdf`, mimeType: 'application/pdf' })
+    );
+
+  /** Serves `files` the way Drive does: as many per page as the caller asked for. */
+  const pagedListing = (files: unknown[]): Route => (url) => {
+    if (!url.pathname.endsWith('/files')) return undefined;
+    const start = Number(url.searchParams.get('pageToken') ?? 0);
+    const end = start + Number(url.searchParams.get('pageSize'));
+    return {
+      body: { files: files.slice(start, end), ...(end < files.length ? { nextPageToken: String(end) } : {}) },
+    };
+  };
+
+  test('a Drive full of slow PDFs is stored across runs that each end before the host stops them', async () => {
+    const files = pdfs(45);
+    const stored: string[] = [];
+    let checkpoint: Record<string, unknown> | null = {};
+    let runs = 0;
+    for (let status = 'more'; status === 'more'; runs++) {
+      let clock = 0;
+      const connector = new GoogleDriveConnector();
+      connector.now = () => clock;
+      connector.client = () => fakeDrive([startToken('T'), pagedListing(files), contentBody('%PDF-')]).client;
+      const run = await runSync(connector, {
+        feedKey: 'files',
+        config: {},
+        credentials: { accessToken: 'tok' },
+        checkpoint,
+        // Every read uses all of its 20 seconds.
+        extractPdfText: async () => {
+          clock += 20_000;
+          throw new Error('the PDF is too complex to read');
+        },
+      });
+      expect(clock).toBeLessThan(10 * 60 * 1000);
+      stored.push(...run.events.map((event) => event.origin_id));
+      checkpoint = run.checkpoint;
+      status = run.status;
+    }
+    expect(stored).toEqual(files.map((file) => file.id));
+    expect(runs).toBeGreaterThan(1);
+  });
+
+  test('a PDF that is only partly read says so', async () => {
+    const connector = new GoogleDriveConnector();
+    connector.client = () =>
+      fakeDrive([startToken('T'), filesList([{ files: pdfs(1) }]), contentBody('%PDF-')]).client;
+    const run = await runSync(connector, {
+      feedKey: 'files',
+      config: {},
+      credentials: { accessToken: 'tok' },
+      checkpoint: {},
+      extractPdfText: async () => ({ text: 'first page', pages: 9, pagesRead: 1 }),
+    });
+    expect(run.events[0].payload_text).toBe('first page');
+    expect(run.events[0].metadata).toMatchObject({ content_included: true, content_truncated: true });
+  });
+
+  test('a PDF Drive refuses for now fails the run instead of replacing its stored text', async () => {
+    const connector = new GoogleDriveConnector();
+    connector.client = () =>
+      fakeDrive([startToken('T'), filesList([{ files: pdfs(1) }]), contentBody('{}', 503)]).client;
+    const commits: unknown[] = [];
+    await expect(
+      runSync(connector, {
+        feedKey: 'files',
+        config: {},
+        credentials: { accessToken: 'tok' },
+        checkpoint: {},
+        commit: async (events: unknown) => void commits.push(events),
+        extractPdfText: async () => ({ text: 'unreachable', pages: 1, pagesRead: 1 }),
+      })
+    ).rejects.toMatchObject({ status: 503 });
+    expect(commits).toEqual([]);
   });
 });
 

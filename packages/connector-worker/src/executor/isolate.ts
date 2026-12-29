@@ -24,7 +24,7 @@
  * `IsolateLaneIneligibleError`.
  */
 
-import { BROWSER_VERIFY_OPERATION, constrainBrowserInput } from '@lobu/connector-sdk';
+import { BROWSER_VERIFY_OPERATION, constrainBrowserInput, MAX_CONNECTOR_DOWNLOAD_BYTES } from '@lobu/connector-sdk';
 import net from 'node:net';
 import tls from 'node:tls';
 import type { EventEnvelope } from '@lobu/connector-sdk';
@@ -48,6 +48,7 @@ import { IsolateHost, IsolateHostError, type IsolateTerminalState } from '../iso
 import { assertIsolateEligible } from '../isolate/eligibility.js';
 import type { IsolatedVm } from '../isolate/ivm-types.js';
 import { isolatedVmUnavailableReason, loadIsolatedVm } from '../isolate/load.js';
+import { PDF_READ_TIMEOUT_MS, readPdfText } from '../agent-turn/pdf-reader.js';
 import type { AgentTurnEvent, AgentTurnInput } from '../agent-turn/types.js';
 import { buildConnectorConfig } from './connector-config.js';
 import type {
@@ -391,7 +392,10 @@ const GUEST_RUNNER = String.raw`
       entityIds: job.entityIds,
       browser: job.browser ? chromeDispatcher() : undefined,
       sessionState: Object.assign({}, job.sessionState || {}),
-      commit: commit
+      commit: commit,
+      extractPdfText: function (data, options) {
+        return H.async('extractPdfText', data, options && options.maxBytes);
+      }
     });
     // A commit the connector fired without awaiting still belongs to this pass.
     await commitTail;
@@ -457,6 +461,9 @@ const GUEST_RUNNER = String.raw`
   }
 })()
 `;
+
+/** Most text one `ctx.extractPdfText` returns: all of it is stored on an event and embedded. */
+const SYNC_PDF_TEXT_BYTES = 256 * 1024;
 
 function jsonLiteral(value: unknown): string {
   // A JSON string literal is a valid JS string literal once U+2028/U+2029 are escaped.
@@ -930,6 +937,29 @@ export class IsolateExecutor implements SyncExecutor {
       return { data: chunk.value, done: false };
     };
 
+    // One read at a time: each holds a parser heap of its own beside the run's.
+    let pdfReads: Promise<unknown> = Promise.resolve();
+    const extractPdfText = async (data: unknown, maxBytes: unknown) => {
+      if (job.mode !== 'sync') throw new Error('ctx.extractPdfText is available to a sync only');
+      if (!(data instanceof Uint8Array)) throw new TypeError('ctx.extractPdfText(data): data must be a Uint8Array');
+      if (data.byteLength > MAX_CONNECTOR_DOWNLOAD_BYTES) {
+        throw new RangeError(`the PDF is over the ${MAX_CONNECTOR_DOWNLOAD_BYTES}-byte limit`);
+      }
+      const read = pdfReads.then(() => {
+        runAbort.signal.throwIfAborted();
+        return readPdfText(Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64'), {
+          maxBytes:
+            typeof maxBytes === 'number' && maxBytes > 0
+              ? Math.min(Math.floor(maxBytes), SYNC_PDF_TEXT_BYTES)
+              : SYNC_PDF_TEXT_BYTES,
+          deadline: Date.now() + PDF_READ_TIMEOUT_MS,
+          signal: runAbort.signal,
+        });
+      });
+      pdfReads = read.catch(() => undefined);
+      return read;
+    };
+
     const mergedConfig = job.mode === 'authenticate' ? job.config : buildConnectorConfig(job);
 
     const createHost = () => IsolateHost.create({
@@ -1055,6 +1085,7 @@ export class IsolateExecutor implements SyncExecutor {
         },
         fetchOpen,
         fetchRead,
+        extractPdfText,
         socketOpen: async (hostParam: unknown, portParam: unknown, optionsJson: unknown) => {
           if (job.mode === 'agent_turn') throw refuse(log, 'native agent turns use authenticated gateway HTTP, not raw sockets');
           const rawHost = String(hostParam);
