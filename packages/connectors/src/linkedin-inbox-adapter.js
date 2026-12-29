@@ -1681,6 +1681,56 @@ export function linkedInInboxProgram() {
           : null,
     };
   }
+  // One page of the signed-in member's 1st-degree connections, newest first.
+  // LinkedIn does not report a total, so only an empty page ends the list, or
+  // the 30,000 connections LinkedIn allows a member.
+  const CONNECTIONS_PAGE = 100;
+  const CONNECTIONS_MAX = 30000;
+  async function connections(input) {
+    const { member } = await inboxOf(undefined, input.expected_account);
+    const start = input.start;
+    if (!Number.isSafeInteger(start) || start < 0)
+      fail("Invalid connections offset");
+    const source = await (
+      await request(
+        `/voyager/api/relationships/dash/connections?decorationId=com.linkedin.voyager.dash.deco.web.mynetwork.ConnectionListWithProfile-16&count=${CONNECTIONS_PAGE}&q=search&sortType=RECENTLY_ADDED&start=${start}`
+      )
+    ).json();
+    if (!Array.isArray(source?.elements)) fail("Connections source format changed");
+    const rows = [];
+    for (const element of source.elements) {
+      const memberId = memberIdOf(element?.connectedMember);
+      if (!memberId || !Number.isFinite(element.createdAt))
+        fail("Connection identity or date is unavailable");
+      const profile = element.connectedMemberResolutionResult;
+      const name = clean(`${profile?.firstName ?? ""} ${profile?.lastName ?? ""}`);
+      // A closed or hidden account stays listed without a profile.
+      if (!name) continue;
+      // Vanity names never contain "%", so decoding first makes an encoded and
+      // a plain non-ASCII name the same slug.
+      const vanity = decodeURIComponent(profile.publicIdentifier ?? "");
+      const named = vanity && !/^ACo/.test(vanity);
+      rows.push({
+        member_id: memberId,
+        slug: named ? encode(vanity).toLowerCase() : null,
+        profile_url: named ? `https://www.linkedin.com/in/${encode(vanity)}` : null,
+        name,
+        headline: clean(profile.headline) || null,
+        connected_at: element.createdAt,
+      });
+    }
+    if (source.elements.length && !rows.length)
+      fail("Connections source format changed");
+    if ((await account()) !== member)
+      fail("LinkedIn account changed during the connections read");
+    const next = start + CONNECTIONS_PAGE;
+    return {
+      account: member,
+      rows,
+      skipped: source.elements.length - rows.length,
+      next: source.elements.length && next < CONNECTIONS_MAX ? next : null,
+    };
+  }
   async function listen(input) {
     if (!input.bridge_id || !input.token)
       fail("Source subscription binding is required");
@@ -1721,5 +1771,5 @@ export function linkedInInboxProgram() {
       );
     return { listening: true };
   }
-  globalThis[key] = { version, read, listen, send, lookup, history, detach };
+  globalThis[key] = { version, read, listen, send, lookup, history, connections, detach };
 }
