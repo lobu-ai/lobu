@@ -1,6 +1,6 @@
 /**
  * Reads the text of one PDF in an isolate of its own, for an agent turn's
- * attachments and for a connector's `ctx.extractPdfText`.
+ * attachments and for a connector's `ctx.extractText`.
  */
 
 import { AGENT_TURN_BRIDGE_BYTES } from '@lobu/core/contracts/worker/protocol';

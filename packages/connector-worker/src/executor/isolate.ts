@@ -383,7 +383,7 @@ const GUEST_RUNNER = String.raw`
       };
     }
 
-    var pdfTail = Promise.resolve();
+    var extractTail = Promise.resolve();
     var syncResult = await instance.sync({
       feedKey: job.feedKey,
       feedId: job.feedId,
@@ -394,11 +394,11 @@ const GUEST_RUNNER = String.raw`
       browser: job.browser ? chromeDispatcher() : undefined,
       sessionState: Object.assign({}, job.sessionState || {}),
       commit: commit,
-      extractPdfText: function (data, options) {
+      extractText: function (data, options) {
         // Calls wait here, not in the host: a call copies its file across, and
         // this heap has a limit while the worker process is shared.
-        var read = pdfTail.then(function () { return H.async('extractPdfText', data, options && options.maxBytes); });
-        pdfTail = read.catch(function () {});
+        var read = extractTail.then(function () { return H.async('extractText', data, options && options.mimeType, options && options.maxBytes); });
+        extractTail = read.catch(function () {});
         return read;
       }
     });
@@ -467,8 +467,8 @@ const GUEST_RUNNER = String.raw`
 })()
 `;
 
-/** Most text one `ctx.extractPdfText` returns: all of it is stored on an event and embedded. */
-const SYNC_PDF_TEXT_BYTES = 256 * 1024;
+/** Most text one `ctx.extractText` returns: all of it is stored on an event and embedded. */
+const SYNC_TEXT_BYTES = 256 * 1024;
 
 function jsonLiteral(value: unknown): string {
   // A JSON string literal is a valid JS string literal once U+2028/U+2029 are escaped.
@@ -944,27 +944,29 @@ export class IsolateExecutor implements SyncExecutor {
 
     // One read at a time: each holds a parser heap of its own beside the run's.
     // The guest queues its calls, so an overlapping one bypassed that queue.
-    let readingPdf = false;
-    const extractPdfText = async (data: unknown, maxBytes: unknown) => {
-      if (job.mode !== 'sync') throw new Error('ctx.extractPdfText is available to a sync only');
-      if (!(data instanceof Uint8Array)) throw new TypeError('ctx.extractPdfText(data): data must be a Uint8Array');
+    let extracting = false;
+    const extractText = async (data: unknown, mimeType: unknown, maxBytes: unknown) => {
+      if (job.mode !== 'sync') throw new Error('ctx.extractText is available to a sync only');
+      if (!(data instanceof Uint8Array)) throw new TypeError('ctx.extractText(data, options): data must be a Uint8Array');
+      if (mimeType !== 'application/pdf') throw new TypeError(`ctx.extractText cannot read ${mimeType ? String(mimeType) : 'a file without a mimeType'}`);
       if (data.byteLength > MAX_CONNECTOR_DOWNLOAD_BYTES) {
-        throw new RangeError(`the PDF is over the ${MAX_CONNECTOR_DOWNLOAD_BYTES}-byte limit`);
+        throw new RangeError(`the file is over the ${MAX_CONNECTOR_DOWNLOAD_BYTES}-byte limit`);
       }
-      if (readingPdf) throw new Error('another PDF is still being read');
+      if (extracting) throw new Error('another file is still being read');
       runAbort.signal.throwIfAborted();
-      readingPdf = true;
+      extracting = true;
       try {
-        return await readPdfText(Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64'), {
+        const pdf = await readPdfText(Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64'), {
           maxBytes:
             typeof maxBytes === 'number' && maxBytes > 0
-              ? Math.min(Math.floor(maxBytes), SYNC_PDF_TEXT_BYTES)
-              : SYNC_PDF_TEXT_BYTES,
+              ? Math.min(Math.floor(maxBytes), SYNC_TEXT_BYTES)
+              : SYNC_TEXT_BYTES,
           deadline: Date.now() + PDF_READ_TIMEOUT_MS,
           signal: runAbort.signal,
         });
+        return { text: pdf.text, truncated: pdf.pagesRead < pdf.pages };
       } finally {
-        readingPdf = false;
+        extracting = false;
       }
     };
 
@@ -1093,7 +1095,7 @@ export class IsolateExecutor implements SyncExecutor {
         },
         fetchOpen,
         fetchRead,
-        extractPdfText,
+        extractText,
         socketOpen: async (hostParam: unknown, portParam: unknown, optionsJson: unknown) => {
           if (job.mode === 'agent_turn') throw refuse(log, 'native agent turns use authenticated gateway HTTP, not raw sockets');
           const rawHost = String(hostParam);

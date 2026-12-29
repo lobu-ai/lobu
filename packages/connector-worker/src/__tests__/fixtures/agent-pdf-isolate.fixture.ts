@@ -132,13 +132,13 @@ test('a turn cancelled while its PDFs are being read gets no text', async () => 
   assert.deepEqual(await read, [file]);
 });
 
-test('a sync reads PDFs within its limits, and a refused one does not end the run', async () => {
+test('a sync extracts the text of files within its limits, and a refused one does not end the run', async () => {
   const dense = pdf(...Array.from({ length: 6 }, () => line('word '.repeat(12_000), 0.01)));
   const code = `module.exports.default = class {
     execute() {}
     async sync(ctx) {
       const bytes = (name) => new Uint8Array(Buffer.from(ctx.config[name], 'base64'));
-      const read = (data, options) => ctx.extractPdfText(data, options).catch((error) => error.message);
+      const read = (data, options) => ctx.extractText(data, { mimeType: 'application/pdf', ...options }).catch((error) => error.message);
       const results = await Promise.all([
         read(bytes('report')),
         read(bytes('damaged')),
@@ -146,6 +146,10 @@ test('a sync reads PDFs within its limits, and a refused one does not end the ru
         read(bytes('dense'), { maxBytes: 100000 }),
         read(bytes('dense'), { maxBytes: 50 * 1024 * 1024 }),
         read(ctx.config.report),
+        read(bytes('scan')),
+        read(bytes('dense'), { maxBytes: 100 }),
+        read(bytes('report'), { mimeType: 'text/rtf' }),
+        ctx.extractText(bytes('report')).catch((error) => error.message),
       ]);
       return { status: 'complete', metadata: { results } };
     }
@@ -156,25 +160,31 @@ test('a sync reads PDFs within its limits, and a refused one does not end the ru
       report: pdf(line('Revenue was 4200'), line('Costs were 3100')),
       damaged: Buffer.from('%PDF-1.4\nnothing else').toString('base64'),
       dense,
+      scan: pdf(''),
     },
   });
   const results = (result as { metadata: { results: unknown[] } }).metadata.results;
-  const [report, damaged, tooLarge, small, large, notBytes] = results as [
-    ...{ text: string; pages: number; pagesRead: number }[]
+  const [report, damaged, tooLarge, small, large, notBytes, scan, noRoom, otherType, noType] = results as [
+    ...{ text: string; truncated: boolean }[]
   ];
-  assert.equal(report!.pages, 2);
-  assert.equal(report!.pagesRead, 2);
+  assert.equal(report!.truncated, false);
   assert.ok(report!.text.includes('Costs were 3100'));
   assert.equal(damaged, 'the PDF is damaged or password-protected');
-  assert.equal(tooLarge, 'the PDF is over the 10485760-byte limit');
+  assert.equal(tooLarge, 'the file is over the 10485760-byte limit');
   // Pages hold about 60 KB each, and only whole pages are returned.
-  assert.equal(small!.pagesRead, 1);
-  assert.equal(large!.pagesRead, 4);
+  assert.equal(small!.truncated, true);
+  assert.equal(small!.text.split('--- Page ').length - 1, 1);
+  assert.equal(large!.truncated, true);
+  assert.equal(large!.text.split('--- Page ').length - 1, 4);
   assert.ok(Buffer.byteLength(large!.text) <= 256 * 1024);
-  assert.equal(notBytes, 'ctx.extractPdfText(data): data must be a Uint8Array');
+  assert.equal(notBytes, 'ctx.extractText(data, options): data must be a Uint8Array');
+  assert.deepEqual(scan, { text: '', truncated: false });
+  assert.deepEqual(noRoom, { text: '', truncated: true });
+  assert.equal(otherType, 'ctx.extractText cannot read text/rtf');
+  assert.equal(noType, 'ctx.extractText cannot read a file without a mimeType');
 });
 
-test('PDFs waiting to be read stay in the connector heap, not in the shared worker', async () => {
+test('files waiting to be read stay in the connector heap, not in the shared worker', async () => {
   const size = 8 * 1024 * 1024;
   const code = `module.exports.default = class {
     execute() {}
@@ -186,9 +196,9 @@ test('PDFs waiting to be read stay in the connector heap, not in the shared work
       data.set(report.subarray(0, end));
       data.set(report.subarray(end), ${size} - (report.length - end));
       const attempt = (read) => read.then((pdf) => pdf.text.includes('Revenue was 4200'), (error) => error.message);
-      const queued = await Promise.all(Array.from({ length: 16 }, () => attempt(ctx.extractPdfText(data))));
+      const queued = await Promise.all(Array.from({ length: 16 }, () => attempt(ctx.extractText(data, { mimeType: 'application/pdf' }))));
       // Straight to the host, around the queue.
-      const direct = await Promise.all([1, 2].map(() => attempt(__lobuHost.async('extractPdfText', data))));
+      const direct = await Promise.all([1, 2].map(() => attempt(__lobuHost.async('extractText', data, 'application/pdf'))));
       return { status: 'complete', metadata: { queued, direct } };
     }
   };`;
@@ -202,5 +212,5 @@ test('PDFs waiting to be read stay in the connector heap, not in the shared work
   const { queued, direct } = (result as { metadata: { queued: unknown[]; direct: unknown[] } }).metadata;
   assert.deepEqual(queued, Array.from({ length: 16 }, () => true));
   assert.ok(peak < 6 * size, `the worker held ${peak} bytes`);
-  assert.deepEqual(direct, [true, 'another PDF is still being read']);
+  assert.deepEqual(direct, [true, 'another file is still being read']);
 });
