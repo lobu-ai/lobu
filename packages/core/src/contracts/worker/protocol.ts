@@ -775,7 +775,7 @@ export type FeedSourceAck = Static<typeof FeedSourceAckSchema>;
 export const PollResponseSchema = Type.Object({
   /** Server-owned display identity. Never sourced from action_input. */
   source_attribution: Type.Optional(SourceAttributionSchema),
-  /** Existing run permalink, built by the server for this admitted operation. */
+  /** The page of whoever `source_attribution` names (agent, MCP client or Automation), else the run's. */
   source_url: Type.Optional(Type.String()),
   next_poll_seconds: Type.Optional(Type.Number()),
   feed_notification_receipts: Type.Optional(

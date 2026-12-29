@@ -9,6 +9,7 @@ import {
   type AgentErrorCode,
   type AgentErrorContext,
 } from '@lobu/core';
+import type { SourceAttribution } from '@lobu/core/contracts/worker/protocol';
 import { INFERENCE_ROW_KEY_PREFIX } from '@lobu/core/reserved';
 import { getLiveOrganizationSlug } from '../workspace/organization-slug';
 import {
@@ -381,6 +382,18 @@ export function buildAutomationUrl(
   return withBaseUrl(webOrigin, path);
 }
 
+/** Build the page of an app connected to a workspace (an MCP client's login). */
+export function buildConnectedClientUrl(
+  ownerSlug: string,
+  clientId: string,
+  baseUrl?: string
+): string {
+  return withBaseUrl(
+    normalizeBaseUrl(baseUrl),
+    `/${encodeURIComponent(ownerSlug)}/agents/connected/${encodeURIComponent(clientId)}`
+  );
+}
+
 /**
  * Build URL to view connections (data sources) for a workspace.
  *
@@ -501,6 +514,30 @@ export function buildResourcePermalink(
     normalizeBaseUrl(baseUrl),
     `/${ownerSlug}/${memoryResourcePath(resource)}`
   );
+}
+
+/**
+ * Build the page of whoever a run works for: the agent, else the MCP client,
+ * else the Automation. The Chrome extension names the requester in the same
+ * order, so the page a name opens is the one it names. A run with none of them
+ * recorded links to the run itself.
+ */
+export function buildRequesterUrl(
+  ownerSlug: string | null | undefined,
+  source: Pick<SourceAttribution, 'agent_id' | 'client_id' | 'automation_id'>,
+  runId: number,
+  baseUrl?: string
+): string | undefined {
+  if (!ownerSlug) return undefined;
+  if (source.agent_id) {
+    return withBaseUrl(
+      normalizeBaseUrl(baseUrl),
+      `/${encodeURIComponent(ownerSlug)}/agents/${encodeURIComponent(source.agent_id)}`
+    );
+  }
+  if (source.client_id) return buildConnectedClientUrl(ownerSlug, source.client_id, baseUrl);
+  if (source.automation_id) return buildAutomationUrl(ownerSlug, source.automation_id, baseUrl);
+  return buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl);
 }
 
 /**
