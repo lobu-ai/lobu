@@ -137,6 +137,21 @@ describe("file routes", () => {
     expect(await downloadResponse.text()).toBe(contents);
   });
 
+  test("signed downloads preserve Unicode filenames in the UTF-8 parameter", async () => {
+    const app = buildApp();
+    const filename = "yazı (東京) 📎.txt";
+    const upload = await uploadProof(app, filename, "file contents");
+    expect(upload.status).toBe(200);
+    const { permalink } = (await upload.json()) as { permalink: string };
+    const url = new URL(permalink);
+    const download = await app.request(url.pathname + url.search);
+    expect(download.status).toBe(200);
+    const header = download.headers.get("content-disposition") ?? "";
+    expect(header).toMatch(/^attachment; filename="[ -~]+\.txt"; filename\*=UTF-8''/);
+    expect(decodeURIComponent(header.split("UTF-8''")[1])).toBe(filename);
+    expect(await download.text()).toBe("file contents");
+  });
+
   // SECURITY regression: the upload route read the destination channel from the
   // X-Channel-Id / X-Conversation-Id request headers, never comparing them to
   // the verified worker token. A worker could override them to deliver
