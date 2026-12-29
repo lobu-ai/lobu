@@ -867,7 +867,7 @@ describe('GoogleDriveConnector PDF text', () => {
         credentials: { accessToken: 'tok' },
         checkpoint,
         // Every read uses all of its 20 seconds.
-        extractPdfText: async () => {
+        extractText: async () => {
           clock += 20_000;
           throw new Error('the PDF is too complex to read');
         },
@@ -890,7 +890,7 @@ describe('GoogleDriveConnector PDF text', () => {
       config: {},
       credentials: { accessToken: 'tok' },
       checkpoint: {},
-      extractPdfText: async () => ({ text: 'first page', pages: 9, pagesRead: 1 }),
+      extractText: async () => ({ text: 'first page', truncated: true }),
     });
     expect(run.events[0].payload_text).toBe('first page');
     expect(run.events[0].metadata).toMatchObject({ content_included: true, content_truncated: true });
@@ -908,7 +908,7 @@ describe('GoogleDriveConnector PDF text', () => {
         credentials: { accessToken: 'tok' },
         checkpoint: {},
         commit: async (events: unknown) => void commits.push(events),
-        extractPdfText: async () => ({ text: 'unreachable', pages: 1, pagesRead: 1 }),
+        extractText: async () => ({ text: 'unreachable', truncated: false }),
       })
     ).rejects.toMatchObject({ status: 503 });
     expect(commits).toEqual([]);

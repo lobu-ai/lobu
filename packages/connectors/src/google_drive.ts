@@ -314,7 +314,7 @@ function buildListQuery(config: DriveConfig): string {
 const PDF_MIME_TYPE = 'application/pdf';
 
 /** How a sync reads file contents; null for a metadata-only feed. */
-type ContentReader = Pick<SyncContext, 'extractPdfText'> | null;
+type ContentReader = Pick<SyncContext, 'extractText'> | null;
 
 type DriveCommit = (events: EventEnvelope[], checkpoint: DriveCheckpoint) => Promise<void>;
 
@@ -534,7 +534,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     const config = (ctx.config ?? {}) as DriveConfig;
     const checkpoint = (ctx.checkpoint ?? {}) as DriveCheckpoint;
     const reader: ContentReader =
-      config.include_content !== false ? { extractPdfText: ctx.extractPdfText } : null;
+      config.include_content !== false ? { extractText: ctx.extractText } : null;
 
     // An unfinished bootstrap outranks everything: going incremental with pages
     // still unread would strand every file the traversal never reached.
@@ -1012,7 +1012,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
   private async fetchPdfText(
     http: HttpClient,
     file: DriveFile,
-    extractPdfText: NonNullable<SyncContext['extractPdfText']>
+    extractText: NonNullable<SyncContext['extractText']>
   ): Promise<{ ok: true; text: string; truncated: boolean } | { ok: false; error: string }> {
     const name = file.name ?? file.id;
     // Refuse before fetching, so a 2 GB file costs nothing.
@@ -1024,23 +1024,22 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     if (!content.ok) return content;
     const data = new Uint8Array(await content.response.arrayBuffer());
 
-    let pdf: Awaited<ReturnType<typeof extractPdfText>>;
+    let pdf: Awaited<ReturnType<typeof extractText>>;
     try {
-      pdf = await extractPdfText(data, { maxBytes: MAX_INLINE_TEXT_BYTES });
+      pdf = await extractText(data, { mimeType: PDF_MIME_TYPE, maxBytes: MAX_INLINE_TEXT_BYTES });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       return { ok: false, error: `The text of ${name} could not be read: ${reason}.` };
     }
-    const truncated = pdf.pagesRead < pdf.pages;
     if (!pdf.text) {
       return {
         ok: false,
-        error: truncated
+        error: pdf.truncated
           ? `The text of ${name} is over the ${MAX_INLINE_TEXT_BYTES}-byte limit.`
           : `${name} has no text layer, so it is probably a scan and its text cannot be read.`,
       };
     }
-    return { ok: true, text: pdf.text, truncated };
+    return { ok: true, text: pdf.text, truncated: pdf.truncated };
   }
 
   /**
@@ -1208,11 +1207,11 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     // file somebody merely OPENED, and an envelope without the text would
     // supersede the stored text with nothing. With it, ingestion sees the
     // stored version again and writes no row.
-    const extractPdfText =
-      file.mimeType === PDF_MIME_TYPE ? reader?.extractPdfText : undefined;
-    if (extractPdfText || (reader && this.shouldInlineContent(file))) {
-      const fetched = extractPdfText
-        ? await this.fetchPdfText(http, file, extractPdfText)
+    const extractText =
+      file.mimeType === PDF_MIME_TYPE ? reader?.extractText : undefined;
+    if (extractText || (reader && this.shouldInlineContent(file))) {
+      const fetched = extractText
+        ? await this.fetchPdfText(http, file, extractText)
         : await this.fetchTextContent(http, file, MAX_INLINE_TEXT_BYTES);
       if (fetched.ok) {
         payloadText = fetched.text;

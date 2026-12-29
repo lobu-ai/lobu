@@ -253,13 +253,14 @@ realtime subscriptions merely by implementing an on-demand `read` handler.
   old checkpoints in the connector itself: carry a schema/scope version inside
   the checkpoint and reset when it mismatches, the way the shipped Google
   connectors do (`google_calendar.ts`, `google_gmail.ts`).
-- **PDFs.** `await ctx.extractPdfText?.(bytes)` returns `{ text, pages, pagesRead }`
-  for a PDF of at most 10 MiB, with up to 256 KiB of text (`maxBytes` lowers
-  it). It reads a text layer only: a scan returns an empty `text`. It rejects
-  for a PDF that is damaged, password-protected or too complex, so catch it and
-  store the item without text. A read may take 20 seconds; keep a page small
-  enough that all of its reads fit the 10-minute run limit. Older workers do
-  not supply the method.
+- **Text of files.** `await ctx.extractText?.(bytes, { mimeType })` returns
+  `{ text, truncated }` for a file of at most 10 MiB, with up to 256 KiB of text
+  (`maxBytes` lowers it). It reads `application/pdf` today and rejects for any
+  other type. It reads a text layer only: a scan returns an empty `text`. It
+  also rejects for a file that is damaged, password-protected or too complex, so
+  catch it and store the item without text. A read may take 20 seconds; keep a
+  page small enough that all of its reads fit the 10-minute run limit. Older
+  workers do not supply the method.
 - **`eventKinds`.** Declare the event types the feed can emit. A feed's
   `eventKinds` are also the default Automation trigger catalog: each kind becomes
   a subscribable event type. The first successful non-dry sync establishes the
