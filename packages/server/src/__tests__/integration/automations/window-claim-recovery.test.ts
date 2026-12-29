@@ -277,7 +277,11 @@ describe('Automation window claim and recovery', () => {
       }
     }
     await expect(api.automations.completeWindow({ automation_id: String(automationId), run_id: run.runId,
-      window_tokens: tokens, extracted_data: { signals: [] } })).resolves.toMatchObject({ completed_now: true });
+      window_tokens: tokens, extracted_data: { signals: [{ content: 'Live digest' }] } })).resolves.toMatchObject({ completed_now: true });
+    // Live rows are never stored, so the output takes the private connection from the feed.
+    const [output] = await sql`SELECT c.visibility FROM events e LEFT JOIN connections c ON c.id = e.connection_id
+      WHERE e.run_id = ${run.runId} AND e.payload_text = 'Live digest'`;
+    expect(output).toEqual({ visibility: 'private' });
   }, 30_000);
 
   it('rejects a legacy unbound receipt that omits a queued run live sources', async () => {

@@ -730,6 +730,7 @@ export async function handleCompleteWindow(
           runId,
           boundEntityIds,
           validContentIds,
+          sourceFeedIds: requiredSources.map((source) => source.feed_id),
           occurredAt: producedAt,
           createdBy: automationCreatedBy,
         });

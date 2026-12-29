@@ -64,6 +64,26 @@ const RESOURCE_TYPE_SQL = `'${ACL_RESOURCE_TYPE_SLUG}'`;
  */
 const CHAT_PLATFORMS_SQL = CHAT_PLATFORMS.map((key) => `'${key}'`).join(', ');
 
+/** A chat connection. Until its source permissions are synced, only its owner reads its events. */
+const chatConnectionSql = (alias: string) =>
+  `(${alias}.credential_mode IS NOT NULL AND ${alias}.connector_key IN (${CHAT_PLATFORMS_SQL}))`;
+
+const neverGraphedSql = (alias: 'c', orgSql: string) => `NOT EXISTS (
+              SELECT 1
+              FROM public.authz_source_acl_state s
+              WHERE s.organization_id = ${orgSql}
+                AND s.connection_id = ${aclConnectionIdSql(alias)}
+            )`;
+
+/**
+ * Connections whose events only `created_by` may read, unless a restricted
+ * resource governs them: private ones, and chat without synced permissions.
+ */
+export function ownerOnlyConnectionSql(alias: 'c'): string {
+  return `(${alias}.visibility <> 'org' OR (${chatConnectionSql(alias)}
+            AND ${neverGraphedSql(alias, `${alias}.organization_id`)}))`;
+}
+
 /**
  * Predicate for a table holding events (alias has `connection_id` + `entity_ids`).
  * Binds three params from `baseParamIndex`: org, source principal, and verified
@@ -203,15 +223,8 @@ export function compileResourceVisibility(
           FROM public.connections c
           WHERE c.organization_id = ${orgParam}
             AND c.deleted_at IS NULL
-            AND (c.credential_mode IS NULL
-              OR c.connector_key NOT IN (${CHAT_PLATFORMS_SQL})
-              OR c.created_by = ${userParam})
-            AND NOT EXISTS (
-              SELECT 1
-              FROM public.authz_source_acl_state s
-              WHERE s.organization_id = ${orgParam}
-                AND s.connection_id = ${aclConnectionIdSql('c')}
-            )`;
+            AND (NOT ${chatConnectionSql('c')} OR c.created_by = ${userParam})
+            AND ${neverGraphedSql('c', orgParam)}`;
 
   const linkedIds = `COALESCE(${tableAlias}.entity_ids, '{}'::bigint[])`;
 

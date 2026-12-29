@@ -17,7 +17,7 @@ import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { computePendingWindow } from '../../../utils/window-utils';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, createTestConnection, createTestEntity, createTestEvent, denyAgentRecordRead } from '../../setup/test-fixtures';
+import { createTestAgent, createTestConnection, createTestEntity, createTestEvent, denyAgentRecordRead, grantTestResource } from '../../setup/test-fixtures';
 import { initWorkspaceProvider } from '../../../workspace';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
 
@@ -253,6 +253,148 @@ describe('Automation event output entity_ids', () => {
       risks: [{ ...draft, parent_event_id: source.id, content: 'Revision' }],
     })).rejects.toMatchObject({ httpStatus: 409 });
     expect(await outputRows(h)).toEqual([initial]);
+  });
+
+  describe('without a named source', () => {
+    /** A source event the next window reads, from a connection the owner created. */
+    async function addSource(h: Harness, visibility: 'org' | 'private', entityIds: number[] = []) {
+      const connection = await createTestConnection({
+        organization_id: h.workspace.org.id, connector_key: 'fixture.documents',
+        visibility, created_by: h.workspace.users.owner.id, createDefaultFeed: false,
+      });
+      await addEvent(h, connection.id, entityIds);
+      return Number(connection.id);
+    }
+    const addEvent = (h: Harness, connectionId: number, entityIds: number[] = []) => createTestEvent({
+      organization_id: h.workspace.org.id, entity_ids: [h.bound.id, ...entityIds],
+      connection_id: connectionId, content: 'Zefircom renews Thursday.',
+    });
+    /** Let the next run read events added after the previous window closed. */
+    const digest = async (h: Harness, content: string, topic = 'digest') => {
+      await h.sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
+      await completeRun(h, { risks: [{ content, metadata: { topic } }] });
+      return (await outputRows(h)).at(-1)!.id;
+    };
+    const canRead = async (client: TestApiClient, id: number) => {
+      const read = await client.knowledge.read({ content_ids: [id] }) as { content: { id: number }[] };
+      const found = await client.knowledge.search({ query: 'Digest', include_content: true }) as { content?: { id: number }[] };
+      const results = [read.content, found.content ?? []].map((rows) => rows.some((row) => Number(row.id) === id));
+      expect(results[0]).toBe(results[1]);
+      return results[0];
+    };
+    const keyed = { risks: { event: 'observation', key: ['topic'] } };
+
+    beforeEach(async () => {
+      await initWorkspaceProvider();
+    });
+
+    it('keeps an output of private and shared sources with the private connection owner', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      await addSource(h, 'org');
+      await addSource(h, 'private');
+      const id = await digest(h, 'Digest of both connections');
+      expect(await canRead(h.workspace.owner, id)).toBe(true);
+      expect(await canRead(h.workspace.member, id)).toBe(false);
+      expect(await canRead(h.workspace.admin, id)).toBe(false);
+    });
+
+    it('leaves an output of shared sources open to the workspace', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      await addSource(h, 'org');
+      await addSource(h, 'org');
+      const id = await digest(h, 'Digest of shared connections');
+      expect(await canRead(h.workspace.member, id)).toBe(true);
+    });
+
+    it('keeps an output of an unsynced chat connection with its recorded owner', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      const chat = await createTestConnection({
+        organization_id: h.workspace.org.id, connector_key: 'slack',
+        visibility: 'org', created_by: h.workspace.users.owner.id, createDefaultFeed: false,
+      });
+      await h.sql`UPDATE connections SET credential_mode = 'managed', slug = 'agentconn-digest' WHERE id = ${chat.id}`;
+      await addEvent(h, chat.id);
+      const id = await digest(h, 'Digest of a channel');
+      expect(await canRead(h.workspace.owner, id)).toBe(true);
+      expect(await canRead(h.workspace.member, id)).toBe(false);
+    });
+
+    it('requires every restricted group the run read', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      const { workspace } = h;
+      const { owner, member } = workspace.users;
+      const group = (name: string) => createTestEntity({
+        name, entity_type: '$resource', organization_id: workspace.org.id, created_by: owner.id,
+      });
+      const groups = [await group('Group A'), await group('Group B')];
+      const grant = (userId: string, resourceId: number) =>
+        grantTestResource({ organizationId: workspace.org.id, userId, resourceId });
+      for (const { id: groupId } of groups) {
+        await grant(owner.id, groupId);
+        await addSource(h, 'org', [groupId]);
+      }
+      const id = await digest(h, 'Digest of two groups');
+      await grant(member.id, groups[0].id);
+      expect(await canRead(workspace.owner, id)).toBe(true);
+      expect(await canRead(workspace.member, id)).toBe(false);
+      await grant(member.id, groups[1].id);
+      expect(await canRead(workspace.member, id)).toBe(true);
+    });
+
+    it('tightens a keyed output when a private source joins, and keeps it tight', async () => {
+      const h = await setup(keyed);
+      const { owner, member } = h.workspace;
+      expect(await canRead(member, await digest(h, 'Digest with no sources'))).toBe(true);
+      const shared = await addSource(h, 'org');
+      expect(await canRead(member, await digest(h, 'Digest of shared sources'))).toBe(true);
+      const connection = await addSource(h, 'private');
+      const tightened = await digest(h, 'Digest of a private source');
+      expect(await canRead(owner, tightened)).toBe(true);
+      expect(await canRead(member, tightened)).toBe(false);
+
+      await h.sql`UPDATE events SET created_at = NOW() - INTERVAL '1 day' WHERE connection_id = ${connection} AND automation_id IS NULL`;
+      await addEvent(h, shared);
+      expect(await canRead(member, await digest(h, 'Digest of shared sources again'))).toBe(false);
+      expect((await outputRows(h)).filter((row) => row.superseded_by === null)).toHaveLength(1);
+    });
+
+    it('tightens a keyed output whose earlier version named a shared source', async () => {
+      const h = await setup(keyed);
+      const shared = await addSource(h, 'org');
+      const source = await addEvent(h, shared);
+      await completeRun(h, { risks: [
+        { content: 'Digest reply', metadata: { topic: 'digest' }, parent_event_id: source.id },
+      ] });
+      await addSource(h, 'private');
+      expect(await canRead(h.workspace.member, await digest(h, 'Digest of a private source'))).toBe(false);
+    });
+
+    it('goes on updating its own output after the private connection is deleted', async () => {
+      const h = await setup(keyed);
+      const connection = await addSource(h, 'private');
+      const first = await digest(h, 'Digest before reconnecting');
+      await h.sql`UPDATE connections SET deleted_at = NOW() WHERE id = ${connection}`;
+      await addSource(h, 'private');
+      const reconnected = await digest(h, 'Digest after reconnecting');
+      expect((await outputRows(h)).at(-1)).toMatchObject({ id: reconnected, supersedes_event_id: first });
+      expect(await canRead(h.workspace.owner, reconnected)).toBe(true);
+      expect(await canRead(h.workspace.member, reconnected)).toBe(false);
+    });
+
+    it('is not collected as an item of the connection it came from', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      const connection = await addSource(h, 'private');
+      const id = await digest(h, 'Digest of a private source');
+      const other = (await h.api.automations.create({
+        slug: 'connection-reader', prompt: 'Read the connection.', managed_agent_id: h.agentId,
+        sources: [{ name: 'content', query: `@connection:${connection}` }],
+      })) as { automation_id: string };
+      const window = await h.api.knowledge.read({
+        automation_id: Number(other.automation_id), since: 'today', until: 'today',
+      }) as { content: { id: number; text_content?: string }[] };
+      expect(window.content).toHaveLength(1);
+      expect(window.content.map((row) => Number(row.id))).not.toContain(id);
+    });
   });
 
   it('refuses a reply to an event the run agent is blocked from, but still updates its own output', async () => {

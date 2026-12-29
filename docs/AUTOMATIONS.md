@@ -866,6 +866,31 @@ trigger sources, durable outputs, or replies to an inbound chat message.
 - If an output is superseded before its activation task runs, the stale output
   is skipped without activating subscribers or consuming retry attempts.
 
+### Who can read an event output
+
+An event output is made from everything its run read, so it takes on the limits
+of all of it, whether or not the row names a `parent_event_id`:
+
+- If any source came from a private connection, only that connection's owner
+  can read the output. A chat connection without synced permissions counts as
+  private to its recorded owner.
+- If sources belong to restricted resources, such as channels or repositories,
+  a reader needs access to every one of them.
+- If every source is shared with the workspace, so is the output.
+
+A keyed output can become stricter from one version to the next, never looser:
+once a private source has contributed, later versions stay with its owner. The
+exception is an output the Automation can no longer read, for example because
+the connection was deleted. The next version then follows its own sources only.
+
+The run's event sources, triggering events and live feeds count. Sources marked
+`context: true`, channel, entity and metric sources, and anything the agent looks
+up during the run do not, and neither do entity outputs. Share a connection with
+the workspace when its digests should reach everyone.
+
+`@connection:` sources return what the connection collected, not outputs that
+Automations made from it.
+
 ## What this composes well
 
 This model is enough for many ERP-style automations:
