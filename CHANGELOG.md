@@ -26,6 +26,23 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [29.3.0](https://github.com/lobu-ai/lobu/compare/lobu-v29.2.0...lobu-v29.3.0) (2026-12-29)
+
+
+### Features
+
+* **devices:** open the requester's own page from the browser's Stop strip ([#5761](https://github.com/lobu-ai/lobu/issues/5761)) ([849054e](https://github.com/lobu-ai/lobu/commit/849054eda1d617690a466f47c048e581b63d9876))
+
+
+### Bug Fixes
+
+* **agents:** name files a tool returned that the agent cannot open ([#5765](https://github.com/lobu-ai/lobu/issues/5765)) ([5e68afb](https://github.com/lobu-ai/lobu/commit/5e68afb6486240ba1f48304f3e765b5796638090))
+* **auth:** show company sign-in users their assistants, and why a domain check failed ([#5755](https://github.com/lobu-ai/lobu/issues/5755)) ([e286223](https://github.com/lobu-ai/lobu/commit/e286223a5163f96cafd28ca6d7eb90f10912ca58))
+* **search:** find words with non-ASCII letters ([#5758](https://github.com/lobu-ai/lobu/issues/5758)) ([d35d3e7](https://github.com/lobu-ai/lobu/commit/d35d3e7601ce72fee40d6cbb7c725e1aa675be8b))
+* **search:** store a text too large to index whole instead of failing its sync page ([#5766](https://github.com/lobu-ai/lobu/issues/5766)) ([9f0bce9](https://github.com/lobu-ai/lobu/commit/9f0bce97ae245aa4e51546f27a5725b4342b0146))
+* **server:** let records whose names differ only outside a-z coexist ([#5764](https://github.com/lobu-ai/lobu/issues/5764)) ([390202e](https://github.com/lobu-ai/lobu/commit/390202ed3e46af75163943888dac5741e255190f))
+* **server:** stop caches replaying a public page after its scripts are gone ([#5763](https://github.com/lobu-ai/lobu/issues/5763)) ([9a8db2d](https://github.com/lobu-ai/lobu/commit/9a8db2d1a2edb806787b5f170b8b341a9175d4b1))
+
 ## [29.2.0](https://github.com/lobu-ai/lobu/compare/lobu-v29.1.0...lobu-v29.2.0) (2026-12-28)
 
 

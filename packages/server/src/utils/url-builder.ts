@@ -486,7 +486,9 @@ export type MemoryResource =
 function memoryResourcePath(resource: MemoryResource): string {
   switch (resource.kind) {
     case 'run':
-      return `events?run_ids=${resource.runId}`;
+      // `run_ids` scopes the log and is what links inside the app are read by;
+      // the peek keys open the run itself, where its Approve and Reject are.
+      return `events?run_ids=${resource.runId}&peek=1&peek_run_id=${resource.runId}`;
     case 'automation_run':
       return `events?agent=${encodeURIComponent(resource.agentId)}&automation=${resource.automationId}&run_ids=${resource.runId}`;
     case 'event':

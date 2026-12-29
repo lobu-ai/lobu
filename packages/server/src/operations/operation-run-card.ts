@@ -13,6 +13,12 @@ import { operationFailureRunMetadata, recordOperationFailure } from "../runs/ope
 import { runLeaseFence } from "../runs/run-lease";
 import { supersedeActionEvent } from "../tools/admin/approval-events";
 
+/**
+ * The heading the caller gave its own script call, on the run and on its card.
+ * It is the caller's claim about the request, never evidence of what it does.
+ */
+export const REQUEST_TITLE_METADATA_KEY = "request_title";
+
 /** The same review details apply whether Ask is decided at admission or dispatch. */
 export function connectorApprovalMetadata(
 	connectionName: string,

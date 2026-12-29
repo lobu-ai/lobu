@@ -438,6 +438,14 @@ export function ssoSetup(resolveRequestSession: SessionResolver) {
 
   return {
     id: 'sso-setup',
+    /**
+     * Only the SSO plugin answers 502, for a DNS record or a provider it could
+     * not read. A proxy such as Cloudflare replaces the body of a 502 with a page
+     * of its own, which would hide the reason.
+     */
+    onResponse: async (response) => response.status === 502
+      ? { response: new Response(response.body, { status: 409, headers: response.headers }) }
+      : undefined,
     endpoints: {
       setSsoRequired: createAuthEndpoint(REQUIRE_PATH, {
         method: 'POST',
