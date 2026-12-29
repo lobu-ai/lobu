@@ -31,6 +31,11 @@ export async function removeWorkspaceCredentials(
   tx: DbClient,
   organizationId: string,
 ): Promise<void> {
+  // Company sign-in: its secret, its claim on the email domain, which another
+  // workspace may now make, and (by cascade) the sessions it opened. The
+  // `account` rows stay, because they are what limits the tokens those sessions
+  // made to this workspace (`ssoWorkspaceOfToken`).
+  await tx`DELETE FROM "ssoProvider" WHERE "organizationId" = ${organizationId}`;
   // Open sign-in links hold the PKCE verifier and are what a callback claims.
   await tx`DELETE FROM connect_tokens WHERE organization_id = ${organizationId}`;
   // Lock every profile, including one that is already blank: a write to it may

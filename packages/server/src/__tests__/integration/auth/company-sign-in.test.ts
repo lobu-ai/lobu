@@ -154,7 +154,7 @@ describe('who a company may speak for', () => {
     const signIn = await idp.signIn(EVE, { organizationSlug: 'acme' }, {
       meanwhile: () => requestWorkspaceDeletion(getTestDb(), { organizationId: acme.id, requestedBy: owner.id, actorSource: 'ui' }),
     });
-    expect(signIn.error).toBe('sso_unavailable');
+    expect(signIn.location ?? '').not.toContain('/welcome');
     expect(signIn.cookie).not.toContain('session_token');
     expect(await getTestDb()`SELECT 1 FROM "user" WHERE email = ${EVE.email}`).toHaveLength(0);
   });
@@ -609,6 +609,28 @@ describe('setting it up', () => {
     expect(await register('oidc')).toMatchObject({ status: 409, json: { code: 'SSO_ALREADY_SET_UP' } });
   });
 
+  it('gives the domain back when its workspace is deleted, and ends what it opened', async () => {
+    const { person, cookie } = await employeeWithOwnWorkspace();
+    const pat = (await createTestPAT(person.id, acme.id, { scope: 'mcp:read' })).token;
+    const next = await createTestOrganization({ slug: 'acme-again' });
+    await addUserToOrganization(owner.id, next.id, 'owner');
+    const { providerId, domainVerificationToken } = (await register('oidc', ownerCookie, next.id)).json;
+    idp.publishTxt(`_lobu-${providerId}.${DOMAIN}`, domainVerificationToken);
+
+    const deleted = await call('POST', '/api/auth/organization/delete', ownerCookie, { organizationId: acme.id });
+    expect(deleted.status, deleted.text).toBe(200);
+    expect(await getTestDb()`SELECT 1 FROM "ssoProvider" WHERE "organizationId" = ${acme.id}`).toHaveLength(0);
+    expect((await call('GET', '/api/auth/get-session', cookie)).json).toBeNull();
+    // The person's other workspace stays out of reach of a token Acme's sign-in could have made.
+    const exchanged = cookiesFrom((await testRequest('GET', `/api/exchange-token?token=${pat}&next=/`)).headers);
+    expect((await call('GET', '/api/side/tokens', exchanged)).status).not.toBe(200);
+
+    const verified = await call('POST', '/api/auth/sso/verify-domain', ownerCookie, { providerId });
+    expect(verified.status, verified.text).toBeLessThan(300);
+    arrived(await idp.signIn(EVE, { email: EVE.email }));
+    expect(await roleIn(EVE.email, next.id)).toBe('member');
+  });
+
   it('proves a changed domain again', async () => {
     const providerId = await setUp();
     const changed = await call('POST', '/api/auth/sso/update-provider', ownerCookie, { providerId, domain: 'victim.example.com' });
@@ -759,23 +781,26 @@ describe('concurrent provider changes', () => {
     expect(new Set(changes.map(({ status }) => status))).toEqual(new Set([200]));
   });
 
-  it('lets a sign-in finish while the workspace starts requiring it', async () => {
+  it.each([
+    ['starts requiring it', '/api/auth/sso/set-required', { required: true }, 1],
+    ['is deleted', '/api/auth/organization/delete', {}, 0],
+  ] as const)('lets a sign-in finish while the workspace %s', async (_name, path, body, sessionsLeft) => {
     await setUp();
     arrived(await idp.signIn({ subject: 'idp-olivia', email: owner.email }, { organizationSlug: 'acme' }));
-    let required: ReturnType<typeof call> | undefined;
+    let change: ReturnType<typeof call> | undefined;
     // What the sign-in callback does in one transaction: lock the provider,
     // then insert a session that refers to the workspace.
     await getTestDb().begin(async (tx) => {
       await tx`UPDATE "ssoProvider" SET "providerId" = "providerId" WHERE "organizationId" = ${acme.id}`;
-      required = call('POST', '/api/auth/sso/set-required', ownerCookie, { organizationId: acme.id, required: true });
+      change = call('POST', path, ownerCookie, { organizationId: acme.id, ...body });
       await new Promise((resolve) => setTimeout(resolve, 500));
       await tx`
         INSERT INTO session (id, "userId", token, "expiresAt", "createdAt", "updatedAt", "activeOrganizationId", "ssoProviderId")
         VALUES ('racing', ${owner.id}, 'racing', NOW() + interval '1 day', NOW(), NOW(), ${acme.id}, ${`sso-${acme.id}`})
       `;
     });
-    expect(await required).toMatchObject({ status: 200 });
-    expect(await getTestDb()`SELECT id FROM session WHERE id = 'racing'`).toHaveLength(1);
+    expect(await change).toMatchObject({ status: 200 });
+    expect(await getTestDb()`SELECT id FROM session WHERE id = 'racing'`).toHaveLength(sessionsLeft);
   });
 
   it('rechecks required sign-in after the initial update authorization', async () => {

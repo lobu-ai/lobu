@@ -132,6 +132,8 @@ failure like the 2026-10-15 500 is no longer silent.
   (`removeWorkspaceCredentials`): open sign-in links, everything stored on auth
   profiles, connector sign-ins in `account`, model provider sign-ins, and
   `agent_secrets` (which also holds chat bot tokens and connection secrets).
+  Company sign-in goes too, with the sessions it opened, so another workspace
+  can verify the same email domain.
   Auth profiles stay as empty `revoked` rows, because deleting one would delete
   its runs. App installations become `suspended`, so the same GitHub or Slack
   account can be connected to another workspace. The bot token an unfinished

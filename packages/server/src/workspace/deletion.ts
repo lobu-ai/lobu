@@ -37,6 +37,9 @@ export async function requestWorkspaceDeletion(
   },
 ): Promise<{ alreadyRequested: boolean } | null> {
   return sql.begin(async (tx) => {
+    // A company sign-in holds its provider, then refers to the workspace.
+    // Locking in the same order keeps the two from deadlocking.
+    await tx`SELECT 1 FROM "ssoProvider" WHERE "organizationId" = ${params.organizationId} FOR UPDATE`;
     const [org] = await tx<{
       id: string;
       name: string;

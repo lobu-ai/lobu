@@ -150,10 +150,11 @@ async function readSettings(sql: DbClient, organizationId: string): Promise<SsoS
  * Serializes setup changes with each other and with tokens being granted. The
  * weaker lock on the workspace lets a sign-in, which holds the provider row,
  * still insert the session that refers to the workspace.
+ * `requestWorkspaceDeletion` takes the two in the same order.
  */
 async function lockWorkspace(tx: DbClient, organizationId: string): Promise<void> {
-  await tx`SELECT 1 FROM organization WHERE id = ${organizationId} FOR NO KEY UPDATE`;
   await tx`SELECT 1 FROM "ssoProvider" WHERE "organizationId" = ${organizationId} FOR UPDATE`;
+  await tx`SELECT 1 FROM organization WHERE id = ${organizationId} FOR NO KEY UPDATE`;
 }
 
 /** What `manage` read when it decided that this request may change the provider. */
