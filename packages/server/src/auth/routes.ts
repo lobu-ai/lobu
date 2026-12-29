@@ -819,9 +819,11 @@ credentialRoutes.get('/sse-ticket', async (c) => {
  * app opens on that sign-in and no token is stored, so the person can make the
  * decisions a token may not (`isHumanDecision`). Chrome sends the cookie here
  * only where the extension has access to this site. In every other case (signed
- * out, someone else, a web session itself made from a token, or a check that
- * fails) the session token goes to `sessionStorage`, which the SPA sends as
- * `Authorization: Bearer`.
+ * out, someone else, a web session itself made from a token, a company sign-in
+ * on only one of the two, or a check that fails) the session token goes to
+ * `sessionStorage`, which the SPA sends as `Authorization: Bearer`. A company
+ * sign-in opens only its own workspace, so swapping it for the token would hide
+ * the person's others.
  */
 credentialRoutes.get('/extension-bootstrap', (c) => {
   c.header('Referrer-Policy', 'no-referrer');
@@ -926,8 +928,9 @@ credentialRoutes.get('/extension-bootstrap', (c) => {
       return r.ok ? r.json() : null;
     });
   }
-  // Whether this browser's own web sign-in belongs to the panel's person and
-  // was made by them, not exchanged from a token. Any doubt keeps the token.
+  // Whether this browser's own web sign-in belongs to the panel's person, was
+  // made by them rather than exchanged from a token, and opens the same
+  // workspaces. Any doubt keeps the token.
   function hasOwnWebSignIn(current, sessionToken) {
     var signal = current.controller.signal;
     clearTimeout(current.timer);
@@ -945,6 +948,7 @@ credentialRoutes.get('/extension-bootstrap', (c) => {
           var web = found[1];
           resolve(
             !!panel && !!web && panel.user.id === web.user.id &&
+              (panel.session.ssoProviderId || null) === (web.session.ssoProviderId || null) &&
               !String(web.session.userAgent).startsWith(${JSON.stringify(TOKEN_DERIVED_SESSION_USER_AGENT)})
           );
         })

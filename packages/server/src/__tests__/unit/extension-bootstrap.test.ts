@@ -87,7 +87,7 @@ type Request = ReturnType<typeof harness>['requests'][number];
 function success(request: Request) {
   request.resolve({ ok: true, json: async () => ({ session_token: 'synthetic-session' }) });
 }
-const signIn = (userId: string, userAgent: string | null = 'Mozilla/5.0') => ({ user: { id: userId }, session: { userAgent } });
+const signIn = (userId: string, userAgent: string | null = 'Mozilla/5.0', ssoProviderId: string | null = null) => ({ user: { id: userId }, session: { userAgent, ssoProviderId } });
 /** Answer the two sign-in reads: the panel's own session, then the browser's. */
 function answerSignIns(requests: Request[], web: unknown, panel: unknown = signIn('alex', TOKEN_DERIVED_SESSION_USER_AGENT)) {
   const reads = requests.slice(-2);
@@ -182,6 +182,8 @@ describe('extension bootstrap', () => {
     ['someone else is signed in on the web', signIn('sam')],
     ['the web session came from a token', signIn('alex', TOKEN_DERIVED_SESSION_USER_AGENT)],
     ['the web session came from an access token', signIn('alex', tokenDerivedSessionUserAgent('pat:7'))],
+    // It opens the company's workspace alone; the token may open others too.
+    ['the web session is a company sign-in', signIn('alex', 'Mozilla/5.0', 'sso-acme')],
   ];
   for (const [name, web] of notTheirWebSignIn) {
     it(`keeps the panel token when ${name}`, async () => {
@@ -194,6 +196,24 @@ describe('extension bootstrap', () => {
       expect(h.storage.get('owletto.session_token')).toBe('synthetic-session');
     });
   }
+
+  it('uses a company web sign-in only for a panel that has the same one', async () => {
+    const panel = signIn('alex', TOKEN_DERIVED_SESSION_USER_AGENT, 'sso-acme');
+    for (const [web, keepsToken] of [
+      [signIn('alex', 'Mozilla/5.0', 'sso-acme'), false],
+      // Acme may require its own sign-in, and this one would not open it.
+      [signIn('alex'), true],
+      [signIn('alex', 'Mozilla/5.0', 'sso-other'), true],
+    ] as const) {
+      const h = harness();
+      success(h.requests[0]);
+      await flush();
+      answerSignIns(h.requests, web, panel);
+      await flush();
+      expect(h.redirects).toEqual(['/#worker=synthetic-worker']);
+      expect(h.storage.has('owletto.session_token')).toBe(keepsToken);
+    }
+  });
 
   it('keeps the panel token when the sign-ins cannot be compared', async () => {
     const failed = harness();
