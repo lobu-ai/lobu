@@ -278,3 +278,39 @@ describe('extensionNetworkSync', () => {
     expect(actions).toContain('close_tab');
   });
 });
+
+describe('extensionNetworkSync body cap', () => {
+  test('counts a truncated body instead of parsing the cut JSON', async () => {
+    const full = JSON.stringify({
+      data: { home: { home_timeline_urt: { instructions: [{ entries: [] }] } } },
+    });
+    const cut: InterceptedResponse = {
+      url: 'https://x.com/i/api/graphql/hash/HomeLatestTimeline',
+      status: 200,
+      mime: 'application/json',
+      body: full.slice(0, 20),
+      base64_encoded: false,
+      truncated: true,
+      ts: Date.now(),
+    };
+    const { dispatcher } = makeDispatcher({ drainQueues: [[cut]] });
+    let parsed = 0;
+    const result = await extensionNetworkSync({
+      dispatcher,
+      config: {
+        interceptPatterns: [{ regex: 'HomeLatestTimeline' }],
+        maxScrolls: 0,
+        responseTimeoutMs: 0,
+      },
+      url: 'https://x.com/home',
+      parseResponse: () => {
+        parsed++;
+        return [];
+      },
+    });
+    expect(parsed).toBe(0);
+    expect(result.apiCallCount).toBe(1);
+    expect(result.truncatedCount).toBe(1);
+    expect(result.unparsableCount).toBe(0);
+  });
+});

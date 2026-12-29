@@ -3207,3 +3207,43 @@ describe("prepare_reply handoff banner", () => {
 		expect(expr).toContain("root.remove()");
 	});
 });
+
+describe("XConnector home_feed capture limits", () => {
+	/** The real x.com/home response, cut the way the extension cuts it. */
+	function truncatedHomeBrowser() {
+		const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
+		const full = `{"data":{"home":{"home_timeline_urt":{"instructions":[{"entries":[${"{},".repeat(200)}{}]}]}}}}`;
+		return {
+			calls,
+			dispatch: async (action: string, input: Record<string, unknown>) => {
+				calls.push({ action, input });
+				return {
+					tab_id: 1,
+					result: {
+						responses: [
+							{
+								url: "https://x.com/i/api/graphql/synthetic-hash/HomeLatestTimeline?variables=%7B%7D",
+								body: full.slice(0, 512),
+								truncated: true,
+							},
+						],
+					},
+				};
+			},
+		};
+	}
+
+	test("asks for a body cap the home timeline fits in", async () => {
+		const browser = homeTimelineBrowser([]);
+		await syncHomeFeed(browser);
+		// The capture's body cap travels on the action that opens the page.
+		const start = browser.calls.find((call) => call.action === "navigate");
+		expect(start?.input.max_body_bytes).toBeGreaterThanOrEqual(4 * 1024 * 1024);
+	});
+
+	test("a body cut at the cap says so instead of blaming the shape", async () => {
+		await expect(syncHomeFeed(truncatedHomeBrowser())).rejects.toThrow(
+			/cut at the \d+-byte capture limit/,
+		);
+	});
+});

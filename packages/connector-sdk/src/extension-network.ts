@@ -113,6 +113,15 @@ export interface ExtensionNetworkResult<TItem> {
   items: TItem[];
   apiCallCount: number;
   backend: 'extension';
+  /**
+   * Matching responses the extension had to cut at `max_body_bytes`. A
+   * truncated body is not parseable, so it never reaches `parseResponse`:
+   * counting it separately keeps "the page sent something too big" from
+   * reading as "the page sent nothing".
+   */
+  truncatedCount: number;
+  /** Matching responses whose body was not JSON. */
+  unparsableCount: number;
 }
 
 // ── Main entrypoint ───────────────────────────────────────────────────────
@@ -153,6 +162,8 @@ export async function extensionNetworkSync<TItem>(opts: {
   const cfg = { ...DEFAULT_CONFIG, ...opts.config };
   const items: TItem[] = [];
   let apiCallCount = 0;
+  let truncatedCount = 0;
+  let unparsableCount = 0;
   // Threaded through every dispatched action's input so the extension's
   // per-run allowedOrigins gate (apps/chrome/background.js reads from
   // run.config or action_input) blocks anything off-host. Omitted from the
@@ -258,7 +269,13 @@ export async function extensionNetworkSync<TItem>(opts: {
       prev = items.length;
     }
 
-    return { items, apiCallCount, backend: 'extension' };
+    return {
+      items,
+      apiCallCount,
+      backend: 'extension',
+      truncatedCount,
+      unparsableCount,
+    };
   } finally {
     await safeStop(opts.dispatcher, sessionId);
     await safeCloseTab(opts.dispatcher, tabId);
@@ -281,10 +298,21 @@ export async function extensionNetworkSync<TItem>(opts: {
         // Skip binary bodies — connectors using this helper want JSON.
         continue;
       }
+      if (resp.truncated) {
+        // The extension cuts a body above max_body_bytes, so this response can
+        // never parse. Say so instead of reporting a missing/unknown shape.
+        truncatedCount++;
+        sdkLogger.warn(
+          { url: resp.url, bodyLen: resp.body?.length ?? 0 },
+          '[ExtensionNetwork] body truncated at max_body_bytes, skipped'
+        );
+        continue;
+      }
       let json: unknown;
       try {
         json = JSON.parse(resp.body);
       } catch {
+        unparsableCount++;
         sdkLogger.warn(
           { url: resp.url, bodyLen: resp.body?.length ?? 0 },
           '[ExtensionNetwork] non-JSON intercepted body, skipped'

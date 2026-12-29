@@ -2979,6 +2979,13 @@ async function syncDirectMessagesViaExtension(
 const X_HOME_MIN_TEXT_LENGTH = 5;
 
 /**
+ * The home timeline response is the largest X sends: one response carries
+ * about 34 posts with their authors, entities and media. The capture's 1 MiB
+ * default cuts it mid-JSON, which is unreadable, so this feed asks for room.
+ */
+const X_HOME_MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+/**
  * Personalized home timeline, read from the timeline response x.com/home loads
  * for itself. The rendered page is no source for this: X leaves avatars out of
  * a background tab and never renders quote counts.
@@ -2990,6 +2997,8 @@ async function syncHomeFeedViaExtension(
 ): Promise<XSyncPage> {
 	const maxPosts = readScrollBudget(config, { defaultMax: 10, cap: 30 });
 	let recognized = false;
+	let parsedJsonResponses = 0;
+	const responseShapes = new Set<string>();
 	const result = await extensionNetworkSync<XTweet>({
 		dispatcher: requireXBrowser(ctx),
 		config: {
@@ -2998,9 +3007,14 @@ async function syncHomeFeedViaExtension(
 			// The first response holds more posts than the largest budget.
 			maxScrolls: 0,
 			responseTimeoutMs: 8000,
+			maxBodyBytes: X_HOME_MAX_BODY_BYTES,
 		},
 		url: "https://x.com/home",
 		parseResponse: (_url, json) => {
+			parsedJsonResponses += 1;
+			if (responseShapes.size < X_RESPONSE_SHAPE_MAX_SAMPLES) {
+				responseShapes.add(summarizeXResponseShape(json));
+			}
 			const data = (json as any)?.data;
 			const instructions =
 				data?.home?.home_timeline_urt?.instructions ??
@@ -3012,8 +3026,23 @@ async function syncHomeFeedViaExtension(
 		checkAuth: assertXPageOpen,
 	});
 	if (!recognized) {
+		if (result.apiCallCount === 0) {
+			throw new Error(
+				`X home timeline captured no matching GraphQL responses (pattern=${X_HOME_INTERCEPT_PATTERN})`,
+			);
+		}
+		if (parsedJsonResponses === 0) {
+			if (result.truncatedCount > 0) {
+				throw new Error(
+					`X home timeline response was cut at the ${X_HOME_MAX_BODY_BYTES}-byte capture limit before it could be read (captured ${result.apiCallCount}, truncated ${result.truncatedCount})`,
+				);
+			}
+			throw new Error(
+				`X home timeline captured ${result.apiCallCount} matching response(s), but none contained parseable JSON`,
+			);
+		}
 		throw new Error(
-			`X home timeline captured ${result.apiCallCount} matching response(s) but no recognizable timeline (pattern=${X_HOME_INTERCEPT_PATTERN})`,
+			`X home timeline captured ${result.apiCallCount} matching response(s) and parsed ${parsedJsonResponses} JSON response(s), but found no recognizable timeline (keys=${Array.from(responseShapes).join("|")}; pattern=${X_HOME_INTERCEPT_PATTERN})`,
 		);
 	}
 

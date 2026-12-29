@@ -233,6 +233,7 @@ export function connectorSdkMock() {
       parseResponse: (url: string, json: unknown) => unknown[];
       config?: {
         maxScrolls?: number;
+        maxBodyBytes?: number;
         interceptPatterns?: Array<string | { regex: string; flags?: string }>;
       };
       triggerNextPage?: (
@@ -249,6 +250,9 @@ export function connectorSdkMock() {
       const observation = await opts.dispatcher.dispatch('navigate', {
         network_intercept: true,
         url: opts.url,
+        ...(opts.config?.maxBodyBytes === undefined
+          ? {}
+          : { max_body_bytes: opts.config.maxBodyBytes }),
       });
       // The extension buffers only responses whose URL matches a regex
       // intercept pattern; responses without a URL stand for matched ones.
@@ -261,19 +265,28 @@ export function connectorSdkMock() {
         regexes.some((regex) => regex.test(response.url as string));
       const responses = (
         (observation?.result as {
-          responses?: Array<{ body?: string; url?: string }>;
+          responses?: Array<{ body?: string; url?: string; truncated?: boolean }>;
         })?.responses ?? []
       ).filter(intercepted);
       const items: unknown[] = [];
       let apiCallCount = responses.length;
+      let truncatedCount = 0;
+      let unparsableCount = 0;
       for (const response of responses) {
         if (!response.body) continue;
-        items.push(
-          ...opts.parseResponse(
-            response.url ?? opts.url,
-            JSON.parse(response.body) as unknown,
-          ),
-        );
+        // The extension cuts a body above max_body_bytes, so it never parses.
+        if (response.truncated) {
+          truncatedCount++;
+          continue;
+        }
+        let json: unknown;
+        try {
+          json = JSON.parse(response.body) as unknown;
+        } catch {
+          unparsableCount++;
+          continue;
+        }
+        items.push(...opts.parseResponse(response.url ?? opts.url, json));
       }
       // This stub models response parsing and custom pagination only. It does not
       // model the real SDK's checkAuth or responseTimeoutMs semantics.
@@ -305,6 +318,8 @@ export function connectorSdkMock() {
         items,
         backend: 'extension-network',
         apiCallCount,
+        truncatedCount,
+        unparsableCount,
       };
     },
     createHttpClient,
