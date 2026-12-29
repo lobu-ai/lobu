@@ -1376,17 +1376,21 @@ export async function handleExecute(
 	const turnOrigin = await operationTurnOrigin(ctx);
 	const patPrincipalId = ctx.appPrincipalId?.startsWith("pat:") ? ctx.appPrincipalId : null;
 	const requestTitle = normalizeMcpConversationTitle(ctx.sdkInvocation?.title ?? "") || null;
-	runMetadata = {
-		...runMetadata,
-		...(requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: requestTitle } : {}),
+	// Who asks and what policy found out: a run's claim decides again from these alone.
+	const policyMetadata = (classify: PolicyClassifyLookup, code: PolicyCodeLookup) => ({
 		...(patPrincipalId ? { [POLICY_PAT_PRINCIPAL_METADATA_KEY]: patPrincipalId } : {}),
 		...(person ? { [POLICY_PERSON_METADATA_KEY]: true } : {}),
 		...(personId ? { [POLICY_PERSON_ID_METADATA_KEY]: personId } : {}),
 		...(conversation ? { [POLICY_CONVERSATION_METADATA_KEY]: conversation } : {}),
 		...(classify.results.length > 0 ? { [POLICY_CLASSIFY_METADATA_KEY]: classify.results } : {}),
 		...(code.results.length > 0 ? { [POLICY_CODE_METADATA_KEY]: latestPolicyCodeResults(code.results) } : {}),
-		approval_notification: notificationContext,
 		source_attribution: requestSourceAttribution(ctx),
+	});
+	runMetadata = {
+		...runMetadata,
+		...(requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: requestTitle } : {}),
+		...policyMetadata(classify, code),
+		approval_notification: notificationContext,
 		...(turnOrigin ? { turn_origin: turnOrigin } : {}),
 	};
 	if (connection.connector_manifest_backed && connection.device_platform === 'chrome-extension') {
@@ -1495,13 +1499,14 @@ export async function handleExecute(
 			inputSchema: operation.input_schema,
 			input,
 		}, { principalKind: actor.kind, principalId: actor.id, userId: activation ? visibilityUserId : ctx.userId });
-		const pictureRead = replay || !executesOnDevice ? null : reviewPictureRead(connection.connector_key, target, input);
+		const pictureRead = replay || !executesOnDevice || deviceAccess !== "run" ? null : reviewPictureRead(connection.connector_key, target, input);
 		const pictureOperation = pictureRead
 			&& (await getOperationForConnection(ctx.organizationId, connection.id, pictureRead.operationKey))?.operation;
+		const pictureClassify: PolicyClassifyLookup = { live: true, results: [] };
+		const pictureCode = pictureRead && codeLookup(pictureRead.operationKey, pictureRead.input);
 		// A requester who may not take this picture without asking must not get one taken either.
-		const mayTakePicture = pictureRead && pictureOperation && !validateOperationInput(pictureOperation, pictureRead.input)
-			&& runsWithoutHold((await policyFor(pictureOperation, pictureRead.input, { live: true, results: [] },
-				codeLookup(pictureOperation.operation_key, pictureRead.input))).effect);
+		const mayTakePicture = pictureCode && pictureOperation && !validateOperationInput(pictureOperation, pictureRead.input)
+			&& runsWithoutHold((await policyFor(pictureOperation, pictureRead.input, pictureClassify, pictureCode)).effect);
 		const picture = mayTakePicture
 			? await takeReviewPicture({
 				organizationId: ctx.organizationId,
@@ -1515,7 +1520,7 @@ export async function handleExecute(
 				createdByUserId: ctx.userId,
 				automationId: ctx.actingAutomationId,
 				parentRunId: ctx.actingRunId,
-				runMetadata: { source_attribution: requestSourceAttribution(ctx) },
+				runMetadata: policyMetadata(pictureClassify, pictureCode),
 			}, ctx.abortSignal)
 			: null;
 		const { ownerSlug: orgSlug, baseUrl } = await getOrgUrlContext(ctx);
