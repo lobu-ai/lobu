@@ -132,10 +132,12 @@ export async function inheritEventAccess(
   }
 
   const resources = [...held.resources, ...sources.resources];
-  // The stamped-resource branch replaces the fallback chat ownership rule.
-  // A private replacement may retain an old chat as a separate requirement.
-  if (sources.chats.size || parent?.owner_only_chat || (predecessor?.owner_only_chat && !sources.connections.size)) {
-    if (resources.length || (entityIds.length && (await sql`
+  // A private replacement can inherit its source's own resources alongside
+  // the old chat gate. Never let the draft itself replace that gate with a group.
+  const currentChat = sources.chats.size > 0 || parent?.owner_only_chat;
+  if (currentChat || predecessor?.owner_only_chat) {
+    const unsafeMix = resources.length > 0 && (currentChat || !sources.connections.size);
+    if (unsafeMix || (entityIds.length && (await sql`
       SELECT 1 FROM entities r JOIN entity_types et ON et.id = r.entity_type_id
         AND et.organization_id = r.organization_id AND et.slug = '$resource'
       WHERE r.organization_id = ${organizationId} AND r.id = ANY(${pgBigintArray(entityIds)}::bigint[])

@@ -400,13 +400,40 @@ describe('Automation event output entity_ids', () => {
       expect(await canRead(h.workspace.member, await digest(h, 'Digest of a group chat'))).toBe(true);
     });
 
-    it('keeps private content private when the output replaces one made from a chat', async () => {
+    it.each([
+      { threaded: false, explicitStamp: false },
+      { threaded: false, explicitStamp: true },
+      { threaded: true, explicitStamp: false },
+      { threaded: true, explicitStamp: true },
+    ])('protects an owner-only chat across revisions (threaded: $threaded, explicit stamp: $explicitStamp)', async ({ threaded, explicitStamp }) => {
       const h = await setup(keyed);
       const chat = await addChat(h);
-      await digest(h, 'Digest of a chat');
+      if (threaded) {
+        const parent = await addEvent(h, chat);
+        await completeRun(h, { risks: [{
+          content: 'Digest of a chat', metadata: { topic: 'digest' }, parent_event_id: parent.id,
+        }] });
+      } else {
+        await digest(h, 'Digest of a chat');
+      }
       await closeWindow(h, chat);
-      const connection = await addSource(h, 'private', [await addGroup(h)]);
-      const id = await digest(h, 'Digest of a private group');
+      const group = await addGroup(h);
+      const connection = await addSource(h, 'private', explicitStamp ? [] : [group]);
+      await h.sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
+      const revise = () => completeRun(h, { risks: [{
+        content: 'Digest of a private group', metadata: { topic: 'digest' },
+        ...(explicitStamp ? { entity_ids: [h.bound.id, group] } : {}),
+      }] });
+      if (explicitStamp) {
+        const original = await outputRows(h);
+        await expect(revise()).rejects.toMatchObject({ httpStatus: 409 });
+        expect(await outputRows(h)).toEqual(original);
+        return;
+      }
+      await revise();
+      const id = (await outputRows(h)).at(-1)!.id;
+      const [row] = await h.sql`SELECT connection_id FROM events WHERE id = ${id}`;
+      expect(Number(row.connection_id)).toBe(threaded ? chat : connection);
       expect(await canRead(h.workspace.owner, id)).toBe(true);
       expect(await canRead(h.workspace.member, id)).toBe(false);
       await share(h, connection);
