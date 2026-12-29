@@ -628,26 +628,34 @@ function nameKey(name: string): string {
 	return key || name.trim();
 }
 
-/** The slugs a scope may take, best first. */
-function derivedSlugCandidates(scope: DerivedSlugScope): {
-	candidates: string[];
-	/** Only this name produces it. Null when `slugify` kept every letter. */
-	ownSlug: string | null;
-} {
-	const baseSlug = scope.liveCollision === "reject" ? slugify(scope.name) : scope.baseSlug;
-	const key = scope.liveCollision === "reject" ? nameKey(scope.name) : baseSlug;
-	const ownSlug =
-		key === baseSlug
-			? null
-			: `${baseSlug || "record"}-${createHash("sha256").update(key).digest("hex").slice(0, 8)}`;
-	const candidates = [baseSlug, ownSlug].filter((slug): slug is string => !!slug);
-	const stem = ownSlug ?? baseSlug;
-	for (let n = 2; candidates.length < DERIVED_SLUG_ATTEMPTS; n++) candidates.push(`${stem}-${n}`);
-	return { candidates, ownSlug };
+function numberedSlugs(stem: string): string[] {
+	return Array.from({ length: DERIVED_SLUG_ATTEMPTS }, (_, i) => (i === 0 ? stem : `${stem}-${i + 1}`));
+}
+
+/** The slugs a scope may take, best first, and every slug a namesake may hold. */
+function derivedSlugCandidates(scope: DerivedSlugScope): { candidates: string[]; family: string[] } {
+	if (scope.liveCollision === "suffix") {
+		const candidates = numberedSlugs(scope.baseSlug);
+		return { candidates, family: candidates };
+	}
+	const baseSlug = slugify(scope.name);
+	const key = nameKey(scope.name);
+	const shared = numberedSlugs(baseSlug);
+	if (key === baseSlug) return { candidates: shared, family: shared };
+	// `slugify` dropped letters, so other names share the base: past it, use
+	// slugs only this name produces.
+	const hash = createHash("sha256").update(key).digest("hex").slice(0, 8);
+	const own = numberedSlugs(`${baseSlug || "record"}-${hash}`);
+	return {
+		candidates: baseSlug ? [baseSlug, ...own] : own,
+		// A record can hold a numbered or empty slug it was given before names
+		// were compared.
+		family: [...shared, ...own],
+	};
 }
 
 /**
- * Find a free candidate or a live namesake the caller must reject.
+ * Find a free candidate or a live collision the caller must reject.
  * `entities_slug_parent_unique` includes tombstones, so derived slugs skip
  * them, and skip a live record whose different name merely slugifies the same.
  * Null when every readable candidate is taken and may be skipped.
@@ -658,41 +666,31 @@ async function pickDerivedSlug(
 	from: number,
 	excludeEntityId: number | null,
 ): Promise<{ slug: string; attempt: number } | null> {
-	const { candidates, ownSlug } = derivedSlugCandidates(scope);
-	const findHolder = async (slug: string) => {
-		const rows = await tx<{ live: boolean; name: string }>`
-      SELECT (deleted_at IS NULL) AS live, name FROM entities
-      WHERE organization_id = ${scope.organizationId}
-        AND COALESCE(parent_id, 0) = ${scope.parentId ?? 0}
-        AND slug = ${slug}
-        AND id IS DISTINCT FROM ${excludeEntityId}
-    `;
-		return rows[0];
-	};
-	const isNamesake = (holder: { live: boolean; name: string }) =>
-		scope.liveCollision === "reject" &&
-		holder.live &&
-		// A holder whose own name does not lead here was given this slug
-		// explicitly, which claims it whatever the record is called.
-		(slugify(holder.name) !== slugify(scope.name) || nameKey(holder.name) === nameKey(scope.name));
-
-	for (let attempt = from; attempt <= candidates.length; attempt++) {
-		const slug = candidates[attempt - 1] as string;
-		const holder = await findHolder(slug);
-		if (holder) {
-			if (isNamesake(holder)) return { slug, attempt };
-			continue;
-		}
-		if (ownSlug && slug !== ownSlug) {
-			// The shared slug is free again, but a namesake may still hold its own.
-			const namesake = await findHolder(ownSlug);
-			if (namesake && isNamesake(namesake)) {
-				return { slug: ownSlug, attempt: candidates.indexOf(ownSlug) + 1 };
-			}
-		}
-		return { slug, attempt };
+	const { candidates, family } = derivedSlugCandidates(scope);
+	const holders = await tx<{ slug: string; name: string; live: boolean }>`
+    SELECT slug, name, (deleted_at IS NULL) AS live FROM entities
+    WHERE organization_id = ${scope.organizationId}
+      AND COALESCE(parent_id, 0) = ${scope.parentId ?? 0}
+      AND slug = ANY(${pgTextArray(family)}::text[])
+      AND id IS DISTINCT FROM ${excludeEntityId}
+  `;
+	if (scope.liveCollision === "reject") {
+		const baseSlug = slugify(scope.name);
+		const key = nameKey(scope.name);
+		const duplicate = holders.find(
+			(holder) =>
+				holder.live &&
+				(slugify(holder.name) === baseSlug
+					? nameKey(holder.name) === key
+					: // Its own name does not lead here, so it was given this slug
+						// explicitly. That claims the address whatever it is called.
+						holder.slug === baseSlug),
+		);
+		if (duplicate) return { slug: duplicate.slug, attempt: from };
 	}
-	return null;
+	const taken = new Set(holders.map((holder) => holder.slug));
+	const free = candidates.findIndex((slug, i) => i >= from - 1 && !taken.has(slug));
+	return free === -1 ? null : { slug: candidates[free] as string, attempt: free + 1 };
 }
 
 /**

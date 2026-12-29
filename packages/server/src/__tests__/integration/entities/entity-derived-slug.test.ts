@@ -194,6 +194,46 @@ describe('derived entity slugs and tombstones', () => {
     await expect(create('Договор 5')).rejects.toThrow('Entity already exists with this name');
   });
 
+  it.each([
+    ['合同', ''],
+    ['Gül', 'g-l-2'],
+  ])('rejects a second %s when the first still has its old slug "%s"', async (name, slug) => {
+    const { org, user, ctx } = await seedOwnerContext({ orgName: 'Old slug org' });
+    const old = await createTestEntity({ name, organization_id: org.id });
+    await getTestDb()`UPDATE entities SET slug = ${slug} WHERE id = ${old.id}`;
+    const other = await createTestEntity({ name: 'Placeholder', organization_id: org.id });
+
+    await expect(
+      createEntity({ entity_type: 'brand', name, organization_id: org.id, created_by: user.id })
+    ).rejects.toThrow('Entity already exists with this name');
+    await expect(updateEntity(other.id, { name }, env, ctx)).rejects.toMatchObject({
+      code: '23505',
+    });
+  });
+
+  it.each(['5', 'Договор 5'])(
+    'rejects a second %s after the shared slug is free again',
+    async (name) => {
+      const { org, user, ctx } = await seedOwnerContext({ orgName: 'Freed slug org' });
+      await createTestEntity({ name: 'Seed', organization_id: org.id });
+      const create = (value: string) =>
+        createEntity({
+          entity_type: 'brand',
+          name: value,
+          organization_id: org.id,
+          created_by: user.id,
+        });
+      const school = await create('Школа 5');
+      // The first one leaves a tombstone, so the live one holds a numbered slug.
+      const gone = await create(name);
+      await deleteEntity(gone.id, false, env, ctx);
+      await create(name);
+
+      await updateEntity(school.id, { name: 'Library' }, env, ctx);
+      await expect(create(name)).rejects.toThrow('Entity already exists with this name');
+    }
+  );
+
   it('keeps an explicit slug claimed whatever its record is called', async () => {
     const { org, user } = await seedOwnerContext({ orgName: 'Claimed slug org' });
     await createTestEntity({ name: 'Seed', organization_id: org.id });
