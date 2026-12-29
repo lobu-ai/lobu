@@ -667,6 +667,12 @@ async function pickDerivedSlug(
 	excludeEntityId: number | null,
 ): Promise<{ slug: string; attempt: number } | null> {
 	const { candidates, family } = derivedSlugCandidates(scope);
+	if (scope.liveCollision === "reject") {
+		// Namesakes can take different slugs, which the unique index allows, so
+		// writers of names that share a slug take turns until they commit.
+		const lockKey = `entity-slug:${scope.organizationId}:${scope.parentId ?? 0}:${slugify(scope.name)}`;
+		await tx`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+	}
 	const holders = await tx<{ slug: string; name: string; live: boolean }>`
     SELECT slug, name, (deleted_at IS NULL) AS live FROM entities
     WHERE organization_id = ${scope.organizationId}
@@ -696,7 +702,7 @@ async function pickDerivedSlug(
 /**
  * Insert an entity whose slug the platform derives (not one a caller chose),
  * skipping tombstones and, for cosmetic slugs, live holders. The probe is
- * advisory; the unique index stays the arbiter. Savepoints let cosmetic slugs
+ * advisory; the unique index stays the arbiter of one slug. Savepoints let cosmetic slugs
  * retry concurrent collisions without aborting the caller's transaction.
  * Once readable suffixes run out, `fallbackSlug` is the last attempt;
  * without one, it fails.
@@ -714,7 +720,6 @@ export async function insertEntityRowWithDerivedSlug(params: {
 			insertEntityRow({ tx: sp, row: await params.validate(sp, slug) }),
 		);
 	let from = 1;
-	let refusedSlug: string | null = null;
 	for (;;) {
 		const picked = await pickDerivedSlug(tx, scope, from, null);
 		if (!picked) break;
@@ -722,13 +727,8 @@ export async function insertEntityRowWithDerivedSlug(params: {
 			return await insertWithSlug(picked.slug);
 		} catch (err) {
 			if (!isUniqueViolation(err, "entities_slug_parent_unique")) throw err;
-			if (scope.liveCollision === "reject") {
-				// Look again at who won: a namesake offers the same slug and is a
-				// duplicate; a different name sharing it leaves the next one free.
-				if (picked.slug === refusedSlug) throw err;
-				refusedSlug = picked.slug;
-				continue;
-			}
+			// The slug belongs to a live namesake, or was just claimed explicitly.
+			if (scope.liveCollision === "reject") throw err;
 			from = picked.attempt + 1;
 		}
 	}

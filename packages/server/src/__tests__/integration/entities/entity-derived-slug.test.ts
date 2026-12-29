@@ -171,6 +171,24 @@ describe('derived entity slugs and tombstones', () => {
     expect(new Set(created.map((row) => row.slug)).size).toBe(3);
   });
 
+  it('rejects creating a name another record is just being renamed to', async () => {
+    const { org, user, ctx } = await seedOwnerContext({ orgName: 'Rename race org' });
+    await createTestEntity({ name: 'Seed', organization_id: org.id });
+    const data = { entity_type: 'brand', organization_id: org.id, created_by: user.id };
+    const school = await createEntity({ ...data, name: 'Школа 5' });
+
+    let creating: Promise<unknown> | undefined;
+    await getTestDb().begin(async (tx) => {
+      await updateEntity(school.id, { name: 'Договор 5' }, env, ctx, { sql: tx });
+      creating = createEntity({ ...data, name: 'Договор 5' }).catch((error) => error);
+      // Uncommitted, so the create still sees the old name unless it waits.
+      await Promise.race([creating, new Promise((resolve) => setTimeout(resolve, 500))]);
+    });
+    expect(await creating).toMatchObject({
+      message: 'Entity already exists with this name or unique field',
+    });
+  });
+
   it('renames between names that share a slug, and still rejects a namesake', async () => {
     const { org, user, ctx } = await seedOwnerContext({ orgName: 'Rename letters org' });
     const other = await createTestEntity({ name: 'Placeholder', organization_id: org.id });
