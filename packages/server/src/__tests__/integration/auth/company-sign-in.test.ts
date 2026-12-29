@@ -803,6 +803,23 @@ describe('concurrent provider changes', () => {
     expect(await getTestDb()`SELECT id FROM session WHERE id = 'racing'`).toHaveLength(sessionsLeft);
   });
 
+  it('lets an app refresh its token while the workspace is deleted', async () => {
+    const { person } = await employeeWithOwnWorkspace();
+    const { client_id: clientId } = await createTestOAuthClient();
+    await createTestAccessToken(person.id, acme.id, clientId, { scope: 'mcp:read' });
+    let deleted: ReturnType<typeof call> | undefined;
+    // What a refresh does in one transaction: lock the registration, then
+    // insert a token that refers to the workspace.
+    await getTestDb().begin(async (tx) => {
+      await tx`SELECT 1 FROM oauth_clients WHERE id = ${clientId} FOR UPDATE`;
+      deleted = call('POST', '/api/auth/organization/delete', ownerCookie, { organizationId: acme.id });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await tx`SELECT 1 FROM organization WHERE id = ${acme.id} FOR KEY SHARE`;
+    });
+    expect(await deleted).toMatchObject({ status: 200 });
+    expect(await getTestDb()`SELECT 1 FROM oauth_tokens WHERE client_id = ${clientId} AND revoked_at IS NULL`).toHaveLength(0);
+  });
+
   it('rechecks required sign-in after the initial update authorization', async () => {
     await setUp();
     arrived(await idp.signIn({ subject: 'idp-olivia', email: owner.email }, { organizationSlug: 'acme' }));

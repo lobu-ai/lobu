@@ -30,7 +30,7 @@ import type { RequestSession } from '../organization-delete';
 import { recordAccessTokenEvent } from '../tokens';
 import { ssoProviderIdOf, workspaceOfSsoProvider } from './access';
 import { emailDomain } from './login';
-import { deleteCompanySignIn, revokeTokens } from './removal';
+import { deleteCompanySignIn, lockWorkspace, revokeTokens } from './removal';
 
 const REGISTER_PATH = '/sso/register';
 const UPDATE_PATH = '/sso/update-provider';
@@ -144,17 +144,6 @@ async function readSettings(sql: DbClient, organizationId: string): Promise<SsoS
     WHERE p."organizationId" = ${organizationId}
   `;
   return row ?? null;
-}
-
-/**
- * Serializes setup changes with each other and with tokens being granted. The
- * weaker lock on the workspace lets a sign-in, which holds the provider row,
- * still insert the session that refers to the workspace.
- * `requestWorkspaceDeletion` takes the two in the same order.
- */
-async function lockWorkspace(tx: DbClient, organizationId: string): Promise<void> {
-  await tx`SELECT 1 FROM "ssoProvider" WHERE "organizationId" = ${organizationId} FOR UPDATE`;
-  await tx`SELECT 1 FROM organization WHERE id = ${organizationId} FOR NO KEY UPDATE`;
 }
 
 /** What `manage` read when it decided that this request may change the provider. */

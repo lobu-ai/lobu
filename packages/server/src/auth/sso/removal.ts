@@ -6,6 +6,17 @@ import type { AuditedAccessToken } from '../tokens';
 import { ssoProviderIdOf } from './access';
 
 /**
+ * Serializes changes to company sign-in with each other and with tokens being
+ * granted. A sign-in locks the provider and then refers to the workspace, and an
+ * app's token refresh does the same with its registration, so the provider comes
+ * first and the lock on the workspace is one that still lets both refer to it.
+ */
+export async function lockWorkspace(tx: DbClient, organizationId: string): Promise<void> {
+  await tx`SELECT 1 FROM "ssoProvider" WHERE "organizationId" = ${organizationId} FOR UPDATE`;
+  await tx`SELECT 1 FROM organization WHERE id = ${organizationId} FOR NO KEY UPDATE`;
+}
+
+/**
  * End the access that apps and personal tokens have to a workspace, for these
  * people or for everyone. Returns the personal tokens, to record once committed.
  */
@@ -36,8 +47,8 @@ export async function revokeTokens(tx: DbClient, organizationId: string, userIds
 
 /**
  * Delete the provider, the sessions it opened (by cascade), its people's
- * accounts with it and their tokens for the workspace. The caller holds the
- * provider and the workspace. Returns the personal tokens it revoked.
+ * accounts with it and their tokens for the workspace. Call it under
+ * `lockWorkspace`. Returns the personal tokens it revoked.
  */
 export async function deleteCompanySignIn(tx: DbClient, organizationId: string): Promise<AuditedAccessToken[]> {
   const providerId = ssoProviderIdOf(organizationId);

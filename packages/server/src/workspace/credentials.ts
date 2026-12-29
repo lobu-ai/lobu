@@ -5,7 +5,6 @@
  * erase repeats the one part no organization key reaches (`account` rows).
  */
 
-import { deleteCompanySignIn } from '../auth/sso/removal';
 import type { DbClient } from '../db/client';
 
 /**
@@ -32,9 +31,6 @@ export async function removeWorkspaceCredentials(
   tx: DbClient,
   organizationId: string,
 ): Promise<void> {
-  // This also ends its claim on the email domain, so another workspace can
-  // verify it.
-  await deleteCompanySignIn(tx, organizationId);
   // Open sign-in links hold the PKCE verifier and are what a callback claims.
   await tx`DELETE FROM connect_tokens WHERE organization_id = ${organizationId}`;
   // Lock every profile, including one that is already blank: a write to it may
