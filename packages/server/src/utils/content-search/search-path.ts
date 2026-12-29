@@ -304,8 +304,14 @@ const QUERY_WORD_FREQUENCY_SQL = `
     FROM unnest($1::text[]) AS t(token)
   )
   SELECT w.token, to_json(w.lexemes) AS lexemes,
-    (SELECT max(e.freq) FROM stats, unnest(stats.elems, stats.freqs) AS e(elem, freq)
-      WHERE e.elem = ANY(w.lexemes)) AS frequency,
+    -- A word's spellings are separate elements, so their matches add up. Those
+    -- missing from the list count together once, as in selectCandidateWords.
+    (SELECT sum(e.freq) + CASE WHEN count(e.freq) < count(*)
+        THEN min(stats.freqs[cardinality(stats.elems) + 1]) / 2 ELSE 0 END
+      FROM stats CROSS JOIN unnest(w.lexemes) AS l(lexeme)
+      LEFT JOIN LATERAL (
+        SELECT freq FROM unnest(stats.elems, stats.freqs) AS s(elem, freq) WHERE s.elem = l.lexeme
+      ) e ON true) AS frequency,
     -- tsvector element frequencies are followed by their minimum and maximum.
     (SELECT stats.freqs[cardinality(stats.elems) + 1] FROM stats) AS floor_frequency,
     (SELECT c.reltuples FROM pg_class c WHERE c.oid = 'events'::regclass) AS total_rows
@@ -410,12 +416,17 @@ export async function selectQueryTsqueries(
 // non-ASCII characters as letters and would fuse `RECEIVER<staging>` into one
 // word. Locate the fragment in that 1:1 copy, then take a bounded verbatim
 // slice of the source.
-const RECALL_SNIPPET_SQL = `CASE WHEN f.content_length > ${CONTENT_RECALL_SNIPPET_CHARS} AND length($1) > 0 THEN (
+// A word with several spellings is matched by the ones `rankedParam` lists,
+// since the literal query holds only the spelling that was typed.
+const recallSnippetSql = (rankedParam: string) => `CASE WHEN f.content_length > ${CONTENT_RECALL_SNIPPET_CHARS} AND length($1) > 0 THEN (
   WITH body_words AS MATERIALIZED (
     SELECT tsvector_to_array(ts_filter(f.search_tsv, '{B}'::"char"[])) AS words
   ), matched_query AS MATERIALIZED (
     SELECT string_agg(quote_literal(q.word), ' & ')::tsquery AS query
-    FROM unnest(tsvector_to_array(to_tsvector('english', $1))) q(word), body_words b
+    FROM unnest(tsvector_to_array(to_tsvector('english', concat_ws(' ', $1, (
+      SELECT string_agg(word, ' ') FROM string_to_table(${rankedParam}::text, ' | ') word
+      WHERE strpos(word, '|') > 0
+    ))))) q(word), body_words b
     WHERE q.word = ANY(b.words)
   ), marker AS MATERIALIZED (
     SELECT gen_random_uuid()::text AS value
@@ -493,15 +504,17 @@ export async function searchContentBySingleQuery(
     entityId == null &&
     options.organization_id != null &&
     hasEmbedding;
-  const hasTextCandidates = useCandidatePath && trimmedQuery.length >= 3;
-  const hasSubstringCandidates = hasTextCandidates && trimmedQuery.length <= SUBSTRING_QUERY_MAX_CHARS;
+  const hasTextCandidates = useCandidatePath && trimmedQuery.length > 0;
+  // The trigram index cannot narrow a literal shorter than three characters.
+  const hasSubstringCandidates = hasTextCandidates && trimmedQuery.length >= 3 &&
+    trimmedQuery.length <= SUBSTRING_QUERY_MAX_CHARS;
   // Recall's statements share one deadline when there are several of them, or
   // when the request sets one. It also covers waiting for a database connection.
   const recallDeadlineAt = Math.min(
     Date.now() + CANDIDATE_QUERY_TIMEOUT_MS,
     options.deadline_at ?? Number.POSITIVE_INFINITY
   );
-  const sharesDeadline = hasSubstringCandidates || options.deadline_at !== undefined;
+  const sharesDeadline = hasTextCandidates || options.deadline_at !== undefined;
   const remainingRecallMs = () => statementTimeoutUntil(recallDeadlineAt);
   const recallSignal = sharesDeadline
     ? readBoundsUntil(recallDeadlineAt, options.signal).signal
@@ -803,6 +816,12 @@ export async function searchContentBySingleQuery(
   const textRankExpr = `
     (CASE WHEN LENGTH($1) > 0 AND fi.substring_match THEN 0.5 + 0.5 * fi.keyword_rank ELSE fi.keyword_rank END)
   `;
+  // ts_rank divides an OR by its operands, so a word with several spellings
+  // ranks by its best one, as a word with a single spelling does.
+  const wordRank = (weights: string) => `CASE cardinality(qw.spellings)
+              WHEN 1 THEN ts_rank(${weights}src.search_tsv, qw.query, ${lengthNormalization})
+              ELSE (SELECT MAX(ts_rank(${weights}src.search_tsv, spelling, ${lengthNormalization})) FROM unnest(qw.spellings) spelling)
+            END`;
   // Keyword rank of every row in `source`, in [0, 1), as `target.keyword_rank`.
   // Each query word adds its rank in the row, weighted by how few rows hold
   // the word next to the query's rarest word: a name or a number most rows
@@ -822,17 +841,24 @@ export async function searchContentBySingleQuery(
         LIMIT ${KEYWORD_STATISTICS_ROWS}
       ),
       query_words AS MATERIALIZED (
-        SELECT word.query, (word.rarity / MAX(word.rarity) OVER ())::float8 AS weight
+        SELECT word.query, word.spellings, (word.rarity / MAX(word.rarity) OVER ())::float8 AS weight
         FROM (
-          SELECT lexeme.query,
+          SELECT lexeme.query, lexeme.spellings,
             LN(1 + (rows.total - lexeme.matches + 0.5) / (lexeme.matches + 0.5)) AS rarity
           FROM (
-            SELECT l.query,
+            SELECT l.query, l.spellings,
               (SELECT COUNT(*) FROM keyword_statistics ks WHERE ks.search_tsv @@ l.query) AS matches
             FROM (
-              SELECT quote_literal(lexeme)::tsquery AS query
-              FROM unnest(tsvector_to_array(to_tsvector('english',
-                translate(COALESCE($${baseParamIdx}::text, ''), '|', ' ')))) AS lexeme
+              -- One query word per entry of tsqueryTokens: its spellings are
+              -- alternatives, so a row holding any of them matched the word.
+              SELECT DISTINCT word_query.query, word_query.spellings
+              FROM string_to_table(COALESCE($${baseParamIdx}::text, ''), ' | ') AS word
+              CROSS JOIN LATERAL (
+                SELECT string_agg(quote_literal(lexeme), ' | ')::tsquery AS query,
+                  array_agg(quote_literal(lexeme)::tsquery) AS spellings
+                FROM unnest(tsvector_to_array(to_tsvector('english', word))) AS lexeme
+              ) word_query
+              WHERE word_query.query IS NOT NULL
             ) l
             OFFSET 0
           ) lexeme
@@ -850,8 +876,8 @@ export async function searchContentBySingleQuery(
           SELECT src.*, terms.keyword_score, terms.body_weight_score, terms.term_coverage
           FROM ${source} src
           CROSS JOIN LATERAL (
-            SELECT SUM(qw.weight * ts_rank(src.search_tsv, qw.query, ${lengthNormalization})) AS keyword_score,
-              SUM(qw.weight * ts_rank('{0.1,0.2,0.4,0.4}', src.search_tsv, qw.query, ${lengthNormalization})) AS body_weight_score,
+            SELECT SUM(qw.weight * ${wordRank('')}) AS keyword_score,
+              SUM(qw.weight * ${wordRank(`'{0.1,0.2,0.4,0.4}', `)}) AS body_weight_score,
               COUNT(*)::float8 / (SELECT NULLIF(COUNT(*), 0) FROM query_words) AS term_coverage
             FROM query_words qw
             WHERE src.search_tsv @@ qw.query
@@ -923,7 +949,7 @@ export async function searchContentBySingleQuery(
     keepEmptyPageTotal,
     withClassifications: !!needClassifications,
     extraColumns: searchExtraColumns + (options.include_recall_snippet
-      ? `, ${RECALL_SNIPPET_SQL} AS recall_snippet`
+      ? `, ${recallSnippetSql(`$${baseParamIdx}`)} AS recall_snippet`
       : ''),
     orderBy: orderByExpr,
   });

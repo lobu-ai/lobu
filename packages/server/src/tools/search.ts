@@ -45,6 +45,7 @@ import {
   connectionLinkedToBusinessEntitySql,
 } from '../authz/channel-about';
 import { entityLinkMatchSql, searchContentByText } from '../utils/content-search';
+import { wordSpellings } from '../utils/content-search/fts';
 import {
   INTERNAL_OPS_EXCLUSION_SQL,
   operationalTrailExclusionSql,
@@ -1789,8 +1790,8 @@ async function readConversationSnippets(
   // "revenue?") survives as an unmatchable term that both defeats the stopword
   // filter and makes the ILIKE miss. Tokens are alphanumeric, so no LIKE
   // metacharacter (`%` `_` `\`) can appear and no escaping is needed.
-  const terms = (query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
-    .filter((t) => t.length > 2 && !RECALL_STOPWORDS.has(t))
+  const terms = (query.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [])
+    .filter((t) => t.length > 2 && !RECALL_STOPWORDS.has(t.toLowerCase()))
     .slice(0, 8);
 
   // (connection_id, channel_id) pairs the agent can see. A binding's channel_id
@@ -1805,7 +1806,8 @@ async function readConversationSnippets(
   // No distinctive term → recency fallback (all channels), else AND of ILIKEs.
   let termFilter = sql`TRUE`;
   terms.forEach((t, i) => {
-    const clause = sql`cm.text ILIKE ${`%${t}%`}`;
+    const patterns = pgTextArray(wordSpellings(t).map((spelling) => `%${spelling}%`));
+    const clause = sql`cm.text ILIKE ANY(${patterns}::text[])`;
     termFilter = i === 0 ? clause : sql`${termFilter} AND ${clause}`;
   });
 
@@ -2949,6 +2951,15 @@ const entityJoinsSql = (parentReadPredicate = 'TRUE') => `
   LEFT JOIN entity_types pet ON pet.id = pe.entity_type_id`;
 
 /**
+ * Case-folded text for comparing names. The cluster's C locale folds ASCII only,
+ * so `LOWER` alone leaves `Çağrı` and `ДОГОВОР` as typed. Turkish writes the
+ * capital of `ı` as `I`, which folds to `i`.
+ */
+function foldedSql(text: string): string {
+  return `TRANSLATE(LOWER(${text} COLLATE pg_c_utf8), 'ı', 'i')`;
+}
+
+/**
  * Query entities by name with optional filters
  * - entity_type: filter by specific type
  * - parent_id: filter by specific parent
@@ -2986,7 +2997,22 @@ async function queryEntities(
     : { terms: [], namePhrases: [] };
   const variantsIdx = terms.length > 1 ? addParam(pgTextArray(terms)) : null;
   const querySql = variantsIdx ? 'variant.term' : query ? `$${addParam(query)}` : null;
-  const lowerQuery = variantsIdx ? 'parsed.folded' : `LOWER(${querySql})`;
+  // Stored identifiers are matched through their `lower(identifier)` index.
+  const lowerQuery = variantsIdx ? 'parsed.lowered' : `LOWER(${querySql})`;
+  const foldedQuery = variantsIdx ? 'parsed.folded' : foldedSql(`${querySql}`);
+  const foldedName = foldedSql('e.name');
+  // An accented letter can be one character or a letter and a mark, in the query
+  // and in a stored name. Compare names with the query as typed and in each form.
+  const foldedForms = [foldedQuery];
+  for (const form of ['NFC', 'NFD']) {
+    if (!query || query === query.normalize(form)) continue;
+    foldedForms.push(variantsIdx
+      ? `parsed.folded_${form.toLowerCase()}`
+      : foldedSql(`NORMALIZE(${querySql}::text, ${form})`));
+  }
+  const anyForm = (condition: (form: string) => string) =>
+    `(${foldedForms.map(condition).join(' OR ')})`;
+  const nameEquals = anyForm((form) => `${foldedName} = ${form}`);
 
   // Embedding param — only push when we have an embedding (avoids null::vector type error)
   const embeddingParamIdx = embedding?.length ? addParam(toVectorLiteral(embedding)) : null;
@@ -3030,8 +3056,7 @@ async function queryEntities(
       // schema are on `events.payload_text`, and
       // the sole index on this column, `idx_entities_name`, is a BTREE over
       // `lower(name)` — a btree can never serve `similarity()` at any
-      // threshold, literal or bound. It still serves the `LOWER(e.name) =
-      // LOWER($n)` arm of this same OR, which is untouched.
+      // threshold, literal or bound, nor any other arm of this OR.
       const rawMinSimilarity = Number(args.min_similarity ?? 0.3);
       const nameSimFloor = Number.isFinite(rawMinSimilarity)
         ? Math.max(0, Math.min(1, rawMinSimilarity))
@@ -3049,13 +3074,13 @@ async function queryEntities(
       // floor, so typos still match. Exact, substring, full-text and
       // identifier arms are explicit evidence and stay ungated.
       const wordsCoveredSql = (words: string, text: string) =>
-        `NOT EXISTS (SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple', ${words}))) AS term(word) WHERE word_similarity(term.word, LOWER(${text})) < $${minSimParamIdx}::numeric)`;
-      const coversQuery = wordsCoveredSql(querySql, 'e.name');
-      const namedByQuerySql = `(${wordsCoveredSql('e.name', querySql)} OR ${coversQuery})`;
+        `NOT EXISTS (SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple', ${words}))) AS term(word) WHERE word_similarity(term.word, ${text}) < $${minSimParamIdx}::numeric)`;
+      const coversQuery = wordsCoveredSql(foldedQuery, foldedName);
+      const namedByQuerySql = `(${wordsCoveredSql(foldedName, foldedQuery)} OR ${coversQuery})`;
       const tsQuery = variantsIdx ? 'parsed.tsquery' : `websearch_to_tsquery('english', ${querySql})`;
-      const substring = `strpos(LOWER(e.name), ${lowerQuery}) > 0`;
-      const similar = `similarity(LOWER(e.name), ${lowerQuery}) > $${minSimParamIdx}::numeric`;
-      const fullMatch = `(${substring} OR e.content_tsv @@ ${tsQuery}
+      const contains = (form: string) => `strpos(${foldedName}, ${form}) > 0`;
+      const similar = `similarity(${foldedName}, ${foldedQuery}) > $${minSimParamIdx}::numeric`;
+      const fullMatch = `(${anyForm(contains)} OR e.content_tsv @@ ${tsQuery}
         OR (${similar} AND ${namedByQuerySql}))`;
       // Only the original query can match free text or a name fragment.
       // An extracted phrase can contain typos, but every word must match
@@ -3064,18 +3089,18 @@ async function queryEntities(
       const match = variantsIdx
         ? `CASE WHEN variant.position = 1 THEN ${fullMatch}
              WHEN variant.term = ANY($${addParam(pgTextArray(namePhrases))}::text[]) THEN
-               (${substring} AND strict_word_similarity(${lowerQuery}, LOWER(e.name)) = 1)
+               ${anyForm((form) => `(${contains(form)} AND strict_word_similarity(${form}, ${foldedName}) = 1)`)}
                OR (${similar} AND ${coversQuery} AND (cardinality(parsed.words) = 1
-                 OR parsed.words && tsvector_to_array(to_tsvector('simple', e.name))))
+                 OR parsed.words && tsvector_to_array(to_tsvector('simple', ${foldedName}))))
              ELSE FALSE END`
         : fullMatch;
-      const textCondition = `(LOWER(e.name) = ${lowerQuery} OR ${match} OR ${identifierExactSql})`;
+      const textCondition = `(${nameEquals} OR ${match} OR ${identifierExactSql})`;
       conditions.push(
         hasEmbedding ? `(${textCondition} OR e.embedding IS NOT NULL)` : textCondition
       );
     } else {
       conditions.push(
-        `(LOWER(e.name) = ${lowerQuery} OR ${identifierExactSql})`
+        `(${nameEquals} OR ${identifierExactSql})`
       );
     }
   } else if (hasEmbedding) {
@@ -3136,12 +3161,12 @@ async function queryEntities(
         ? `COALESCE(ts_rank_cd(e.content_tsv, websearch_to_tsquery('english', ${querySql}), 32), 0)`
         : '0';
     const nameSimExpr =
-      querySql !== null ? `similarity(LOWER(e.name), ${lowerQuery})` : '0';
+      querySql !== null ? `similarity(${foldedName}, ${foldedQuery})` : '0';
     scoreExpr = `CASE WHEN ${identifierExactSql} THEN 1.0 ELSE (${vectorSimExpr}) * 0.6 + (${textRankExpr}) * 0.3 + (${nameSimExpr}) * 0.1 END`;
     matchReason = 'vector_blend';
   } else if (fuzzyEnabled && querySql !== null) {
     vectorSimExpr = 'NULL';
-    scoreExpr = `CASE WHEN LOWER(e.name) = ${lowerQuery} OR ${identifierExactSql} THEN 1.0 ELSE similarity(LOWER(e.name), ${lowerQuery}) END`;
+    scoreExpr = `CASE WHEN ${nameEquals} OR ${identifierExactSql} THEN 1.0 ELSE similarity(${foldedName}, ${foldedQuery}) END`;
     matchReason = 'fuzzy_match';
   } else {
     vectorSimExpr = 'NULL';
@@ -3175,8 +3200,9 @@ async function queryEntities(
          SELECT hits.*
          FROM unnest($${variantsIdx}::text[]) WITH ORDINALITY AS variant(term, position)
          CROSS JOIN LATERAL (
-           SELECT lower(variant.term) AS folded,
-             tsvector_to_array(to_tsvector('simple', variant.term)) AS words,
+           SELECT lower(variant.term) AS lowered, ${foldedSql('variant.term')} AS folded,
+             ${foldedSql('NORMALIZE(variant.term, NFC)')} AS folded_nfc, ${foldedSql('NORMALIZE(variant.term, NFD)')} AS folded_nfd,
+             tsvector_to_array(to_tsvector('simple', ${foldedSql('variant.term')})) AS words,
              CASE WHEN variant.position = 1 THEN websearch_to_tsquery('english', variant.term) END AS tsquery
            OFFSET 0
          ) parsed

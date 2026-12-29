@@ -440,6 +440,8 @@ export async function seedSystemEntityTypes(): Promise<void> {
 
 export async function createTestEntity(options: {
   name: string;
+  /** Set when the name has no Latin letters or digits: those all derive an empty slug. */
+  slug?: string;
   entity_type?: string;
   organization_id: string;
   parent_id?: number;
@@ -447,7 +449,7 @@ export async function createTestEntity(options: {
   created_by?: string;
 }): Promise<TestEntity> {
   const sql = getTestDb();
-  const slug = slugify(options.name);
+  const slug = options.slug ?? slugify(options.name);
   const metadata = options.domain ? { domain: options.domain } : {};
 
   // Resolve created_by: use provided user ID or find any existing user in the org
