@@ -6,17 +6,15 @@
  * written one. It changes that search column only, never the text: the
  * append-only rule on events holds.
  *
- * Walks live rows by id, a short transaction per batch, and pauses at least as
- * long as the batch took. A batch that hits its time or lock limit is rolled
- * back and tried again at half the size. Rows already folded are left alone, so
- * a rerun is safe; `afterId` skips straight to where the last run stopped.
- * Superseded rows are skipped: search does not read them.
+ * Walks rows by id, a short transaction per batch, and pauses at least as long
+ * as the batch took. A batch that hits its time or lock limit is rolled back and
+ * tried again at half the size, down to one row. Rows already folded are left
+ * alone, so a rerun is safe; `afterId` skips straight to where the last run
+ * stopped. Superseded rows are read but not written: search does not use them.
  */
 
 import type { DbClient } from '../db/client';
 import { isDeadlockDetected, isLockTimeout, isQueryCanceled } from '../utils/pg-errors';
-
-const MIN_BATCH_SIZE = 50;
 
 export interface BackfillFoldedSearchWordsOptions {
   db: DbClient;
@@ -45,14 +43,15 @@ export interface BackfillFoldedSearchWordsReport {
 // such as a lone dash, is not written.
 const TODO_SQL = `
   WITH page AS MATERIALIZED (
-    SELECT id, COALESCE(search_tsv, '') AS words, title, payload_text
+    SELECT id, superseded_by, COALESCE(search_tsv, '') AS words, title, payload_text
     FROM events
-    WHERE id > $1::bigint AND superseded_by IS NULL
+    WHERE id > $1::bigint
     ORDER BY id
     LIMIT $2::int
   ), todo AS MATERIALIZED (
     SELECT id FROM page
-    WHERE ts_filter(words, '{D}'::"char"[]) = ''::tsvector
+    WHERE superseded_by IS NULL
+      AND ts_filter(words, '{D}'::"char"[]) = ''::tsvector
       AND public.add_folded_search_words(words, title, payload_text) <> words
   )`;
 const COUNT_SQL = `${TODO_SQL}
@@ -72,9 +71,7 @@ export async function backfillFoldedSearchWords(
   // Every updated row is written to each index on events, so a run of accented
   // rows must stay a short transaction.
   const fullSize = options.batchSize ?? 250;
-  if (!Number.isInteger(fullSize) || fullSize < MIN_BATCH_SIZE) {
-    throw new Error(`batchSize must be a whole number of at least ${MIN_BATCH_SIZE}`);
-  }
+  if (!Number.isInteger(fullSize) || fullSize < 1) throw new Error('batchSize must be a whole number of at least 1');
   if (!Number.isFinite(sleepMs) || sleepMs < 0) throw new Error('sleepMs must not be negative');
 
   const report = { scanned: 0, folded: 0, lastId: options.afterId ?? '0', done: false };
@@ -90,11 +87,11 @@ export async function backfillFoldedSearchWords(
       });
     } catch (error) {
       const retryable = isQueryCanceled(error) || isLockTimeout(error) || isDeadlockDetected(error);
-      if (!retryable || size === MIN_BATCH_SIZE) {
+      if (!retryable || size === 1) {
         log(`stopped; continue with --after ${report.lastId}`);
         throw error;
       }
-      size = Math.max(MIN_BATCH_SIZE, Math.floor(size / 2));
+      size = Math.floor(size / 2);
       await pause(Math.max(sleepMs, performance.now() - startedAt));
       continue;
     }
@@ -107,7 +104,8 @@ export async function backfillFoldedSearchWords(
       break;
     }
     log(`read ${report.scanned}, ${execute ? 'folded' : 'would fold'} ${report.folded}, last id ${report.lastId}`);
-    size = Math.min(fullSize, size * 2);
+    // Back up slowly, so a stretch of large rows does not fail every other batch.
+    size = Math.min(fullSize, size + Math.ceil(fullSize / 10));
     await pause(Math.max(sleepMs, performance.now() - startedAt));
   }
   return report;

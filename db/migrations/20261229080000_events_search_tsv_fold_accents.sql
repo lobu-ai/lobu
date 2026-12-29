@@ -15,17 +15,32 @@
 -- and is a trusted extension, so the database owner can create it.
 CREATE EXTENSION IF NOT EXISTS unaccent WITH SCHEMA public;
 
--- Text as it would be typed without accents: `İ` is `I`, `é` is `e`, `ß` is `ss`.
+-- The accented words of a text as they would be typed without accents: `İhale` is
+-- `Ihale`, `straße` is `strasse`. NULL when the text has none.
+--
+-- The text is split into words first. Folded as a whole, `Gönderen/Alıcı` would
+-- become ASCII and be read as one file path. The words of a tag stay out, as they
+-- do for the text itself, and unaccent turns `«` into `<<`, so the brackets it
+-- adds become spaces before the result is parsed.
 -- The unaccent rules know some letters only as a base letter and a separate
 -- accent (NFD), such as `й`. NFC puts back together what is not an accent, such
--- as Korean.
-CREATE OR REPLACE FUNCTION public.fold_accents(value text)
+-- as Korean. Normalizing takes the square of a run of accents (80,000 took 12s),
+-- so a word over 2046 bytes, which a tsvector cannot hold anyway, is only
+-- unaccented.
+CREATE OR REPLACE FUNCTION public.fold_accented_words(value text)
 RETURNS text LANGUAGE sql STABLE STRICT PARALLEL SAFE AS $$
-  SELECT CASE WHEN octet_length(value) = length(value) THEN value
-    ELSE normalize(public.unaccent('public.unaccent'::regdictionary, normalize(value, NFD)), NFC) END
+  SELECT CASE WHEN octet_length(value) > length(value) THEN (
+    SELECT translate(string_agg(CASE
+        WHEN octet_length(word) > 2046 THEN public.unaccent('public.unaccent'::regdictionary, word)
+        ELSE normalize(public.unaccent('public.unaccent'::regdictionary, normalize(word, NFD)), NFC)
+      END, ' ' ORDER BY place), '<>', '  ')
+    FROM ts_parse('default', value) WITH ORDINALITY words(kind, word, place)
+    WHERE octet_length(word) > length(word)
+      AND kind NOT IN (SELECT tokid FROM ts_token_type('default') WHERE alias IN ('tag', 'blank'))
+  ) END
 $$;
 
--- Finds a word typed without accents in the text as written, for previews.
+-- Reads the words of a text as written and folds each one, for previews.
 DROP TEXT SEARCH CONFIGURATION IF EXISTS public.english_unaccent;
 CREATE TEXT SEARCH CONFIGURATION public.english_unaccent (COPY = pg_catalog.english);
 ALTER TEXT SEARCH CONFIGURATION public.english_unaccent
@@ -38,14 +53,12 @@ ALTER TEXT SEARCH CONFIGURATION public.english_unaccent
 CREATE OR REPLACE FUNCTION public.add_folded_search_words(words tsvector, title text, body text)
 RETURNS tsvector LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$
 DECLARE
-  opening text;
   folded text;
   max_chars integer;
 BEGIN
   FOREACH max_chars IN ARRAY ARRAY[1000000, 100000] LOOP
-    opening := left(COALESCE(title, '') || ' ' || COALESCE(body, ''), max_chars);
-    folded := public.fold_accents(opening);
-    IF folded = opening THEN
+    folded := public.fold_accented_words(left(COALESCE(title, '') || ' ' || COALESCE(body, ''), max_chars));
+    IF folded IS NULL THEN
       RETURN words;
     END IF;
     BEGIN

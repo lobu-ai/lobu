@@ -419,7 +419,8 @@ export async function selectQueryTsqueries(
 // A word with several spellings is matched by the ones `rankedParam` lists,
 // since the literal query holds only the spelling that was typed.
 // When only words stored without their accents match (weight D), english_unaccent
-// reads the words of the text without them too.
+// folds the words of the text as it reads them. A folded word it cannot find in the
+// body, such as one from the title, leaves the row without a fragment.
 const recallSnippetSql = (rankedParam: string) => `CASE WHEN f.content_length > ${CONTENT_RECALL_SNIPPET_CHARS} AND length($1) > 0 THEN (
   WITH body_words AS MATERIALIZED (
     SELECT tsvector_to_array(ts_filter(f.search_tsv, '{B}'::"char"[])) AS words,
@@ -824,11 +825,21 @@ export async function searchContentBySingleQuery(
     (CASE WHEN LENGTH($1) > 0 AND fi.substring_match THEN 0.5 + 0.5 * fi.keyword_rank ELSE fi.keyword_rank END)
   `;
   // ts_rank divides an OR by its operands, so a word with several spellings
-  // ranks by its best one, as a word with a single spelling does.
-  const wordRank = (weights: string) => `CASE cardinality(qw.spellings)
-              WHEN 1 THEN ts_rank(${weights}src.search_tsv, qw.query, ${lengthNormalization})
-              ELSE (SELECT MAX(ts_rank(${weights}src.search_tsv, spelling, ${lengthNormalization})) FROM unnest(qw.spellings) spelling)
+  // ranks by its best one, as a word with a single spelling does. The spelling
+  // typed comes first and wins a tie: `ılık` and `ilik` share the capitals `ILIK`,
+  // so either one also matches the other.
+  // Words stored without their accents (weight D) would count toward the length of
+  // the document, so they are left out unless only they match.
+  const wordRank = (weights: string) => {
+    const rank = (query: string) => `CASE WHEN written.words @@ ${query}
+              THEN ts_rank(${weights}written.words, ${query}, ${lengthNormalization})
+              ELSE ts_rank(${weights}src.search_tsv, ${query}, ${lengthNormalization}) END`;
+    return `CASE cardinality(qw.spellings)
+              WHEN 1 THEN ${rank('qw.query')}
+              ELSE (SELECT MAX((${rank('spelling')}) * CASE place WHEN 1 THEN 1 ELSE 0.999999 END)
+                FROM unnest(qw.spellings) WITH ORDINALITY typed_first(spelling, place))
             END`;
+  };
   // Keyword rank of every row in `source`, in [0, 1), as `target.keyword_rank`.
   // Each query word adds its rank in the row, weighted by how few rows hold
   // the word next to the query's rarest word: a name or a number most rows
@@ -862,7 +873,8 @@ export async function searchContentBySingleQuery(
               FROM string_to_table(COALESCE($${baseParamIdx}::text, ''), ' | ') AS word
               CROSS JOIN LATERAL (
                 SELECT string_agg(quote_literal(lexeme), ' | ')::tsquery AS query,
-                  array_agg(quote_literal(lexeme)::tsquery) AS spellings
+                  array_agg(quote_literal(lexeme)::tsquery ORDER BY
+                    to_tsvector('english', $1::text) @@ quote_literal(lexeme)::tsquery DESC, lexeme) AS spellings
                 FROM unnest(tsvector_to_array(to_tsvector('english', word))) AS lexeme
               ) word_query
               WHERE word_query.query IS NOT NULL
@@ -882,6 +894,9 @@ export async function searchContentBySingleQuery(
         FROM (
           SELECT src.*, terms.keyword_score, terms.body_weight_score, terms.term_coverage
           FROM ${source} src
+          CROSS JOIN LATERAL (
+            SELECT ts_filter(src.search_tsv, '{A,B}'::"char"[]) AS words OFFSET 0
+          ) written
           CROSS JOIN LATERAL (
             SELECT SUM(qw.weight * ${wordRank('')}) AS keyword_score,
               SUM(qw.weight * ${wordRank(`'{0.1,0.2,0.4,0.4}', `)}) AS body_weight_score,

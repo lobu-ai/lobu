@@ -25,6 +25,7 @@ import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase } from '../../setup/test-db';
 import {
   addUserToOrganization,
+  createTestConnection,
   createTestEntity,
   createTestOrganization,
   createTestUser,
@@ -322,6 +323,10 @@ describe('recall query budget', () => {
       russian: 'Йогурт свежий',
       quoted: 'Sent “Müller’s” invoice',
       dash: 'Nothing to fold — here',
+      guillemets: '«Ünlü» yazar',
+      joined: 'Gönderen/Alıcı hazır.Teslimat',
+      // Normalizing a run of accents takes the square of its length.
+      accentRun: `Kötü a${'\u0301'.repeat(100_000)}${'\u0323'.repeat(100_000)}`,
       // Folding changes the length of this text before the match.
       long: `Straße… ${filler.repeat(400)}Güncelleme yapıldı.${filler.repeat(400)}`,
       // Two texts whose words fill most of the 1 MB a search entry can hold, and
@@ -369,6 +374,10 @@ describe('recall query budget', () => {
         ['lodz', 'polish'],
         ['иогурт', 'russian'],
         ['muller', 'quoted'],
+        ['unlu', 'guillemets'],
+        ['gonderen', 'joined'],
+        ['teslimat', 'joined'],
+        ['kotu', 'accentRun'],
         ['guncelleme', 'long'],
         ['cerceve', 'large'],
         // The last word of a large text keeps its place in the index.
@@ -397,13 +406,101 @@ describe('recall query budget', () => {
     const afterId = String(ids.plain - 1);
     const options = { db, afterId, batchSize: 50, sleepMs: 0 };
     const count = await backfillFoldedSearchWords(options);
-    expect(count).toMatchObject({ folded: 13, done: true });
+    expect(count).toMatchObject({ folded: 16, done: true });
     expect((await find('resume', true)).content).toEqual([]);
     expect(await backfillFoldedSearchWords({ ...options, execute: true })).toEqual(count);
     expect(await entries()).toEqual(written);
     await expectAccentsFound();
     expect(await backfillFoldedSearchWords({ ...options, execute: true })).toMatchObject({ folded: 0, done: true });
   }, 120_000);
+
+  it('keeps records whose spellings fold alike apart, and ranks the typed spelling first', async () => {
+    const org = await createTestOrganization({ name: 'Recall Folding Identity Org' });
+    const connection = await createTestConnection({ organization_id: org.id, connector_key: 'test-folding' });
+    const spellings = ['ihale', 'İhale', 'I\u0307hale', 'IHALE', 'ilik', 'ılık'];
+    const save = (word: string) =>
+      insertEvent(
+        {
+          entityIds: [],
+          organizationId: org.id,
+          connectionId: connection.id,
+          // The spelling is the source id: the only thing telling the items apart.
+          originId: word,
+          title: 'Not',
+          content: `${word} raporu`,
+          occurredAt: new Date('2026-01-01T00:00:00Z'),
+          semanticType: 'content',
+          originType: 'content',
+        },
+        { onConflictUpdate: true }
+      );
+    for (const word of spellings) expect((await save(word)).change).toBe('inserted');
+    // A second sync finds each item again, not its look-alike.
+    for (const word of spellings) expect((await save(word)).change).toBe('unchanged');
+
+    const db = getDb();
+    const embedding = Array.from({ length: 768 }, (_, i) => (i === 0 ? 1 : 0));
+    const find = async (query: string, recall: boolean) =>
+      (
+        await searchContentByText(query, {
+          read_restrictions: [],
+          organization_id: org.id,
+          limit: 10,
+          sort_by: 'score',
+          include_total: false,
+          collapse_identical_content: true,
+          approximate_candidate_search: recall,
+          ...(recall ? { query_embedding: embedding } : {}),
+        })
+      ).content.map((row) => String(row.origin_id));
+    const expectFolded = async (state: string) => {
+      for (const recall of [false, true]) {
+        for (const [query, exact, folded] of [
+          ['ihale', ['ihale', 'IHALE'], ['İhale', 'I\u0307hale']],
+          ['IHALE', ['ihale', 'IHALE'], ['İhale', 'I\u0307hale']],
+          ['ilik', ['ilik'], ['ılık']],
+        ] as const) {
+          const label = `${state}, ${recall ? 'candidate recall' : 'exact search'}: ${query}`;
+          expect.soft((await find(query, recall)).sort(), label).toEqual([...exact, ...folded].sort());
+          // No row holds this phrase, so only the words decide the order.
+          const ranked = (await find(`raporu ${query}`, recall)).filter((id) => [...exact, ...folded].includes(id as never));
+          expect.soft(ranked.slice(0, exact.length).sort(), label).toEqual([...exact].sort());
+          expect.soft(ranked.slice(exact.length).sort(), label).toEqual([...folded].sort());
+        }
+        for (const query of ['İhale', 'I\u0307hale']) {
+          const found = await find(query, recall);
+          expect.soft(found, `${state}: ${query}`).toEqual(expect.arrayContaining(['İhale', 'I\u0307hale']));
+        }
+        expect.soft((await find('raporu ılık', recall))[0], `${state}: ılık`).toBe('ılık');
+      }
+    };
+    await expectFolded('new rows');
+
+    await db`UPDATE events SET search_tsv = ts_filter(search_tsv, '{A,B}') WHERE organization_id = ${org.id}`;
+    expect((await find('ihale', true)).sort()).toEqual(['IHALE', 'ihale']);
+    const rows = await db<{ id: string; origin_id: string; payload_text: string; superseded_by: string | null }>`
+      SELECT id, origin_id, payload_text, superseded_by FROM events WHERE organization_id = ${org.id} ORDER BY id`;
+    expect(rows.map((row) => row.origin_id)).toEqual(spellings);
+    expect(rows.every((row) => row.superseded_by === null)).toBe(true);
+
+    // A row another transaction holds makes the batch time out and shrink.
+    lockTx = db.begin(async (tx) => {
+      await tx`SELECT 1 FROM events WHERE id = ${rows[1].id} FOR UPDATE`;
+      await new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+    }) as unknown as Promise<void>;
+    await vi.waitFor(() => expect(releaseLock).not.toBeNull());
+    setTimeout(() => releaseLock?.(), 1500);
+    expect(
+      await backfillFoldedSearchWords({ db, afterId: String(Number(rows[0].id) - 1), sleepMs: 0, execute: true })
+    ).toMatchObject({ scanned: 6, folded: 3, done: true });
+    await expectFolded('backfilled rows');
+    // The text and the identity of every record are as they were.
+    expect(
+      await db`SELECT id, origin_id, payload_text, superseded_by FROM events WHERE organization_id = ${org.id} ORDER BY id`
+    ).toEqual(rows);
+  }, 60_000);
 
   it('ranks a word with non-ASCII letters like an equally rare ASCII word', async () => {
     const org = await createTestOrganization({ name: 'Recall Unicode Rank Org' });
