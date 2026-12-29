@@ -260,12 +260,21 @@ const HOST_RUN_TIMEOUT_MS = 10 * 60 * 1000;
  * metadata only. A 30x spread means the same cap is either wasteful or fatal.
  *
  * The budget cannot stop a page already in flight, so the true worst case is
- * budget + one page. At the slowest rate observed and a 100-item content page
- * that is 240s + 86s = 326s, ~54% of the host limit, leaving the rest as
- * headroom for the client's 429/5xx backoff — which is unbounded in principle
- * and is why this keeps a wide margin rather than creeping toward the limit.
+ * budget + one page. A page of `CONTENT_PAGE_SIZE` PDFs that each use the
+ * reader's full 20s is 240s + 200s = 440s, leaving the rest as headroom for
+ * the downloads and the client's 429/5xx backoff — which is unbounded in
+ * principle and is why this keeps a wide margin rather than creeping toward
+ * the limit.
  */
 const SYNC_TIME_BUDGET_MS = HOST_RUN_TIMEOUT_MS * 0.4;
+
+/**
+ * Files per page when a file's text is fetched. A page commits whole, so it
+ * bounds both the time above and the size of one commit: 100 texts of
+ * `MAX_INLINE_TEXT_BYTES` would not fit the 16 MiB a commit may carry, and the
+ * same page would fail on every run.
+ */
+const CONTENT_PAGE_SIZE = 10;
 
 /**
  * Escapes a value for a single-quoted Drive query literal.
@@ -302,6 +311,11 @@ function buildListQuery(config: DriveConfig): string {
 // Connector
 // ---------------------------------------------------------------------------
 
+const PDF_MIME_TYPE = 'application/pdf';
+
+/** How a sync reads file contents; null for a metadata-only feed. */
+type ContentReader = Pick<SyncContext, 'extractPdfText'> | null;
+
 type DriveCommit = (events: EventEnvelope[], checkpoint: DriveCheckpoint) => Promise<void>;
 
 /**
@@ -332,7 +346,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     name: 'Google Drive',
     description:
       'Syncs Google Drive file metadata and text content, and reads a file on demand.',
-    version: '1.0.3',
+    version: '1.1.0',
     faviconDomain: 'drive.google.com',
     authSchema: {
       methods: [
@@ -383,7 +397,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
               type: 'boolean',
               default: true,
               description:
-                'Fetch text content for text files and exportable Google Docs/Sheets/Slides. Disable for a metadata-only feed.',
+                'Fetch text content for text files, PDFs with a text layer and exportable Google Docs/Sheets/Slides. Disable for a metadata-only feed.',
             },
             max_results: {
               type: 'integer',
@@ -519,6 +533,8 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     const http = this.client(token);
     const config = (ctx.config ?? {}) as DriveConfig;
     const checkpoint = (ctx.checkpoint ?? {}) as DriveCheckpoint;
+    const reader: ContentReader =
+      config.include_content !== false ? { extractPdfText: ctx.extractPdfText } : null;
 
     // An unfinished bootstrap outranks everything: going incremental with pages
     // still unread would strand every file the traversal never reached.
@@ -526,20 +542,20 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
       ctx.commit(events, next as Record<string, unknown>);
 
     if (checkpoint.list_page_token && checkpoint.pending_page_token) {
-      return this.fullSync(http, config, commit, {
+      return this.fullSync(http, config, reader, commit, {
         startToken: checkpoint.pending_page_token,
         listPageToken: checkpoint.list_page_token,
       });
     }
 
     if (checkpoint.page_token) {
-      const result = await this.syncWithPageToken(http, checkpoint.page_token, config, commit);
+      const result = await this.syncWithPageToken(http, checkpoint.page_token, config, reader, commit);
       if (result) return result;
       // Token rejected (see isPageTokenRejection). Fall through to ONE full
       // re-list, exactly as the Calendar connector does — never a retry loop.
     }
 
-    return this.fullSync(http, config, commit);
+    return this.fullSync(http, config, reader, commit);
   }
 
   /**
@@ -554,6 +570,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
   private async fullSync(
     http: HttpClient,
     config: DriveConfig,
+    reader: ContentReader,
     commit: DriveCommit,
     resume?: { startToken: string; listPageToken: string }
   ): Promise<SyncResult> {
@@ -562,7 +579,6 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     const startToken = resume?.startToken ?? (await this.fetchStartPageToken(http));
 
     const maxResults = Math.min(config.max_results ?? 500, 2000);
-    const includeContent = config.include_content !== false;
     const q = buildListQuery(config);
     let collected = 0;
 
@@ -586,7 +602,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
           // item cap and the time budget, and its size tracks what an item
           // costs — a content-fetching run does real work per file and must
           // re-check the clock often; a metadata-only run does not.
-          pageSize: String(Math.min(includeContent ? 100 : 1000, Math.max(1, maxResults))),
+          pageSize: String(Math.min(reader ? CONTENT_PAGE_SIZE : 1000, Math.max(1, maxResults))),
           fields: `files(${FILE_FIELDS}),nextPageToken,incompleteSearch`,
           orderBy: 'modifiedTime desc',
           supportsAllDrives: 'true',
@@ -619,7 +635,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     for await (const items of pages) {
       const events: EventEnvelope[] = [];
       for (const file of items) {
-        events.push(await this.driveFileToEnvelope(http, file, includeContent, 'upserted'));
+        events.push(await this.driveFileToEnvelope(http, file, reader, 'upserted'));
       }
       collected += events.length;
       // Only Drive withholding a nextPageToken proves the traversal exhausted,
@@ -665,9 +681,9 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     http: HttpClient,
     pageToken: string,
     config: DriveConfig,
+    reader: ContentReader,
     commit: DriveCommit
   ): Promise<SyncResult | null> {
-    const includeContent = config.include_content !== false;
     const includeTrashed = Boolean(config.include_trashed);
     const folderId =
       typeof config.folder_id === 'string' && config.folder_id.trim()
@@ -693,7 +709,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
           // a 1000-change page, and capped tighter when each change carries a
           // content fetch so the time budget is re-checked often enough.
           pageSize: String(
-            Math.min(includeContent ? 100 : 1000, Math.max(includeContent ? 1 : 100, maxResults))
+            Math.min(reader ? CONTENT_PAGE_SIZE : 1000, Math.max(reader ? 1 : 100, maxResults))
           ),
           fields: `changes(fileId,removed,time,file(${FILE_FIELDS})),nextPageToken,newStartPageToken`,
           supportsAllDrives: 'true',
@@ -732,7 +748,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
         const envelope = await this.changeToEnvelope(
           http,
           change,
-          includeContent,
+          reader,
           includeTrashed,
           folderId
         );
@@ -965,10 +981,72 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     };
   }
 
+  private async requestContent(
+    http: HttpClient,
+    request: { url: string; exportMime?: string }
+  ): Promise<{ ok: true; response: Response } | { ok: false; error: string }> {
+    const { response, error } = await requestGoogle(http, request.url);
+    if (!error) return { ok: true, response };
+    const operation = request.exportMime ? 'files.export' : 'files.get';
+    // Drive refused for now, not for good. Fail the run, which leaves this
+    // page uncommitted for the next one: an envelope without the text would
+    // replace the stored text, and nothing would ever fetch it again.
+    const status = REFUSED_FOR_NOW_STATUS[error.code];
+    if (status !== undefined) {
+      throw new HttpStatusError({
+        prefix: `Drive ${operation}`,
+        method: 'GET',
+        url: request.url,
+        status,
+        statusText: error.code,
+        bodyText: `${error.code}: ${error.message}`,
+      });
+    }
+    return {
+      ok: false,
+      error: `Drive ${operation} error (${error.status} ${error.code}): ${error.message}`,
+    };
+  }
+
+  /** A PDF's text, or why it has none. */
+  private async fetchPdfText(
+    http: HttpClient,
+    file: DriveFile,
+    extractPdfText: NonNullable<SyncContext['extractPdfText']>
+  ): Promise<{ ok: true; text: string; truncated: boolean } | { ok: false; error: string }> {
+    const name = file.name ?? file.id;
+    // Refuse before fetching, so a 2 GB file costs nothing.
+    const declaredTooBig = downloadSizeError(parseSize(file.size), name);
+    if (declaredTooBig) return { ok: false, error: declaredTooBig };
+    const request = this.contentRequest(file);
+    if (!request.ok) return request;
+    const content = await this.requestContent(http, request);
+    if (!content.ok) return content;
+    const data = new Uint8Array(await content.response.arrayBuffer());
+
+    let pdf: Awaited<ReturnType<typeof extractPdfText>>;
+    try {
+      pdf = await extractPdfText(data, { maxBytes: MAX_INLINE_TEXT_BYTES });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: `The text of ${name} could not be read: ${reason}.` };
+    }
+    const truncated = pdf.pagesRead < pdf.pages;
+    if (!pdf.text) {
+      return {
+        ok: false,
+        error: truncated
+          ? `The text of ${name} is over the ${MAX_INLINE_TEXT_BYTES}-byte limit.`
+          : `${name} has no text layer, so it is probably a scan and its text cannot be read.`,
+      };
+    }
+    return { ok: true, text: pdf.text, truncated };
+  }
+
   /**
    * Fetch a file's text, choosing export vs. direct download by MIME type.
    *
-   * Binary files are refused rather than decoded: running a PDF through
+   * Binary files are refused rather than decoded: running an image through
    * `response.text()` yields replacement characters that look like content to
    * a model and would be indistinguishable from a genuinely empty file. This
    * path feeds the FEED, where the text is embedded; `download_file` uses
@@ -999,30 +1077,10 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
       };
     }
 
-    const { response, error } = await requestGoogle(http, request.url);
-    if (error) {
-      const operation = exportMime ? 'files.export' : 'files.get';
-      // Drive refused for now, not for good. Fail the run, which leaves this
-      // page uncommitted for the next one: an envelope without the text would
-      // replace the stored text, and nothing would ever fetch it again.
-      const status = REFUSED_FOR_NOW_STATUS[error.code];
-      if (status !== undefined) {
-        throw new HttpStatusError({
-          prefix: `Drive ${operation}`,
-          method: 'GET',
-          url: request.url,
-          status,
-          statusText: error.code,
-          bodyText: `${error.code}: ${error.message}`,
-        });
-      }
-      return {
-        ok: false,
-        error: `Drive ${operation} error (${error.status} ${error.code}): ${error.message}`,
-      };
-    }
+    const content = await this.requestContent(http, request);
+    if (!content.ok) return content;
 
-    const raw = await response.text();
+    const raw = await content.response.text();
     const { content: text, truncated } = inlineText(raw, maxBytes);
 
     return {
@@ -1059,7 +1117,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
   private async changeToEnvelope(
     http: HttpClient,
     change: DriveChange,
-    includeContent: boolean,
+    reader: ContentReader,
     includeTrashed: boolean,
     folderId: string | undefined
   ): Promise<EventEnvelope | null> {
@@ -1119,13 +1177,13 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
       };
     }
 
-    return this.driveFileToEnvelope(http, change.file, includeContent, 'upserted');
+    return this.driveFileToEnvelope(http, change.file, reader, 'upserted');
   }
 
   private async driveFileToEnvelope(
     http: HttpClient,
     file: DriveFile,
-    includeContent: boolean,
+    reader: ContentReader,
     changeType: string
   ): Promise<EventEnvelope> {
     const modified = file.modifiedTime || file.createdTime;
@@ -1150,8 +1208,12 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     // file somebody merely OPENED, and an envelope without the text would
     // supersede the stored text with nothing. With it, ingestion sees the
     // stored version again and writes no row.
-    if (includeContent && this.shouldInlineContent(file)) {
-      const fetched = await this.fetchTextContent(http, file, MAX_INLINE_TEXT_BYTES);
+    const extractPdfText =
+      file.mimeType === PDF_MIME_TYPE ? reader?.extractPdfText : undefined;
+    if (extractPdfText || (reader && this.shouldInlineContent(file))) {
+      const fetched = extractPdfText
+        ? await this.fetchPdfText(http, file, extractPdfText)
+        : await this.fetchTextContent(http, file, MAX_INLINE_TEXT_BYTES);
       if (fetched.ok) {
         payloadText = fetched.text;
         contentIncluded = true;
@@ -1208,7 +1270,8 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
   }
 
   /**
-   * Worth spending an HTTP round trip on this file's content?
+   * Worth spending an HTTP round trip on this file's content? (PDFs are read
+   * by `fetchPdfText`, when the worker has a reader.)
    *
    * Size is checked against the byte cap for real files only — Google-native
    * files report no size at all, so an exportable Doc always qualifies and its

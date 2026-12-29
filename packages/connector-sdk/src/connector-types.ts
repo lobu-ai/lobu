@@ -1099,6 +1099,24 @@ export interface SyncContext<C = Record<string, unknown>, F = Record<string, unk
    * `ctx.checkpoint`.
    */
   commit: (events: EventEnvelope[], checkpoint: C | null) => Promise<void>;
+  /**
+   * Text of a PDF of at most 10 MiB, read in the worker's isolated PDF reader.
+   * A call has 20 seconds and concurrent calls run one after another.
+   * `maxBytes` caps the text; 256 KiB is the default and the maximum. Rejects
+   * for a PDF that is damaged, password-protected, too complex or too large,
+   * so catch it and carry on with the other items. Undefined on a worker that
+   * predates it.
+   */
+  extractPdfText?: (
+    data: Uint8Array,
+    options?: { maxBytes?: number }
+  ) => Promise<{
+    /** Empty when no page has a text layer, such as a scan. */
+    text: string;
+    pages: number;
+    /** Lower than `pages` when a limit stopped the read. */
+    pagesRead: number;
+  }>;
 }
 
 /**

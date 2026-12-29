@@ -6,18 +6,10 @@
  * starts and the guest seeds it beside the file.
  */
 
-import { AGENT_TURN_BRIDGE_BYTES, AGENT_TURN_PDF_TEXT_BYTES } from '@lobu/core/contracts/worker/protocol';
-import { IsolateHost, IsolateHostError } from '../isolate/bridge.js';
-import { loadIsolatedVm } from '../isolate/load.js';
+import { AGENT_TURN_PDF_TEXT_BYTES } from '@lobu/core/contracts/worker/protocol';
 import { log } from '../daemon/log.js';
-import type { PdfTextOutput } from './pdf-text-guest.js';
-import { pdfTextGuestBundle } from './pdf-text-bundle.js';
+import { PDF_READ_TIMEOUT_MS, readPdfText, UnreadablePdfError } from './pdf-reader.js';
 import type { AgentTurnFile } from './types.js';
-
-/** All of a turn's PDFs together; a 310-page manual takes about a second. */
-const PDF_TEXT_TIMEOUT_MS = 20_000;
-/** Same heap as the turn that follows. The two never run at once. */
-const PDF_TEXT_MEMORY_MB = 256;
 
 /** A file declared as a PDF, or one that starts like a PDF under another type. */
 function isPdf(file: AgentTurnFile): boolean {
@@ -31,7 +23,8 @@ type PdfText = Pick<AgentTurnFile, 'text' | 'textNote'>;
 
 /** Adds `text`, or a `textNote` saying why there is none, to every PDF. */
 export async function withPdfText(files: AgentTurnFile[], signal: AbortSignal): Promise<AgentTurnFile[]> {
-  const deadline = Date.now() + PDF_TEXT_TIMEOUT_MS;
+  // One budget for all of the turn's PDFs together.
+  const deadline = Date.now() + PDF_READ_TIMEOUT_MS;
   let bytesLeft = AGENT_TURN_PDF_TEXT_BYTES;
   const read: AgentTurnFile[] = [];
   for (const file of files) {
@@ -47,31 +40,11 @@ export async function withPdfText(files: AgentTurnFile[], signal: AbortSignal): 
 }
 
 async function readPdf(data: string, maxBytes: number, deadline: number, signal: AbortSignal): Promise<PdfText> {
-  let host: IsolateHost | undefined;
-  const stop = () => host?.dispose();
+  if (Date.now() >= deadline) {
+    return { textNote: "its text was not extracted, because this message's other PDFs took too long to read" };
+  }
   try {
-    const ivm = await loadIsolatedVm();
-    if (!ivm) throw new Error('isolated-vm is not available');
-    const code = await pdfTextGuestBundle();
-    host = await IsolateHost.create({
-      ivm,
-      memoryMb: PDF_TEXT_MEMORY_MB,
-      messageBytes: AGENT_TURN_BRIDGE_BYTES,
-      env: {},
-      sync: { takePdf: () => data },
-      async: {},
-    });
-    signal.addEventListener('abort', stop, { once: true });
-    // The turn may have been cancelled during the setup above.
-    if (signal.aborted) return {};
-    const timeoutMs = deadline - Date.now();
-    if (timeoutMs <= 0) {
-      return { textNote: "its text was not extracted, because this message's other PDFs took too long to read" };
-    }
-    const output = (await host.run(
-      `var module = { exports: {} }, exports = module.exports;\n${code}\n;module.exports.extractPdfText(__lobuHost.sync('takePdf'), ${maxBytes});`,
-      { timeoutMs, filename: 'pdf-text.js' }
-    )) as PdfTextOutput;
+    const output = await readPdfText(data, { maxBytes, deadline, signal });
     if (!output.text && output.pagesRead < output.pages) {
       return { textNote: 'its text was not extracted, because it is over the limit for one message' };
     }
@@ -84,12 +57,10 @@ async function readPdf(data: string, maxBytes: number, deadline: number, signal:
     };
   } catch (error) {
     if (signal.aborted) return {};
-    log.warn('[agent-turn] could not read a PDF attachment:', error);
-    // The host ended the run (time or memory); any other error is pdf.js refusing the file.
-    if (error instanceof IsolateHostError) return { textNote: 'its text could not be extracted, because the PDF is too complex' };
+    log.warn('[agent-turn] could not read a PDF attachment:', error instanceof UnreadablePdfError ? error.underlying : error);
+    if (error instanceof UnreadablePdfError && error.reason === 'too_complex') {
+      return { textNote: 'its text could not be extracted, because the PDF is too complex' };
+    }
     return { textNote: 'its text could not be extracted; the PDF may be damaged or password-protected' };
-  } finally {
-    signal.removeEventListener('abort', stop);
-    host?.dispose();
   }
 }
