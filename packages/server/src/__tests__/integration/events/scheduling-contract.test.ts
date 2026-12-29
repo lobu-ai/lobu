@@ -12,6 +12,7 @@ import type { Env } from '../../../index';
 import { createSyncRun } from '../../../runs/queue-service';
 import { materializeDueFeeds } from '../../../scheduled/check-due-feeds';
 import { triggerEmbedBackfill } from '../../../scheduled/trigger-embed-backfill';
+import { searchContentByText } from '../../../utils/content-search';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -124,6 +125,77 @@ describe('scheduler and worker ingestion contracts', () => {
     expect(Number(events[0].connection_id)).toBe(Number(connection.id));
     expect(Number(events[0].feed_id)).toBe(Number(feed.id));
     expect(Number(events[0].run_id)).toBe(Number(run.id));
+  });
+
+  it('stores a page whose text is too large to index whole and moves the checkpoint', async () => {
+    const sql = getTestDb();
+    const org = await createTestOrganization({ name: 'Oversized Text Org' });
+    await createTestConnectorDefinition({
+      key: 'contract.worker.oversized',
+      name: 'Oversized Text Connector',
+      version: '1.0.0',
+      feeds_schema: { files: { description: 'Files feed' } },
+      organization_id: org.id,
+    });
+    const connection = await createTestConnection({
+      organization_id: org.id,
+      connector_key: 'contract.worker.oversized',
+      status: 'active',
+    });
+    const [feed] = await sql`
+      INSERT INTO feeds (organization_id, connection_id, feed_key, status, created_at, updated_at)
+      VALUES (${org.id}, ${connection.id}, 'files', 'active', current_timestamp, current_timestamp)
+      RETURNING id
+    `;
+    const [run] = await sql`
+      INSERT INTO runs (
+        organization_id, run_type, feed_id, connection_id, connector_key, connector_version,
+        status, approval_status, created_at
+      ) VALUES (
+        ${org.id}, 'sync', ${feed.id}, ${connection.id}, 'contract.worker.oversized', '1.0.0',
+        'running', 'auto', current_timestamp
+      )
+      RETURNING id
+    `;
+    // About 2 MB of different words; PostgreSQL refuses a search entry over 1 MB.
+    const words = Array.from({ length: 200_000 }, (_, i) => `w${i.toString(36)}`).join(' ');
+    const oversized = `Zebrafish opening. ${words}`;
+    const texts = { before: 'Ordinary first file', oversized, after: 'Ordinary last file' };
+
+    const response = await post('/api/workers/stream', {
+      body: {
+        type: 'batch',
+        run_id: Number(run.id),
+        checkpoint: { page: 2 },
+        items: Object.entries(texts).map(([id, payload_text]) => ({
+          id,
+          title: `File ${id}`,
+          payload_text,
+          occurred_at: new Date().toISOString(),
+        })),
+      },
+    });
+    expect(response.status).toBe(200);
+
+    const stored = await sql`
+      SELECT origin_id, payload_text FROM events
+      WHERE organization_id = ${org.id} AND feed_id = ${feed.id}
+    `;
+    expect(Object.fromEntries(stored.map((row) => [row.origin_id, row.payload_text]))).toEqual(texts);
+    const ordinary = await sql`
+      SELECT search_tsv = setweight(to_tsvector('english', title), 'A') ||
+             setweight(to_tsvector('english', payload_text), 'B') AS whole_text_indexed
+      FROM events WHERE organization_id = ${org.id} AND origin_id IN ('before', 'after')
+    `;
+    expect(ordinary.map((row) => row.whole_text_indexed)).toEqual([true, true]);
+    const [moved] = await sql`SELECT checkpoint FROM feeds WHERE id = ${feed.id}`;
+    expect(moved.checkpoint).toEqual({ page: 2 });
+
+    const found = await searchContentByText('zebrafish', {
+      read_restrictions: [],
+      organization_id: org.id,
+    });
+    expect(found.content.map((row) => row.origin_id)).toEqual(['oversized']);
   });
 
   it('claims a due sync run exactly once under concurrent polls', async () => {
