@@ -1448,6 +1448,7 @@ describe("operations.execute backend lifecycle", () => {
 			navigate: { name: "Navigate", kind: "write" },
 			type_ref: { name: "Type into element by ref", kind: "write" },
 			get_accessibility_tree: { name: "Get accessibility tree", kind: "read" },
+			screenshot: { name: "Screenshot", kind: "read" },
 		})} WHERE organization_id = ${orgId} AND key = 'chrome'`;
 		const [worker] = await sql`
 			INSERT INTO device_workers (
@@ -1538,6 +1539,15 @@ describe("operations.execute backend lifecycle", () => {
 		expect(offscreenServed).toMatchObject({ result: { status: "completed" }, handed: ["get_accessibility_tree"] });
 		const requireEmptyRefused = await stage("mid-gated", typeRef({ require_empty: true, clear_first: false }), "0.9.23");
 		expect(requireEmptyRefused).toMatchObject({ result: { status: "failed", error_code: "PRECONDITION_FAILED" }, handed: [] });
+
+		// An extension before 0.9.27 would answer full_page with the visible part.
+		const fullPage = (full_page: boolean) => ({ action: "screenshot", input: { tab_id: 1, full_page } });
+		const fullPageRefused = await stage("old-full-page", fullPage(true), "0.9.26");
+		expect(fullPageRefused).toMatchObject({ result: { status: "failed", error_code: "PRECONDITION_FAILED" }, handed: [] });
+		const visiblePart = await stage("old-visible-part", fullPage(false), "0.9.26");
+		expect(visiblePart).toMatchObject({ result: { status: "completed" }, handed: ["screenshot"] });
+		const fullPageServed = await stage("new-full-page", fullPage(true), "0.9.27");
+		expect(fullPageServed).toMatchObject({ result: { status: "completed" }, handed: ["screenshot"] });
 
 		// The same extension still serves type_ref without the gated input, and
 		// an updated one serves it with it.
