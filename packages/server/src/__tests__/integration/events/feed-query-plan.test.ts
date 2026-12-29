@@ -1181,26 +1181,38 @@ describe('activity feed queries stay organization-bounded', () => {
     const daysAgo = (count: number) => new Date(Date.now() - count * 86_400_000).toISOString();
     const oldWindow = { since: daysAgo(500), until: daysAgo(300) };
 
+    // No locale makes trigrams of symbols. Whether letters beyond ASCII have them
+    // depends on the cluster: not in production's C locale, but in a UTF-8 one.
+    const [{ unindexed }] = await sql<{ unindexed: boolean }[]>`SELECT show_trgm('同模板') = '{}' AS unindexed`;
+
     // `合同模板` is inside a longer word, so only the literal check can find it.
     // `протокол` is a whole word, which the word index finds.
-    const oldest = await insert('旧版合同模板在此 протокол', 400);
+    const oldest = await insert('旧版合同模板在此 протокол 🟩🟨🟪', 400);
     await fill(50_000, 'fill-a-');
-    expect(await search('合同模板')).toMatchObject({ ids: [oldest], partial: false });
+    for (const query of ['🟩🟨🟪', '合同模板']) {
+      expect(await search(query), query).toMatchObject({ ids: [oldest], partial: false });
+    }
 
     // Past the size read whole, only the newest rows are, and the search says so.
     await fill(100_000, 'fill-b-');
-    const newest = await insert('新版合同编号在此 субдоговоры 5月合同编', 0);
+    const newest = await insert('新版合同编号在此 субдоговоры 5月合同编 🟥🟦🟧', 0);
     // A lone ASCII digit at the start makes no trigram either.
-    for (const query of ['合同编号', 'договор', '5月合同']) {
+    for (const query of ['🟥🟦🟧', '合同编号', 'договор', '5月合同']) {
       const { ids, partial, checked } = await search(query);
-      expect.soft({ ids, partial }, query).toEqual({ ids: [newest], partial: true });
+      expect.soft({ ids, partial }, query).toEqual({
+        ids: [newest],
+        partial: unindexed || query === '🟥🟦🟧',
+      });
       expect.soft(checked, query).toBeGreaterThan(0);
       expect.soft(checked, query).toBeLessThanOrEqual(40_000);
     }
-    expect(await search('合同模板')).toMatchObject({ ids: [], partial: true });
+    expect(await search('🟩🟨🟪')).toMatchObject({ ids: [], partial: true });
+    expect(await search('合同模板')).toMatchObject({ ids: unindexed ? [] : [oldest], partial: unindexed });
     expect((await search('протокол')).ids).toEqual([oldest]);
     // A window small enough to read whole finds the old row and is complete.
-    expect(await search('合同模板', oldWindow)).toMatchObject({ ids: [oldest], partial: false });
+    for (const query of ['🟩🟨🟪', '合同模板']) {
+      expect(await search(query, oldWindow), query).toMatchObject({ ids: [oldest], partial: false });
+    }
     // The newest matches alone fill the arm, so no older row could change the answer.
     expect((await search('аметк')).partial).toBe(false);
 
@@ -1218,10 +1230,10 @@ describe('activity feed queries stay organization-bounded', () => {
       scopes: ['mcp:read'],
     };
     const recall = { query_embedding: embedding, include_content: true };
-    const missed = await searchMemory({ query: '合同模板', ...recall }, {} as Env, ctx);
+    const missed = await searchMemory({ query: '🟩🟨🟪', ...recall }, {} as Env, ctx);
     expect(missed).toMatchObject({ coverage: { status: 'partial' }, discovery_status: 'discovering' });
     expect(missed.suggestion).toContain('since');
-    const found = await searchMemory({ query: '合同编号', ...recall }, {} as Env, ctx);
+    const found = await searchMemory({ query: '🟥🟦🟧', ...recall }, {} as Env, ctx);
     expect(found.content?.map((row) => row.id)).toEqual([newest]);
     expect(found.coverage?.status).toBe('partial');
   }, 120_000);
