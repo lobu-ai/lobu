@@ -610,8 +610,9 @@ describe('setting it up', () => {
   });
 
   it('gives the domain back when its workspace is deleted, and ends what it opened', async () => {
-    const { person, cookie } = await employeeWithOwnWorkspace();
-    const pat = (await createTestPAT(person.id, acme.id, { scope: 'mcp:read' })).token;
+    const { person, side, cookie } = await employeeWithOwnWorkspace();
+    const pat = (await createTestPAT(person.id, acme.id, { scope: 'mcp:admin' })).token;
+    const own = (await createTestPAT(person.id, side.id, { scope: 'mcp:read' })).token;
     const next = await createTestOrganization({ slug: 'acme-again' });
     await addUserToOrganization(owner.id, next.id, 'owner');
     const { providerId, domainVerificationToken } = (await register('oidc', ownerCookie, next.id)).json;
@@ -621,9 +622,8 @@ describe('setting it up', () => {
     expect(deleted.status, deleted.text).toBe(200);
     expect(await getTestDb()`SELECT 1 FROM "ssoProvider" WHERE "organizationId" = ${acme.id}`).toHaveLength(0);
     expect((await call('GET', '/api/auth/get-session', cookie)).json).toBeNull();
-    // The person's other workspace stays out of reach of a token Acme's sign-in could have made.
-    const exchanged = cookiesFrom((await testRequest('GET', `/api/exchange-token?token=${pat}&next=/`)).headers);
-    expect((await call('GET', '/api/side/tokens', exchanged)).status).not.toBe(200);
+    expect((await testRequest('GET', `/api/exchange-token?token=${pat}&next=/`)).status).toBe(401);
+    expect((await call('GET', '/api/side/tokens', undefined, undefined, own)).status).toBe(200);
 
     const verified = await call('POST', '/api/auth/sso/verify-domain', ownerCookie, { providerId });
     expect(verified.status, verified.text).toBeLessThan(300);
