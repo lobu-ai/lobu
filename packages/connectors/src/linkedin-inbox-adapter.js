@@ -1721,13 +1721,9 @@ export function linkedInInboxProgram() {
         connected_at: element.createdAt,
       });
     }
-    // Any page may hold only closed accounts, but a full first page of them, or
-    // profiles without a single name, means the list is no longer understood.
-    if (
-      !rows.length &&
-      (profiles || (start === 0 && source.elements.length === CONNECTIONS_PAGE))
-    )
-      fail("Connections source format changed");
+    // A page may hold only closed accounts, but profiles without a single name
+    // mean the list is no longer understood.
+    if (profiles && !rows.length) fail("Connections source format changed");
     if ((await account()) !== member)
       fail("LinkedIn account changed during the connections read");
     const next = start + CONNECTIONS_PAGE;

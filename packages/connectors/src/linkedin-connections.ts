@@ -125,6 +125,7 @@ export async function syncLinkedInConnections(
   let start = resuming ? (prior.start as number) : 0;
   let found = 0;
   let skipped = 0;
+  let done = false;
   for (let page = 0; page < PAGES_PER_RUN; page++) {
     const result = await invokeLinkedInSource<ConnectionsPage>(
       browser,
@@ -145,15 +146,19 @@ export async function syncLinkedInConnections(
     await ctx.commit(result.rows.map(connectionEvent), {
       linkedin_connections: checkpoint,
     });
-    if (result.next === null)
-      return {
-        status: "complete",
-        metadata: { items_found: found, items_skipped: skipped },
-      };
+    done = result.next === null;
+    if (result.next === null) break;
     start = result.next;
   }
+  // The newest connections include visible people, so a pass that opens without
+  // one means LinkedIn moved the profile. The offset is already stored, so a
+  // retry continues past entries that really are closed.
+  if (!resuming && !found && skipped)
+    throw new Error(
+      "LinkedIn listed connections without any visible profile; the connection list format may have changed"
+    );
   return {
-    status: "more",
+    status: done ? "complete" : "more",
     metadata: { items_found: found, items_skipped: skipped },
   };
 }

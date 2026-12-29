@@ -2414,15 +2414,30 @@ describe("LinkedIn direct messages", () => {
       }
     });
 
-    test("advances past a page that lists only closed accounts", async () => {
-      const { dom, sync, state } = harness([
-        ...Array.from({ length: 100 }, (_, index) => person(index)),
-        connection("ACoAASyntheticClosed", null),
-      ]);
+    const closed = (count: number) =>
+      Array.from({ length: count }, (_, index) => connection(`ACoAAClosed${index}`, null));
+
+    test.each([
+      ["last", [...Array.from({ length: 100 }, (_, index) => person(index)), ...closed(1)], 100, 1],
+      ["first", [...closed(100), person(1)], 1, 100],
+    ] as Array<[string, any[], number, number]>)("advances past closed accounts on the %s page", async (_, list, found, skipped) => {
+      const { dom, sync, state } = harness(list);
       try {
         const { result } = await sync();
-        expect(result).toEqual({ status: "complete", metadata: { items_found: 100, items_skipped: 1 } });
+        expect(result).toEqual({ status: "complete", metadata: { items_found: found, items_skipped: skipped } });
         expect(state.checkpoint).toEqual({ linkedin_connections: { account: SELF } });
+      } finally {
+        dom.window.close();
+      }
+    });
+
+    test("reports a list without visible profiles, then continues past it on retry", async () => {
+      const { dom, sync } = harness([...closed(1000), person(1)]);
+      try {
+        await expect(sync()).rejects.toThrow("without any visible profile");
+        const { result, committed } = await sync();
+        expect(result.status).toBe("complete");
+        expect(committed.map((event) => event.title)).toEqual(["Person 1"]);
       } finally {
         dom.window.close();
       }
@@ -2431,7 +2446,6 @@ describe("LinkedIn direct messages", () => {
     test("refuses another signed-in account and a changed list format", async () => {
       const other = harness([person(1)], { member: "urn:li:fsd_profile:synthetic-other" });
       const changed = harness([{ createdAt: 1 }]);
-      const unresolved = harness(Array.from({ length: 100 }, (_, index) => connection(`ACoAAClosed${index}`, null)));
       const unnamed = harness([connection("ACoAASyntheticD", { displayName: "Renamed field" })]);
       try {
         await expect(other.sync()).rejects.toThrow("does not match the connection's saved account");
@@ -2439,9 +2453,8 @@ describe("LinkedIn direct messages", () => {
         await expect(changed.sync()).rejects.toThrow("identity or date is unavailable");
         await expect(unnamed.sync()).rejects.toThrow("source format changed");
         expect(unnamed.state.checkpoint).toBeNull();
-        await expect(unresolved.sync()).rejects.toThrow("source format changed");
       } finally {
-        for (const { dom } of [other, changed, unnamed, unresolved]) dom.window.close();
+        for (const { dom } of [other, changed, unnamed]) dom.window.close();
       }
     });
   });
