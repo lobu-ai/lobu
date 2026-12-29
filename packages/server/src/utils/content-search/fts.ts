@@ -208,11 +208,11 @@ export function selectCandidateWords(
 }
 
 export function buildSearchDocumentExpr(alias: string): string {
-  // Reads the GENERATED STORED `search_tsv` column populated by the events
-  // table — same shape (title weighted A, payload_text weighted B) the
-  // expression used to compute inline, but precomputed at row insert so
-  // retrieval (@@) and ranking (ts_rank_cd) hit the same indexed value
-  // without rebuilding the vector per matched row.
+  // Reads the `search_tsv` column that a trigger on events fills (title
+  // weighted A, payload_text weighted B), so retrieval (@@) and ranking
+  // (ts_rank_cd) hit the same indexed value without rebuilding the vector per
+  // matched row. For a text PostgreSQL cannot index whole, it covers only the
+  // opening.
   return `${alias}.search_tsv`;
 }
 
