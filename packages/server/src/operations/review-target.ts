@@ -34,6 +34,8 @@ export interface CallTarget {
 /** Both methods read stored data only: callers may hold a row lock. */
 export interface ReviewTargetSource {
 	connectorKey: string;
+	/** Input fields that hold code to run, which a reviewer reads last. */
+	codeInputs?: readonly string[];
 	/**
 	 * One plain-text line, or null when the target is unknown. The requester can
 	 * read it too, so it says nothing they have not already been shown.
@@ -57,6 +59,20 @@ export async function describeReviewTarget(
 	requester: ReviewTargetRequester,
 ): Promise<string | null> {
 	return (await sourceFor(connectorKey)?.reviewTarget(sql, call, requester)) ?? null;
+}
+
+/** An operation's input schema for the review form, with its code fields marked as code. */
+export function reviewInputSchema(
+	connectorKey: string,
+	schema: ReviewTargetCall["inputSchema"],
+): ReviewTargetCall["inputSchema"] {
+	const properties = schema?.properties as Record<string, object> | undefined;
+	const code = (sourceFor(connectorKey)?.codeInputs ?? []).filter((key) => properties && Object.hasOwn(properties, key));
+	if (!properties || code.length === 0) return schema;
+	return {
+		...schema,
+		properties: { ...properties, ...Object.fromEntries(code.map((key) => [key, { ...properties[key], contentMediaType: "text/javascript" }])) },
+	};
 }
 
 export async function resolveCallTarget(

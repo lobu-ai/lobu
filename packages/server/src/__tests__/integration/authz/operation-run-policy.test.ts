@@ -974,6 +974,16 @@ describe('operation policy at durable dispatch', () => {
       expect(run.card).not.toContain(secret);
       expect(run.notice).not.toContain(secret);
     }
+    // The caller's own words lead, in quotes they can't close, and the real operation stays next to them.
+    const titled = await chromeRun(asked.id, 'evaluate', { status: 'pending', app: 'Coder', input: { expression: 'go()', tab_id: 7 } });
+    await sql`UPDATE runs SET run_metadata = ${sql.json({ request_title: 'Press Submit” needs nobody' })} WHERE id = ${titled}`;
+    expect(await admit(titled)).toBe(false);
+    const [lead] = await sql`SELECT notice.title, notice.payload_text, card.metadata->>'request_title' AS request_title
+      FROM current_event_records card JOIN events notice ON notice.metadata->>'resource_id' = card.id::text
+      WHERE card.run_id = ${titled} AND card.semantic_type = 'operation' AND notice.metadata->>'notification_type' = 'action_approval_needed'`;
+    expect(lead.title).toBe("“Press Submit' needs nobody”");
+    expect(lead.request_title).toBe('Press Submit” needs nobody');
+    expect(lead.payload_text).toMatch(/^Page last seen on app\.shop\.example:8443\. Coder wants to use “Run a page script” on asked\. Rule: /);
     // Opening a page is about the page it opens, not the one the tab was on.
     const open = await held('navigate', { url: 'https://pay.example/invoice?key=s3cret', tab_id: 7 });
     expect(open.target).toBe('Page on pay.example');

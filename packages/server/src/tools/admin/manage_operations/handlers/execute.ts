@@ -61,7 +61,7 @@ import {
 	terminalizeInlineOperationRun,
 } from "../../../../operations/operation-run-card";
 import { ownerReviewAdapter, prepareOwnerReview, staleReview } from "../../../../operations/owner-review";
-import { describeReviewTarget } from "../../../../operations/review-target";
+import { describeReviewTarget, reviewInputSchema } from "../../../../operations/review-target";
 import { executeHttpOperation } from "../../../../operations/execute-http-operation";
 import { prepareOperationFiles, resolveOperationFiles } from "../../../../operations/file-inputs";
 import { validateOperationInput } from "../../../../operations/input-validation";
@@ -1480,7 +1480,7 @@ export async function handleExecute(
 			type: "object",
 			properties: Object.fromEntries(Object.entries(review.fields).map(([key, value]) =>
 				[key, { type: "string", readOnly: true, "x-multiline": value.includes("\n") || value.length > 80 }])),
-		} : operation.input_schema ?? null;
+		} : reviewInputSchema(connection.connector_key, operation.input_schema) ?? null;
 		const target = await describeReviewTarget(sql, connection.connector_key, {
 			organizationId: ctx.organizationId,
 			connectionId: connection.id,
@@ -1587,7 +1587,7 @@ export async function handleExecute(
 				runId: createdRunId,
 				actionKey: operation.operation_key,
 				connectionName: connection.display_name ?? connection.connector_key,
-				operation: { name: operation.name, input: reviewInput, target, policy: policyExplanation },
+				operation: { name: operation.name, input: reviewInput, target, policy: policyExplanation, requestTitle },
 				exclusiveOwner: review?.owner,
 				eventId: Number(event.id),
 				approvalUrl,

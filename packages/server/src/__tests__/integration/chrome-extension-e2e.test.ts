@@ -379,11 +379,11 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 		const hold = async (operationKey: string, input: Record<string, unknown>) => {
 			const held = await execute(operationKey, input);
 			expect(held, JSON.stringify(held)).toMatchObject({ status: "pending_approval" });
-			const [card] = await sql`SELECT metadata->'review_fields' AS review_fields FROM current_event_records
+			const [card] = await sql`SELECT metadata->'review_fields' AS review_fields, interaction_input_schema AS form FROM current_event_records
 				WHERE run_id = ${held.run_id} AND interaction_type = 'approval'`;
 			const [notice] = await sql`SELECT payload_text FROM events
 				WHERE organization_id = ${org.id} AND metadata->>'resource_id' = ${String(held.event_id)}`;
-			return { runId: held.run_id as number, fields: card.review_fields, notice: notice.payload_text as string };
+			return { runId: held.run_id as number, fields: card.review_fields, form: card.form, notice: notice.payload_text as string };
 		};
 		const holdClick = (seen: Awaited<ReturnType<typeof snapshot>>, elementId: string) => hold("click_ref", {
 			tab_id: tabId, ref: { document_epoch: seen.document_epoch, ref_id: seen.tree.find((item) => item.id === elementId)!.ref_id },
@@ -412,6 +412,17 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 		const focus = await hold("focus_tab", { tab_id: tabId });
 		expect(focus.fields).toContainEqual({ key: "target", value: "Page last seen on fixture.example" });
 		expect(focus.notice).toMatch(/^Page last seen on fixture\.example\. /);
+		// A script's card marks its code as code, so the reviewer reads what it is for first.
+		const decideScripts = (execute: "approval" | "auto") => upsertEntityApprovalPolicy(org.id, {
+			resourceClass: "connector_action", connectionId, operationKey: "chrome::evaluate", effects: { execute },
+		});
+		await decideScripts("approval");
+		const script = await hold("evaluate", { tab_id: tabId, expression: "window.clicks" });
+		expect(script.form.properties.expression).toMatchObject({ type: "string", contentMediaType: "text/javascript" });
+		expect(script.form.properties.tab_id.contentMediaType).toBeUndefined();
+		await decideScripts("auto");
+		await callAs({ action: "approve", run_id: script.runId }, { isAgent: false });
+		expect(await settle(script.runId)).toMatchObject({ status: "completed" });
 
 		// The page relabels the button while the approval waits: what was approved
 		// is no longer there, so the click must not land.

@@ -181,9 +181,26 @@ function formatIdentityChangeTitle(
 	return `${verb} ${nameOf(ids[0])} and ${nameOf(ids[1])}`;
 }
 
+/**
+ * What a caller's heading may not carry into a notice title: a quote mark would
+ * end the quotation, and a bracket makes a link where a chat app formats titles.
+ * The inbox shows a title as it is, so these are swapped rather than escaped.
+ */
+const QUOTED_TITLE_CHARS: Readonly<Record<string, string>> = {
+	"“": "'",
+	"”": "'",
+	'"': "'",
+	"[": "(",
+	"]": ")",
+	"<": "(",
+	">": ")",
+};
+
 export function formatActionApprovalTitle(
 	actionName: string,
 	details?: ActionApprovalDetails,
+	/** The caller's own heading for the request: a claim, so it stays in quotes. */
+	requestTitle?: string | null,
 ): string {
 	if (details?.kind === "entity_field_change") {
 		return formatFieldChangeAction(
@@ -201,6 +218,7 @@ export function formatActionApprovalTitle(
 			? `Review deleting ${entityLabel}`
 			: `Review creating ${entityLabel}`;
 	}
+	if (requestTitle) return `“${Array.from(requestTitle, (char) => QUOTED_TITLE_CHARS[char] ?? char).join("")}”`;
 	return `Action "${actionName}" needs approval`;
 }
 
@@ -330,7 +348,7 @@ export function formatActionApprovalBody(params: {
 	connectionName?: string;
 	approvalUrl?: string;
 	details?: ActionApprovalDetails;
-	operation?: { target?: string | null; policy?: ConnectorPolicyExplanation | null } | null;
+	operation?: { name?: string; target?: string | null; policy?: ConnectorPolicyExplanation | null; requestTitle?: string | null } | null;
 }): string {
 	if (
 		params.details?.kind === "entity_field_change" ||
@@ -355,9 +373,13 @@ export function formatActionApprovalBody(params: {
 		: "";
 	const policy = params.operation?.policy;
 	const asker = policy?.principal.label;
+	// A title in the caller's words doesn't say what will really run.
+	const operation = params.operation?.requestTitle && params.operation.name
+		? `“${escapeMarkdownText(truncateNotificationLine(params.operation.name))}”`
+		: null;
 	const request = asker
-		? `${escapeMarkdownText(truncateNotificationLine(asker))} wants to do this${connLabel}.`
-		: `A queued action${connLabel} is waiting for your review.`;
+		? `${escapeMarkdownText(truncateNotificationLine(asker))} wants to ${operation ? `use ${operation}` : "do this"}${connLabel}.`
+		: `A queued action${operation ? ` ${operation}` : ""}${connLabel} is waiting for your review.`;
 	const note = policy ? connectorPolicyNote(policy) : "";
 	const rule = note ? ` Rule: ${escapeMarkdownText(truncateNotificationLine(note))}` : "";
 	const urlLine = params.approvalUrl
@@ -529,6 +551,8 @@ export async function notifyActionApprovalNeeded(params: {
 		target: string | null;
 		/** Who asked, and the rules that held it. */
 		policy: ConnectorPolicyExplanation;
+		/** What the caller called this request, or null when it gave no title. */
+		requestTitle: string | null;
 	} | null;
 }, transaction?: DbClient): Promise<void> {
 	const operation = params.operation ?? null;
@@ -554,7 +578,7 @@ export async function notifyActionApprovalNeeded(params: {
 		});
 		return {
 			type: "action_approval_needed",
-			title: formatActionApprovalTitle(operation?.name ?? params.actionKey, params.details),
+			title: formatActionApprovalTitle(operation?.name ?? params.actionKey, params.details, operation?.requestTitle),
 			body: formatActionApprovalBody(params),
 			// Native decisions retain their structured evidence and server-owned run id.
 			...(operation

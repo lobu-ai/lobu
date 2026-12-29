@@ -10,7 +10,7 @@ import { sourceFeedSubscriptions } from '../runs/source-feed-subscriptions';
 import { getOperationForConnection } from '../operations/connector-operations';
 import { operationCardLabel, supersedeActionEvent } from '../tools/admin/approval-events';
 import { ownerReviewAdapter, ownerReviewMatchesClaim, staleReview } from '../operations/owner-review';
-import { connectorApprovalMetadata } from '../operations/operation-run-card';
+import { connectorApprovalMetadata, REQUEST_TITLE_METADATA_KEY } from '../operations/operation-run-card';
 import { describeReviewTarget } from '../operations/review-target';
 import { type ActionApprovalNotificationContext, notifyActionApprovalNeeded } from '../notifications/triggers';
 import { insertEvent } from '../utils/insert-event';
@@ -379,6 +379,8 @@ export async function applyRunConnectorPolicyAtClaim(params: {
       organizationId, connectionId: resolved.connection.id, inputSchema: resolved.operation.input_schema, input: run.action_input ?? {},
     }, { principalKind: run.policy_principal_kind, principalId: run.policy_principal_id, userId: run.created_by_user_id })
     : null;
+  const storedTitle = run.run_metadata?.[REQUEST_TITLE_METADATA_KEY];
+  const requestTitle = typeof storedTitle === 'string' ? storedTitle : null;
   const status = blocked ? 'rejected' : 'pending_approval';
   const title = (operation: string) => `${operation} — ${blocked ? 'blocked by policy' : 'pending approval'}`;
   const policyExplanation = explainConnectorPolicy(quotaRefusal || needsReview ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
@@ -387,6 +389,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
     policy: policyExplanation,
     ...(resolved ? connectorApprovalMetadata(connectionName, resolved.operation, run.action_input ?? {}, target) : {}),
     ...(quotaCard ? { quota: quotaCard } : {}),
+    ...(requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: requestTitle } : {}),
   };
   let cardId = await supersedeActionEvent(runId, organizationId, status, title, message, metadata, null, sql);
   if (cardId === undefined) {
@@ -414,7 +417,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
       actionKey: resolved.operation.operation_key,
       connectionName,
       requesterUserId: context?.requesterUserId ?? run.created_by_user_id,
-      operation: { name: resolved.operation.name, input: run.action_input ?? {}, target, policy: policyExplanation },
+      operation: { name: resolved.operation.name, input: run.action_input ?? {}, target, policy: policyExplanation, requestTitle },
     }, sql);
   }
   return false;

@@ -153,6 +153,7 @@ const knownText = (value: unknown): string | null => (typeof value === "string" 
 
 export const chromeReviewTargetSource: ReviewTargetSource = {
 	connectorKey: "chrome",
+	codeInputs: ["expression"],
 	async reviewTarget(sql, call, requester) {
 		const element = await findPageElement(sql, call);
 		if (element) return describePageElement(element);
