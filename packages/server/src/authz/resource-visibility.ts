@@ -54,6 +54,9 @@ import {
   RELATIONSHIP_CLAIMS_METADATA_KEY,
 } from '../utils/relationship-claims.js';
 
+/** Additional connection IDs required alongside the primary events.connection_id. */
+export const SOURCE_CONNECTIONS = '_lobu_source_connections';
+
 /** Sole ACL resource type slug, inlined as a SQL string literal (constant). */
 const RESOURCE_TYPE_SQL = `'${ACL_RESOURCE_TYPE_SLUG}'`;
 
@@ -65,7 +68,7 @@ const RESOURCE_TYPE_SQL = `'${ACL_RESOURCE_TYPE_SLUG}'`;
 const CHAT_PLATFORMS_SQL = CHAT_PLATFORMS.map((key) => `'${key}'`).join(', ');
 
 /** A chat connection. Until its source permissions are synced, only its owner reads its events. */
-const chatConnectionSql = (alias: string) =>
+export const chatConnectionSql = (alias: string) =>
   `(${alias}.credential_mode IS NOT NULL AND ${alias}.connector_key IN (${CHAT_PLATFORMS_SQL}))`;
 
 const neverGraphedSql = (alias: 'c', orgSql: string) => `NOT EXISTS (
@@ -74,15 +77,6 @@ const neverGraphedSql = (alias: 'c', orgSql: string) => `NOT EXISTS (
               WHERE s.organization_id = ${orgSql}
                 AND s.connection_id = ${aclConnectionIdSql(alias)}
             )`;
-
-/**
- * Connections whose events only `created_by` may read, unless a restricted
- * resource governs them: private ones, and chat without synced permissions.
- */
-export function ownerOnlyConnectionSql(alias: 'c'): string {
-  return `(${alias}.visibility <> 'org' OR (${chatConnectionSql(alias)}
-            AND ${neverGraphedSql(alias, `${alias}.organization_id`)}))`;
-}
 
 /**
  * Predicate for a table holding events (alias has `connection_id` + `entity_ids`).
@@ -100,6 +94,16 @@ export function compileResourceVisibility(
   const userParam = `$${baseParamIndex + 1}::text`;
   const humanParam = `$${baseParamIndex + 2}::text`;
 
+  return {
+    sql: resourceVisibilitySql(tableAlias, orgParam, userParam, humanParam),
+    params: [scope.organizationId, scope.principal, scope.personalMemoryPrincipal ?? null],
+  };
+}
+
+/** Trusted SQL expressions, including the row's organization in a cross-workspace inbox. */
+export function resourceVisibilitySql(
+  tableAlias: string, orgParam: string, userParam: string, humanParam: string,
+): string {
   // The caller's verified `$member` entity — the `from` side of every
   // membership edge below.
   const memberSubquery = `(
@@ -244,8 +248,19 @@ export function compileResourceVisibility(
   //
   // `compileConnectionFkVisibility` is also composed at every read seam to
   // enforce connection visibility on stamped content and interaction events.
-  return {
-    sql: `AND (
+  // Build the visible connection set once, independently of event history.
+  // The primary connection still has its own FK gate. Every additional one
+  // must also exist, be live, and permit this principal.
+  const additional = `${tableAlias}.metadata->'${SOURCE_CONNECTIONS}'`;
+  return `AND (CASE WHEN ${additional} IS NULL THEN TRUE ELSE
+      jsonb_build_object(
+        'required', ARRAY(SELECT c.id FROM public.connections c
+          WHERE c.organization_id = ${orgParam} AND c.deleted_at IS NULL
+            AND (c.created_by = ${userParam} OR c.visibility = 'org')),
+        'unstamped', ARRAY(${unstampedVisibleConnectionIds})
+      ) @> (${additional})
+    END)
+    AND (
       (${tableAlias}.interaction_type <> 'none'
       AND EXISTS (
         SELECT 1
@@ -259,7 +274,5 @@ export function compileResourceVisibility(
         ELSE (${tableAlias}.connection_id IS NULL
           OR ${tableAlias}.connection_id IN (${unstampedVisibleConnectionIds}))
       END)
-    )`,
-    params: [scope.organizationId, scope.principal, scope.personalMemoryPrincipal ?? null],
-  };
+    )`;
 }

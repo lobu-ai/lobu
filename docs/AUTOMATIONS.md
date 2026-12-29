@@ -871,9 +871,13 @@ trigger sources, durable outputs, or replies to an inbound chat message.
 An event output is made from everything its run read, so it takes on the limits
 of all of it, whether or not the row names a `parent_event_id`:
 
-- If any source came from a private connection, only that connection's owner
-  can read the output. A chat connection without synced permissions counts as
-  private to its recorded owner.
+- Readers need access to every private connection that contributed. If two
+  accounts contributed, sharing one leaves the digest private to the owner.
+  Replies and later digests made from it keep both requirements.
+- A chat message with neither synced permissions nor a resource stamp is private
+  to its recorded owner. Adding an unrelated group would replace that owner
+  check, so the write fails with a conflict (409). A message already stamped
+  with its own group follows that group's permissions.
 - If sources belong to restricted resources, such as channels or repositories,
   a reader needs access to every one of them.
 - If every source is shared with the workspace, so is the output.
@@ -883,10 +887,14 @@ once a private source has contributed, later versions stay with its owner. The
 exception is an output the Automation can no longer read, for example because
 the connection was deleted. The next version then follows its own sources only.
 
+The change set and digest notification of a completed run inherit its source
+limits. Inbox reads and queued chat delivery check current access. If a source
+becomes private before dispatch, a shared channel cannot receive the digest.
+
 The run's event sources, triggering events and live feeds count. Sources marked
 `context: true`, channel, entity and metric sources, and anything the agent looks
-up during the run do not, and neither do entity outputs. Share a connection with
-the workspace when its digests should reach everyone.
+up during the run do not, and neither do entity outputs. Sharing a connection
+also shares its other content, subject to the remaining resource limits.
 
 `@connection:` sources return what the connection collected, not outputs that
 Automations made from it.

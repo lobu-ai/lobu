@@ -1,17 +1,46 @@
 import { type DbClient, parsePgNumberArray, pgBigintArray } from '../db/client';
 import { ToolUserError } from '../utils/errors';
 import { type EventReadScope, eventReadSql } from './event-read-scope';
-import { ownerOnlyConnectionSql } from './resource-visibility';
+import { chatConnectionSql, SOURCE_CONNECTIONS } from './resource-visibility';
 
-interface EventSource {
+interface SourceLimit {
+  connection_id: number | null;
+  private_to: string | null;
+  restricted: boolean;
+  owner_only_chat: boolean;
+  additional_connections: { required: number[]; unstamped: number[] } | null;
+  resources: number[];
+}
+
+interface EventSource extends SourceLimit {
   origin_id: string | null;
   origin_parent_id: string | null;
   document_origin: string | null;
   source_url: string | null;
-  connection_id: number | null;
-  /** The one user who may read this event, when its connection is theirs alone. */
-  private_to: string | null;
-  resources: number[];
+}
+
+// An unstamped chat and a resource-stamped message on the very same
+// connection have different readers. Classify each input before unioning.
+const sourceLimitsSql = () => `
+  e.connection_id, e.metadata->'${SOURCE_CONNECTIONS}' AS additional_connections,
+  c.visibility <> 'org' AS restricted, c.created_by AS private_to, ${chatConnectionSql('c')} AS owner_only_chat,
+  ARRAY(SELECT r.id FROM entities r JOIN entity_types et ON et.id = r.entity_type_id
+    AND et.organization_id = r.organization_id AND et.slug = '$resource'
+    WHERE r.organization_id = e.organization_id AND r.id = ANY(e.entity_ids)) AS resources`;
+const limitJoinSql = 'LEFT JOIN connections c ON c.id = e.connection_id AND c.organization_id = e.organization_id';
+
+function sourceLimit<T extends SourceLimit>(row: T): T {
+  const resources = parsePgNumberArray(row.resources);
+  const ownerOnlyChat = row.owner_only_chat && resources.length === 0;
+  if ((row.restricted || ownerOnlyChat) && row.private_to == null) {
+    throw new ToolUserError('A restricted source has no recorded owner.', 409);
+  }
+  return {
+    ...row, resources,
+    connection_id: row.connection_id == null ? null : Number(row.connection_id),
+    private_to: row.restricted || ownerOnlyChat ? row.private_to : null,
+    owner_only_chat: ownerOnlyChat,
+  };
 }
 
 /** Recheck the writer's current access, even for a previously issued window
@@ -20,63 +49,58 @@ export async function requireReadableEvent(sql: DbClient, read: EventReadScope, 
   const params: unknown[] = [id];
   const readable = eventReadSql(read, 'e', params);
   const [row] = await sql.unsafe<EventSource>(`
-    SELECT e.origin_id, e.source_url, e.connection_id, e.origin_parent_id,
-      e.metadata->>'_lobu_document_origin' AS document_origin,
-      (SELECT c.created_by FROM connections c
-        WHERE c.id = e.connection_id AND ${ownerOnlyConnectionSql('c')}) AS private_to,
-      ARRAY(SELECT r.id FROM entities r JOIN entity_types et ON et.id = r.entity_type_id
-        AND et.organization_id = r.organization_id AND et.slug = '$resource'
-        WHERE r.organization_id = e.organization_id AND r.id = ANY(e.entity_ids)) AS resources
-    FROM events e
+    SELECT e.origin_id, e.source_url, e.origin_parent_id,
+      e.metadata->>'_lobu_document_origin' AS document_origin, ${sourceLimitsSql()}
+    FROM events e ${limitJoinSql}
     WHERE e.id = $1::bigint
       ${readable}`, params);
   if (!row) throw new ToolUserError('The memory was not found or is not readable by this caller.', 404, 'NOT_FOUND');
-  return { ...row, resources: parsePgNumberArray(row.resources) };
+  return sourceLimit(row);
 }
 
-/** What limits a text made from everything a run read. */
-export interface RunSourceAccess {
-  /** Owner-only connection to store the text under; null when every connection is shared. */
-  connectionId: number | null;
-  privateTo: string | null;
-  /** Every restricted resource among the sources. Readers need all of them. */
-  resources: number[];
+// Reduce once per run, even if it emits many rows.
+function combineLimits(inputs: SourceLimit[]) {
+  const connections = new Set<number>();
+  const chats = new Set<number>();
+  const required = new Set<number>();
+  const unstamped = new Set<number>();
+  const owners = new Set<string>();
+  const resources = new Set<number>();
+  for (const input of inputs) {
+    for (const id of input.resources) resources.add(id);
+    for (const id of input.additional_connections?.required ?? []) required.add(id);
+    for (const id of input.additional_connections?.unstamped ?? []) unstamped.add(id);
+    // Sharing can change between writing an event and delivering a notice.
+    if (input.connection_id != null) {
+      required.add(input.connection_id);
+      if (input.resources.length === 0) unstamped.add(input.connection_id);
+    }
+    if (input.private_to != null && input.connection_id != null) {
+      owners.add(input.private_to);
+      (input.owner_only_chat ? chats : connections).add(input.connection_id);
+    }
+  }
+  if (owners.size > 1) {
+    throw new ToolUserError('An output cannot combine private connections of different people.', 409);
+  }
+  return { connections, chats, owners, resources, required, unstamped };
 }
 
 /** The combined limits of a run's stored source events and live source feeds. */
 export async function loadRunSourceAccess(
   sql: DbClient, organizationId: string, eventIds: number[], feedIds: number[],
-): Promise<RunSourceAccess> {
-  if (eventIds.length === 0 && feedIds.length === 0) return { connectionId: null, privateTo: null, resources: [] };
-  const events = pgBigintArray(eventIds);
-  // Deleted connections count too: their content stays hidden, and so must a
-  // text made from it. Private ones come first, because the chat rule gives way
-  // to a restricted resource on the same event and the private rule does not.
-  const connections = await sql.unsafe<{ id: number; created_by: string | null }>(`
-    SELECT c.id, c.created_by FROM connections c
-    WHERE c.organization_id = $1 AND ${ownerOnlyConnectionSql('c')}
-      AND c.id IN (
-        SELECT connection_id FROM events WHERE organization_id = $1 AND id = ANY($2::bigint[])
-        UNION ALL
-        SELECT connection_id FROM feeds WHERE organization_id = $1 AND id = ANY($3::bigint[])
-      )
-    ORDER BY (c.visibility = 'org'), c.id`, [organizationId, events, pgBigintArray(feedIds)]);
-  if (new Set(connections.map((row) => row.created_by)).size > 1) {
-    throw new ToolUserError('An output cannot combine private connections of different people.', 409);
-  }
-  const resources = await sql.unsafe<{ id: number }>(`
-    SELECT r.id FROM entities r
-    JOIN entity_types et ON et.id = r.entity_type_id
-      AND et.organization_id = r.organization_id AND et.slug = '$resource'
-    WHERE r.organization_id = $1 AND r.id IN (
-      SELECT unnest(entity_ids) FROM events WHERE organization_id = $1 AND id = ANY($2::bigint[])
-    )
-    ORDER BY r.id`, [organizationId, events]);
-  return {
-    connectionId: connections[0] ? Number(connections[0].id) : null,
-    privateTo: connections[0]?.created_by ?? null,
-    resources: resources.map((row) => Number(row.id)),
-  };
+) {
+  if (eventIds.length === 0 && feedIds.length === 0) return combineLimits([]);
+  const rows = await sql.unsafe<SourceLimit>(`
+    SELECT ${sourceLimitsSql()}
+    FROM (
+      SELECT organization_id, connection_id, entity_ids, metadata FROM events
+      WHERE organization_id = $1 AND id = ANY($2::bigint[])
+      UNION ALL
+      SELECT organization_id, connection_id, '{}'::bigint[], NULL::jsonb FROM feeds
+      WHERE organization_id = $1 AND id = ANY($3::bigint[])
+    ) e ${limitJoinSql} ORDER BY e.connection_id`, [organizationId, pgBigintArray(eventIds), pgBigintArray(feedIds)]);
+  return combineLimits(rows.map(sourceLimit));
 }
 
 /** Older saves retained the parent's origin without its connection. Only
@@ -93,24 +117,46 @@ export function canRestoreParentConnection(
  * `sources` adds what an Automation run read. A private source outranks a shared
  * parent or predecessor, so a replacement can become stricter but never looser.
  */
-export function inheritEventAccess(
-  entityIds: number[], parent?: EventSource, predecessor?: EventSource, sources?: RunSourceAccess,
+export async function inheritEventAccess(
+  sql: DbClient, organizationId: string, entityIds: number[], parent?: EventSource, predecessor?: EventSource,
+  sources = combineLimits([]),
 ) {
-  const inherited = {
-    entityIds: [...new Set([
-      ...entityIds, ...(parent?.resources ?? []), ...(predecessor?.resources ?? []), ...(sources?.resources ?? []),
-    ])],
-  };
-  if (sources?.connectionId != null) {
-    const held = [predecessor, parent].find((event) => event?.private_to != null);
-    if (held && held.private_to !== sources.privateTo) {
-      throw new ToolUserError('A replacement cannot inherit a different source connection.', 409);
-    }
-    return { ...inherited, connectionId: held?.connection_id ?? sources.connectionId };
-  }
-  if (parent?.connection_id != null && predecessor && parent.connection_id !== predecessor.connection_id
-    && !canRestoreParentConnection(predecessor, parent.origin_id)) {
+  const held = combineLimits([parent, predecessor].filter((event): event is EventSource => !!event));
+  // Never promote a secondary requirement to the FK: an inherited chat
+  // must still require its owner even when the new event has resource stamps.
+  const primary = sources.connections.values().next().value ?? sources.chats.values().next().value;
+  if (new Set([...held.owners, ...sources.owners]).size > 1 ||
+    (primary == null && parent?.connection_id != null && predecessor && parent.connection_id !== predecessor.connection_id
+      && !canRestoreParentConnection(predecessor, parent.origin_id))) {
     throw new ToolUserError('A replacement cannot inherit a different source connection.', 409);
   }
-  return { ...inherited, connectionId: predecessor?.connection_id ?? parent?.connection_id ?? null };
+
+  const resources = [...held.resources, ...sources.resources];
+  // The stamped-resource branch replaces the fallback chat ownership rule.
+  // A private replacement may retain an old chat as a separate requirement.
+  if (sources.chats.size || parent?.owner_only_chat || (predecessor?.owner_only_chat && !sources.connections.size)) {
+    if (resources.length || (entityIds.length && (await sql`
+      SELECT 1 FROM entities r JOIN entity_types et ON et.id = r.entity_type_id
+        AND et.organization_id = r.organization_id AND et.slug = '$resource'
+      WHERE r.organization_id = ${organizationId} AND r.id = ANY(${pgBigintArray(entityIds)}::bigint[])
+      LIMIT 1`).length)) {
+      throw new ToolUserError('An output cannot combine owner-only chat content with resource stamps.', 409);
+    }
+  }
+  const connectionId = primary ?? predecessor?.connection_id ?? parent?.connection_id ?? null;
+  const required = new Set([...held.required, ...sources.required]);
+  const unstamped = new Set([...held.unstamped, ...sources.unstamped]);
+  // The primary FK is already enforced on every read. Preserve an unstamped
+  // source's separate gate if adding a resource would disable it.
+  if (connectionId != null) {
+    required.delete(connectionId);
+    if (!resources.length) unstamped.delete(connectionId);
+  }
+  const sorted = (ids: Set<number>) => [...ids].sort((a, b) => a - b);
+  return {
+    entityIds: [...new Set([...entityIds, ...resources])],
+    connectionId,
+    metadata: required.size || unstamped.size
+      ? { [SOURCE_CONNECTIONS]: { required: sorted(required), unstamped: sorted(unstamped) } } : {},
+  };
 }

@@ -9,7 +9,9 @@ import {
   storedDeliveryRecords,
 } from "./delivery";
 import type { AdapterPostableMessage, CardElement } from "chat";
-import { inlineSqlParams } from "../authz/connection-visibility";
+import { connectionFkVisibilitySql, inlineSqlParams, sqlLiteral } from "../authz/connection-visibility";
+import { resourceVisibilitySql } from "../authz/resource-visibility";
+import { inheritEventAccess, loadRunSourceAccess } from "../authz/event-inheritance";
 import { type EntityReadRestrictions, eventReadPolicySql } from "../authz/entity-read-policy";
 import { loadConfiguredAutomationDeliveryTarget } from "../automations/delivery-target";
 import {
@@ -1309,6 +1311,20 @@ export async function deliverNotificationTask(
 					) {
 						throw new NotificationDeliveryError("binding_unavailable", "Notification destination is no longer authorized");
 					}
+					// The binding identifies the channel, not who may read the content.
+					// Recheck at dispatch, including retries after a permission change.
+					if (context.automationId != null &&
+						(row.metadata.notification_type === "generic" || row.metadata.notification_type === "agent_message") &&
+						!(await conversationMayReadEvent(tx, {
+							organizationId: input.organizationId, connectionId: target.connectionId,
+							platform: target.platform, channelId: request.ownerDm ? undefined : target.channelKey,
+							audience: {
+								userId: request.ownerDm ? context.ownerUserId ?? null : null,
+								agentId: null, automationId: context.automationId, teamId: target.teamId,
+							},
+						}, input.eventId))) {
+						throw new NotificationDeliveryError("audience_denied", "Destination cannot read this Automation notification", false);
+					}
 					const manager = getChatInstanceManager();
 					if (!manager) throw new NotificationDeliveryError("gateway_unavailable", "Notification chat gateway is unavailable");
 					const params: Omit<CreateNotificationParams, "userId"> = {
@@ -1403,6 +1419,28 @@ export async function deliverNotificationTask(
 					.join("; "),
 		);
 	}
+}
+
+/** A completed run's digest or reaction can repeat its input or a keyed
+ * output. Use only the server's run links and pinned feed receipts. */
+async function runNoticeAccess(params: CreateNotificationParams, sql: DbClient) {
+	if (params.automationId == null || params.runId == null ||
+		(params.type !== "generic" && params.type !== "agent_message")) return null;
+	const [run] = await sql<{ event_ids: unknown; coverage: Array<{ feed_id: number }> | null }>`
+		SELECT ARRAY(
+			SELECT event_id FROM automation_run_events WHERE run_id = r.id
+			UNION ALL
+			SELECT id FROM events WHERE run_id = r.id AND organization_id = r.organization_id
+				AND metadata ? 'automation_output'
+		) AS event_ids, r.run_metadata->'source_coverage' AS coverage
+		FROM runs r WHERE r.organization_id = ${params.organizationId}
+			AND r.id = ${params.runId} AND r.automation_id = ${params.automationId}
+			AND r.run_type = 'automation' AND r.status = 'completed'
+	`;
+	if (!run) return null;
+	const sources = await loadRunSourceAccess(sql, params.organizationId,
+		parsePgNumberArray(run.event_ids), (run.coverage ?? []).map(source => source.feed_id));
+	return inheritEventAccess(sql, params.organizationId, params.entityIds ?? [], undefined, undefined, sources);
 }
 
 /**
@@ -1500,6 +1538,8 @@ export async function createNotificationForUsers(
 		sql,
 	);
 	const access = await subjectNoticeAccess(params, sql);
+	const runAccess = await runNoticeAccess(params, sql);
+	if (runAccess) Object.assign(metadata, runAccess.metadata);
 
 	let eventId: number;
 	try {
@@ -1510,8 +1550,8 @@ export async function createNotificationForUsers(
 				: metadata;
 			const event = await insertEvent(
 				{
-					entityIds: [...new Set([...(params.entityIds ?? []), ...access.entityIds])],
-					connectionId: access.connectionId,
+					entityIds: [...new Set([...(runAccess?.entityIds ?? params.entityIds ?? []), ...access.entityIds])],
+					connectionId: runAccess?.connectionId ?? access.connectionId,
 					organizationId: params.organizationId,
 					// Notifications are minted here, not synced from a source, so there
 					// is no upstream identity to carry. A fresh uuid gives every
@@ -1691,7 +1731,14 @@ function unreadSql(
 function reachableNotificationSql(sql: DbClient, userId: string, restrictions: EntityReadRestrictions = []) {
 	const params: unknown[] = [];
 	const readable = eventReadPolicySql(restrictions, "e", params);
-	return sql`${sql.unsafe(inlineSqlParams(readable, params))} AND (
+	// Account-wide inboxes span workspaces. Bind access to the row's own
+	// organization. Decision notices keep their separate approver audience.
+	const principal = sqlLiteral(userId);
+	const access = connectionFkVisibilitySql("e", "e.organization_id", principal)
+		+ resourceVisibilitySql("e", "e.organization_id", principal, "NULL::text");
+	return sql`${sql.unsafe(inlineSqlParams(readable, params))}
+	AND (e.automation_id IS NULL OR e.metadata->>'notification_type' NOT IN ('generic', 'agent_message')
+		OR (TRUE ${sql.unsafe(access)})) AND (
 		EXISTS (
 			SELECT 1 FROM public."member" reader
 			WHERE reader."organizationId" = e.organization_id

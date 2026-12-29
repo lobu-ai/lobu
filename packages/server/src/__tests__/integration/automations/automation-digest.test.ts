@@ -46,6 +46,8 @@ import { __setChatInstanceManagerForTests } from "../../../lobu/gateway";
 import {
   createNotificationForUsers,
   deliverNotificationTask,
+  getUnreadCount,
+  listNotifications,
 } from "../../../notifications/service";
 import { createAutomationRun } from "../../../runs/queue-service";
 import { computePendingWindow } from "../../../utils/window-utils";
@@ -53,7 +55,9 @@ import { createTestAutomationSubscription } from "../../setup/automation-subscri
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
   createTestAgent,
+  createTestConnection,
   createTestEntity,
+  createTestEvent,
   insertChatConnectionRow,
 } from "../../setup/test-fixtures";
 import { TestApiClient, TestWorkspace } from "../../setup/test-mcp-client";
@@ -241,6 +245,55 @@ describe("automation material-change digest", () => {
     `;
     expect(notifications).toHaveLength(0);
     expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each(["private", "org"] as const)("withholds the digest when the initially %s input is private at delivery", async (visibility) => {
+    const ctx = await setupDigestAutomation();
+    const { sql, workspace, automationId } = ctx;
+    const organizationId = workspace.org.id;
+    const { owner, admin } = workspace.users;
+    const source = await createTestConnection({
+      organization_id: organizationId, connector_key: "fixture.documents",
+      visibility, created_by: owner.id, createDefaultFeed: false,
+    });
+    const input = await createTestEvent({
+      organization_id: organizationId, entity_id: ctx.parentEntityId,
+      connection_id: source.id, content: "App Crashes",
+    });
+    const posts: unknown[] = [];
+    __setChatInstanceManagerForTests({
+      postMessageToChannel: async (_bot, _channel, content) => {
+        posts.push(content);
+        return { messageId: "synthetic-post", threadId: "synthetic-thread" };
+      },
+    });
+    const runId = await queueRunningRun(ctx);
+    await ctx.api.automations.completeWindow({
+      automation_id: String(automationId), run_id: runId,
+      window_token: await readWindowToken(ctx, runId), extracted_data: MATERIAL_EXTRACTED_DATA,
+    });
+    expect(await sql`SELECT 1 FROM automation_run_events WHERE run_id = ${runId}
+      AND event_id = ${input.id}`).toHaveLength(1);
+    const [task] = await digestTasks(sql, runId);
+    const outcome = await runAutomationDigestTask(digestPayload(task), {} as Env, Number(task.id));
+    if (outcome.status !== "success") throw new Error("expected queued digest");
+    const eventId = outcome.eventId;
+    const inbox = async (userId: string) =>
+      (await listNotifications({ organizationId, userId })).notifications.map(row => Number(row.id));
+    if (visibility === "org") {
+      expect(await inbox(admin.id)).toContain(eventId);
+      await sql`UPDATE connections SET visibility = 'private' WHERE id = ${source.id}`;
+    }
+    await deliverNotificationTask({ organizationId, eventId });
+    expect.soft(posts).toEqual([]);
+    expect.soft(await inbox(owner.id)).toContain(eventId);
+    expect.soft(await inbox(admin.id)).not.toContain(eventId);
+    expect.soft(await getUnreadCount(organizationId, admin.id)).toBe(0);
+    const [changes] = await sql`SELECT id FROM events WHERE run_id = ${runId} AND semantic_type = 'change_set'`;
+    const read = await workspace.admin.knowledge.read({
+      content_ids: [eventId, Number(changes.id)],
+    }) as { content: { id: number }[] };
+    expect(read.content.map(row => Number(row.id))).toEqual([]);
   });
 
   it("a material-change run enqueues one digest, queues one notification, and posts once via delivery", async () => {

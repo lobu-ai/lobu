@@ -3,6 +3,7 @@ import {
   loadRunSourceAccess,
   requireReadableEvent,
 } from '../authz/event-inheritance';
+import { SOURCE_CONNECTIONS } from '../authz/resource-visibility';
 import { eventReadScopeFromToolContext } from '../authz/event-read-scope';
 import type { DbClient } from '../db/client';
 import type { ToolContext } from '../tools/registry';
@@ -48,8 +49,8 @@ export interface PersistAutomationEventOutputParams {
   boundEntityIds: number[];
   /** Stored events this run read. Every output takes on their combined access. */
   validContentIds: Set<number>;
-  /** Live source feeds this run read; their rows are never stored. */
-  sourceFeedIds?: number[];
+  /** Window-wide access including live feeds, resolved once at completion. */
+  sourceAccess?: Awaited<ReturnType<typeof loadRunSourceAccess>>;
   occurredAt: string;
   createdBy?: string | null;
 }
@@ -176,8 +177,8 @@ export async function persistAutomationEventOutput(
     automationReadPrincipalId: params.ctx.actingAutomationId === params.automationId
       ? params.createdBy : params.ctx.automationReadPrincipalId,
   });
-  const sources = await loadRunSourceAccess(
-    params.tx, params.organizationId, [...params.validContentIds], params.sourceFeedIds ?? []
+  const sources = params.sourceAccess ?? await loadRunSourceAccess(
+    params.tx, params.organizationId, [...params.validContentIds], []
   );
   const seenIdempotencyKeys = new Set<string>();
   const keyFields = params.output.key ?? null;
@@ -202,6 +203,7 @@ export async function persistAutomationEventOutput(
     const draft = params.rows[index] as EventDraft;
     const metadata = { ...(draft.metadata ?? {}) };
     delete metadata._lobu_idempotency_key;
+    delete metadata[SOURCE_CONNECTIONS];
 
     // The key and the persisted row must use the same server-owned scope.
     // A generated automation_id must never select another Automation's head.
@@ -349,7 +351,7 @@ export async function persistAutomationEventOutput(
               && error instanceof ToolUserError && error.code === 'NOT_FOUND') return undefined;
             throw error;
           });
-      const access = inheritEventAccess(entityIds, parent, predecessor, sources);
+      const access = await inheritEventAccess(params.tx, params.organizationId, entityIds, parent, predecessor, sources);
       return params.tx.savepoint((sp) =>
         insertEvent(
           {
@@ -364,7 +366,7 @@ export async function persistAutomationEventOutput(
             occurredAt: draft.occurred_at ?? params.occurredAt,
             semanticType: params.output.event,
             originType: params.output.event,
-            metadata: eventMetadata,
+            metadata: { ...eventMetadata, ...access.metadata },
             parentOriginId: parent?.origin_id,
             supersedesEventId: head?.id ?? null,
             identity: identityKey

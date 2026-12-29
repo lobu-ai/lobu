@@ -269,6 +269,35 @@ describe('Automation event output entity_ids', () => {
       organization_id: h.workspace.org.id, entity_ids: [h.bound.id, ...entityIds],
       connection_id: connectionId, content: 'Zefircom renews Thursday.',
     });
+    /** A chat connection whose source permissions were never synced. */
+    async function addChat(h: Harness, entityIds: number[] = []) {
+      const chat = await createTestConnection({
+        organization_id: h.workspace.org.id, connector_key: 'slack',
+        visibility: 'org', created_by: h.workspace.users.owner.id, createDefaultFeed: false,
+      });
+      await h.sql`UPDATE connections SET credential_mode = 'managed', slug = 'agentconn-digest' WHERE id = ${chat.id}`;
+      await addEvent(h, chat.id, entityIds);
+      return Number(chat.id);
+    }
+    /** A restricted group the owner and the member both belong to. */
+    async function addGroup(h: Harness) {
+      const { owner, member } = h.workspace.users;
+      const { id } = await createTestEntity({
+        name: 'Group', entity_type: '$resource', organization_id: h.workspace.org.id, created_by: owner.id,
+      });
+      for (const user of [owner, member]) {
+        await grantTestResource({ organizationId: h.workspace.org.id, userId: user.id, resourceId: id });
+      }
+      return id;
+    }
+    /** Move a connection's source events out of the next window. */
+    const closeWindow = (h: Harness, connectionId: number) => h.sql`
+      UPDATE events SET created_at = NOW() - INTERVAL '1 day'
+      WHERE connection_id = ${connectionId} AND automation_id IS NULL`;
+    const share = async (h: Harness, connectionId: number) => {
+      const result = await h.workspace.owner.connections.update({ connection_id: connectionId, visibility: 'org' } as never);
+      expect(result).not.toHaveProperty('error');
+    };
     /** Let the next run read events added after the previous window closed. */
     const digest = async (h: Harness, content: string, topic = 'digest') => {
       await h.sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
@@ -308,15 +337,98 @@ describe('Automation event output entity_ids', () => {
 
     it('keeps an output of an unsynced chat connection with its recorded owner', async () => {
       const h = await setup({ risks: { event: 'observation' } });
-      const chat = await createTestConnection({
-        organization_id: h.workspace.org.id, connector_key: 'slack',
-        visibility: 'org', created_by: h.workspace.users.owner.id, createDefaultFeed: false,
-      });
-      await h.sql`UPDATE connections SET credential_mode = 'managed', slug = 'agentconn-digest' WHERE id = ${chat.id}`;
-      await addEvent(h, chat.id);
+      await addChat(h);
       const id = await digest(h, 'Digest of a channel');
       expect(await canRead(h.workspace.owner, id)).toBe(true);
       expect(await canRead(h.workspace.member, id)).toBe(false);
+    });
+
+    it('refuses to save an unsynced chat under a restricted group that would replace its owner rule', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      const chat = await addChat(h);
+      const group = await addGroup(h);
+      const parent = await addEvent(h, chat);
+      await expect(h.api.knowledge.save({
+        content: 'Digest reply', semantic_type: 'note', parent_event_id: parent.id, entity_ids: [group],
+      })).rejects.toMatchObject({ httpStatus: 409 });
+      await expect(completeRun(h, { risks: [{ content: 'Digest of a chat', entity_ids: [group] }] }))
+        .rejects.toMatchObject({ httpStatus: 409 });
+      expect(await outputRows(h)).toEqual([]);
+    });
+
+    it('rejects an unstamped chat mixed with a separately restricted source', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      await addChat(h);
+      await addSource(h, 'org', [await addGroup(h)]);
+      await expect(digest(h, 'Digest of a chat and a group')).rejects.toMatchObject({ httpStatus: 409 });
+      expect(await outputRows(h)).toEqual([]);
+    });
+
+    it('keeps a chat message stamped by its own group readable to that group', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      await addChat(h, [await addGroup(h)]);
+      expect(await canRead(h.workspace.member, await digest(h, 'Digest of a group chat'))).toBe(true);
+    });
+
+    it('keeps private content private when the output replaces one made from a chat', async () => {
+      const h = await setup(keyed);
+      const chat = await addChat(h);
+      await digest(h, 'Digest of a chat');
+      await closeWindow(h, chat);
+      const connection = await addSource(h, 'private', [await addGroup(h)]);
+      const id = await digest(h, 'Digest of a private group');
+      expect(await canRead(h.workspace.owner, id)).toBe(true);
+      expect(await canRead(h.workspace.member, id)).toBe(false);
+      await share(h, connection);
+      expect(await canRead(h.workspace.member, id)).toBe(false);
+      await closeWindow(h, connection);
+      const reply = await h.api.knowledge.save({
+        content: 'Digest reply', semantic_type: 'note', parent_event_id: id, entity_ids: [h.bound.id],
+      }) as { id: number };
+      expect(await canRead(h.workspace.member, Number(reply.id))).toBe(false);
+      const later = await digest(h, 'Digest of the reply', 'new-key');
+      expect(await canRead(h.workspace.owner, later)).toBe(true);
+      expect(await canRead(h.workspace.member, later)).toBe(false);
+    });
+
+    it('stays private until every private connection it was made from is shared', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      const { owner, member } = h.workspace;
+      const first = await addSource(h, 'private');
+      const id = await digest(h, 'Digest of the first connection');
+      const second = await addSource(h, 'private');
+      const both = await digest(h, 'Digest of both connections');
+      await closeWindow(h, first);
+      await closeWindow(h, second);
+      // Text made from that output keeps both limits: a reply, and a later run that reads it.
+      const reply = await h.api.knowledge.save({
+        content: 'Digest reply', semantic_type: 'note', parent_event_id: both, entity_ids: [h.bound.id],
+      }) as { id: number };
+      const later = await digest(h, 'Digest of the reply');
+      const readable = async (client: TestApiClient) => {
+        const seen: boolean[] = [];
+        for (const event of [id, both, Number(reply.id), later]) seen.push(await canRead(client, event));
+        return seen;
+      };
+      expect(await readable(member)).toEqual([false, false, false, false]);
+      await share(h, first);
+      expect(await readable(owner)).toEqual([true, true, true, true]);
+      expect(await readable(member)).toEqual([true, false, false, false]);
+      await share(h, second);
+      expect(await readable(member)).toEqual([true, true, true, true]);
+    });
+
+    it('follows the connection a later version was made from', async () => {
+      const h = await setup(keyed);
+      const first = await addSource(h, 'private');
+      await digest(h, 'Digest of the first connection');
+      await closeWindow(h, first);
+      const source = await addEvent(h, await addSource(h, 'private'));
+      await completeRun(h, { risks: [
+        { content: 'Digest reply', metadata: { topic: 'digest' }, parent_event_id: source.id },
+      ] });
+      await share(h, first);
+      expect(await canRead(h.workspace.member, (await outputRows(h)).at(-1)!.id)).toBe(false);
     });
 
     it('requires every restricted group the run read', async () => {
@@ -352,7 +464,7 @@ describe('Automation event output entity_ids', () => {
       expect(await canRead(owner, tightened)).toBe(true);
       expect(await canRead(member, tightened)).toBe(false);
 
-      await h.sql`UPDATE events SET created_at = NOW() - INTERVAL '1 day' WHERE connection_id = ${connection} AND automation_id IS NULL`;
+      await closeWindow(h, connection);
       await addEvent(h, shared);
       expect(await canRead(member, await digest(h, 'Digest of shared sources again'))).toBe(false);
       expect((await outputRows(h)).filter((row) => row.superseded_by === null)).toHaveLength(1);
