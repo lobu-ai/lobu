@@ -2420,6 +2420,7 @@ describe("LinkedIn direct messages", () => {
     test.each([
       ["last", [...Array.from({ length: 100 }, (_, index) => person(index)), ...closed(1)], 100, 1],
       ["first", [...closed(100), person(1)], 1, 100],
+      ["only", closed(1), 0, 1],
     ] as Array<[string, any[], number, number]>)("advances past closed accounts on the %s page", async (_, list, found, skipped) => {
       const { dom, sync, state } = harness(list);
       try {

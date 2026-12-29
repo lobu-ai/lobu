@@ -150,10 +150,11 @@ export async function syncLinkedInConnections(
     if (result.next === null) break;
     start = result.next;
   }
-  // The newest connections include visible people, so a pass that opens without
-  // one means LinkedIn moved the profile. The offset is already stored, so a
-  // retry continues past entries that really are closed.
-  if (!resuming && !found && skipped)
+  // A thousand newest connections include visible people, so a pass that opens
+  // without one means LinkedIn moved the profile. The offset is already stored,
+  // so a retry continues past entries that really are closed. A list read to its
+  // end completes and reports what it skipped.
+  if (!done && !resuming && !found)
     throw new Error(
       "LinkedIn listed connections without any visible profile; the connection list format may have changed"
     );
