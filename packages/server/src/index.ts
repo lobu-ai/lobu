@@ -1992,7 +1992,10 @@ app.get("*", async (c) => {
 						? await viteDev.transformIndexHtml(c.req.path, rendered)
 						: rendered,
 				);
-				c.header("Cache-Control", publicPageModel.cacheControl);
+				// Rendered into the same shell as `serveStaticFile` sends: it names
+				// this release's chunks, which the next deploy deletes. A cache that
+				// replays it breaks the page, and reloading replays it again.
+				c.header("Cache-Control", "no-store");
 				c.header("Vary", "Accept, Cookie");
 				return c.html(html, publicPageModel.status as 200 | 404);
 			}
