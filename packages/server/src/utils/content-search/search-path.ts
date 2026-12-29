@@ -418,20 +418,29 @@ export async function selectQueryTsqueries(
 // slice of the source.
 // A word with several spellings is matched by the ones `rankedParam` lists,
 // since the literal query holds only the spelling that was typed.
+// When only words stored without their accents match (weight D), the fragment is
+// located in the folded text. That needs the same 1:1 positions, so a text whose
+// accents are separate characters gets no fragment.
 const recallSnippetSql = (rankedParam: string) => `CASE WHEN f.content_length > ${CONTENT_RECALL_SNIPPET_CHARS} AND length($1) > 0 THEN (
   WITH body_words AS MATERIALIZED (
-    SELECT tsvector_to_array(ts_filter(f.search_tsv, '{B}'::"char"[])) AS words
-  ), matched_query AS MATERIALIZED (
-    SELECT string_agg(quote_literal(q.word), ' & ')::tsquery AS query
+    SELECT tsvector_to_array(ts_filter(f.search_tsv, '{B}'::"char"[])) AS words,
+      tsvector_to_array(ts_filter(f.search_tsv, '{D}'::"char"[])) AS folded_words
+  ), matched_words AS MATERIALIZED (
+    SELECT string_agg(quote_literal(q.word), ' & ') FILTER (WHERE q.word = ANY(b.words))::tsquery AS written,
+      string_agg(quote_literal(q.word), ' & ') FILTER (WHERE q.word = ANY(b.folded_words))::tsquery AS folded
     FROM unnest(tsvector_to_array(to_tsvector('english', concat_ws(' ', $1, (
       SELECT string_agg(word, ' ') FROM string_to_table(${rankedParam}::text, ' | ') word
       WHERE strpos(word, '|') > 0
     ))))) q(word), body_words b
-    WHERE q.word = ANY(b.words)
+  ), matched_query AS MATERIALIZED (
+    SELECT COALESCE(w.written, w.folded) AS query,
+      CASE WHEN w.written IS NULL THEN public.fold_accents(f.payload_text) ELSE f.payload_text END AS text
+    FROM matched_words w
   ), marker AS MATERIALIZED (
     SELECT gen_random_uuid()::text AS value
   ), headline_input AS MATERIALIZED (
-    SELECT translate(f.payload_text, '<>', '  ') AS text
+    SELECT translate(q.text, '<>', '  ') AS text FROM matched_query q
+    WHERE length(q.text) = length(f.payload_text)
   ), headline AS MATERIALIZED (
     SELECT ts_headline('english', i.text, q.query,
       'MaxFragments=1,MaxWords=45,MinWords=10,StartSel="' || m.value || '",StopSel=""') AS text,
