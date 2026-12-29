@@ -405,6 +405,9 @@ export async function selectQueryTsqueries(
   };
 }
 
+/** Most of a query's characters read for a preview: their words fit in one tsvector. */
+const PREVIEW_QUERY_CHARS = 100_000;
+
 // This projection runs after result_set's limit, never while finding/ranking
 // candidates. A body-weight intersection keeps absent or title-only query terms
 // from making the headline's AND query fall back to the document head.
@@ -417,17 +420,33 @@ export async function selectQueryTsqueries(
 // word. Locate the fragment in that 1:1 copy, then take a bounded verbatim
 // slice of the source.
 // A word with several spellings is matched by the ones `rankedParam` lists,
-// since the literal query holds only the spelling that was typed.
+// since the literal query holds only the spelling that was typed. When the
+// query is cut, every ranked word is added, so one past the cut is still found.
+// When only words stored without their accents match (weight D), the headline looks
+// for the body's own spelling of them. body_accents is read only as far as the last
+// one found, and folds a word once however many query words look for it.
 const recallSnippetSql = (rankedParam: string) => `CASE WHEN f.content_length > ${CONTENT_RECALL_SNIPPET_CHARS} AND length($1) > 0 THEN (
   WITH body_words AS MATERIALIZED (
-    SELECT tsvector_to_array(ts_filter(f.search_tsv, '{B}'::"char"[])) AS words
-  ), matched_query AS MATERIALIZED (
-    SELECT string_agg(quote_literal(q.word), ' & ')::tsquery AS query
-    FROM unnest(tsvector_to_array(to_tsvector('english', concat_ws(' ', $1, (
+    SELECT tsvector_to_array(ts_filter(f.search_tsv, '{B}'::"char"[])) AS words,
+      tsvector_to_array(ts_filter(f.search_tsv, '{D}'::"char"[])) AS folded_words
+  ), body_accents AS MATERIALIZED (
+    SELECT to_tsvector('english', a.folded) AS folded, plainto_tsquery('english', a.word) AS written
+    FROM public.accented_words(f.payload_text) a
+  ), matched_words AS MATERIALIZED (
+    SELECT string_agg(quote_literal(q.word), ' & ') FILTER (WHERE q.word = ANY(b.words))::tsquery AS written,
+      array_agg(quote_literal(q.word)::tsquery) FILTER (WHERE q.word = ANY(b.folded_words)) AS folded
+    FROM unnest(tsvector_to_array(to_tsvector('english', concat_ws(' ', left($1::text, ${PREVIEW_QUERY_CHARS}), (
       SELECT string_agg(word, ' ') FROM string_to_table(${rankedParam}::text, ' | ') word
-      WHERE strpos(word, '|') > 0
+      WHERE strpos(word, '|') > 0 OR length($1) > ${PREVIEW_QUERY_CHARS}
     ))))) q(word), body_words b
-    WHERE q.word = ANY(b.words)
+  ), matched_query AS MATERIALIZED (
+    SELECT COALESCE(w.written, (
+      SELECT string_agg(accents.written::text, ' & ')::tsquery
+      FROM unnest(w.folded) q(word) CROSS JOIN LATERAL (
+        SELECT a.written FROM body_accents a WHERE a.folded @@ q.word AND numnode(a.written) > 0 LIMIT 1
+      ) accents
+    )) AS query
+    FROM matched_words w
   ), marker AS MATERIALIZED (
     SELECT gen_random_uuid()::text AS value
   ), headline_input AS MATERIALIZED (
@@ -817,11 +836,21 @@ export async function searchContentBySingleQuery(
     (CASE WHEN LENGTH($1) > 0 AND fi.substring_match THEN 0.5 + 0.5 * fi.keyword_rank ELSE fi.keyword_rank END)
   `;
   // ts_rank divides an OR by its operands, so a word with several spellings
-  // ranks by its best one, as a word with a single spelling does.
-  const wordRank = (weights: string) => `CASE cardinality(qw.spellings)
-              WHEN 1 THEN ts_rank(${weights}src.search_tsv, qw.query, ${lengthNormalization})
-              ELSE (SELECT MAX(ts_rank(${weights}src.search_tsv, spelling, ${lengthNormalization})) FROM unnest(qw.spellings) spelling)
+  // ranks by its best one, as a word with a single spelling does. The spelling
+  // typed comes first and wins a tie: `ılık` and `ilik` share the capitals `ILIK`,
+  // so either one also matches the other.
+  // Words stored without their accents (weight D) would count toward the length of
+  // the document, so they are left out unless only they match.
+  const wordRank = (weights: string) => {
+    const rank = (query: string) => `CASE WHEN written.words @@ ${query}
+              THEN ts_rank(${weights}written.words, ${query}, ${lengthNormalization})
+              ELSE ts_rank(${weights}src.search_tsv, ${query}, ${lengthNormalization}) END`;
+    return `CASE cardinality(qw.spellings)
+              WHEN 1 THEN ${rank('qw.query')}
+              ELSE (SELECT MAX((${rank('spelling')}) * CASE place WHEN 1 THEN 1 ELSE 0.999999 END)
+                FROM unnest(qw.spellings) WITH ORDINALITY typed_first(spelling, place))
             END`;
+  };
   // Keyword rank of every row in `source`, in [0, 1), as `target.keyword_rank`.
   // Each query word adds its rank in the row, weighted by how few rows hold
   // the word next to the query's rarest word: a name or a number most rows
@@ -855,8 +884,8 @@ export async function searchContentBySingleQuery(
               FROM string_to_table(COALESCE($${baseParamIdx}::text, ''), ' | ') AS word
               CROSS JOIN LATERAL (
                 SELECT string_agg(quote_literal(lexeme), ' | ')::tsquery AS query,
-                  array_agg(quote_literal(lexeme)::tsquery) AS spellings
-                FROM unnest(tsvector_to_array(to_tsvector('english', word))) AS lexeme
+                  array_agg(quote_literal(lexeme)::tsquery ORDER BY positions[1], lexeme) AS spellings
+                FROM unnest(to_tsvector('english', word)) AS spelling(lexeme, positions, weights)
               ) word_query
               WHERE word_query.query IS NOT NULL
             ) l
@@ -875,6 +904,9 @@ export async function searchContentBySingleQuery(
         FROM (
           SELECT src.*, terms.keyword_score, terms.body_weight_score, terms.term_coverage
           FROM ${source} src
+          CROSS JOIN LATERAL (
+            SELECT ts_filter(src.search_tsv, '{A,B}'::"char"[]) AS words OFFSET 0
+          ) written
           CROSS JOIN LATERAL (
             SELECT SUM(qw.weight * ${wordRank('')}) AS keyword_score,
               SUM(qw.weight * ${wordRank(`'{0.1,0.2,0.4,0.4}', `)}) AS body_weight_score,

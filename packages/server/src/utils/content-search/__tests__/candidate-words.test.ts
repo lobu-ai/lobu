@@ -98,17 +98,17 @@ describe('tsqueryTokens', () => {
 
   it('keeps a non-ASCII word whole, as one entry with the spellings the index can hold', () => {
     expect(tsqueryTokens("Договор'а 契約 lease")).toEqual([
-      'ДОГОВОР|Договор|договор',
-      'А|а',
+      'Договор|договор|ДОГОВОР',
+      'а|А',
       '契約',
       'lease',
     ]);
     // Turkish pairs i with İ, which can also be stored as I and a combining dot.
-    expect(tsqueryTokens('İstanbul')).toEqual(['istanbul|i\u0307stanbul|İstanbul']);
+    expect(tsqueryTokens('İstanbul')).toEqual(['İstanbul|i\u0307stanbul|istanbul']);
     // However it is typed, it is one word of the query.
     expect(new Set(tsqueryTokens('договор Договор ДОГОВОР')).size).toBe(1);
     // A decomposed letter is the same word as its composed form.
-    expect(tsqueryTokens('u\u0308ber')).toEqual(tsqueryTokens('über'));
+    expect(tsqueryTokens('u\u0308ber über')).toHaveLength(1);
     // One that mixes the two forms is also searched as typed.
     for (const mixed of ['ångstro\u0308m', 'ÅNGSTRO\u0308M']) {
       expect(tsqueryTokens(mixed)[0]?.split('|')).toContain('ångstro\u0308m');
