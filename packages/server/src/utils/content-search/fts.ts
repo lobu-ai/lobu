@@ -36,16 +36,73 @@ const STOPWORDS = [
 const STOPWORDS_SET = new Set(STOPWORDS);
 
 /**
- * The clean words of a free-text query (`[a-z0-9]+`, stopwords removed).
- * Joined with ` | ` they form a tsquery string callers bind to
- * `to_tsquery('english', $N)`. The characters kept cannot form tsquery syntax.
+ * The spellings stored text or `events.search_tsv` can hold for a word.
+ *
+ * Clusters use the C locale, where ILIKE and the text-search parser fold ASCII
+ * only: a document's `Договор`, `ÇÖZÜM` and `İşlem` are indexed with those
+ * capitals, and a lowercased query word never equals them. An ASCII word has
+ * one spelling. Any other word is searched as typed, lowercase, capitalized
+ * and uppercase, in the default casing and in Turkish, which pairs i with İ
+ * and ı with I. Each is searched with its accents as typed, composed and as
+ * separate marks, which the parser keeps apart.
+ *
+ * Spellings that differ in ASCII case only are one spelling to Postgres.
+ */
+export function wordSpellings(word: string): string[] {
+  const isAscii = Buffer.byteLength(word) === word.length;
+  if (isAscii) return [word.toLowerCase()];
+  // Outside Turkish `İ` lowercases to `i` plus a combining dot. Software that
+  // lowercases text stores that; people write `i`.
+  const spellings = [word, word.toLowerCase()];
+  for (const locale of ['en', 'tr']) {
+    const lower = word.toLocaleLowerCase(locale).replaceAll('i\u0307', 'i');
+    const [initial = '', ...rest] = lower;
+    spellings.push(lower);
+    spellings.push(initial.toLocaleUpperCase(locale) + rest.join(''));
+    spellings.push(lower.toLocaleUpperCase(locale));
+  }
+  return [
+    ...new Set(
+      spellings
+        .flatMap((spelling) => [spelling, spelling.normalize('NFC'), spelling.normalize('NFD')])
+        .map(foldAscii)
+    ),
+  ];
+}
+
+/** Lowercases ASCII letters only, as the text-search parser and ILIKE do. */
+function foldAscii(text: string): string {
+  return Array.from(text, (char) => (char <= '\x7f' ? char.toLowerCase() : char)).join('');
+}
+
+/**
+ * The words of a free-text query (letters, marks and digits of any script,
+ * stopwords removed), each as its `wordSpellings` joined with `|`. One entry is
+ * one query word however many spellings it has, so the word limit, the match
+ * budget and the ranking count it once. Words that share a spelling, such as
+ * one word typed in two cases, are one entry. Joined with ` | ` the entries
+ * form a tsquery string callers bind to `to_tsquery('english', $N)`. No
+ * character kept inside a spelling is tsquery syntax.
  */
 export function tsqueryTokens(queryText: string): string[] {
-  return queryText
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]+/g, ' ')
-    .split(/\s+/)
-    .filter((t) => t.length > 0 && !STOPWORDS_SET.has(t));
+  const words = queryText
+    .split(/[^\p{L}\p{M}\p{N}]+/u)
+    .filter((word) => word.length > 0 && !STOPWORDS_SET.has(word.toLowerCase()));
+  const entries = new Set<Set<string>>();
+  const entryBySpelling = new Map<string, Set<string>>();
+  for (const word of words) {
+    const spellings = wordSpellings(word);
+    const known = new Set(spellings.flatMap((spelling) => entryBySpelling.get(spelling) ?? []));
+    // The first entry keeps its place in the query and takes in the others.
+    const [entry = new Set<string>(), ...others] = known;
+    entries.add(entry);
+    for (const other of others) entries.delete(other);
+    for (const spelling of [...others.flatMap((other) => [...other]), ...spellings]) {
+      entry.add(spelling);
+      entryBySpelling.set(spelling, entry);
+    }
+  }
+  return [...entries].map((entry) => [...entry].sort().join('|'));
 }
 
 /**
@@ -91,7 +148,7 @@ export interface QueryWordFrequency {
   token: string;
   /** The word's english lexemes; empty for a word the parser drops. */
   lexemes: string[];
-  /** Highest share of rows holding one of its lexemes, if any is a most-common element. */
+  /** Summed share of its most-common lexemes, plus one default if any is unlisted; null when all are. */
   frequency: number | null;
   /** Lowest share among the most-common elements; null when the column has no statistics. */
   floor_frequency: number | null;
@@ -107,7 +164,8 @@ export interface QueryWordFrequency {
  * Each word's matches are estimated from the column statistics the planner
  * itself uses: a most-common lexeme by its recorded share, any other lexeme at
  * half the smallest recorded share (the planner's own default for an element
- * missing from the list). The rarest words are kept first, the way relevance
+ * missing from the list). A word's unlisted spellings share one such default:
+ * they divide the occurrences of one rare word. The rarest words are kept first, the way relevance
  * weighs words by how few documents hold them; words the candidate arm drops
  * still score every candidate through the ranked words, and the vector and
  * substring arms still find rows that only they match. Without statistics
@@ -150,11 +208,11 @@ export function selectCandidateWords(
 }
 
 export function buildSearchDocumentExpr(alias: string): string {
-  // Reads the GENERATED STORED `search_tsv` column populated by the events
-  // table — same shape (title weighted A, payload_text weighted B) the
-  // expression used to compute inline, but precomputed at row insert so
-  // retrieval (@@) and ranking (ts_rank_cd) hit the same indexed value
-  // without rebuilding the vector per matched row.
+  // Reads the `search_tsv` column that a trigger on events fills (title
+  // weighted A, payload_text weighted B), so retrieval (@@) and ranking
+  // (ts_rank_cd) hit the same indexed value without rebuilding the vector per
+  // matched row. For a text PostgreSQL cannot index whole, it covers only the
+  // opening.
   return `${alias}.search_tsv`;
 }
 

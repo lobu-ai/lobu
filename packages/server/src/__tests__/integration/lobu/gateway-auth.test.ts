@@ -19,6 +19,7 @@ import { Hono } from 'hono';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Env } from '../../../index';
 import { createLobuAuthBridge } from '../../../lobu/gateway';
+import { ssoProviderIdOf, ssoWorkspaceOfSession } from '../../../auth/sso/access';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -55,6 +56,7 @@ function buildApp(): Hono<{ Bindings: Env }> {
       userId: user.id,
       sessionId: session?.id ?? null,
       organizationId,
+      ssoWorkspace: ssoWorkspaceOfSession(session),
     });
   });
   return app;
@@ -105,6 +107,20 @@ describe('Lobu embedded Agent API auth bridge', () => {
   });
 
   describe('PAT happy path', () => {
+    it('preserves company confinement for the embedded settings admin check', async () => {
+      const sql = getTestDb();
+      const employee = await createTestUser();
+      await addUserToOrganization(employee.id, org.id);
+      await sql`
+        INSERT INTO account (id, "userId", "providerId", "accountId", "createdAt", "updatedAt")
+        VALUES ('test-company-account', ${employee.id}, ${ssoProviderIdOf(org.id)}, 'employee', NOW(), NOW())
+      `;
+      const { token } = await createTestPAT(employee.id, org.id);
+      const { status, body } = await fetchTest(app, { token });
+      expect(status).toBe(200);
+      expect(body.ssoWorkspace).toBe(org.id);
+    });
+
     it('accepts a valid PAT and pins the bound organization', async () => {
       const { token } = await createTestPAT(user.id, org.id);
 

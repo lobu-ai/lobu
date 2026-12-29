@@ -1,6 +1,6 @@
 {
   "name": "@lobu/embeddings",
-  "version": "29.1.0",
+  "version": "29.2.0",
   "license": "Apache-2.0",
   "type": "module",
   "description": "Embeddings HTTP service for Lobu memory",

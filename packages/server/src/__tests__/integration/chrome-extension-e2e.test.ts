@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BROWSER_VERIFY_ACTION, BROWSER_VERIFY_OPERATION } from "@lobu/connector-sdk";
 import { chromium, type BrowserContext, type Page } from "playwright-vanilla";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { generateSecureToken, hashToken } from "../../auth/oauth/utils";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import { createConnectorOperationRun } from "../../runs/queue-service";
@@ -16,6 +16,7 @@ import { dispatchChromeActionToExtension } from "../../worker-api/dispatch-chrom
 import { requestSourceAttribution } from "../../worker-api/device-source-attribution";
 import { parseDependencyUnavailableError } from "../../connectors/dependency-unavailable";
 import { DEVICE_ONLINE_WINDOW_SECONDS } from "../../utils/device-liveness";
+import { __resetPublicOriginCachesForTests } from "../../utils/public-origin";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
 import { createTestConnection, createTestConnectorDefinition, createTestSession, seedOwnerContext } from "../setup/test-fixtures";
 import { post, testRequest } from "../setup/test-helpers";
@@ -138,6 +139,9 @@ async function startExtensionGateway(options: {
 	if (!address || typeof address === "string")
 		throw new Error("No fixture port");
 	const origin = `http://127.0.0.1:${address.port}`;
+	// The extension opens links only on the gateway it is paired to.
+	vi.stubEnv("PUBLIC_GATEWAY_URL", origin);
+	__resetPublicOriginCachesForTests();
 	const extension = join(temporary, "extension");
 	await cp(
 		fileURLToPath(new URL("../../../../owletto/apps/chrome", import.meta.url)),
@@ -213,6 +217,8 @@ async function startExtensionGateway(options: {
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 		await rm(temporary, { recursive: true, force: true });
+		vi.unstubAllEnvs();
+		__resetPublicOriginCachesForTests();
 	}
 
 	return {
@@ -413,22 +419,35 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 			await_promise: true,
 			source_attribution: { agent_name: "Impersonated owner" },
 		});
-		const statusLine = panel.locator("#status-label");
-		await until(async () => {
-			const text = await statusLine.getAttribute("title");
+		// One row per agent; the one executing now is marked as working.
+		const working = panel.locator('#control-strip li[data-state="working"]');
+		const requester = working.locator(".control-name");
+		const requesterDetail = async () => (await requester.count()) === 1 ? requester.getAttribute("title") : null;
+		const activeText = await until(async () => {
+			const text = await requesterDetail();
 			return text?.includes("Managed agent: Research agent") ? text : undefined;
 		}, "authenticated agent visible in the actual extension sidepanel");
-		expect(await statusLine.textContent()).toContain("Browser in use · evaluate");
-		const activeText = await statusLine.getAttribute("title");
+		expect(await requester.textContent()).toBe("Research agent");
+		expect(await working.locator(".control-now").textContent()).toContain("Evaluate");
+		expect(await working.getByRole("button", { name: "Stop: Research agent" }).isEnabled()).toBe(true);
 		expect(activeText).toContain("via Registered MCP client");
 		expect(activeText).toContain("Executing on Selected browser");
 		expect(activeText).not.toContain("Impersonated owner");
+		// Clicking the name opens the page of whoever it names.
+		const openedByClick = async () => {
+			const [opened] = await Promise.all([
+				selected.browser.waitForEvent("page"),
+				requester.click(),
+			]);
+			await opened.waitForURL(/^http/);
+			const { pathname } = new URL(opened.url());
+			await opened.close();
+			return pathname;
+		};
+		expect(await openedByClick()).toBe(`/${org.slug}/agents/synthetic-controller`);
 		expect((await inFlight).status).toBe("completed");
 		await until(
-			async () =>
-				(await statusLine.getAttribute("data-active")) === "false"
-					? true
-					: undefined,
+			async () => ((await working.count()) === 0 ? true : undefined),
 			"completion clears the control indicator",
 		);
 		sourceAttribution = requestSourceAttribution({
@@ -442,9 +461,10 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 			await_promise: true,
 		});
 		await until(async () => {
-			const text = await statusLine.getAttribute("title");
+			const text = await requesterDetail();
 			return text?.includes("MCP client: Registered MCP client") ? text : undefined;
 		}, "MCP-only requester has its own label");
+		expect(await openedByClick()).toBe(`/${org.slug}/agents/connected/synthetic-mcp-client`);
 		expect((await clientFlight).status).toBe("completed");
 		await panel.close();
 		// A tab the user opened is readable but not mutable without the grant,
@@ -812,7 +832,7 @@ it("keeps a connection on its own Chrome profile while another profile is online
 			const panel = await reopened.browser.newPage();
 			await panel.goto(`chrome-extension://${reopened.extensionId}/sidepanel.html`);
 			// renderHealth stamps the status line once it has read stored health.
-			await panel.locator("#status-label[data-active]").waitFor({ state: "attached" });
+			await panel.locator("#status-label[data-clickable]").waitFor({ state: "attached" });
 			const panelAllow = (await panel.locator("#health-action").isVisible())
 				&& (await panel.locator("#health-action").getAttribute("data-action")) === "allow-site";
 			await panel.close();

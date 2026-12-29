@@ -181,7 +181,7 @@ function formatIdentityChangeTitle(
 }
 
 export function formatActionApprovalTitle(
-	actionKey: string,
+	actionName: string,
 	details?: ActionApprovalDetails,
 ): string {
 	if (details?.kind === "entity_field_change") {
@@ -200,7 +200,7 @@ export function formatActionApprovalTitle(
 			? `Review deleting ${entityLabel}`
 			: `Review creating ${entityLabel}`;
 	}
-	return `Action "${actionKey}" needs approval`;
+	return `Action "${actionName}" needs approval`;
 }
 
 /**
@@ -347,13 +347,15 @@ export function formatActionApprovalBody(params: {
 	const connLabel = params.connectionName
 		? ` on ${escapeMarkdownText(truncateNotificationLine(params.connectionName))}`
 		: "";
-	const targetLine = params.operation?.target
-		? `\n\nTarget: ${escapeMarkdownText(truncateNotificationLine(params.operation.target))}`
+	// First, because a list row shows only the start of the first paragraph: two
+	// held clicks differ in nothing else.
+	const targetLead = params.operation?.target
+		? `Target: ${escapeMarkdownText(truncateNotificationLine(params.operation.target))}. `
 		: "";
 	const urlLine = params.approvalUrl
 		? `\n\nReview: ${formatReviewLink(params.approvalUrl)}`
 		: "";
-	return `A queued action${connLabel} is waiting for your review.${targetLine}${urlLine}`;
+	return `${targetLead}A queued action${connLabel} is waiting for your review.${urlLine}`;
 }
 
 /**
@@ -542,7 +544,7 @@ export async function notifyActionApprovalNeeded(params: {
 		});
 		return {
 			type: "action_approval_needed",
-			title: formatActionApprovalTitle(params.actionKey, params.details),
+			title: formatActionApprovalTitle(operation?.name ?? params.actionKey, params.details),
 			body: formatActionApprovalBody(params),
 			// Native decisions retain their structured evidence and server-owned run id.
 			...(operation

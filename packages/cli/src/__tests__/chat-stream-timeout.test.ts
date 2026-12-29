@@ -1,4 +1,13 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
+import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { chatCommand } from "../commands/chat.js";
 
@@ -93,6 +102,12 @@ function installFetch(sseFor: (signal?: AbortSignal | null) => Response): void {
     }
   ) as unknown as typeof fetch;
 }
+
+beforeEach(() => {
+  // A finished chat is remembered in the developer's own ~/.config/lobu.
+  spyOn(fs, "mkdir").mockResolvedValue(undefined);
+  spyOn(fs, "writeFile").mockResolvedValue(undefined);
+});
 
 afterEach(() => {
   globalThis.fetch = originalFetch;

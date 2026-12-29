@@ -1,4 +1,5 @@
 import { createLogger } from "@lobu/core";
+import { openWorkspaces } from "../../auth/sso/access.js";
 import { getDb } from "../../db/client.js";
 import { requireOrgId, resolveOrgId } from "../../lobu/stores/org-context.js";
 
@@ -82,8 +83,9 @@ export class UserAgentsStore {
     agentId: string,
     organizationId?: string
   ): Promise<boolean> {
-    const agents = await this.listAgents(platform, userId, organizationId);
-    return agents.includes(agentId);
+    const orgId = resolveOrgId(organizationId);
+    const owningOrgs = await this.findAgentOrganizations(platform, userId, agentId);
+    return orgId ? owningOrgs.includes(orgId) : owningOrgs.length > 0;
   }
 
   /**
@@ -97,6 +99,8 @@ export class UserAgentsStore {
    * the same agentId across two orgs. The authoritative mapping for
    * "this user is allowed to read this agent's snapshot in org X" lives
    * here. Codex round 2 finding B on PR #865.
+   *
+   * Workspaces the user's sign-in does not open are left out.
    *
    * Returns an empty array if the user owns no instance of `agentId`.
    * Typically returns 1 element; >1 means the same user has the same
@@ -116,6 +120,9 @@ export class UserAgentsStore {
         AND agent_id = ${agentId}
       ORDER BY organization_id
     `;
-    return rows.map((r: any) => r.organization_id as string);
+    return openWorkspaces(
+      userId,
+      rows.map((r: any) => r.organization_id as string)
+    );
   }
 }

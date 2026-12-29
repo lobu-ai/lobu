@@ -1478,6 +1478,7 @@ export async function handleExecute(
 		const target = await describeReviewTarget(sql, connection.connector_key, {
 			organizationId: ctx.organizationId,
 			connectionId: connection.id,
+			inputSchema: operation.input_schema,
 			input,
 		});
 		const { ownerSlug: orgSlug, baseUrl } = await getOrgUrlContext(ctx);
