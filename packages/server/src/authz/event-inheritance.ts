@@ -97,7 +97,7 @@ export async function loadRunSourceAccess(
       SELECT organization_id, connection_id, entity_ids, metadata FROM events
       WHERE organization_id = $1 AND id = ANY($2::bigint[])
       UNION ALL
-      SELECT organization_id, connection_id, '{}'::bigint[], NULL::jsonb FROM feeds
+      SELECT organization_id, connection_id, entity_ids, NULL::jsonb FROM feeds
       WHERE organization_id = $1 AND id = ANY($3::bigint[])
     ) e ${limitJoinSql} ORDER BY e.connection_id`, [organizationId, pgBigintArray(eventIds), pgBigintArray(feedIds)]);
   return combineLimits(rows.map(sourceLimit));
@@ -114,8 +114,8 @@ export function canRestoreParentConnection(
 
 /**
  * The access of a new event: its named parent's, plus the version's it replaces.
- * `sources` adds what an Automation run read. A private source outranks a shared
- * parent or predecessor, so a replacement can become stricter but never looser.
+ * `sources` adds what an Automation run read. Keep a named parent's connection
+ * namespace and enforce the other source limits alongside it.
  */
 export async function inheritEventAccess(
   sql: DbClient, organizationId: string, entityIds: number[], parent?: EventSource, predecessor?: EventSource,
@@ -143,7 +143,10 @@ export async function inheritEventAccess(
       throw new ToolUserError('An output cannot combine owner-only chat content with resource stamps.', 409);
     }
   }
-  const connectionId = primary ?? predecessor?.connection_id ?? parent?.connection_id ?? null;
+  // origin_parent_id is inherited when a revision omits its parent. Its
+  // connection namespace must survive too, even when another source is private.
+  const threadSource = parent ?? (predecessor?.origin_parent_id ? predecessor : undefined);
+  const connectionId = threadSource ? threadSource.connection_id : primary ?? predecessor?.connection_id ?? null;
   const required = new Set([...held.required, ...sources.required]);
   const unstamped = new Set([...held.unstamped, ...sources.unstamped]);
   // The primary FK is already enforced on every read. Preserve an unstamped

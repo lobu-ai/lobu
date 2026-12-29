@@ -335,6 +335,36 @@ describe('Automation event output entity_ids', () => {
       expect(await canRead(h.workspace.member, id)).toBe(true);
     });
 
+    it('keeps a named reply in its parent connection when another source is private', async () => {
+      const h = await setup(keyed);
+      const shared = await addSource(h, 'org');
+      const parent = await createTestEvent({
+        organization_id: h.workspace.org.id, entity_id: h.bound.id, connection_id: shared,
+        origin_id: 'digest-thread', title: 'Named parent', content: 'Zefircom renewal terms.',
+      });
+      const privateSource = await addSource(h, 'private');
+      await createTestEvent({
+        organization_id: h.workspace.org.id, entity_id: h.bound.id, connection_id: privateSource,
+        origin_id: parent.origin_id, title: 'Unrelated parent', content: 'Other terms.',
+      });
+      await completeRun(h, { risks: [{
+        content: 'Digest reply', metadata: { topic: 'digest' }, parent_event_id: parent.id,
+      }] });
+      const first = (await outputRows(h)).at(-1)!.id;
+      const next = await digest(h, 'Digest revision');
+      expect(await canRead(h.workspace.member, next)).toBe(false);
+      const result = await h.workspace.owner.knowledge.read({ query: 'Digest' }) as {
+        content: Array<{ id: number; parent_context?: { title: string }; root_context?: { title: string } }>;
+      };
+      expect(result.content.find(row => Number(row.id) === next)).toMatchObject({
+        parent_context: { title: 'Named parent' }, root_context: { title: 'Named parent' },
+      });
+      const rows = await h.sql`SELECT connection_id FROM events WHERE id IN (${first}, ${next})`;
+      expect(rows.map(row => Number(row.connection_id))).toEqual([shared, shared]);
+      await share(h, privateSource);
+      expect(await canRead(h.workspace.member, next)).toBe(true);
+    });
+
     it('keeps an output of an unsynced chat connection with its recorded owner', async () => {
       const h = await setup({ risks: { event: 'observation' } });
       await addChat(h);
