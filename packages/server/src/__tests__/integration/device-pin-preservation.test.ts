@@ -7,6 +7,7 @@
  */
 
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { DEVICE_REMOVED_TOMBSTONE } from '../../utils/device-pin-tombstones';
 import { reconcileDeviceCapabilities } from '../../worker-api/device-reconcile';
 import {
   deviceManifestHash,
@@ -450,6 +451,28 @@ describe('device pin preservation', () => {
     await reconcileDeviceCapabilities(userId);
 
     expect(await pinOf(connection)).toBe(device);
+
+    // The definition now matches the device, so only the pin is left to repair.
+    await sql`UPDATE connections SET device_worker_id = NULL WHERE id = ${connection}`;
+    await reconcileDeviceCapabilities(userId);
+    expect(await pinOf(connection)).toBe(device);
+  });
+
+  it('revives a wired connection still marked with a removed device once its pin is served', async () => {
+    const device = await seedWorker(userId, orgId, true);
+    const connection = await seedConn(orgId, userId, device);
+    await reconcileDeviceCapabilities(userId);
+    await sql`
+      UPDATE connections SET status = 'paused', error_message = ${DEVICE_REMOVED_TOMBSTONE}
+      WHERE id = ${connection}
+    `;
+
+    await reconcileDeviceCapabilities(userId);
+
+    const [row] = (await sql`
+      SELECT status, error_message FROM connections WHERE id = ${connection}
+    `) as unknown as Array<{ status: string; error_message: string | null }>;
+    expect(row).toEqual({ status: 'active', error_message: null });
   });
 
   it('leaves an unpinned connection alone when a sibling owns the sole advertiser', async () => {
