@@ -299,23 +299,31 @@ const QUERY_WORD_FREQUENCY_SQL = `
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE s.schemaname = n.nspname AND s.tablename = c.relname AND s.attname = 'search_tsv'
   ),
-  words AS (
-    SELECT t.token, tsvector_to_array(to_tsvector('english', t.token)) AS lexemes
-    FROM unnest($1::text[]) AS t(token)
-  )
+  listed AS MATERIALIZED (
+    SELECT elem, freq FROM stats CROSS JOIN unnest(stats.elems, stats.freqs) AS s(elem, freq)
+  ),
+  words AS MATERIALIZED (
+    SELECT t.token, t.place, tsvector_to_array(to_tsvector('english', t.token)) AS lexemes
+    FROM unnest($1::text[]) WITH ORDINALITY AS t(token, place)
+  ),
+  -- One join for all words: a search of the list per word made a query of 20,000
+  -- words take two seconds.
+  found AS (
+    SELECT w.place, sum(l.freq) AS freq, count(l.freq) < count(*) AS unlisted
+    FROM words w CROSS JOIN unnest(w.lexemes) AS x(lexeme)
+    LEFT JOIN listed l ON l.elem = x.lexeme
+    GROUP BY w.place
+  ),
+  -- tsvector element frequencies are followed by their minimum and maximum.
+  floor AS (SELECT freqs[cardinality(elems) + 1] AS freq FROM stats)
   SELECT w.token, to_json(w.lexemes) AS lexemes,
     -- A word's spellings are separate elements, so their matches add up. Those
     -- missing from the list count together once, as in selectCandidateWords.
-    (SELECT sum(e.freq) + CASE WHEN count(e.freq) < count(*)
-        THEN min(stats.freqs[cardinality(stats.elems) + 1]) / 2 ELSE 0 END
-      FROM stats CROSS JOIN unnest(w.lexemes) AS l(lexeme)
-      LEFT JOIN LATERAL (
-        SELECT freq FROM unnest(stats.elems, stats.freqs) AS s(elem, freq) WHERE s.elem = l.lexeme
-      ) e ON true) AS frequency,
-    -- tsvector element frequencies are followed by their minimum and maximum.
-    (SELECT stats.freqs[cardinality(stats.elems) + 1] FROM stats) AS floor_frequency,
+    f.freq + CASE WHEN f.unlisted THEN (SELECT freq FROM floor) / 2 ELSE 0 END AS frequency,
+    (SELECT freq FROM floor) AS floor_frequency,
     (SELECT c.reltuples FROM pg_class c WHERE c.oid = 'events'::regclass) AS total_rows
-  FROM words w`;
+  FROM words w LEFT JOIN found f ON f.place = w.place
+  ORDER BY w.place`;
 
 /** The tsquery strings a search binds, each null when it has no words. */
 export interface QueryTsqueries {
