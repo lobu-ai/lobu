@@ -359,8 +359,8 @@ function answer(
 }
 
 /**
- * The app that completed this run, as the run records it. An app may give a
- * different client ID there, so this keeps honest apps apart; it is not a lock.
+ * The app that completed this run, as the run records it. The server records the
+ * signed-in client, so one app cannot complete a run under another app's ID.
  */
 async function runActor(
   client: TaskReviewClient,

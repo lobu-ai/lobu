@@ -113,13 +113,14 @@ async function setup() {
   const scope = "mcp:read mcp:write mcp:admin";
   const signIn = async (name: string) => {
     const app = await createTestOAuthClient({ client_name: name });
-    return createTestAccessToken(user.id, org.id, app.client_id, { scope });
+    const access = await createTestAccessToken(user.id, org.id, app.client_id, { scope });
+    return { token: access.token, clientId: app.client_id };
   };
   const connect = async (
     name: string,
-    access: Promise<{ token: string }> = signIn(name)
+    access: Promise<{ token: string; clientId?: string }> = signIn(name)
   ) => {
-    const { token } = await access;
+    const { token, clientId } = await access;
     const call = async <T>(method: string, input: unknown): Promise<T> => {
       const result = await mcpToolsCall(
         "run_sdk",
@@ -133,11 +134,14 @@ async function setup() {
       return result.return_value as T;
     };
     return {
+      clientId,
       /** Read the due window, judge it, and let the reaction finish the run. */
       async run(
         judge: (
           window: Claimed
-        ) => Record<string, unknown> | Promise<Record<string, unknown>>
+        ) => Record<string, unknown> | Promise<Record<string, unknown>>,
+        /** The app this one says it is when it completes the run. */
+        claimedClientId?: string
       ) {
         await sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${automationId}`;
         const claimed = await call<AutomationClaimNextWindowResult>(
@@ -150,6 +154,7 @@ async function setup() {
           run_id: claimed.run_id,
           window_token: claimed.context.window_token,
           extracted_data: { reports: [], ...(await judge(claimed)) },
+          ...(claimedClientId ? { client_id: claimedClientId } : {}),
         });
         const [reaction] = await sql`SELECT id FROM runs
           WHERE parent_run_id = ${claimed.run_id} AND action_key = 'automation-reaction'`;
@@ -449,6 +454,13 @@ describe("lobu-team task review", () => {
       };
     };
     await sameApp.run(pass);
+    expect((await f.task(job!)).metadata.home_cycle.phase).toBe("review");
+
+    // Nor can the writer pass its own draft by saying it is another known app.
+    await f.nudge();
+    await checker.run(() => ({}));
+    await f.nudge();
+    await writer.run(pass, checker.clientId);
     expect((await f.task(job!)).metadata.home_cycle.phase).toBe("review");
 
     // Its own check changed nothing, so only a later look makes a run due.
