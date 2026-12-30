@@ -201,7 +201,9 @@ export function describeHeldAction(proposal: unknown): string {
 }
 
 /** Admins, who decide a held call, and the member or Automation that asked see its arguments and its result. */
-function mayReadHeldAction(ctx: ToolContext, held: HeldAction): boolean {
+type HeldActionReader = Pick<ToolContext, 'userId' | 'memberRole' | 'actingAutomationId'>;
+
+function mayReadHeldAction(ctx: HeldActionReader, held: HeldAction): boolean {
   const { kind, id, user_id: userId } = held.requester;
   return (
     isAdminOrOwnerRole(ctx.memberRole) ||
@@ -217,7 +219,7 @@ export function heldActionFor(ctx: ToolContext, input: unknown): Record<string, 
 }
 
 /** A run's stored output or error, for the readers of its arguments: either can quote a private connection. */
-export function heldActionResultFor<T>(ctx: ToolContext, input: unknown, result: T): T | null {
+export function heldActionResultFor<T>(ctx: HeldActionReader, input: unknown, result: T): T | null {
   return isHeldAction(input) && mayReadHeldAction(ctx, input) ? result : null;
 }
 

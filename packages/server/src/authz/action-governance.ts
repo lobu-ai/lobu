@@ -39,6 +39,9 @@ export const EMBEDDED_CREDENTIAL = governed("credential", "create", "update");
 /** What a connection or sign-in answers to as well when it installs its built-in connector first. */
 export const EMBEDDED_CONNECTOR = governed("connector", "create");
 
+/** Scheduling a notification also creates a message, even though delivery happens later. */
+export const SCHEDULED_NOTIFICATION = governed("message", "create");
+
 export const ACTION_GOVERNANCE: Readonly<Record<string, Readonly<Record<string, ActionGovernance>>>> = {
 	manage_connections: {
 		create: governed("connection", "create"),
@@ -85,6 +88,7 @@ export const ACTION_GOVERNANCE: Readonly<Record<string, Readonly<Record<string, 
 	},
 	manage_schedules: {
 		list: "not_a_change",
+		// `decideAction` also checks message.create for send_notification payloads.
 		create: governed("workspace_config", "create"),
 		update: governed("workspace_config", "update"),
 		pause: governed("workspace_config", "update"),

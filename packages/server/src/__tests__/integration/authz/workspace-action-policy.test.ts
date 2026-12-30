@@ -279,6 +279,131 @@ describe('workspace policy on setup actions', () => {
     expect(await sdk(agent).connections.update({ connection_id: inbox, display_name: 'Renamed' })).not.toHaveProperty('run_id');
   });
 
+  it('keeps workspace rules on a chat agent selecting another workspace', async () => {
+    const target = await createTestOrganization({ name: 'Chat target policy' });
+    await addUserToOrganization(ownerId, target.id, 'owner');
+    const inbox = await createTestConnection({
+      organization_id: target.id, connector_key: CONNECTOR, created_by: ownerId, createDefaultFeed: false,
+    });
+    const chat = sdk({
+      ...toToolContext(agent),
+      chatSenderReach: { homeOrganizationId: orgId, homeAgentId: agent.agentId! },
+      sourceContext: { platform: 'slack', connectionId: 'policy-chat', channelId: 'slack:D1' },
+    });
+    const targetClient = await chat.org(target.id);
+    await upsertEntityApprovalPolicy(target.id, { resourceClass: 'connection', effects: { delete: 'deny' } });
+    await expect(targetClient.connections.delete(inbox.id)).rejects.toThrow('Policy denies');
+    expect(await isLive(inbox.id)).toBe(true);
+
+    await upsertEntityApprovalPolicy(target.id, { resourceClass: 'connection', effects: { delete: 'approval' } });
+    const held = (await targetClient.connections.delete(inbox.id)) as Pending;
+    expect(held.status).toBe('pending_approval');
+    const [run] = await getTestDb()`SELECT policy_principal_kind, policy_principal_id FROM runs WHERE id = ${held.run_id}`;
+    expect(run).toMatchObject({ policy_principal_kind: 'agent', policy_principal_id: null });
+    await executeTool('manage_operations', { action: 'approve', run_id: held.run_id }, ENV, {
+      ...owner, organizationId: target.id, tokenOrganizationId: target.id,
+    });
+    expect(await isLive(inbox.id)).toBe(false);
+  });
+
+  it('applies message rules to scheduled notifications as well as workspace setup rules', async () => {
+    const notification = {
+      description: 'Later', run_at: new Date(Date.now() + 3_600_000).toISOString(),
+      payload: { type: 'send_notification' as const, title: 'Scheduled notice' },
+    };
+    const schedules = () => getTestDb()`SELECT id FROM scheduled_jobs WHERE organization_id = ${orgId}`;
+    await rule('message', { create: 'deny' });
+    for (const caller of [agent, app, automation]) {
+      await expect(sdk(caller).schedules.create(notification)).rejects.toThrow('Policy denies');
+    }
+    expect(await schedules()).toHaveLength(0);
+
+    await rule('message', { create: 'auto' });
+    await rule('workspace_config', { create: 'approval' });
+    const held = (await sdk(agent).schedules.create(notification)) as Pending;
+    expect(held.status).toBe('pending_approval');
+    expect(await schedules()).toHaveLength(0);
+    await rule('message', { create: 'deny' });
+    expect(await approveInVain(held.run_id)).toContain('Policy now denies');
+    expect(await schedules()).toHaveLength(0);
+    await rule('message', { create: 'auto' });
+    const allowed = (await sdk(agent).schedules.create(notification)) as Pending;
+    await approve(allowed.run_id);
+    expect(await schedules()).toHaveLength(1);
+    await rule('workspace_config', { create: 'deny' });
+    await expect(sdk(agent).schedules.create(notification)).rejects.toThrow('Policy denies');
+  });
+
+  const notificationDeliveryChanges = [
+    { name: 'resume', change: { action: 'pause', paused: false } },
+    { name: 'next firing', change: { action: 'update', run_at: '2100-01-01T00:00:00Z' } },
+    { name: 'one-shot to recurring', change: { action: 'update', cron: '* * * * *' } },
+    { name: 'timezone', change: { action: 'update', timezone: 'America/New_York' } },
+    { name: 'clear timezone', change: { action: 'update', timezone: null } },
+    { name: 'extend end bound', change: { action: 'update', until_at: '2100-01-02T00:00:00Z' } },
+    { name: 'clear end bound', change: { action: 'update', until_at: null } },
+  ] as const;
+
+  const notificationSchedule = async (change: (typeof notificationDeliveryChanges)[number]['change']) => {
+    const result = (await sdk(owner).schedules.create({
+      description: 'Existing notification',
+      run_at: new Date(Date.now() + 3_600_000).toISOString(),
+      ...('cron' in change ? {} : { cron: '0 * * * *' }),
+      timezone: 'Europe/London',
+      until_at: new Date(Date.now() + 7_200_000).toISOString(),
+      payload: { type: 'send_notification', title: 'Scheduled notice' },
+    })) as { schedule: { id: string } };
+    const id = result.schedule.id;
+    if (change.action === 'pause') await sdk(owner).schedules.pause({ id });
+    return id;
+  };
+
+  it.each(notificationDeliveryChanges)('blocks notification delivery changes: $name', async ({ change }) => {
+    const id = await notificationSchedule(change);
+    const schedule = async () => (await getTestDb()`SELECT * FROM scheduled_jobs WHERE id = ${id}`)[0];
+    const before = await schedule();
+    await rule('message', { create: 'deny' });
+    for (const caller of [agent, app, automation]) {
+      await expect(sdk(caller).schedules.manage({ ...change, id })).rejects.toThrow('Policy denies');
+      expect(await schedule()).toEqual(before);
+    }
+    expect(await heldRuns()).toHaveLength(0);
+  });
+
+  it.each(notificationDeliveryChanges)('rechecks message Block on approved notification changes: $name', async ({ change }) => {
+    const id = await notificationSchedule(change);
+    const schedule = async () => (await getTestDb()`SELECT * FROM scheduled_jobs WHERE id = ${id}`)[0];
+    const before = await schedule();
+    await rule('workspace_config', { update: 'approval' });
+    for (const caller of [agent, app, automation]) {
+      await rule('message', { create: 'auto' });
+      const held = (await sdk(caller).schedules.manage({ ...change, id })) as Pending;
+      expect(held.status).toBe('pending_approval');
+      expect(await schedule()).toEqual(before);
+      await rule('message', { create: 'deny' });
+      expect(await approveInVain(held.run_id)).toContain('Policy now denies');
+      expect(await schedule()).toEqual(before);
+    }
+  });
+
+  it('allows notification description edits, pausing and cancellation and wake changes under message Block', async () => {
+    const id = await notificationSchedule({ action: 'update', cron: '* * * * *' });
+    const wake = (await sdk(owner).schedules.create({
+      description: 'Wake later', run_at: new Date(Date.now() + 3_600_000).toISOString(),
+      payload: { type: 'wake_agent', agent_id: agent.agentId!, prompt: 'Check again' },
+    })) as { schedule: { id: string } };
+    await sdk(owner).schedules.pause({ id: wake.schedule.id });
+    await rule('message', { create: 'deny' });
+    expect(await sdk(agent).schedules.update({ id, description: 'Renamed' })).toMatchObject({ ok: true });
+    expect(await sdk(agent).schedules.pause({ id })).toMatchObject({ ok: true, schedule: { paused: true } });
+    expect(await sdk(agent).schedules.cancel({ id })).toMatchObject({ ok: true });
+    expect(await sdk(agent).schedules.update({ id: wake.schedule.id, cron: '* * * * *' })).toMatchObject({ ok: true });
+    expect(await sdk(agent).schedules.pause({ id: wake.schedule.id, paused: false })).toMatchObject({ ok: true });
+    // A person's schedule changes retain their existing access under the same rule.
+    const humanId = await notificationSchedule({ action: 'pause', paused: false });
+    expect(await sdk(owner).schedules.pause({ id: humanId, paused: false })).toMatchObject({ ok: true });
+  });
+
   it('keeps the change out when a person rejects it, or a rule blocks it while it waits', async () => {
     await rule('connection', { delete: 'approval' });
     const inbox = await connection();
@@ -462,11 +587,16 @@ describe('workspace policy on setup actions', () => {
       return JSON.stringify([
         await executeTool('manage_operations', { action: 'get_run', run_id: runId }, ENV, ctx),
         await executeTool('read_knowledge', { content_ids: [Number(card.id)] }, ENV, ctx),
+        await sdk(ctx).operations.listActivity({ include_notifications: false, aggregate: false }),
       ]);
     };
     expect(await read(member, signIn.run_id)).not.toContain('quiet-sign-in');
     expect(await read(member, rename.run_id)).not.toContain('quiet-slug');
     expect(await read(owner, rename.run_id)).toContain("slug 'quiet-slug' already exists");
+    const activity = (await sdk(owner).operations.listActivity({ include_notifications: false, aggregate: false })) as {
+      items: Array<{ run_id: number; body: string }>;
+    };
+    expect(activity.items.find((item) => Number(item.run_id) === rename.run_id)?.body).toContain('quiet-slug');
     const cards = await getTestDb()`
       SELECT title, payload_text, metadata, interaction_input, interaction_error FROM events
       WHERE organization_id = ${orgId} AND interaction_type = 'approval'`;
@@ -521,5 +651,22 @@ describe('workspace policy on setup actions', () => {
     await rule('memory', { create: 'approval' });
     await expect(sdk(agent).knowledge.save({ content: 'Private' })).rejects.toThrow('Policy denies');
     expect(await heldRuns()).toHaveLength(1);
+  });
+
+  it('applies an approved note deletion with the member requester\'s write access', async () => {
+    await rule('memory', { delete: 'approval' });
+    for (const caller of [
+      { ...agent, userId: member.userId, memberRole: 'member' },
+      { ...app, userId: member.userId, memberRole: 'member' },
+    ]) {
+      const note = (await sdk(member).knowledge.save({ content: 'Member note' })) as { id: number };
+      const held = (await sdk(caller).knowledge.delete({ content_id: note.id })) as Pending;
+      expect(held.status).toBe('pending_approval');
+      expect(await getTestDb()`SELECT id FROM events WHERE supersedes_event_id = ${note.id}`).toHaveLength(0);
+      await approve(held.run_id);
+      const [run] = await getTestDb()`SELECT status, action_output FROM runs WHERE id = ${held.run_id}`;
+      expect(run).toMatchObject({ status: 'completed', action_output: { deleted_ids: [note.id] } });
+      expect(await getTestDb()`SELECT id FROM events WHERE supersedes_event_id = ${note.id}`).toHaveLength(1);
+    }
   });
 });

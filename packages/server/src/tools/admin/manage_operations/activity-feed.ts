@@ -19,6 +19,9 @@ import { AGENT_ASK_ACTION_KEY } from "../../../notifications/ask";
 import { resolveAskAffordance } from "../../../notifications/ask-schema";
 import { ENTITY_CHANGE_ACTION_KEYS } from "../run-decider";
 import { listExternalSourceSubscriptions, type ExternalActivityCaller } from '../../../automations/external-activity';
+import type { ToolContext } from '../../registry';
+import { HELD_ACTION_KEY } from '../action-tool-registry';
+import { heldActionResultFor } from '../held-actions';
 
 /**
  * Approval families a human may settle straight from a feed row, without
@@ -568,7 +571,7 @@ export async function listOrgActivity(opts: {
 	 */
 	agentId?: string;
 	/** Trusted caller identity, independent of the agent display filter. */
-	caller?: ExternalActivityCaller;
+	caller?: ExternalActivityCaller & Partial<Pick<ToolContext, 'memberRole' | 'actingAutomationId'>>;
 }): Promise<{ items: ActivityCard[]; total: number; limit: number }> {
 	const limit = Math.min(Math.max(opts.limit ?? 24, 1), 50);
 	// Notifications are not agent-attributable, so an agent-scoped feed omits
@@ -633,6 +636,7 @@ export async function listOrgActivity(opts: {
 			const rows = (await sql`
         SELECT r.id, r.run_type, r.automation_id, r.connection_id, r.feed_id,
                r.connector_key, r.action_key AS operation_key,
+               CASE WHEN r.action_key = ${HELD_ACTION_KEY} THEN r.action_input END AS held_action_input,
                r.approval_status, r.status, r.items_collected,
                CASE WHEN ${proposalReadable} THEN r.error_message END AS error_message,
                r.created_at, r.completed_at,
@@ -657,6 +661,7 @@ export async function listOrgActivity(opts: {
 				feed_id: number | null;
 				connector_key: string | null;
 				operation_key: string | null;
+				held_action_input: unknown;
 				approval_status: string | null;
 				status: string;
 				error_message: string | null;
@@ -670,6 +675,13 @@ export async function listOrgActivity(opts: {
 			}>;
 
 			for (const r of rows) {
+				if (r.operation_key === HELD_ACTION_KEY) {
+					r.error_message = heldActionResultFor({
+						userId: opts.userId,
+						memberRole: opts.caller?.memberRole ?? null,
+						actingAutomationId: opts.caller?.actingAutomationId ?? null,
+					}, r.held_action_input, r.error_message);
+				}
 				const created =
 					r.created_at instanceof Date
 						? r.created_at.toISOString()

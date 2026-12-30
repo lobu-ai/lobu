@@ -9,7 +9,7 @@
 import { deepRedactSecrets, REDACTED_SENTINEL } from '@lobu/core';
 import { type Static, Type } from '@sinclair/typebox';
 import { getRequiredAccessLevel } from '../../auth/tool-access';
-import { EMBEDDED_CONNECTOR, EMBEDDED_CREDENTIAL, governanceOf } from '../../authz/action-governance';
+import { EMBEDDED_CONNECTOR, EMBEDDED_CREDENTIAL, governanceOf, SCHEDULED_NOTIFICATION } from '../../authz/action-governance';
 import {
   type ActingPrincipal,
   type EntityPolicyDecision,
@@ -17,6 +17,7 @@ import {
   resolveWritePolicyDecision,
 } from '../../authz/entity-policy';
 import { getDb } from '../../db/client';
+import { getScheduledJob } from '../../scheduled/scheduled-jobs-service';
 import {
   type ConnectorSecretKeys,
   feedSecretKeyLookup,
@@ -96,6 +97,9 @@ export async function decideAction(
   const { governance, args } = call;
   const { resourceClass } = governance;
   let strictest = await decideClass(organizationId, governance, actor);
+  if (call.tool === 'manage_schedules' && await changesNotificationDelivery(organizationId, call.action, args)) {
+    strictest = stricter(strictest, await decideClass(organizationId, SCHEDULED_NOTIFICATION, actor));
+  }
   // A managed connect uses the lending workspace's connector and installs none.
   if (call.action !== 'connect_managed' && (await installsConnector(organizationId, governance, args))) {
     strictest = stricter(strictest, await decideClass(organizationId, EMBEDDED_CONNECTOR, actor));
@@ -106,6 +110,24 @@ export async function decideAction(
   if (strictest.decision === 'deny' || withCredential.decision === 'allow') return { ...strictest, secret: false };
   const secret = await carriesSecret(organizationId, call.tool, call.action, resourceClass, args);
   return { ...(secret ? withCredential : strictest), secret };
+}
+
+/** Retiming or resuming a notification schedules sends too, including when a held change is replayed. */
+async function changesNotificationDelivery(
+  organizationId: string,
+  action: string,
+  args: Record<string, unknown>
+): Promise<boolean> {
+  if (action === 'create') {
+    return (args.payload as { type?: unknown } | null | undefined)?.type === 'send_notification';
+  }
+  const resumes = action === 'pause' && args.paused === false;
+  const retimes = action === 'update' &&
+    ['run_at', 'cron', 'timezone', 'until_at'].some((field) => args[field] !== undefined);
+  if ((!resumes && !retimes) || typeof args.id !== 'string') return false;
+  // An existing schedule's immutable action type comes from its own workspace,
+  // never from a payload the caller supplies alongside an update or resume.
+  return (await getScheduledJob(organizationId, args.id))?.action_type === 'send_notification';
 }
 
 /** Creating a connection or a sign-in first installs its built-in connector when the workspace has none. */
@@ -139,7 +161,9 @@ export async function governAction(
 
   const actor = await resolveActingPrincipal(getDb(), {
     organizationId: ctx.organizationId,
-    userId: ctx.userId,
+    // A chat sender retains the user's access in another workspace, but its
+    // absent home-agent binding must not turn this delegated call into a person.
+    userId: ctx.chatSenderReach ? null : ctx.userId,
     agentId: ctx.agentId,
     appId: ctx.appPrincipalId,
     sessionAutomationId: ctx.actingAutomationId ?? null,
