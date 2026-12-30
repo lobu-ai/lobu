@@ -59,7 +59,6 @@ import {
 	getTool,
 	isRestDispatchTool,
 	type ToolContext,
-	type TokenType,
 } from "./tools/registry";
 import {
 	parsePositiveIntegerId,
@@ -76,6 +75,7 @@ import {
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from "./utils/run-statuses";
 import { getRuntimeInfo } from "./utils/runtime-info";
 import { asReadTimeout } from "./utils/bounded-read";
+import { isPersonInWebApp } from "./auth/direct-user-context";
 import { eventClientId } from "./auth/event-client-id";
 
 type GetAutomationArgs = Parameters<typeof getAutomation>[0];
@@ -437,11 +437,11 @@ export async function restToolProxy(
 }
 
 /**
- * The web action routes also accept tokens. Only a signed-in web session is
- * recorded as `web`, so a token's receipt never reads as a person's click.
+ * The web action routes also accept tokens. Only a person signed in to the web
+ * app is recorded as `web`, so a token's receipt never reads as their click.
  */
-const interactionSurface = (ctx: { tokenType: TokenType }): "web" | "api" =>
-	ctx.tokenType === "session" ? "web" : "api";
+const interactionSurface = (ctx: ToolContext): "web" | "api" =>
+	isPersonInWebApp(ctx) ? "web" : "api";
 
 /**
  * POST /api/:orgSlug/events/:eventId/actions/:action

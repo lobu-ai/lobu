@@ -12,6 +12,7 @@ import teamConfig, {
 import { TASK_REVIEW_STAMPS } from "../../../../../../examples/lobu-team/task-review.schema";
 import { mergeSourceImports } from "../../../../../cli/src/commands/_lib/source-bundler";
 import { runAutomationReactionTask } from "../../../automations/reaction-task";
+import { tokenDerivedSessionUserAgent } from "../../../auth/oauth/scopes";
 import type { Env } from "../../../index";
 import { buildClientSDK } from "../../../sandbox/client-sdk";
 import { ensureMemberEntityType } from "../../../utils/member-entity-type";
@@ -268,8 +269,16 @@ async function setup() {
     );
   /** Make a run due by touching a task that has no helper. */
   const nudge = () => createTask(`Import ${crypto.randomUUID()}`);
-  const choose = async (entity_id: number, home_choice: string) => {
+  /** A click on Home, signed in directly or with a session exchanged for a token. */
+  const choose = async (
+    entity_id: number,
+    home_choice: string,
+    signIn: "direct" | "token" = "direct"
+  ) => {
     await sdk.views.set({ source_code: viewSource });
+    const session = await createTestSession(user.id);
+    if (signIn === "token")
+      await sql`UPDATE "session" SET "userAgent" = ${tokenDerivedSessionUserAgent()} WHERE id = ${session.sessionId}`;
     const result = await post(
       `/api/${orgSlug}/views/action-list/actions/decideWork`,
       {
@@ -277,7 +286,7 @@ async function setup() {
           value: { entity_id, set: { home_choice } },
           interaction_id: `web-${crypto.randomUUID()}`,
         },
-        cookie: (await createTestSession(user.id)).cookieHeader,
+        cookie: session.cookieHeader,
       }
     );
     const body = await result.json();
@@ -671,6 +680,11 @@ describe("lobu-team task review", () => {
         await app.run(() => ({}));
         expect(await f.state()).toEqual({ ...before, acted: clicked });
       }
+
+      const exchanged = `${choice}-exchanged`;
+      await f.choose(f.job, exchanged, "token");
+      await app.run(() => ({}));
+      expect(await f.state()).toEqual({ ...before, acted: exchanged });
 
       await f.choose(f.job, "accept/synthetic-person-choice");
       await app.run(() => ({}));
