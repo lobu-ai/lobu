@@ -75,6 +75,7 @@ import {
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from "./utils/run-statuses";
 import { getRuntimeInfo } from "./utils/runtime-info";
 import { asReadTimeout } from "./utils/bounded-read";
+import { isPersonInWebApp } from "./auth/direct-user-context";
 import { eventClientId } from "./auth/event-client-id";
 
 type GetAutomationArgs = Parameters<typeof getAutomation>[0];
@@ -436,6 +437,13 @@ export async function restToolProxy(
 }
 
 /**
+ * The web action routes also accept tokens. Only a person signed in to the web
+ * app is recorded as `web`, so a token's receipt never reads as their click.
+ */
+const interactionSurface = (ctx: ToolContext): "web" | "api" =>
+	isPersonInWebApp(ctx) ? "web" : "api";
+
+/**
  * POST /api/:orgSlug/events/:eventId/actions/:action
  *
  * Web counterpart of the MCP App/chat adapters. Identity comes exclusively
@@ -482,7 +490,7 @@ export async function restInvokeEventAction(c: Context<{ Bindings: Env }>) {
 			action,
 			value: body.value ?? null,
 			interactionId: body.interaction_id,
-			surface: "web",
+			surface: interactionSurface(ctx),
 			actor: {
 				platform: "lobu",
 				platformUserId: ctx.userId,
@@ -687,7 +695,7 @@ export async function restInvokeViewAction(c: Context<{ Bindings: Env }>) {
 				: {}),
 			caller: { env: c.env, ctx },
 			interactionId: body.interaction_id,
-			surface: "web",
+			surface: interactionSurface(ctx),
 			actor: {
 				platform: "lobu",
 				platformUserId: ctx.userId,
