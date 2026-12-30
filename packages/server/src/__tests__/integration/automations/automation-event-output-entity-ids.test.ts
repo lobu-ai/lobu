@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { type DbClient, parsePgNumberArray } from '../../../db/client';
 import { AUTOMATION_CATALOG_TEMPLATES } from '../../../catalog/automation-templates';
-import { ArtifactStore } from '../../../gateway/files/artifact-store';
+import { ArtifactStore, eventArtifactBinding } from '../../../gateway/files/artifact-store';
 import { createPublicFileRoutes } from '../../../gateway/routes/public/files';
 import type { Env } from '../../../index';
 import * as lobuGateway from '../../../lobu/gateway';
@@ -659,6 +659,65 @@ describe('Automation event output entity_ids', () => {
         }
       },
     );
+
+    it.each(['connection', 'feed'] as const)('refreshes %s-bound attachments from partial event projections', async (scope) => {
+      const artifactsDir = mkdtempSync(join(tmpdir(), 'lobu-projected-attachments-'));
+      const store = new ArtifactStore(artifactsDir);
+      const core = vi.spyOn(lobuGateway, 'getLobuCoreServices').mockReturnValue({ getArtifactStore: () => store });
+      try {
+        const h = await setup({ risks: { event: 'observation' } });
+        const connection = await createTestConnection({
+          organization_id: h.workspace.org.id, connector_key: 'fixture.documents',
+          visibility: 'org', created_by: h.workspace.users.owner.id,
+        });
+        const [feed] = await h.sql`SELECT id FROM feeds WHERE connection_id = ${connection.id}`;
+        const connectionId = scope === 'connection' ? connection.id : undefined;
+        const event = await createTestEvent({
+          organization_id: h.workspace.org.id, connection_id: connectionId,
+          feed_id: Number(feed.id), content: 'Report with an attachment',
+        });
+        const artifact = await store.publish({
+          buffer: Buffer.from('projected report'), filename: 'report.txt', contentType: 'text/plain',
+          publicGatewayUrl: 'http://localhost/lobu',
+          binding: eventArtifactBinding({
+            organizationId: h.workspace.org.id, connectionId, feedId: Number(feed.id), originId: event.origin_id,
+          }),
+        });
+        await h.sql`UPDATE events SET attachments = ${h.sql.json([
+          { artifact_id: artifact.artifactId, download_url: artifact.downloadUrl },
+        ])} WHERE id = ${event.id}`;
+        await arrivalsSettled();
+
+        for (const [index, projection] of ['id, occurred_at, attachments', 'id, occurred_at, origin_id, attachments'].entries()) {
+          const consumer = await h.workspace.owner.automations.create({
+            slug: `projected-attachment-${scope}-${index}`, prompt: 'Read the report.',
+            sources: [{ name: 'content', query: `SELECT ${projection} FROM events WHERE id = ${event.id}` }],
+          }) as { automation_id: string };
+          type AttachmentRead = {
+            content: Array<{ attachments: Array<{ download_url: string }> }>;
+            sources: { content: Array<{ attachments: Array<{ download_url: string }> }> };
+          };
+          const preview = await h.workspace.member.knowledge.read({
+            automation_id: Number(consumer.automation_id), since: 'today', until: 'today',
+          }) as AttachmentRead;
+          const claimed = await h.workspace.owner.automations.claimNextWindow({ automation_id: consumer.automation_id });
+          if (claimed.status !== 'claimed') throw new Error('Expected an attachment window claim');
+          for (const read of [preview, claimed.context as AttachmentRead]) {
+            expect(read.sources.content[0]).not.toHaveProperty('connection_id');
+            expect(read.sources.content[0]).not.toHaveProperty('feed_id');
+            for (const url of [read.content[0].attachments[0].download_url, read.sources.content[0].attachments[0].download_url]) {
+              const { pathname, search } = new URL(url);
+              const response = await createPublicFileRoutes(store).request(pathname.replace(/^\/lobu/, '') + search);
+              expect(response.status).toBe(200);
+              expect(await response.text()).toBe('projected report');
+            }
+          }
+        }
+      } finally {
+        core.mockRestore();
+        rmSync(artifactsDir, { recursive: true, force: true });
+      }
+    });
 
     it('tightens a keyed output when a private source joins, and keeps it tight', async () => {
       const h = await setup(keyed);

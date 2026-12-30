@@ -1066,12 +1066,34 @@ export async function handleAutomationMode(
     automation.organization_id as string,
     contentData.readableEvents
   );
-  // Refresh raw event sources before normalization so both projections carry
-  // reader-bound links, and their signed bytes count toward the response budget.
+  // Custom SQL need only project id. Hydrate attachment bindings from readable
+  // events rather than trusting missing or authored source columns, keeping the
+  // declared projection intact. Refresh before normalization so both projections
+  // carry reader-bound links and their signed bytes count toward the budget.
+  const attachmentRows = [...eventSourceNames]
+    .flatMap((name) => (sourcesContent[name] ?? []) as ContentItem[])
+    .filter((item) => Array.isArray(item.attachments) && item.attachments.length > 0);
+  const attachmentIds = [...new Set(attachmentRows.map((item) => Number(item.id)))]
+    .filter((id) => Number.isSafeInteger(id) && id > 0);
+  const readable = contentData.readableEvents;
+  const bindingParams = [...readable.params, pgBigintArray(attachmentIds), automation.organization_id];
+  const bindingRows = attachmentIds.length > 0
+    ? await sql.unsafe<Pick<ContentItem, 'id' | 'origin_id' | 'connection_id' | 'feed_id'>>(
+        `SELECT e.id, e.origin_id, e.connection_id, e.feed_id
+         FROM (${readable.sql}) readable JOIN public.events e ON e.id = readable.id
+         WHERE readable.id = ANY($${bindingParams.length - 1}::bigint[])
+           AND e.organization_id = $${bindingParams.length}`,
+        bindingParams as never[]
+      )
+    : [];
+  const bindings = new Map(bindingRows.map((row) => [Number(row.id), row]));
   const artifactStore = getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore();
-  for (const name of eventSourceNames) {
+  for (const row of attachmentRows) {
+    const binding = bindings.get(Number(row.id));
+    if (!binding) continue;
+    const item = { ...binding, attachments: row.attachments };
     refreshEventArtifactDownloadUrls({
-      items: (sourcesContent[name] ?? []) as ContentItem[],
+      items: [item],
       ctx: {
         ...context, userId: visibilityUserId,
         isAuthenticated: context.isAuthenticated ?? false, tokenType: context.tokenType ?? 'anonymous',
@@ -1079,6 +1101,7 @@ export async function handleAutomationMode(
       publicGatewayUrl: resolvePublicGatewayUrl(),
       artifactStore,
     });
+    row.attachments = item.attachments;
   }
   let allContent = normalizeEventSources(sourcesContent, eventSourceNames, indexingStatuses);
 
