@@ -1056,11 +1056,22 @@ describe("assistants building on each other's task work (real Postgres e2e)", ()
       `/${f.org.slug}/task/needs-decision-task`
     );
 
-    await f.runReconciler(after(NEEDS_DECISION_WINDOW_MS));
+    // A day of silence asks again instead of dropping the question.
+    expect(
+      await f.runReconciler(after(NEEDS_DECISION_WINDOW_MS))
+    ).toMatchObject({ notified: 1 });
     expect((await f.getTaskMeta(taskId)).work).toMatchObject({
-      phase: "paused",
+      phase: "needs_decision",
+      decision_prompt: "Is downtime acceptable?",
       accepted_event_id: null,
+      notified: true,
     });
+    const reminded = await f.ownerSdk.notifications.list({ limit: 20 });
+    expect(
+      reminded.notifications.filter(
+        (n) => n.title === "Decision needed: Needs decision task"
+      )
+    ).toHaveLength(2);
 
     await f.ownerSdk.entities.update({
       entity_id: closed,
