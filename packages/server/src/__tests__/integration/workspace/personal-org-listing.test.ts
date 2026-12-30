@@ -49,6 +49,14 @@ describe("workspace personal marker listing", () => {
 				?.is_personal,
 		).toBe(false);
 
+		// Your own role comes with each workspace, and only for your memberships.
+		expect(
+			[personal, team, publicOrg].map(
+				({ id }) =>
+					authenticated.find((organization) => organization.id === id)?.role,
+			),
+		).toEqual(["owner", "member", null]);
+
 		const anonymous = await provider.listOrganizations();
 		expect(
 			anonymous.every((organization) => organization.is_personal === false),

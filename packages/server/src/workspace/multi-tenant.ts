@@ -936,7 +936,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
 
       organizations = (await sql.unsafe(
         `SELECT o.id, o.name, o.slug, o.logo, o.description, o."createdAt" as created_at,
-                false as is_member, false as is_personal, o.visibility
+                false as is_member, NULL::text as role, false as is_personal, o.visibility
          FROM "organization" o
          WHERE o.visibility = 'public' AND ${listedPublicOrganizationSql('o', '$1')}
            AND ${organizationLiveSql('o')} ${searchClause}
@@ -949,7 +949,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
 
       organizations = (await sql.unsafe(
         `SELECT o.id, o.name, o.slug, o.logo, o.description, o."createdAt" as created_at,
-                (m."userId" IS NOT NULL) as is_member,
+                (m."userId" IS NOT NULL) as is_member, m.role,
                 COALESCE((o.metadata::jsonb)->>'personal_org_for_user_id' = $1, false) as is_personal,
                 o.visibility
          FROM "organization" o
