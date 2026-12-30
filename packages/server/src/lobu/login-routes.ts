@@ -12,7 +12,7 @@ import {
 	listLiveGrantMemberships,
 	MAX_GRANTED_ORGANIZATIONS,
 } from "../auth/oauth/workspace-grants";
-import { getDb } from "../db/client";
+import { getDb, pgTextArray } from "../db/client";
 import type { Env } from "../index";
 import { isAdminOrOwnerRole } from "../tools/access-control";
 import { revokeInMemoryMcpSessionsForClient } from "../mcp-handler";
@@ -78,6 +78,22 @@ async function reachableWorkspaces(userId: string, ids: readonly string[]): Prom
 		}));
 	}
 	return workspaces;
+}
+
+/**
+ * The login's stored workspaces named by id or slug. Membership is not needed:
+ * leaving a workspace must not keep an app's access to it for a later rejoin.
+ * Names the login doesn't hold are already removed.
+ */
+async function grantedIdsMatching(granted: readonly string[], names: readonly string[]): Promise<string[]> {
+	if (names.length === 0) return [];
+	const rows = await getDb()`
+		SELECT id FROM organization
+		WHERE id = ANY(${pgTextArray([...granted])}::text[])
+			AND slug = ANY(${pgTextArray([...names])}::text[])
+	`;
+	const bySlug = rows.map((row) => String(row.id));
+	return [...new Set(granted)].filter((id) => names.includes(id) || bySlug.includes(id));
 }
 
 async function loginWorkspaces(userId: string, login: LiveLogin) {
@@ -173,17 +189,16 @@ routes.post("/:clientId/access", mcpAuth, async (c) => {
 		added.push(workspace);
 	}
 	const add = [...new Set(added.map(({ id }) => id))];
-	// A workspace this login doesn't reach is already removed.
 	const granted = await reachableWorkspaces(userId, login.grantedOrganizationIds);
-	const remove = [...new Set(granted
-		.filter(({ id, slug }) => removeInput.includes(id) || removeInput.includes(slug))
-		.map(({ id }) => id))];
+	const remove = await grantedIdsMatching(login.grantedOrganizationIds, removeInput);
 	if (add.some((id) => remove.includes(id))) {
 		return invalid("A workspace cannot be both added and removed.");
 	}
 
-	if (level === "admin") {
-		const result = [...added, ...granted.filter(({ id }) => !remove.includes(id))];
+	const result = [...added, ...granted.filter(({ id }) => !remove.includes(id))];
+	// Removing the last workspace ends the login, so there is no level to set.
+	const ending = remove.length > 0 && result.length === 0;
+	if (level === "admin" && !ending) {
 		const candidates = result.filter(({ role }) => isAdminOrOwnerRole(role));
 		let allowed = false;
 		for (const { id } of candidates) {
@@ -205,21 +220,21 @@ routes.post("/:clientId/access", mcpAuth, async (c) => {
 
 	const multiple = isMultiWorkspaceGrantIssuanceEnabled(c.env ?? {});
 	const slugOf = (id: string) => [...added, ...granted].find((workspace) => workspace.id === id)?.slug ?? id;
-	const result = await store.updateLogin({
+	const saved = await store.updateLogin({
 		clientId,
 		userId,
 		add,
 		remove,
-		level,
+		level: ending ? null : level,
 		disconnect,
 		maxWorkspaces: multiple ? MAX_GRANTED_ORGANIZATIONS : 1,
 	});
-	switch (result.status) {
+	switch (saved.status) {
 		case "not_found":
 			return notFound(c);
 		case "sso_required":
 			return c.json(
-				{ error: "sso_required", message: result.message, workspace: slugOf(result.organizationId) },
+				{ error: "sso_required", message: saved.message, workspace: slugOf(saved.organizationId) },
 				403,
 			);
 		case "would_disconnect":
@@ -231,7 +246,7 @@ routes.post("/:clientId/access", mcpAuth, async (c) => {
 				409,
 			);
 		case "home_workspace": {
-			const workspace = slugOf(result.organizationId);
+			const workspace = slugOf(saved.organizationId);
 			return c.json(
 				{
 					error: "home_workspace",
@@ -246,7 +261,7 @@ routes.post("/:clientId/access", mcpAuth, async (c) => {
 				? c.json(
 						{
 							error: "too_many_workspaces",
-							message: `A login can reach at most ${result.limit} workspaces. Remove one from this app first.`,
+							message: `A login can reach at most ${saved.limit} workspaces. Remove one from this app first.`,
 						},
 						409,
 					)
@@ -265,12 +280,12 @@ routes.post("/:clientId/access", mcpAuth, async (c) => {
 	for (const organizationId of remove) {
 		await revokeInMemoryMcpSessionsForClient(clientId, organizationId, userId);
 	}
-	const after = result.disconnected ? null : await store.getLiveLogin(clientId, userId);
+	const after = saved.disconnected ? null : await store.getLiveLogin(clientId, userId);
 	return c.json({
 		client_id: clientId,
 		level: after?.level ?? null,
 		workspaces: after ? await loginWorkspaces(userId, after) : [],
-		disconnected: result.disconnected,
+		disconnected: saved.disconnected,
 	});
 });
 

@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { OAuthProvider } from '../../../auth/oauth/provider';
 import { hashToken } from '../../../auth/oauth/utils';
 import { parsePgTextArray, pgTextArray } from '../../../db/client';
+import { clearMcpSessions } from '../../setup/mcp-session-cache';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -366,9 +367,15 @@ describe('login upgrade links', () => {
         'mcp:read mcp:write profile:read',
       ]);
 
+      // Removing a workspace ends the app's sessions, so it starts a new one.
+      clearMcpSessions();
       const denied = await searchIn(token, home.slug);
-      expect(denied.rpcError ?? denied.result?.isError).toBeTruthy();
-      expect((await searchIn(token, other.slug)).result?.isError).toBeFalsy();
+      expect(denied.rpcError).toBeUndefined();
+      expect(denied.result?.isError).toBe(true);
+      const kept = await searchIn(token, other.slug);
+      expect(kept.rpcError).toBeUndefined();
+      expect(kept.result?.isError).toBeFalsy();
+      expect(kept.result?.structuredContent).toBeDefined();
       const refreshed = await new OAuthProvider(sql, undefined, true).refreshAccessToken({
         grant_type: 'refresh_token',
         client_id: client.client_id,
@@ -416,6 +423,36 @@ describe('login upgrade links', () => {
       expect((await change(client.client_id, cookie, { remove: [home.slug], disconnect: true })).status).toBe(200);
       expect((await tokensOf(client.client_id)).every((row) => row.revoked_at !== null)).toBe(true);
       expect((await get('/oauth/userinfo', { token })).status).toBe(401);
+    });
+
+    it.each(['id', 'slug'] as const)('removes a workspace the person has left, by %s, so rejoining does not restore it', async (key) => {
+      const { sql, home, other, owner, client, cookie } = await seedLogin();
+      await change(client.client_id, cookie, { add: [other.slug] });
+      await sql`DELETE FROM "member" WHERE "userId" = ${owner.id} AND "organizationId" = ${other.id}`;
+      expect((await change(client.client_id, cookie, { remove: [other[key]] })).status).toBe(200);
+      for (const row of await tokensOf(client.client_id)) {
+        expect(parsePgTextArray(row.granted_organization_ids as string)).toEqual([home.id]);
+      }
+
+      await sql`DELETE FROM "member" WHERE "userId" = ${owner.id}`;
+      const ended = await change(client.client_id, cookie, { remove: [home[key]], disconnect: true });
+      expect(await ended.json()).toMatchObject({ disconnected: true });
+      expect((await tokensOf(client.client_id)).every((row) => row.revoked_at !== null)).toBe(true);
+    });
+
+    it('disconnects when the same save also asks for admin, but still checks the role while a workspace stays', async () => {
+      const { home, other, client, cookie } = await seedLogin();
+      await change(client.client_id, cookie, { add: [other.slug] });
+      // Only the plain-member workspace would stay.
+      const refused = await change(client.client_id, cookie, { remove: [home.slug], level: 'admin', disconnect: true });
+      expect(refused.status).toBe(403);
+      expect(await refused.json()).toMatchObject({ error: 'admin_role_required' });
+
+      const remove = [home.slug, other.slug];
+      const unconfirmed = await change(client.client_id, cookie, { remove, level: 'admin' });
+      expect(await unconfirmed.json()).toMatchObject({ error: 'would_disconnect' });
+      const ended = await change(client.client_id, cookie, { remove, level: 'admin', disconnect: true });
+      expect(await ended.json()).toMatchObject({ level: null, disconnected: true });
     });
 
     it('changes nothing when one workspace of a save fails, and names it', async () => {
