@@ -71,9 +71,11 @@ describe("loader handoff in a real browser", () => {
 							inputs: 0,
 							echoQ: null as unknown,
 							mounted: null as unknown,
+							pin: null as unknown,
 						};
 						const opening = {
 							key: "probe",
+							workspace: "acme",
 							scope: { type: "deal", entity: 123 },
 							params: { q: "<!--<script>" },
 						};
@@ -122,6 +124,7 @@ describe("loader handoff in a real browser", () => {
 									const a = p.arguments as Record<string, unknown>;
 									if (p.name === "manage_entity" && a.action === "list") {
 										out.echoQ = a.search;
+										out.pin = p._meta;
 									}
 									send({
 										jsonrpc: "2.0",
@@ -172,6 +175,9 @@ describe("loader handoff in a real browser", () => {
 				expect(result.inputs).toBe(1);
 				expect(result.mounted).toBe("<!--<script>|123");
 				expect(result.echoQ).toBe("<!--<script>");
+				// An account connection has no workspace of its own, so a call without
+				// this pin is refused.
+				expect(result.pin).toEqual({ "lobu/view-workspace": "acme" });
 			} finally {
 				await page.close();
 			}

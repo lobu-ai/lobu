@@ -122,6 +122,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** The workspace the host opened this view in, from its `open_view` input. A
+ *  host can replay input it stored before `organization` became `workspace`. */
+function workspaceFromInput(args: Record<string, unknown>): string | null {
+  const target = args.workspace ?? args.organization;
+  return typeof target === "string" ? target : null;
+}
+
 /**
  * Minimal MCP Apps guest. Construct, register listeners, then `connect()`.
  * Listeners registered after `connect()` resolves can miss the host's one-shot
@@ -358,8 +365,7 @@ export class ViewBridge {
     if (isRecord(h.toolInput)) {
       this.toolInputReceived = true;
       const args = h.toolInput;
-      this.workspace =
-        typeof args.organization === "string" ? args.organization : null;
+      this.workspace = workspaceFromInput(args);
       for (const listener of [...this.toolInputListeners]) listener(args);
     }
     if (Array.isArray(h.queue)) {
@@ -559,8 +565,7 @@ export class ViewBridge {
       case "ui/notifications/tool-input": {
         this.toolInputReceived = true;
         const args = isRecord(params.arguments) ? params.arguments : {};
-        this.workspace =
-          typeof args.organization === "string" ? args.organization : null;
+        this.workspace = workspaceFromInput(args);
         for (const listener of [...this.toolInputListeners]) listener(args);
         break;
       }

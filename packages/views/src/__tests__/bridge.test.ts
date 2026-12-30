@@ -148,16 +148,19 @@ describe("ViewBridge requests", () => {
     const connected = bridge.connect();
     answerInitialize(parent, guest);
     await connected;
-    for (const organization of ["sample-a", "sample-b", undefined]) {
+    // A chat saved before the argument was renamed replays `organization`.
+    for (const [target, workspace] of [
+      [{ workspace: "sample-a" }, "sample-a"],
+      [{ workspace: "sample-b", organization: "sample-a" }, "sample-b"],
+      [{ organization: "sample-c" }, "sample-c"],
+      [{}, undefined],
+    ] as const) {
       guest.dispatch(
         {
           jsonrpc: "2.0",
           method: "ui/notifications/tool-input",
           params: {
-            arguments: {
-              key: "home",
-              ...(organization ? { organization } : {}),
-            },
+            arguments: { key: "home", ...target },
           },
         },
         parent
@@ -165,7 +168,7 @@ describe("ViewBridge requests", () => {
       const call = bridge.callTool("query_sql", { sql: "SELECT 1" });
       const posted = parent.lastPost() as any;
       expect(posted.params._meta).toEqual(
-        organization ? { "lobu/view-workspace": organization } : undefined
+        workspace ? { "lobu/view-workspace": workspace } : undefined
       );
       guest.dispatch({ jsonrpc: "2.0", id: posted.id, result: {} }, parent);
       await call;
@@ -319,7 +322,7 @@ describe("ViewBridge loader handoff", () => {
 
   test("adopts cached input, context, queue and request numbering", async () => {
     const args = {
-      organization: "sample-handoff",
+      workspace: "sample-handoff",
       scope: { type: "deal" },
       params: { q: "x" },
     };
