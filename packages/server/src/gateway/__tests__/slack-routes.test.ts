@@ -6,7 +6,6 @@ import { getDb } from "../../db/client.js";
 import {
   createInstallRoutes,
 } from "../routes/public/app-install.js";
-import type { ConnectorWebhookSchema } from "@lobu/connector-sdk";
 import {
   type AppWebhookProvider,
   createAppWebhookRoutes,
@@ -17,17 +16,7 @@ import {
 import { createPostgresAppInstallationStore } from "../../lobu/stores/app-installation-store.js";
 import { __resetPublicOriginCachesForTests } from "../../utils/public-origin.js";
 
-/** Slack's DECLARED webhook schema (mirror of the slack connector's block). */
-const SLACK_WEBHOOK_SCHEMA: ConnectorWebhookSchema = {
-  signatureHeader: "x-slack-signature",
-  algorithm: "sha256",
-  signaturePrefix: "v0=",
-  signingBaseTemplate: "v0:{timestamp}:{body}",
-  timestampHeader: "x-slack-request-timestamp",
-  freshnessSeconds: 300,
-  delivery: "app_installation",
-  routingKeyPaths: ["team_id", "team.id", "event.team_id"],
-};
+const SLACK_WEBHOOK_SCHEMA = new SlackConnector().definition.webhook!;
 
 /** verifySlackSignature shim over the generic engine (preserves the old call shape). */
 function verifySlackSignature(
@@ -88,7 +77,6 @@ describe("slack OAuth install routes", () => {
   const originalClientId = process.env.SLACK_CLIENT_ID;
   const originalPublicGatewayUrl = process.env.PUBLIC_GATEWAY_URL;
 
-  let completeSlackOAuthInstall: ReturnType<typeof mock>;
   let parkSlackPendingInstall: ReturnType<typeof mock>;
   let app: Hono;
   // Per-test org id injected into the Hono context — mirrors what
@@ -110,11 +98,6 @@ describe("slack OAuth install routes", () => {
     process.env.PUBLIC_GATEWAY_URL = "https://gateway.example.com";
     __resetPublicOriginCachesForTests();
 
-    completeSlackOAuthInstall = mock(async () => ({
-      teamId: "T123",
-      teamName: "Acme",
-      installationId: "slackinst-1",
-    }));
     parkSlackPendingInstall = mock(async () => ({
       externalRef: "T123",
       subjectName: "Acme",
@@ -248,8 +231,6 @@ describe("slack OAuth install routes", () => {
     expect(response.headers.get("location")).toBe(
       "https://gateway.example.com/connector/slack/connection?ref=T123"
     );
-    // Never binds via the completion adapter — no org to bind to.
-    expect(completeSlackOAuthInstall).not.toHaveBeenCalled();
     expect(parkSlackPendingInstall).toHaveBeenCalledTimes(1);
     // No state peeked → no org hint.
     expect(parkSlackPendingInstall.mock.calls[0]?.[2] ?? null).toBeNull();
@@ -283,8 +264,6 @@ describe("slack OAuth install routes", () => {
     expect(response.headers.get("location")).toBe(
       "https://gateway.example.com/connector/slack/connection?ref=T123"
     );
-    // The binding completion adapter must NOT be called.
-    expect(completeSlackOAuthInstall).not.toHaveBeenCalled();
     // Pending parking runs; the state's org is passed ONLY as a creds hint.
     expect(parkSlackPendingInstall).toHaveBeenCalledTimes(1);
     expect(parkSlackPendingInstall.mock.calls[0]?.[2]).toBe("org-default");
@@ -322,7 +301,6 @@ describe("slack OAuth install routes", () => {
     expect(response.headers.get("location")).toBe(
       "https://gateway.example.com/connector/slack/connection?ref=T123"
     );
-    expect(completeSlackOAuthInstall).not.toHaveBeenCalled();
     expect(parkSlackPendingInstall).toHaveBeenCalledTimes(1);
     // The peeked state's org (org-a) is passed as the creds hint.
     expect(parkSlackPendingInstall.mock.calls[0]?.[2]).toBe("org-a");

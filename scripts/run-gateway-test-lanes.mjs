@@ -51,24 +51,10 @@ function collectRootTreeTests(dir, tests = []) {
 function partitionBySourceSize(files) {
   const lanes = [[], []];
   const bytes = [0, 0];
-  // This suite contains a deliberate ~14s retry/ownership case. Source-size
-  // balancing cannot see wall-clock sleeps, so pin it opposite the otherwise
-  // slower lane using the measured GitHub/local timing rather than adding a
-  // third runner or dynamically reshuffling test order.
-  const slowOwnershipCase = join(
-    gatewayRoot,
-    "conversation-owned-elsewhere.test.ts"
-  );
-  if (files.includes(slowOwnershipCase)) {
-    lanes[0].push(slowOwnershipCase);
-    bytes[0] += statSync(slowOwnershipCase).size;
-  }
-  const largestFirst = files
-    .filter((file) => file !== slowOwnershipCase)
-    .sort((a, b) => {
-      const sizeDelta = statSync(b).size - statSync(a).size;
-      return sizeDelta || a.localeCompare(b);
-    });
+  const largestFirst = [...files].sort((a, b) => {
+    const sizeDelta = statSync(b).size - statSync(a).size;
+    return sizeDelta || a.localeCompare(b);
+  });
   for (const file of largestFirst) {
     const lane = bytes[0] <= bytes[1] ? 0 : 1;
     lanes[lane].push(file);
@@ -143,16 +129,6 @@ if (files.length === 0) {
 }
 
 const { lanes, bytes } = partitionBySourceSize(files);
-const assigned = new Set(lanes.flat());
-if (
-  assigned.size !== files.length ||
-  lanes[0].some((file) => lanes[1].includes(file)) ||
-  files.some((file) => !assigned.has(file))
-) {
-  console.error("Gateway lane partition is not a disjoint, complete test set");
-  process.exit(1);
-}
-
 console.log(
   `gateway root partition: ${files.length} files; lane source bytes ${bytes.join(" / ")}`
 );

@@ -23,11 +23,14 @@ import type { Env } from '../../../index';
 import { manageAutomations } from '../../../tools/admin/manage_automations';
 import type { ToolContext } from '../../../tools/registry';
 import { createAutomationRun } from '../../../runs/queue-service';
+import { generateWindowToken } from '../../../utils/jwt';
 import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { parseAutomationRunPayload } from '../../../automations/automation';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { createTestAgent, createTestEntity } from '../../setup/test-fixtures';
 import { TestWorkspace } from '../../setup/test-mcp-client';
+
+const WINDOW_ENV = { DATABASE_URL: process.env.DATABASE_URL, JWT_SECRET: 'synthetic-window-secret' } as Env;
 
 function ownerCtx(workspace: TestWorkspace): ToolContext {
   return {
@@ -588,38 +591,14 @@ describe('automation group edit contract', () => {
       ownerCtx(workspace)
     );
 
-    const [runRow] = await sql`
-      SELECT (approved_input->>'version_id')::bigint as version_id
-      FROM runs WHERE id = ${queued.runId}
-    `;
-    expect(Number(runRow.version_id)).toBe(snapshotVersionId);
+    const [runRow] = await sql`SELECT approved_input FROM runs WHERE id = ${queued.runId}`;
+    expect(parseAutomationRunPayload(runRow.approved_input)?.version_id).toBe(snapshotVersionId);
 
     // The automation itself has moved on — confirms the snapshot diverges.
     const [automationAfter] = await sql`
       SELECT current_version_id FROM automations WHERE id = ${rootId}
     `;
     expect(Number(automationAfter.current_version_id)).not.toBe(snapshotVersionId);
-  });
-
-  it('parseAutomationRunPayload returns the snapshot version_id', async () => {
-    const sql = getTestDb();
-    const workspace = await TestWorkspace.create({ name: 'Payload Parse Org' });
-    const { automationId: rootId } = await seedRootAutomation(workspace, 'parse');
-
-    const queued = await createAutomationRun({
-      organizationId: workspace.org.id,
-      automationId: rootId,
-      agentId: 'parse-agent',
-      windowStart: new Date().toISOString(),
-      windowEnd: new Date().toISOString(),
-      dispatchSource: 'scheduled',
-    });
-
-    const [run] = await sql`SELECT approved_input FROM runs WHERE id = ${queued.runId}`;
-    const parsed = parseAutomationRunPayload(run.approved_input);
-    expect(parsed).not.toBeNull();
-    expect(parsed!.version_id).not.toBeNull();
-    expect(Number.isFinite(parsed!.version_id as number)).toBe(true);
   });
 
   it('parseAutomationRunPayload tolerates legacy runs missing version_id', () => {
@@ -635,51 +614,40 @@ describe('automation group edit contract', () => {
     expect(parsed!.version_id).toBeNull();
   });
 
-  it('complete_window scopes the run lookup by automation_id', async () => {
-    const sql = getTestDb();
+  it('complete_window refuses a run that belongs to another Automation', async () => {
     const workspace = await TestWorkspace.create({ name: 'Run Scope Org' });
     const { automationId: aId } = await seedRootAutomation(workspace, 'scope-a');
     const { automationId: bId } = await seedRootAutomation(workspace, 'scope-b');
-
-    // Create a run for automation A. The run's snapshot version is A's current.
+    const windowStart = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const windowEnd = new Date().toISOString();
     const aRun = await createAutomationRun({
       organizationId: workspace.org.id,
       automationId: aId,
       agentId: 'a-agent',
-      windowStart: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
-      windowEnd: new Date().toISOString(),
+      windowStart,
+      windowEnd,
       dispatchSource: 'scheduled',
     });
 
-    // Now bump A's current_version_id to v2 — the snapshot in aRun still
-    // points at v1, but if complete_window for B mistakenly uses aRun's id
-    // it must NOT pick up A's v1 snapshot.
-    await manageAutomations(
-      {
-        action: 'create_version',
-        automation_id: String(aId),
-        prompt: "A's v2",
-        change_notes: 'bump A',
-      } as never,
-      {} as Env,
-      ownerCtx(workspace)
+    // A token without a run fence, for B but with the window of A's run, so only
+    // the run lookup itself can tell that the run is not B's.
+    const windowToken = await generateWindowToken(
+      { automation_id: bId, window_start: windowStart, window_end: windowEnd, content_count: 0, content_ids: [] },
+      WINDOW_ENV
     );
-
-    // Confirm the run lookup we use in complete_window won't return A's
-    // snapshot when scoped by automation_id = B.
-    const [scopedToB] = await sql`
-      SELECT (approved_input->>'version_id')::bigint AS version_id
-      FROM runs WHERE id = ${aRun.runId} AND automation_id = ${bId}
-      LIMIT 1
-    `;
-    expect(scopedToB).toBeUndefined();
-    const [scopedToA] = await sql`
-      SELECT (approved_input->>'version_id')::bigint AS version_id
-      FROM runs WHERE id = ${aRun.runId} AND automation_id = ${aId}
-      LIMIT 1
-    `;
-    expect(scopedToA).toBeDefined();
-    expect(Number(scopedToA.version_id)).toBeGreaterThan(0);
+    await expect(
+      manageAutomations(
+        {
+          action: 'complete_window',
+          automation_id: String(bId),
+          run_id: aRun.runId,
+          window_token: windowToken,
+          extracted_data: {},
+        } as never,
+        WINDOW_ENV,
+        ownerCtx(workspace)
+      )
+    ).rejects.toThrow(/does not own the submitted period/);
   });
 
   it('serializes concurrent create_version calls on the same group', async () => {

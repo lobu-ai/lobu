@@ -2,16 +2,20 @@
 
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
-import {
-	createLogger,
-} from "@lobu/core";
-import { Hono } from "hono";
+import { createLogger, type WorkerTokenData } from "@lobu/core";
+import { TURN_INPUT_RUN_HEADER } from "@lobu/core/agent-tooling";
+import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import {
+  agentTurnIdentityFromClaims,
+  resolveTurnInitiatingInput,
+  withTurnInputRun,
+} from "../../../tools/turn-write-idempotency.js";
 import {
   type ArtifactStore,
   MAX_ARTIFACT_BYTES,
 } from "../../files/artifact-store.js";
-import type { PlatformRegistry } from "../../platform.js";
+import type { FileDelivery, PlatformRegistry } from "../../platform.js";
 import type { IFileHandler } from "../../platform/file-handler.js";
 import { errorResponse, getVerifiedWorker } from "../shared/helpers.js";
 import { authenticateWorker } from "./middleware.js";
@@ -71,6 +75,31 @@ async function resolveFileHandler(
       teamId: options.teamId,
     }) ?? null
   );
+}
+
+/** Report a stored file to the verified input this call answers, including steering. */
+async function notifyFileDelivered(
+  c: Context,
+  platformRegistry: PlatformRegistry,
+  worker: WorkerTokenData,
+  file: FileDelivery["file"]
+): Promise<void> {
+  if (!worker.platform) return;
+  const platform = platformRegistry.get(worker.platform);
+  if (!platform?.notifyFileDelivered) return;
+  const turn = withTurnInputRun(
+    agentTurnIdentityFromClaims(worker),
+    c.req.header(TURN_INPUT_RUN_HEADER)
+  );
+  const messageId = turn
+    ? (await resolveTurnInitiatingInput(turn)).messageId
+    : worker.messageId;
+  await platform.notifyFileDelivered({
+    conversationId: worker.conversationId,
+    source: worker.source,
+    messageId,
+    file,
+  });
 }
 
 /**
@@ -211,15 +240,16 @@ export function createFileRoutes(
             logger.info(`Published artifact fallback: ${artifact.artifactId}`);
           }
 
-          return c.json({
-            success: true,
+          const delivered = {
             fileId: result.fileId,
             permalink: result.permalink,
             name: result.name,
             size: result.size,
-            delivery: result.delivery || "platform-upload",
+            delivery: result.delivery || ("platform-upload" as const),
             artifactId: result.artifactId,
-          });
+          };
+          await notifyFileDelivered(c, platformRegistry, worker, delivered);
+          return c.json({ success: true, ...delivered });
         }
       );
     } catch (error) {
@@ -230,137 +260,6 @@ export function createFileRoutes(
       }
       throw routeFailure(c, errorResponse(c, "Failed to upload file", 500), error,
         "Failed to upload file");
-    }
-  });
-
-  /**
-   * Batch upload endpoint for multiple files
-   * POST /upload-batch
-   */
-  router.post("/upload-batch", limitArtifactUploadBody, authenticateWorker, async (c) => {
-    try {
-      const worker = getVerifiedWorker(c);
-      // SECURITY: token-bound channel/conversation (see /upload above) — never
-      // the X-Channel-Id / X-Conversation-Id headers, which a worker could
-      // override to deliver attachments to an arbitrary channel.
-      const channelId = worker.channelId;
-      const conversationId = worker.conversationId;
-
-      if (!channelId || !conversationId) {
-        return errorResponse(c, "Missing channel or conversation ID", 400);
-      }
-
-      const formData = await c.req.formData();
-      const fileEntries = formData.getAll("files");
-
-      if (!fileEntries || fileEntries.length === 0) {
-        return errorResponse(c, "No files provided", 400);
-      }
-      const files = fileEntries.filter(
-        (entry): entry is File => entry instanceof File
-      );
-      if (files.length !== fileEntries.length) {
-        return errorResponse(c, "Every upload entry must be a file", 400);
-      }
-      // The batch buffers every entry concurrently below, so the aggregate —
-      // not just each file — has to stay inside the artifact storage limit.
-      if (
-        files.reduce((total, file) => total + file.size, 0) >
-        MAX_ARTIFACT_BYTES
-      ) {
-        return errorResponse(
-          c,
-          "Batch exceeds the artifact storage limit",
-          413
-        );
-      }
-
-      const captured = await captureSideEffect(c, "files.upload_batch", {
-        count: files.length,
-        filenames: files.map((entry) => entry.name),
-      });
-      if (captured) return captured;
-
-      const fileHandler = await resolveFileHandler(platformRegistry, {
-        platformName: worker.platform,
-        connectionId: worker.connectionId,
-        channelId,
-        conversationId,
-        teamId: worker.teamId,
-      });
-
-      logger.info(
-        `Worker uploading ${files.length} files for conversation ${worker.conversationId}`
-      );
-
-      const uploadPromises = files.map(async (entry) => {
-        const filename = entry.name;
-        const fileBuffer = Buffer.from(await entry.arrayBuffer());
-
-        if (fileHandler) {
-          try {
-            return await fileHandler.uploadFile(Readable.from(fileBuffer), {
-              filename,
-              channelId,
-              threadTs: conversationId,
-            });
-          } catch (error) {
-            logger.warn(
-              `Platform batch upload failed for ${filename}; falling back to artifact URL`,
-              error
-            );
-          }
-        }
-
-        const artifact = await artifactStore.publish({
-          buffer: fileBuffer,
-          filename,
-          contentType: entry.type || "application/octet-stream",
-          publicGatewayUrl,
-        });
-        return {
-          fileId: artifact.artifactId,
-          permalink: artifact.downloadUrl,
-          name: artifact.filename,
-          size: artifact.size,
-          delivery: "artifact-url" as const,
-          artifactId: artifact.artifactId,
-        };
-      });
-
-      const uploadResults = await Promise.allSettled(uploadPromises);
-
-      const results = uploadResults.map((result, index) => {
-        if (result.status === "fulfilled") {
-          return {
-            success: true,
-            delivery: result.value.delivery || "platform-upload",
-            ...result.value,
-          };
-        }
-        logger.error(`Failed to upload file ${index}`, {
-          error:
-            result.reason instanceof Error
-              ? result.reason.message
-              : String(result.reason),
-          stack:
-            result.reason instanceof Error ? result.reason.stack : undefined,
-        });
-        return {
-          success: false,
-          error: result.reason?.message || "Upload failed",
-        };
-      });
-
-      return c.json({ results });
-    } catch (error) {
-      // Hono does not export `BodyLimitError`, so its name is the only handle
-      // on it; `instanceof` has no class to test against.
-      if (error instanceof Error && error.name === "BodyLimitError") {
-        return errorResponse(c, "File exceeds the artifact storage limit", 413);
-      }
-      throw routeFailure(c, errorResponse(c, "Failed to batch upload files", 500), error,
-        "Failed to batch upload files");
     }
   });
 

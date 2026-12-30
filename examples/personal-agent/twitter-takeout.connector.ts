@@ -11,6 +11,7 @@ import {
 import {
   batchSize,
   type LocalTakeoutConfig,
+  localTakeoutSchema,
   maxEventCursor,
   stableId,
   takeBatch,
@@ -215,7 +216,7 @@ export default class TwitterTakeoutConnector extends ConnectorRuntime<
   > = {
     key: "twitter.takeout",
     name: "X/Twitter Takeout",
-    version: "1.1.0",
+    version: "1.1.1",
     description: "Ingests local X/Twitter archive exports.",
     authSchema: { methods: [{ type: "none" }] },
     // Feed sync reads an absolute path on the user's own machine. Per the SDK
@@ -520,20 +521,4 @@ export default class TwitterTakeoutConnector extends ConnectorRuntime<
       }
     );
   }
-}
-
-function localTakeoutSchema(description: string): Record<string, unknown> {
-  return {
-    type: "object",
-    properties: {
-      takeout_dir: { type: "string", description },
-      batch_size: {
-        type: "integer",
-        minimum: 1,
-        maximum: 5000,
-        default: 1000,
-        description: "Maximum events to emit per sync run.",
-      },
-    },
-  };
 }

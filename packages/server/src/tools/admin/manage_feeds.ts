@@ -46,7 +46,7 @@ import {
   compileSourceEventVisibility,
   sqlLiteral,
 } from '../../authz/connection-visibility';
-import { eventReadScopeFromToolContext } from '../../authz/event-read-scope';
+import { eventReadScopeFromToolContext, managedEventCountSqlLiteral } from '../../authz/event-read-scope';
 import { readSourceFeedPage, SourceCursorError } from '../../lib/source-feed-page';
 import { authzScopeFromToolContext, sourceReadScopeFromToolContext } from '../../authz/scope';
 import { resolveAutomationConnectionVisibilityUserId } from '../../authz/automation-connection-visibility';
@@ -358,6 +358,9 @@ async function handleListFeeds(
   // Counting a feed's history scans every stored event it wrote: seconds on a
   // busy connection. Only a caller that shows the number asks for it.
   const countEvents = args.include_event_count === true;
+  const countable = countEvents
+    ? managedEventCountSqlLiteral(await eventReadScopeFromToolContext(sql, ctx), 'e', !visibilityFilter)
+    : '';
   const eventCounts = countEvents
     ? sql`,
     event_counts AS (
@@ -373,6 +376,7 @@ async function handleListFeeds(
         AND e.connection_id = ANY(ARRAY(SELECT DISTINCT connection_id FROM page))
         AND e.feed_key = ANY(ARRAY(SELECT DISTINCT feed_key FROM page WHERE feed_key IS NOT NULL))
         AND e.superseded_by IS NULL
+        ${sql.unsafe(countable)}
       GROUP BY e.connection_id, e.feed_key
     )`
     : sql``;
@@ -569,7 +573,7 @@ async function dryRunPreviewVisibilitySql(sql: DbClient, ctx: ToolContext): Prom
   const scope = { ...read.scope, principal: await resolveAutomationConnectionVisibilityUserId(ctx, sql) };
   return `EXISTS (
     SELECT 1 FROM (
-      SELECT f.connection_id, f.entity_ids, 'none' AS interaction_type, c.created_by
+      SELECT f.connection_id, f.entity_ids, 'none' AS interaction_type, NULL::jsonb AS metadata, c.created_by
       FROM public.feeds f JOIN public.connections c ON c.id = f.connection_id
       WHERE f.id = runs.feed_id
     ) item
@@ -906,7 +910,10 @@ async function handleUpdateFeed(
   // Reject cross-org entity_ids on update too (skip when clearing to []).
   if (args.entity_ids !== undefined && args.entity_ids.length > 0) {
     try {
-      await assertEntityIdsInOrg(sql, organizationId, args.entity_ids);
+      const [stored] = await sql`
+        SELECT entity_ids FROM feeds WHERE id = ${args.feed_id} AND organization_id = ${organizationId}
+      `;
+      await assertEntityIdsInOrg(sql, organizationId, args.entity_ids, parsePgNumberArray(stored?.entity_ids));
     } catch (err) {
       return { error: getErrorMessage(err) };
     }
@@ -966,6 +973,7 @@ async function handleUpdateFeed(
       JOIN connections c ON c.id = f.connection_id
       LEFT JOIN LATERAL (${feedDefinitionSelection(tx)}) cd ON TRUE
       WHERE f.id = ${args.feed_id} AND f.organization_id = ${organizationId}
+        AND f.deleted_at IS NULL AND c.deleted_at IS NULL
       FOR UPDATE OF f
     `;
     if (existing.length === 0) {

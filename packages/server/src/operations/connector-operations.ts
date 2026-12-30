@@ -6,7 +6,7 @@ import { fetchPublicUrl } from "@lobu/connector-worker/egress";
 import { discoverTools } from "../mcp-proxy/client";
 import { normalizeMcpProxyConfig } from "../mcp-proxy/config";
 import type { DiscoveredTool } from "../mcp-proxy/types";
-import { errorMessage } from "../utils/errors";
+import { errorMessage, ToolUserError } from "../utils/errors";
 import {
 	pinnedDeviceConnectorContractSql,
 	selectedConnectorVersionArtifactSql,
@@ -298,6 +298,13 @@ async function fetchOpenApiSpec(
 			expiresAt: Date.now() + OPENAPI_CACHE_TTL_MS,
 		});
 		return spec;
+	} catch (error) {
+		if (!cached) throw error;
+		logger.warn(
+			{ specUrl, error: errorMessage(error) },
+			"OpenAPI spec refresh failed; using the last loaded copy",
+		);
+		return cached.spec;
 	} finally {
 		clearTimeout(timeout);
 	}
@@ -566,6 +573,7 @@ async function buildConnectorOperations(
 	options: {
 		connectionIds: Array<number | undefined>;
 		tolerateMcpFailure?: boolean;
+		onOpenApiFailure?: () => void;
 	},
 ): Promise<OperationDescriptor[]> {
 	const mcpOperations = Promise.all(options.connectionIds.map(async (connectionId) => {
@@ -595,7 +603,14 @@ async function buildConnectorOperations(
 			connector.key,
 			connector.name,
 			connector.openapi_config,
-		).catch(() => []),
+		).catch((error) => {
+			logger.warn(
+				{ connectorKey: connector.key, error: errorMessage(error) },
+				"Skipping generated operations: the OpenAPI spec could not be loaded",
+			);
+			options.onOpenApiFailure?.();
+			return [];
+		}),
 	]);
 	return dedupeOperations([...localActions, ...mcpTools, ...openApiOps]);
 }
@@ -917,28 +932,12 @@ export async function getOperationForConnection(
 	operationKey: string,
 	sql: DbClient = getDb(),
 ): Promise<{
-	connection: {
-		id: number;
-		connector_key: string;
-		connector_version: string;
-		status: string;
-		auth_profile_id: number | null;
-		app_auth_profile_id: number | null;
-		display_name: string | null;
-		config: Record<string, unknown> | null;
-		device_worker_id: string | null;
-		device_platform: string | null;
-		connector_runtime: Record<string, unknown> | null;
-		connector_manifest_backed: boolean;
-		connector_manifest_hash: string | null;
-	device_query_action: string | null;
-		connector_artifact_source_path: string | null;
-		name: string;
-	};
+	connection: Omit<ConnectionConnectorRow, "key">;
 	operation: OperationDescriptor;
 } | null> {
 	const row = await readConnectionConnectorRow(organizationId, connectionId, sql);
 	if (!row) return null;
+	let openApiFailed = false;
 	const operations = await buildConnectorOperations(
 		{
 			key: row.connector_key,
@@ -950,33 +949,21 @@ export async function getOperationForConnection(
 			browser: row.browser,
 		},
 		organizationId,
-		{ connectionIds: [connectionId] },
+		{ connectionIds: [connectionId], onOpenApiFailure: () => { openApiFailed = true; } },
 	);
 	const operation = operations.find(
 		(entry) => entry.operation_key === operationKey,
 	);
+	if (!operation && openApiFailed) {
+		// Null means "no such operation", which cancels held runs for good.
+		throw new ToolUserError(
+			`The API description of '${row.name}' could not be loaded, so operation '${operationKey}' is unavailable right now. Retry shortly.`,
+			503,
+			"UPSTREAM_UNAVAILABLE",
+		);
+	}
 	if (!operation) return null;
-	return {
-		connection: {
-			id: row.id,
-			connector_key: row.connector_key,
-			connector_version: row.connector_version,
-			status: row.status,
-			auth_profile_id: row.auth_profile_id,
-			app_auth_profile_id: row.app_auth_profile_id,
-			display_name: row.display_name,
-			config: row.config,
-			device_worker_id: row.device_worker_id,
-			device_platform: row.device_platform,
-			connector_runtime: row.connector_runtime,
-			connector_manifest_backed: row.connector_manifest_backed,
-			connector_manifest_hash: row.connector_manifest_hash,
-			device_query_action: row.device_query_action,
-			connector_artifact_source_path: row.connector_artifact_source_path,
-			name: row.name,
-		},
-		operation,
-	};
+	return { connection: row, operation };
 }
 
 type OperationsSummary = {

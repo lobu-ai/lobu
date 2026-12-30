@@ -232,6 +232,7 @@ describe('Gmail replied signal (promote-on-interaction)', () => {
     expect(events).toHaveLength(1);
     expect(events[0].metadata.replied).toBe(true);
     expect(events[0].metadata.from_email).toBe('alice@example.com');
+    expect(events[0].metadata.person_relevant).toBe(true);
   });
 
   test('an owner-started thread with a counterparty reply is bidirectional and attributes the counterparty', async () => {
@@ -289,10 +290,6 @@ describe('Gmail default person admission', () => {
 });
 
 describe('Gmail person attribution rule', () => {
-  test('bumps the connector version for the changed sync contract', () => {
-    expect(new GmailConnector().definition.version).toBe('1.1.1');
-  });
-
   test('autoCreate requires an explicit positive person verdict without a replied-only fallback', () => {
     const connector = new GmailConnector();
     const rules = connector.definition.feeds.threads.eventKinds.thread.attributions;
@@ -555,21 +552,6 @@ describe('Gmail human_senders_only sync mode', () => {
       { human_senders_only: true }
     );
     expect(events).toHaveLength(0);
-  });
-
-  test('default mode promotes a replied non-role counterparty', async () => {
-    const events = await syncThreads([
-      {
-        id: 't-alice',
-        messages: [
-          { id: 'm1', labelIds: ['INBOX'], from: 'Alice <alice@example.com>' },
-          { id: 'm2', labelIds: ['SENT'], from: 'Me <me@example.com>' },
-        ],
-      },
-    ]);
-    expect(events).toHaveLength(1);
-    expect(events[0].metadata.replied).toBe(true);
-    expect(events[0].metadata.person_relevant).toBe(true);
   });
 
   test('a Gmail plus-tag copy of the mailbox owner is never treated as external', async () => {
@@ -930,6 +912,22 @@ describe('Gmail drafts and threaded replies', () => {
     }
     const decoded = words.map((word) => Buffer.from(word.slice(10, -2), 'base64').toString('utf-8')).join('');
     expect(decoded).toBe(unicodeSubject);
+  });
+
+  test('encodes non-ASCII display names and leaves the addresses readable', async () => {
+    const { run, sent } = compose([]);
+    const input = {
+      to: '"Yılmaz, Ayşe" <ayse@example.com>, "Smith, Bob" <bob@example.com>',
+      cc: 'Zoë <zoe@example.com>, plain@example.com',
+      subject: 'Hello',
+      body: 'Merhaba',
+    };
+    expect((await run('send_email', input)).success).toBe(true);
+    const { headers, rawHeaders } = sent();
+    expect([...rawHeaders].every((char) => char.charCodeAt(0) < 128)).toBe(true);
+    const word = (text: string) => `=?UTF-8?B?${Buffer.from(text, 'utf-8').toString('base64')}?=`;
+    expect(headers.get('to')).toBe(`${word('Yılmaz, Ayşe')} <ayse@example.com>, "Smith, Bob" <bob@example.com>`);
+    expect(headers.get('cc')).toBe(`${word('Zoë')} <zoe@example.com>, plain@example.com`);
   });
 
   test('create_draft without thread_id still requires a recipient and subject', async () => {
@@ -1511,9 +1509,9 @@ describe('Gmail MIME body charset', () => {
         'encoded-thread': { message_id: 'encoded-message', error: expect.stringContaining('Gmail body decode') },
       });
       expect(result.checkpoint.last_sync_at).toBeDefined();
-      const read = await connector.execute({ actionKey: 'get_thread', input: { thread_id: 'encoded-thread' }, credentials: context.credentials });
-      expect(read.success).toBe(false);
-      expect(read.error).toContain('Gmail body decode');
+      await expect(
+        connector.execute({ actionKey: 'get_thread', input: { thread_id: 'encoded-thread' }, credentials: context.credentials })
+      ).rejects.toThrow('Gmail body decode');
     });
   }
 });
@@ -1920,10 +1918,9 @@ describe('Gmail threads larger than the per-response transport cap', () => {
 
   test('get_thread refuses partial output after an oversized message', async () => {
     const { connector } = setup('oversized');
-    const result = await connector.execute({ actionKey: 'get_thread', input: { thread_id: 'large-thread' }, credentials });
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('cap');
-    expect(result.output).toBeUndefined();
+    await expect(
+      connector.execute({ actionKey: 'get_thread', input: { thread_id: 'large-thread' }, credentials })
+    ).rejects.toThrow('cap');
   });
 
   test.each([

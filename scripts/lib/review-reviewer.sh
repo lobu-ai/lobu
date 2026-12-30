@@ -30,11 +30,6 @@ review_validate_claude_model() {
   esac
 }
 
-review_should_retry_inline() {
-  [ "$1" -eq 0 ] || return 1
-  [ -z "$(printf '%s' "$2" | tr -d '[:space:]')" ]
-}
-
 review_fail_closed_message() {
   local reviewer="$1"
   local detail="$2"

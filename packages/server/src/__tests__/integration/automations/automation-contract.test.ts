@@ -9,7 +9,6 @@
 
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { generateSecureToken, hashToken } from "../../../auth/oauth/utils";
 import type { DbClient } from "../../../db/client";
 import { getDb } from "../../../db/client";
 import { ApiResponseRenderer } from "../../../gateway/api/response-renderer";
@@ -28,7 +27,6 @@ import { handleAutomationMode } from "../../../tools/get_content/automation-mode
 import {
 	dispatchPendingAutomationRuns,
 	materializeDueAutomationRuns,
-	reconcileAutomationRuns,
 	runAutomationTick,
 	sweepStaleAutomationRuns,
 } from "../../../automations/automation";
@@ -40,39 +38,10 @@ import {
 	createTestAgent,
 	createTestEntity,
 	createTestEvent,
+	createWorkerBoundPat,
 } from "../../setup/test-fixtures";
 import { post } from "../../setup/test-helpers";
 import { TestApiClient, TestWorkspace } from "../../setup/test-mcp-client";
-
-/**
- * Mint a `device_worker:run` PAT, optionally bound to a device worker_id.
- * Mirrors PersonalAccessTokenService.create but inlined so the test can
- * pre-set (or omit) the binding without going through the route. A null
- * `workerId` is the shape every credential except a mint-child-token child
- * arrives with — OAuth access tokens included.
- */
-async function createWorkerPat(
-	userId: string,
-	organizationId: string,
-	workerId: string | null,
-	scope = "device_worker:run"
-): Promise<{ token: string }> {
-	const sql = getTestDb();
-	const token = `owl_pat_${generateSecureToken(24)}`;
-	const tokenHash = hashToken(token);
-	const tokenPrefix = token.substring(0, 12);
-	await sql`
-    INSERT INTO personal_access_tokens (
-      token_hash, token_prefix, user_id, organization_id, name, scope, worker_id,
-      created_at, updated_at
-    ) VALUES (
-      ${tokenHash}, ${tokenPrefix}, ${userId}, ${organizationId},
-      ${`Test worker PAT (${workerId ?? "unbound"})`}, ${scope}, ${workerId},
-      NOW(), NOW()
-    )
-  `;
-	return { token };
-}
 
 async function createAutomatedAutomation() {
 	const sql = getTestDb();
@@ -1022,9 +991,12 @@ describe("automation contract", () => {
 
 			const [runAfterResume] = await sql`
         SELECT status, error_message, action_output, output_tail,
-               approved_input->>'finalize_nudge_count' AS finalize_nudge_count
+               approved_input->>'finalize_nudge_count' AS finalize_nudge_count,
+               (SELECT next_run_at FROM automations WHERE id = ${automationId}) AS next_run_at
         FROM runs WHERE id = ${queued.runId}
       `;
+			// A resume is not terminal, so the schedule must not move yet.
+			expect(runAfterResume.next_run_at).toEqual(beforeNextRun);
 			expect(String(runAfterResume.status)).toBe("running");
 			expect(Number(runAfterResume.finalize_nudge_count)).toBe(1);
 			expect(runAfterResume.action_output).toBeNull();
@@ -1071,6 +1043,7 @@ describe("automation contract", () => {
 				? new Date(after.next_run_at as string).getTime()
 				: 0;
 			expect(afterMs).toBeGreaterThan(beforeMs);
+			expect(afterMs).toBeGreaterThan(Date.now() - 1000);
 		});
 
 		// Ambiguous delivery: the resume commits server-side but the device never
@@ -1297,7 +1270,7 @@ describe("automation contract", () => {
 				reaction_script: "export default async function reaction() { return { ok: true }; }",
 			});
 			const workerId = "device-quota";
-			const { token } = await createWorkerPat(workspace.users.owner.id, workspace.org.id, workerId);
+			const { token } = await createWorkerBoundPat(workspace.users.owner.id, workspace.org.id, workerId);
 			const [device] = await sql`
         INSERT INTO device_workers (user_id, worker_id, organization_id, platform, capabilities)
         VALUES (${workspace.users.owner.id}, ${workerId}, ${workspace.org.id}, 'macos', '{}'::jsonb)
@@ -1510,87 +1483,6 @@ describe("automation contract", () => {
 			expect(response.status).toBe(404);
 		});
 
-		// Pi review #1: schedule must advance on every terminal exit report or
-		// the scheduler re-fires the automation every tick forever. This run never
-		// calls complete_window, so once the finalize_nudges budget is spent the
-		// report fails it — next_run_at must still move.
-		it("advances automations.next_run_at on a terminal exit report", async () => {
-			const { sql, dbClient, workspace, automationId, agent } =
-				await createAutomatedAutomation();
-			const { windowStart, windowEnd } = await computePendingWindow(dbClient, automationId);
-
-			const [before] = await sql`
-        SELECT next_run_at FROM automations WHERE id = ${automationId}
-      `;
-			const beforeNextRun = before.next_run_at as Date | string | null;
-
-			const queued = await createAutomationRun({
-				organizationId: workspace.org.id,
-				automationId,
-				agentId: agent.agentId,
-				windowStart: windowStart.toISOString(),
-				windowEnd: windowEnd.toISOString(),
-				dispatchSource: "scheduled",
-				deviceWorkerId: "22222222-2222-2222-2222-222222222222",
-				agentKind: "claude-code",
-			});
-
-			const workerId = "mac-device-advance-test";
-			await sql`
-        UPDATE runs
-        SET status = 'running', claimed_at = NOW(), claimed_by = ${workerId}
-        WHERE id = ${queued.runId}
-      `;
-
-			// Default finalize_nudges budget is 1, so the first missing-window report
-			// is a device-held resume — non-terminal, and it must NOT advance the
-			// cursor. Only the budget-exhausted report below is terminal.
-			const resume = await post(
-				`/api/workers/me/runs/${queued.runId}/complete-automation`,
-				{
-					body: {
-						worker_id: workerId,
-						output: "agent exited without completing",
-						duration_ms: 5,
-					},
-				}
-			);
-			expect(resume.status).toBe(200);
-			expect(((await resume.json()) as { status: string }).status).toBe("resume");
-			const [afterResume] = await sql`
-        SELECT next_run_at FROM automations WHERE id = ${automationId}
-      `;
-			expect(new Date(afterResume.next_run_at as string).getTime()).toBe(
-				beforeNextRun ? new Date(beforeNextRun).getTime() : 0
-			);
-
-			const response = await post(
-				`/api/workers/me/runs/${queued.runId}/complete-automation`,
-				{
-					body: {
-						worker_id: workerId,
-						output: "agent exited without completing",
-						duration_ms: 5,
-					},
-				}
-			);
-			expect(response.status).toBe(200);
-
-			const [after] = await sql`
-        SELECT next_run_at FROM automations WHERE id = ${automationId}
-      `;
-			const afterNextRun = after.next_run_at as Date | string | null;
-			expect(afterNextRun).not.toBeNull();
-			// The cron is `0 9 * * *` (daily 9am); the new tick must be strictly in
-			// the future relative to the pre-completion value (which was forced
-			// 10min in the past by createAutomatedAutomation).
-			const beforeMs = beforeNextRun ? new Date(beforeNextRun).getTime() : 0;
-			const afterMs = new Date(afterNextRun as string | Date).getTime();
-			expect(afterMs).toBeGreaterThan(beforeMs);
-			// And strictly in the future relative to "now".
-			expect(afterMs).toBeGreaterThan(Date.now() - 1000);
-		});
-
 		// A second concurrent completion must be idempotent and reflect the winner.
 		// Duplicate exit reports on a FAILED run must be idempotent: the second
 		// report acks without re-failing or double-advancing the schedule
@@ -1702,7 +1594,7 @@ describe("automation contract", () => {
 			void deviceA;
 
 			// Token bound to worker A.
-			const { token: patForA } = await createWorkerPat(
+			const { token: patForA } = await createWorkerBoundPat(
 				ownerUserId,
 				workspace.org.id,
 				"worker-A"
@@ -1773,7 +1665,7 @@ describe("automation contract", () => {
 			const deviceBId = String((deviceB as { id: unknown }).id);
 
 			// No worker binding on the token — the OAuth/mcp:write shape.
-			const { token: unboundPat } = await createWorkerPat(
+			const { token: unboundPat } = await createWorkerBoundPat(
 				ownerUserId,
 				workspace.org.id,
 				null
@@ -1836,7 +1728,7 @@ describe("automation contract", () => {
       `;
 			const deviceId = String((device as { id: unknown }).id);
 
-			const { token: unboundPat } = await createWorkerPat(
+			const { token: unboundPat } = await createWorkerBoundPat(
 				ownerUserId,
 				workspace.org.id,
 				null
@@ -1884,21 +1776,6 @@ describe("automation contract", () => {
 		});
 	});
 
-	// Regression: an active automation run carrying a `dispatched_message_id` must
-	// not crash reconciliation. The dispatched-id containment query bound the JS
-	// array straight into `= ANY(${ids})`. The production pool (db/client.ts) runs
-	// with `fetch_types: false`, so postgres.js can't infer the array element type
-	// and ships the lone element as a scalar — PG then throws
-	// `malformed array literal: "<uuid>"`. Because `automation` (every
-	// tick) AND `check-stalled-executions` both call reconcileAutomationRuns, a single
-	// such run wedged BOTH jobs — automations stopped firing in prod for 12 days (run
-	// 146501 stuck `running` since 2026-05-13, which also blocked the reaper that
-	// would have cleared it). Fix: bind via pgTextArray(...)::text[], the same
-	// explicit-literal idiom every other ANY() in this file already uses.
-	//
-	// NOTE: this MUST exercise getDb() (the prod pool with fetch_types:false), not
-	// the test-harness client — the latter fetches types and silently masks the
-	// bug. Both clients point at the same DATABASE_URL test database here.
 	describe("headless terminal delivery resolves automation runs on first claim (no SSE owner)", () => {
 		// Regression for the owner-gate false-negative: automation dispatch never
 		// opens an SSE connection on any pod, so terminal thread_response rows
@@ -2067,37 +1944,6 @@ describe("automation contract", () => {
 			expect(String(run.status)).toBe("failed");
 			expect(String(run.error_message)).toBe("worker exited 1");
 		});
-	});
-
-	it("reconciles without crashing when an active run carries a dispatched_message_id", async () => {
-		const { sql, dbClient, workspace, automationId, agent } =
-			await createAutomatedAutomation();
-		const { windowStart, windowEnd } = await computePendingWindow(dbClient, automationId);
-		const queued = await createAutomationRun({
-			organizationId: workspace.org.id,
-			automationId,
-			agentId: agent.agentId,
-			windowStart: windowStart.toISOString(),
-			windowEnd: windowEnd.toISOString(),
-			dispatchSource: "scheduled",
-		});
-
-		// Move the run to an active state with a dispatched_message_id and no
-		// result output — mirrors prod's stuck run 146501 exactly, so the
-		// first reconcile query is a no-op and execution reaches the buggy
-		// dispatched-id containment query.
-		await sql`
-      UPDATE runs
-      SET status = 'running',
-          claimed_at = NOW(),
-          claimed_by = ${`lobu:${agent.agentId}`},
-          dispatched_message_id = 'f7623d32-b589-4085-9504-edbf30925961'
-      WHERE id = ${queued.runId}
-    `;
-
-		// Pre-fix this rejects with `malformed array literal`; post-fix it resolves.
-		const result = await reconcileAutomationRuns(getDb());
-		expect(result.reconciled).toBe(0);
 	});
 
 	describe("Automation scheduler tick orchestration", () => {
@@ -2274,7 +2120,9 @@ describe("automation contract", () => {
 		// dispatched_message_id used to make reconcile throw `malformed array literal`,
 		// which (pre phase-isolation) aborted materialize + dispatch every tick. The
 		// tick must now (a) not surface a reconcile error and (b) still materialize a
-		// separate due automation.
+		// separate due automation. The cause was a raw JS array bound as
+		// `= ANY(${ids})`, which only fails on the getDb() pool (`fetch_types: false`)
+		// that the tick uses; the harness client hides it.
 		it("survives a wedging in-flight run and still materializes other due automations", async () => {
 			const { sql, dbClient, workspace, automationId, agent } =
 				await createAutomatedAutomation();
@@ -2327,6 +2175,7 @@ describe("automation contract", () => {
 			// No phase threw — the bind fix means reconcile handles the dispatched-id
 			// array, and isolation means a phase failure wouldn't starve the rest.
 			expect(result.errors).toEqual([]);
+			expect(result.reconciled).toBe(0);
 			// Automation B materialized despite automation A's stuck run.
 			expect(result.runsCreated).toBeGreaterThanOrEqual(1);
 			const [runB] = await sql`

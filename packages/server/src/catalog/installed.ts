@@ -17,7 +17,14 @@ import {
 import { handleList } from "../tools/admin/manage_automations/list";
 import type { ToolContext } from "../tools/registry";
 import { connectorSourcePathToUri } from "../utils/connector-catalog";
-import { listScopedConnectorDefinitions } from "./connector-definitions";
+import {
+	connectorSecretKeysFromSchemas,
+	redactConnectionConfig,
+} from "../utils/connection-config-redaction";
+import {
+	listScopedConnectorDefinitions,
+	type ScopedConnectorDefinitionRow,
+} from "./connector-definitions";
 import { listCatalogEntries } from "./load";
 import {
 	mergeConnectorInstalledWithCatalog,
@@ -35,7 +42,7 @@ function automationEventsForUi(
 	feedsSchema?: unknown,
 	bundled?: { automation_events?: unknown; feeds_schema?: unknown },
 	useBundledFallback = false,
-): Array<Record<string, unknown>> | undefined {
+): Array<Record<string, unknown>> {
 	// Same precedence as trigger validation (persisted > bundled legacy >
 	// derived from eventKinds, gated on shared-version provenance) so the
 	// picker can never advertise a value Automation creation rejects.
@@ -45,15 +52,30 @@ function automationEventsForUi(
 		bundled,
 		useBundledFallback,
 	});
-	const merged = withPlatformAutomationEvents(source);
-	return merged.length > 0 ? (merged as Array<Record<string, unknown>>) : undefined;
+	return withPlatformAutomationEvents(source) as Array<Record<string, unknown>>;
 }
 
 const configStore = createPostgresAgentConfigStore();
 
 
+/** An admin fills in the defaults by hand, so readers outside the workspace see secrets masked. */
+export function publicDefaultConnectionConfig(
+	row: Pick<
+		ScopedConnectorDefinitionRow,
+		"auth_schema" | "options_schema" | "default_connection_config"
+	>,
+): unknown {
+	return redactConnectionConfig(
+		row.default_connection_config,
+		connectorSecretKeysFromSchemas({
+			authSchema: row.auth_schema,
+			optionsSchema: row.options_schema,
+		}),
+	);
+}
+
 /** Only MCP routing fields are public catalog metadata; credentials never are. */
-function publicMcpConfig(
+export function publicMcpConfig(
 	raw: Record<string, unknown> | null | undefined,
 ): Record<string, string> | null {
 	const config = normalizeMcpProxyConfig(raw);
@@ -143,7 +165,9 @@ export async function listOrgInstalled(
 					required_capability: row.required_capability,
 					browser: row.browser,
 					runtime: row.runtime,
-					default_connection_config: row.default_connection_config,
+					default_connection_config: ctx.memberRole
+						? row.default_connection_config
+						: publicDefaultConnectionConfig(row),
 					source_uri: connectorSourcePathToUri(row.source_path),
 					operations_summary: operationsSummary,
 					has_operations: operationsSummary.total > 0,
@@ -276,13 +300,6 @@ export async function listAgentInstalled(
 	}
 
 	return result;
-}
-
-export async function listInstalledConnectorIds(
-	organizationId: string
-): Promise<string[]> {
-	const rows = await listScopedConnectorDefinitions({ organizationId });
-	return rows.map((row) => row.key);
 }
 
 export function parseKindsParam<T extends string>(

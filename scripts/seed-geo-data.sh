@@ -2,14 +2,13 @@
 # =============================================================================
 # Seed the geo_countries / geo_admin1 / geo_places tables from GeoNames.
 #
-# Run once after the 20260515150000_geo_enrichment.sql migration applies.
+# Run once after the 20260520120000_geo_earthdistance.sql migration applies.
 # Idempotent: TRUNCATEs each target table before re-importing, so re-running
 # pulls fresh GeoNames data without surfacing duplicates.
 #
 # Requires:
 #   - DATABASE_URL env var or the script reads from ../.env
 #   - psql, curl, unzip, awk on PATH
-#   - PostGIS already installed (the migration does this)
 #
 # Defaults to GeoNames cities1000.txt (~150k rows, ~7MB compressed, ~20MB
 # uncompressed) — the v1 sweet spot. To use a different dataset:
@@ -63,18 +62,19 @@ curl -sSfL --retry 3 "https://download.geonames.org/export/dump/countryInfo.txt"
     -o "${WORKDIR}/countryInfo.txt"
 
 # countryInfo.txt is tab-separated with a # comment header — strip comments.
+# We project to: code, code3, name, continent.
 # Column order (1-indexed): ISO ISO3 ISO-Numeric fips Country Capital Area
 # Population Continent tld CurrencyCode CurrencyName Phone Postal-Code-Format
 # Postal-Code-Regex Languages geonameid neighbours EquivalentFipsCode
 grep -v '^#' "${WORKDIR}/countryInfo.txt" \
-    | awk -F'\t' 'NF >= 18 { print $1"\t"$2"\t"$3"\t"$4"\t"$5"\t"$6"\t"$7"\t"$8"\t"$9"\t"$10"\t"$11"\t"$12"\t"$13"\t"$14"\t"$15"\t"$16"\t"$17"\t"$18 }' \
+    | awk -F'\t' 'NF >= 18 { print $1"\t"$2"\t"$5"\t"$9 }' \
     > "${WORKDIR}/geo_countries.tsv"
 
 echo "==> importing geo_countries ($(wc -l < "${WORKDIR}/geo_countries.tsv") rows)"
-psql "${DATABASE_URL}" <<SQL
+psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 <<SQL
 BEGIN;
 TRUNCATE geo_countries;
-\\copy geo_countries (code, code3, numeric_code, fips, name, capital, area_sq_km, population, continent, tld, currency_code, currency_name, phone, postal_code_fmt, postal_code_re, languages, geonameid, neighbours) FROM '${WORKDIR}/geo_countries.tsv' WITH (FORMAT csv, DELIMITER E'\t', NULL '', QUOTE E'\b');
+\\copy geo_countries (code, code3, name, continent) FROM '${WORKDIR}/geo_countries.tsv' WITH (FORMAT csv, DELIMITER E'\t', NULL '', QUOTE E'\b');
 COMMIT;
 SQL
 
@@ -89,14 +89,14 @@ curl -sSfL --retry 3 "https://download.geonames.org/export/dump/admin1CodesASCII
 # Derive country_code = code prefix before the first dot.
 awk -F'\t' 'NF >= 4 {
     split($1, parts, ".");
-    printf "%s\t%s\t%s\t%s\t%s\n", $1, parts[1], $2, $3, $4
+    printf "%s\t%s\t%s\t%s\n", $1, parts[1], $2, $3
 }' "${WORKDIR}/admin1CodesASCII.txt" > "${WORKDIR}/geo_admin1.tsv"
 
 echo "==> importing geo_admin1 ($(wc -l < "${WORKDIR}/geo_admin1.tsv") rows)"
-psql "${DATABASE_URL}" <<SQL
+psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 <<SQL
 BEGIN;
 TRUNCATE geo_admin1;
-\\copy geo_admin1 (code, country_code, name, ascii_name, geonameid) FROM '${WORKDIR}/geo_admin1.tsv' WITH (FORMAT csv, DELIMITER E'\t', NULL '', QUOTE E'\b');
+\\copy geo_admin1 (code, country_code, name, ascii_name) FROM '${WORKDIR}/geo_admin1.tsv' WITH (FORMAT csv, DELIMITER E'\t', NULL '', QUOTE E'\b');
 COMMIT;
 SQL
 
@@ -125,9 +125,7 @@ awk -F'\t' 'NF >= 18 {
 }' "${PLACES_TXT}" > "${WORKDIR}/geo_places.tsv"
 
 echo "==> importing geo_places ($(wc -l < "${WORKDIR}/geo_places.tsv") rows)"
-# `location` is a GENERATED column — don't COPY it, postgres computes from
-# latitude+longitude on insert.
-psql "${DATABASE_URL}" <<SQL
+psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 <<SQL
 BEGIN;
 TRUNCATE geo_places;
 \\copy geo_places (geonameid, name, ascii_name, alt_names, latitude, longitude, feature_class, feature_code, country_code, admin1_code, admin2_code, population, elevation_m, timezone) FROM '${WORKDIR}/geo_places.tsv' WITH (FORMAT csv, DELIMITER E'\t', NULL '', QUOTE E'\b');
@@ -137,9 +135,13 @@ SQL
 
 # -----------------------------------------------------------------------------
 # Smoke test — pick a famous coordinate, verify geo_lookup returns the right
-# city. Failure = data is loaded but PostGIS / indexes / function are wrong.
+# city and country. Enrichment ignores a place whose country name is missing.
 # -----------------------------------------------------------------------------
 echo "==> smoke test"
-psql "${DATABASE_URL}" -c "SELECT place_name, country_name, admin1_name, ROUND(distance_km::numeric, 2) AS km FROM geo_lookup(41.8902, 12.4922);"
+psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 -c "SELECT place_name, country_name, admin1_name, ROUND(distance_km::numeric, 2) AS km FROM geo_lookup(41.8902, 12.4922);"
+if [[ -z "$(psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 -tAc "SELECT country_name FROM geo_lookup(41.8902, 12.4922)")" ]]; then
+    echo "error: geo_lookup returned no country name for Rome" >&2
+    exit 1
+fi
 
 echo "==> done. Geo enrichment ready."

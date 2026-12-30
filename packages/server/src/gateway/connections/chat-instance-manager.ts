@@ -260,7 +260,7 @@ export async function resolveSlackHomeUserInbox(
       slackUserId,
     );
     if (!lobuUserId) return null;
-    const unread = unreadNotificationFilter(db, lobuUserId);
+    const unread = unreadNotificationFilter(db, lobuUserId, { organizationId: null });
 
     const [itemRows, unreadRows, orgRows] = await Promise.all([
       db`
@@ -1660,11 +1660,14 @@ export class ChatInstanceManager {
     };
   }
 
+  /** `platform` is the connection's, when the caller already read the row. */
   async handleWebhook(
     connectionId: string,
 		request: Request,
+		platform?: string,
   ): Promise<Response> {
-    const stored = await this.resolveStored(connectionId);
+    const mayRoute = !platform || getPlatformDescriptor(platform)?.routeWebhook;
+    const stored = mayRoute ? await this.resolveStored(connectionId) : null;
     if (stored && stored.status !== "stopped") {
       const routed = await getPlatformDescriptor(stored.platform)?.routeWebhook?.(
         stored, request, this.runtimeDeps(),
@@ -1698,11 +1701,10 @@ export class ChatInstanceManager {
     //   - teams    → Bot Framework bearer-JWT validation in `bridgeAdapter`
     // Each adapter returns 401/403 on failure, so a forged payload never
     // reaches the message pipeline below.
-    const { platform } = instance.connection;
-    const webhookHandler = instance.chat.webhooks?.[platform];
+    const webhookHandler = instance.chat.webhooks?.[instance.connection.platform];
     if (!webhookHandler) {
       logger.warn(
-        { connectionId, platform },
+        { connectionId, platform: instance.connection.platform },
 				"No webhook handler found for platform",
       );
       return new Response("No webhook handler", { status: 404 });
@@ -1716,16 +1718,6 @@ export class ChatInstanceManager {
 
   getServices(): CoreServices {
     return this.services;
-  }
-
-  async findSlackConnectionByTeamId(
-		teamId: string,
-  ): Promise<PlatformConnection | null> {
-    return this.slackCoordinator.findConnectionByTeamId(teamId);
-  }
-
-  async getDefaultSlackConnection(): Promise<PlatformConnection | null> {
-    return this.slackCoordinator.getDefaultConnection();
   }
 
   /**
@@ -1822,21 +1814,6 @@ export class ChatInstanceManager {
   }
 
   private async startInstance(connection: PlatformConnection): Promise<void> {
-    // Adapterless platforms (`rest`) have nothing to boot: no Chat SDK
-    // adapter, no webhook, no `instances` entry. Returning early keeps the
-    // connection `active` (not `error`), so boot-time reconciliation on every
-    // replica treats the row as healthy instead of retrying a doomed adapter
-    // start. All lifecycle paths funnel through here (initialize(),
-    // addConnection(), restartConnection(), updateConnection()'s restart),
-    // so this is the single skip point.
-    if (isAdapterlessPlatform(connection.platform)) {
-      logger.debug(
-        { id: connection.id, platform: connection.platform },
-				"Adapterless platform — persisted only, no chat instance to start",
-      );
-      return;
-    }
-
     // Multi-tenant secret resolution: PostgresSecretStore.get/put route
     // by AsyncLocalStorage org context (see #516). Some callers reach
     // here with org context already bound (HTTP routes via agent-routes
@@ -2134,18 +2111,6 @@ export class ChatInstanceManager {
   }
 
   /**
-   * Back-compat name for `ensurePlatformWebhookSecret` — existing gateway
-   * tests drive the Telegram backfill through this method directly. (Not
-   * `private`: nothing inside the class calls it, and `noUnusedLocals`
-   * rejects unused private members.)
-   */
-  async ensureTelegramWebhookSecret(
-		connection: PlatformConnection,
-  ): Promise<void> {
-    return this.ensurePlatformWebhookSecret(connection);
-  }
-
-  /**
    * Postgres-backed Chat SDK state, already connected. Fresh adapters outside a
    * warm Chat instance (removeConnection history clear, listHistoryChannels
    * fallback, multi-connection channel resolution) must connect before any
@@ -2432,7 +2397,16 @@ export class ChatInstanceManager {
   }
 
   private async exclusiveTickInner(): Promise<void> {
-    const stored = await this.connectionStore.listConnections();
+    const platforms = Object.entries(PLATFORM_REGISTRY)
+      .filter(([, descriptor]) => descriptor.requiresExclusiveStart)
+      .map(([platform]) => platform);
+    const stored = (
+      await Promise.all(
+        platforms.map((platform) =>
+          this.connectionStore.listConnections({ platform }),
+        ),
+      )
+    ).flat();
 
     const exclusiveRows = new Map<string, StoredConnection>();
     for (const s of stored) {

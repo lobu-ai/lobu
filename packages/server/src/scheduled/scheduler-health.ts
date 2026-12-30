@@ -320,8 +320,6 @@ export async function getSchedulerHealth(_env: Env): Promise<SchedulerHealthStat
           `No new runs created in ${hoursSinceLastRun.toFixed(1)} hours despite ${overdueFeeds} overdue feeds`
         );
       }
-    } else if (overdueFeeds > 0) {
-      issues.push(`No pending runs exist despite ${overdueFeeds} overdue feeds`);
     }
 
     if (runsLast24h.timeout > runsLast24h.success) {

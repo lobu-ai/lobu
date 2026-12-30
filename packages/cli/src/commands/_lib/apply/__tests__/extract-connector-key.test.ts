@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { extractDeclaredConnectorKey } from "../desired-state.js";
-import { locallyDeclaredConnectorKeys } from "../apply-cmd.js";
+import { locallyDeclaredConnectorKeys } from "../shared.js";
 import type { DesiredState } from "../desired-state.js";
 
 describe("extractDeclaredConnectorKey", () => {

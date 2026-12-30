@@ -3,22 +3,12 @@
  * text it renders. Synthetic ids throughout.
  */
 
-import { spawnSync } from "node:child_process";
 import { describe, expect, test } from "bun:test";
 import type { ConnectorChatOperationRequest } from "../connector-chat.js";
 import { XAdapter, type XMessageRow } from "../x-adapter.js";
 
 const DM = "1000000001-1000000002";
 const GROUP = "1000000009";
-
-test("x-adapter imports in a fresh process", () => {
-  const moduleUrl = new URL("../x-adapter.ts", import.meta.url);
-  const result = spawnSync(process.execPath, [
-    "--eval", `import ${JSON.stringify(moduleUrl.href)};`,
-  ], { encoding: "utf8", timeout: 15_000 });
-  expect(result.error).toBeUndefined();
-  expect(result.status, result.stderr).toBe(0);
-}, 20_000);
 
 function harness() {
   const calls: ConnectorChatOperationRequest[] = [];

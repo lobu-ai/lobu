@@ -9,6 +9,7 @@ import {
   type AgentErrorCode,
   type AgentErrorContext,
 } from '@lobu/core';
+import type { SourceAttribution } from '@lobu/core/contracts/worker/protocol';
 import { INFERENCE_ROW_KEY_PREFIX } from '@lobu/core/reserved';
 import { getLiveOrganizationSlug } from '../workspace/organization-slug';
 import {
@@ -174,7 +175,8 @@ function providerConnectorPath(slug: string, provider?: string): string {
  * page (which hosts the create-provider form while the provider is not
  * connected yet) — as opposed to *picking a model* on an agent (which is
  * {@link buildAgentSettingsUrl}). This is the same live route the pre-enqueue
- * model-provider preflight links to.
+ * model-provider preflight links to. A connected provider renders its management
+ * body on the same page.
  *
  * `model`/`reason`/`agentId` prefill the connect form and drive the agent
  * explainer banner. Returns null when any required piece is missing; callers
@@ -201,26 +203,6 @@ export async function buildProviderConnectUrl(
     if (prefill.reason) url.searchParams.set('reason', prefill.reason);
     if (prefill.agentId) url.searchParams.set('agentId', prefill.agentId);
   }
-  return url.toString();
-}
-
-/**
- * Build the org's existing-provider management URL — the same connector detail
- * page as {@link buildProviderConnectUrl} (a connected provider renders its
- * management body there). `model` is non-secret targeting context carried from
- * the worker; it opens the provider's edit controls.
- */
-export async function buildProviderManagementUrl(
-  publicGatewayUrl: string | undefined,
-  organizationId: string | undefined,
-  target?: { provider?: string; model?: string }
-): Promise<string | null> {
-  if (!publicGatewayUrl || !organizationId) return null;
-  const slug = await getOrganizationSlug(organizationId).catch(() => null);
-  if (!slug) return null;
-  const webOrigin = publicGatewayUrl.replace(/\/+$/, '').replace(/\/lobu$/, '');
-  const url = new URL(providerConnectorPath(slug, target?.provider), `${webOrigin}/`);
-  if (target?.provider && target.model) url.searchParams.set('model', target.model);
   return url.toString();
 }
 
@@ -381,6 +363,18 @@ export function buildAutomationUrl(
   return withBaseUrl(webOrigin, path);
 }
 
+/** Build the page of an app connected to a workspace (an MCP client's login). */
+export function buildConnectedClientUrl(
+  ownerSlug: string,
+  clientId: string,
+  baseUrl?: string
+): string {
+  return withBaseUrl(
+    normalizeBaseUrl(baseUrl),
+    `/${encodeURIComponent(ownerSlug)}/agents/connected/${encodeURIComponent(clientId)}`
+  );
+}
+
 /**
  * Build URL to view connections (data sources) for a workspace.
  *
@@ -473,7 +467,9 @@ export type MemoryResource =
 function memoryResourcePath(resource: MemoryResource): string {
   switch (resource.kind) {
     case 'run':
-      return `events?run_ids=${resource.runId}`;
+      // `run_ids` scopes the log and is what links inside the app are read by;
+      // the peek keys open the run itself, where its Approve and Reject are.
+      return `events?run_ids=${resource.runId}&peek=1&peek_run_id=${resource.runId}`;
     case 'automation_run':
       return `events?agent=${encodeURIComponent(resource.agentId)}&automation=${resource.automationId}&run_ids=${resource.runId}`;
     case 'event':
@@ -501,6 +497,30 @@ export function buildResourcePermalink(
     normalizeBaseUrl(baseUrl),
     `/${ownerSlug}/${memoryResourcePath(resource)}`
   );
+}
+
+/**
+ * Build the page of whoever a run works for: the agent, else the MCP client,
+ * else the Automation. The Chrome extension names the requester in the same
+ * order, so the page a name opens is the one it names. A run with none of them
+ * recorded links to the run itself.
+ */
+export function buildRequesterUrl(
+  ownerSlug: string | null | undefined,
+  source: Pick<SourceAttribution, 'agent_id' | 'client_id' | 'automation_id'>,
+  runId: number,
+  baseUrl?: string
+): string | undefined {
+  if (!ownerSlug) return undefined;
+  if (source.agent_id) {
+    return withBaseUrl(
+      normalizeBaseUrl(baseUrl),
+      `/${encodeURIComponent(ownerSlug)}/agents/${encodeURIComponent(source.agent_id)}`
+    );
+  }
+  if (source.client_id) return buildConnectedClientUrl(ownerSlug, source.client_id, baseUrl);
+  if (source.automation_id) return buildAutomationUrl(ownerSlug, source.automation_id, baseUrl);
+  return buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl);
 }
 
 /**

@@ -1,10 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { TEST_CHATGPT_OAUTH } from "../../oauth/__tests__/fixtures.js";
-import {
-  clearOAuthProviderRegistry,
-  setOAuthProviderRegistry,
-} from "../../oauth/providers.js";
-import { ChatGPTDeviceCodeClient } from "../device-code-client.js";
+import { OAuthClient } from "../../oauth/client.js";
 
 /**
  * Regression guard for the ChatGPT (OpenAI Codex) device-code OAuth flow.
@@ -46,7 +42,6 @@ const originalFetch = globalThis.fetch;
 let calls: Captured[];
 
 beforeEach(() => {
-  setOAuthProviderRegistry([TEST_CHATGPT_OAUTH]);
   calls = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input.toString();
@@ -93,12 +88,11 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
-  clearOAuthProviderRegistry();
 });
 
-describe("ChatGPTDeviceCodeClient encoding", () => {
+describe("ChatGPT device-code encoding", () => {
   test("device-code request uses JSON (OpenAI's device-auth API)", async () => {
-    const client = new ChatGPTDeviceCodeClient();
+    const client = new OAuthClient(TEST_CHATGPT_OAUTH);
     await client.requestDeviceCode();
 
     const call = calls.find((c) => c.url === DEVICE_CODE_URL);
@@ -108,7 +102,7 @@ describe("ChatGPTDeviceCodeClient encoding", () => {
   });
 
   test("OAuth token exchange is form-encoded (RFC 6749) — the Claude-class regression guard", async () => {
-    const client = new ChatGPTDeviceCodeClient();
+    const client = new OAuthClient(TEST_CHATGPT_OAUTH);
     const result = await client.pollForToken("dev_abc", "ABCD-1234");
 
     expect(result).not.toBeNull();
@@ -139,12 +133,12 @@ describe("ChatGPTDeviceCodeClient encoding", () => {
       throw new Error(`unexpected fetch: ${url}`);
     }) as typeof globalThis.fetch;
 
-    const client = new ChatGPTDeviceCodeClient();
+    const client = new OAuthClient(TEST_CHATGPT_OAUTH);
     expect(await client.pollForToken("dev_abc", "ABCD-1234")).toBeNull();
   });
 
   test("refresh exchange is form-encoded with grant_type=refresh_token", async () => {
-    const client = new ChatGPTDeviceCodeClient();
+    const client = new OAuthClient(TEST_CHATGPT_OAUTH);
     const creds = await client.refreshToken("rt_old");
 
     expect(creds.accessToken).toBe(fakeJwt("acc_123"));
@@ -177,7 +171,7 @@ describe("ChatGPTDeviceCodeClient encoding", () => {
       throw new Error(`unexpected fetch: ${url}`);
     }) as typeof globalThis.fetch;
 
-    const client = new ChatGPTDeviceCodeClient();
+    const client = new OAuthClient(TEST_CHATGPT_OAUTH);
     const creds = await client.refreshToken("rt_keep");
     expect(creds.refreshToken).toBe("rt_keep"); // not wiped
   });

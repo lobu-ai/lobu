@@ -82,6 +82,7 @@ import {
 } from "../utils/inline-attachments";
 import { insertEvent, recordLifecycleEvent } from "../utils/insert-event";
 import logger from "../utils/logger";
+import { notifyDeviceActionSettled } from "../runs/device-action-wakeup";
 import { logRunFailure } from "../runs/log-run-failure";
 import { operationFailureMessage, recordOperationFailure } from "../runs/operation-failure";
 import { recordSyncFailure, type SyncFailure } from "../runs/sync-failure";
@@ -523,10 +524,9 @@ export async function heartbeat(c: Context<{ Bindings: Env }>) {
 		// independent deadlines: the run reaper reads the heartbeat column, while
 		// the marker carries its own `run_at`. Refreshing only the column let any
 		// turn outliving that marker's deadline collect a spurious
-		// WORKER_UNRESPONSIVE mid-flight, while it was still working. The
-		// subprocess lane extended the marker from `/worker/response`, a route the
-		// isolate lane does not use. `extendTurnDeadlines` never throws and skips a
-		// provider-failed turn, so a wedged run still lapses into the backstop.
+		// WORKER_UNRESPONSIVE mid-flight, while it was still working.
+		// `extendTurnDeadlines` never throws and skips a provider-failed turn, so a
+		// wedged run still lapses into the backstop.
 		if (updated.some((row) => row.run_type === 'agent_turn')) {
 			void extendHeartbeatedTurnMarker(run_id, body.turn_credential);
 			// A beat carrying neither text nor a tool trace is the SILENT case —
@@ -2527,16 +2527,22 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
  */
 export async function emitAuthArtifact(c: Context<{ Bindings: Env }>) {
 	try {
-		const { run_id, artifact } = await c.req.json<EmitAuthArtifactRequest>();
+		const { run_id, worker_id, artifact } = await c.req.json<EmitAuthArtifactRequest>();
+		const denied = await authorizeRunForWorker(c, run_id, worker_id, { signInOnly: true });
+		if (denied) return denied;
 
 		const sql = getDb();
 
-		await sql`
+		// Fenced on the lease: the run can end or be re-claimed after the check.
+		const shown = await sql`
       UPDATE runs
       SET checkpoint = ${sql.json({ artifact, emitted_at: new Date().toISOString() })},
           last_heartbeat_at = current_timestamp
       WHERE id = ${run_id}
+        ${runLeaseFence(sql, worker_id)}
+      RETURNING id
     `;
+		if (shown.length === 0) return c.json({ error: "Run is not in progress" }, 409);
 
 		return c.json({ success: true });
 	} catch (err: unknown) {
@@ -2552,18 +2558,23 @@ export async function emitAuthArtifact(c: Context<{ Bindings: Env }>) {
  */
 export async function pollAuthSignal(c: Context<{ Bindings: Env }>) {
 	try {
-		const { run_id, signal_name } = await c.req.json<PollAuthSignalRequest>();
+		const { run_id, worker_id, signal_name } = await c.req.json<PollAuthSignalRequest>();
+		const denied = await authorizeRunForWorker(c, run_id, worker_id, { signInOnly: true });
+		if (denied) return denied;
 
 		const sql = getDb();
 
+		// Fenced on the lease: the run can end or be re-claimed after the check.
 		const consumed = await sql.begin(async (tx) => {
 			const rows = (await tx`
         SELECT auth_signal FROM runs
         WHERE id = ${run_id}
+          ${runLeaseFence(tx, worker_id)}
         FOR UPDATE
       `) as Array<{ auth_signal: Record<string, unknown> | null }>;
+			if (rows.length === 0) return undefined;
 
-			const current = rows[0]?.auth_signal ?? null;
+			const current = rows[0].auth_signal;
 			if (!current) return null;
 			if (current.name !== signal_name) return null;
 
@@ -2571,6 +2582,7 @@ export async function pollAuthSignal(c: Context<{ Bindings: Env }>) {
 			return current.payload ?? {};
 		});
 
+		if (consumed === undefined) return c.json({ error: "Run is not in progress" }, 409);
 		return c.json(consumed ? { signal: consumed } : {});
 	} catch (err: unknown) {
 		throw routeFailure(c, c.json({ error: errorMessage(err) }, 500), err);
@@ -2598,7 +2610,7 @@ export async function completeAuthRun(c: Context<{ Bindings: Env }>) {
 		// an arbitrary auth run and inject credentials into the linked auth_profiles
 		// row. authorizeRunForWorker waves through token-auth (non-'user') mode, so
 		// the claimant/status guard inside finalizeRun is what protects that path.
-		const denied = await authorizeRunForWorker(c, req.run_id, req.worker_id);
+		const denied = await authorizeRunForWorker(c, req.run_id, req.worker_id, { signInOnly: true });
 		if (denied) return denied;
 
 		const sql = getDb();
@@ -2860,6 +2872,11 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 			);
 			return c.json({ success: false, reason: "already_finalized" });
 		}
+
+		// The run transaction committed; wake a waiting device-action waiter for
+		// this run. Best-effort: the row stays authoritative and the waiter's
+		// unchanged 500ms poll still observes it if the hint is lost.
+		await notifyDeviceActionSettled(sql, req.run_id);
 
 		const finalized = updatedRuns[0] as Parameters<typeof logRunFailure>[0] & {
 			organization_id: string;

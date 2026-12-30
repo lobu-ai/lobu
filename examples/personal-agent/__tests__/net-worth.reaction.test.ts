@@ -3,13 +3,15 @@ import type {
   AutomationScriptContext,
   ReactionClient,
 } from "@lobu/connector-sdk";
-import runNetWorthSnapshot, {
+import sendWeeklyBriefing, {
   buildFinancialSnapshot,
   type ComponentEventRow,
   dedupeFinancialRows,
   type FinancialEventRow,
   type FinancialSnapshot,
+  input as briefingInput,
   isoWeekInTimeZone,
+  prepare,
   type QuoteRow,
 } from "../net-worth.reaction";
 
@@ -451,6 +453,46 @@ describe("financial snapshot builder", () => {
 });
 
 describe("weekly net-worth script", () => {
+  test("delivers the longest accepted review whole, to the Automation's owner only", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const review = `${"r".repeat(briefingInput.properties.weekly_review.maxLength - 1)}?`;
+    await sendWeeklyBriefing(
+      {
+        ...ctx,
+        sources: {
+          net_worth: [
+            {
+              week: "2026-W33",
+              net_worth_gbp: 12_345_678.9,
+              previous: { week: "2026-W32" },
+              attribution: { total_gbp: -1_234_567.89 },
+              summary: "One digest line per source. ".repeat(20),
+            },
+          ],
+        },
+        extracted_data: { weekly_review: review },
+      },
+      {
+        query: async () => [{ created_by: "user-owner" }],
+        notifications: {
+          send: async (input: Record<string, unknown>) => {
+            sent.push(input);
+          },
+        },
+      } as unknown as ReactionClient
+    );
+    // Explicit recipients keep a personal digest out of every chat channel
+    // bound to the workspace.
+    expect(sent).toMatchObject([
+      { title: "Net worth updated", recipients: ["user-owner"] },
+    ]);
+    const body = String(sent[0]?.body);
+    expect(body).toStartWith("Net worth: GBP 12,345,678.90 (2026-W33).");
+    expect(body).toEndWith(review);
+    // The notification tool refuses a longer body.
+    expect(body.length).toBeLessThanOrEqual(1_000);
+  });
+
   test("reads both active sources, fetches quotes under run-scoped keys, and saves one versioned snapshot per week", async () => {
     const queries: string[] = [];
     const operationInputs: Array<{
@@ -458,7 +500,6 @@ describe("weekly net-worth script", () => {
       input: { symbols: Array<Record<string, unknown>> };
     }> = [];
     const saved: Array<Record<string, unknown>> = [];
-    const sent: Array<Record<string, unknown>> = [];
     const client = {
       query: async (sql: string) => {
         queries.push(sql);
@@ -471,9 +512,6 @@ describe("weekly net-worth script", () => {
         }
         if (sql.includes("net-worth-component/v1")) return [];
         if (sql.includes("net-worth-snapshot/v4")) return [];
-        if (sql.includes("FROM automations")) {
-          return [{ created_by: "user-owner" }];
-        }
         throw new Error(`Unexpected query: ${sql}`);
       },
       connections: {
@@ -520,18 +558,12 @@ describe("weekly net-worth script", () => {
           return { id: 501, created: true, metadata: input.metadata };
         },
       },
-      notifications: {
-        send: async (input: Record<string, unknown>) => {
-          sent.push(input);
-          return { notified_count: 1, event_id: 502, url: null };
-        },
-      },
       log: () => undefined,
     } as unknown as ReactionClient;
 
-    await runNetWorthSnapshot(ctx, client);
+    await prepare(ctx, client);
 
-    expect(queries).toHaveLength(6);
+    expect(queries).toHaveLength(5);
     expect(queries[0]).toContain("JOIN connections");
     expect(queries[0]).toContain("connections.status = 'active'");
     // Row state is filtered after the write-time dedupe, never in SQL — a
@@ -565,18 +597,11 @@ describe("weekly net-worth script", () => {
         net_worth_gbp: 1_400,
       },
     });
-    // A personal digest goes to the Automation's owner only: explicit
-    // recipients keep it out of every chat channel bound to the workspace.
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({
-      title: "Net worth updated",
-      recipients: ["user-owner"],
-    });
     // An action idempotency key binds to the parent run that first used it, so
     // a retry of this run must reuse its key while the next run in the same
     // week must not. The snapshot event has no such binding and stays weekly.
-    await runNetWorthSnapshot(ctx, client);
-    await runNetWorthSnapshot(
+    await prepare(ctx, client);
+    await prepare(
       { ...ctx, window: { ...ctx.window, run_id: ctx.window.run_id + 1 } },
       client
     );
@@ -609,7 +634,7 @@ describe("weekly net-worth script", () => {
       log: () => undefined,
     } as unknown as ReactionClient;
 
-    await expect(runNetWorthSnapshot(ctx, client)).rejects.toThrow(
+    await expect(prepare(ctx, client)).rejects.toThrow(
       /active market-quotes connection/i
     );
     expect(saved).toHaveLength(0);

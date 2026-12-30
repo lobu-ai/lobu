@@ -26,9 +26,6 @@
  *   - `classification_stats` only appears when the caller explicitly passes
  *     `include_classification: 'summary'`.
  *   - `score` distinguishes an absent score (null) from a recorded zero.
- *
- * NOTE: vitest is not yet wired into CI for this package. Stream C will fix
- * that. Until then, these tests run locally against the dev Postgres.
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -52,7 +49,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('getContent > connection visibility folded into WHERE', () => {
@@ -100,7 +96,6 @@ describe('getContent > connection visibility folded into WHERE', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Visibility Org' });
     aliceUser = await createTestUser({ email: 'alice-vis@example.com' });
@@ -379,7 +374,6 @@ describe('getContent > response shape (view_url present, stats opt-in)', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Shape Org' });
     user = await createTestUser({ email: 'shape@example.com' });
@@ -512,7 +506,6 @@ describe('getContent > visibility matrix on sibling branches (content_ids/includ
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Sibling Branch Org' });
     aliceUser = await createTestUser({ email: 'alice-branches@example.com' });
@@ -623,8 +616,6 @@ describe('getContent > visibility matrix on sibling branches (content_ids/includ
         content_ids: eventIds,
         limit: 100,
       }),
-      // content_ids needs the explicit ID set so we pass all candidate IDs.
-      includesAllByDefault: false,
     },
     {
       branch: 'include_superseded',
@@ -633,7 +624,6 @@ describe('getContent > visibility matrix on sibling branches (content_ids/includ
         include_superseded: true,
         limit: 100,
       }),
-      includesAllByDefault: true,
     },
     {
       branch: 'score',
@@ -642,7 +632,6 @@ describe('getContent > visibility matrix on sibling branches (content_ids/includ
         sort_by: 'score' as const,
         limit: 100,
       }),
-      includesAllByDefault: true,
     },
   ];
 
@@ -812,7 +801,6 @@ describe('getContent > visibility on the search / query path', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Search Path Org' });
     aliceUser = await createTestUser({ email: 'alice-search@example.com' });
@@ -1076,7 +1064,6 @@ describe('getContent > empty-entity short-circuit (perf regression guard)', () =
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Perf Org' });
     user = await createTestUser({ email: 'perf@example.com' });
@@ -1170,7 +1157,6 @@ describe('getContent > source attribution fields across query branches', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Attribution Org' });
     user = await createTestUser({ email: 'attr@example.com' });
@@ -1347,7 +1333,6 @@ describe('getContent > per-row indexing_status', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Indexing Status Org' });
     aliceUser = await createTestUser({ email: 'alice-indexing@example.com' });

@@ -151,7 +151,6 @@ describe("AutomationSubscriptionService connection-scoped routing", () => {
 		const relinked = await svc.resolveForConnection("a", CHANNEL, ORG_A);
 		expect(relinked?.agentId).toBe("agent-a2");
 		expect(relinked?.model).toBe("anthropic/claude-sonnet");
-		expect(await svc.listChatAutomations("agent-a2", ORG_A)).toHaveLength(1);
 		expect(
 			await svc.archiveChatAutomation("agent-a2", CHANNEL, connectionA, ORG_A),
 		).toBe(true);

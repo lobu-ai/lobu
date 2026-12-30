@@ -4,7 +4,7 @@
  * `plugin-toolkit` and the plugins built on it run on two lanes now: in the
  * agent worker's Node process, and inside the connector isolate that runs an
  * `agent_turn`. The isolate bundle cannot contain a Node builtin, and the root
- * `@lobu/core` barrel reaches winston through `createLogger` — so a tool
+ * `@lobu/core` barrel reaches several — so a tool
  * importing the barrel is what made those packages unbundleable, not anything
  * in the tools themselves.
  *
@@ -112,10 +112,9 @@ export {
 } from "./suggestions";
 
 /**
- * What a tool logs, without saying how. The worker lane passes core's winston
- * logger; the isolate guest passes its own console-backed one. Structurally
- * identical to `Logger` in `logger.ts`, restated rather than imported for the
- * one reason this module exists: that import would pull winston back in.
+ * What a tool logs, without saying how. Structurally identical to `Logger` in
+ * `logger.ts`, restated rather than imported for the one reason this module
+ * exists: that import would pull Node builtins in.
  */
 export interface ToolLogger {
   error: (message: unknown, ...args: unknown[]) => void;

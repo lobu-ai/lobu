@@ -183,34 +183,6 @@ afterAll(() => {
 });
 
 describe("app-installation credential — tenancy + shape guards", () => {
-	it("SECURITY: a cross-org installation_ref resolves to NULL and NEVER mints", async () => {
-		const orgA = await createTestOrganization({ name: "Attacker Org A" });
-		const orgB = await createTestOrganization({ name: "Victim Org B" });
-
-		// Victim org B owns the install.
-		const victimInstall = await seedInstall({
-			organizationId: orgB.id,
-			externalTenantId: "victim-tenant",
-		});
-
-		// Attacker connection in org A points its installation_ref at org B's id.
-		const { connectionId } = await seedAppInstallConnection({
-			organizationId: orgA.id,
-			installationRef: victimInstall.id,
-		});
-
-		const resolved = await resolveExecutionAuth({
-			organizationId: orgA.id,
-			connectionId,
-			credentialDb: getDb(),
-		});
-
-		// No credential leaked to the attacker org...
-		expect(resolved.credentials).toBeNull();
-		// ...and crucially the token provider was NEVER asked to mint.
-		expect(spy.mintCalls).toHaveLength(0);
-	});
-
 	it("same-org happy path still mints a tenant-scoped token", async () => {
 		const org = await createTestOrganization({ name: "Owner Org" });
 		const install = await seedInstall({
@@ -235,33 +207,6 @@ describe("app-installation credential — tenancy + shape guards", () => {
 		);
 		expect(spy.mintCalls).toHaveLength(1);
 		expect(spy.mintCalls[0]?.id).toBe(install.id);
-	});
-
-	it("provider mismatch (same org, wrong provider) resolves to NULL and never mints", async () => {
-		const org = await createTestOrganization({ name: "Mismatch Provider Org" });
-		// The install is a 'slack' install...
-		const install = await seedInstall({
-			organizationId: org.id,
-			provider: "slack",
-			providerInstance: PROVIDER_INSTANCE,
-			externalTenantId: "slack-tenant",
-		});
-		// ...but the connector method declares 'github'.
-		const { connectionId } = await seedAppInstallConnection({
-			organizationId: org.id,
-			installationRef: install.id,
-			provider: PROVIDER,
-			providerInstance: PROVIDER_INSTANCE,
-		});
-
-		const resolved = await resolveExecutionAuth({
-			organizationId: org.id,
-			connectionId,
-			credentialDb: getDb(),
-		});
-
-		expect(resolved.credentials).toBeNull();
-		expect(spy.mintCalls).toHaveLength(0);
 	});
 
 	it("providerInstance mismatch (same org+provider, wrong instance) resolves to NULL and never mints", async () => {
@@ -291,7 +236,7 @@ describe("app-installation credential — tenancy + shape guards", () => {
 		expect(spy.mintCalls).toHaveLength(0);
 	});
 
-	it("AUDIT: a cross-tenant rejection emits a guardrail-trip event (security signal)", async () => {
+	it("SECURITY: a cross-org installation_ref resolves to NULL, NEVER mints and emits a guardrail-trip event", async () => {
 		const orgA = await createTestOrganization({ name: "Audit Attacker Org" });
 		const orgB = await createTestOrganization({ name: "Audit Victim Org" });
 
@@ -325,7 +270,7 @@ describe("app-installation credential — tenancy + shape guards", () => {
 		// scoped to a throwaway test org, so it can't leak into other suites' asserts.
 	});
 
-	it("AUDIT: a provider/instance mismatch emits a guardrail-trip event", async () => {
+	it("SECURITY: a provider mismatch resolves to NULL, never mints and emits a guardrail-trip event", async () => {
 		const org = await createTestOrganization({ name: "Audit Mismatch Org" });
 		// Install is 'slack'; the connector method declares 'github'.
 		const install = await seedInstall({

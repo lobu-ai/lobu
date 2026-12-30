@@ -103,7 +103,6 @@ interface PublicPageModel {
   structuredData: Array<Record<string, unknown>>;
   bodyHtml: string;
   bootstrap: PublicPageBootstrap;
-  cacheControl: string;
 }
 
 interface SitemapEntry {
@@ -111,7 +110,6 @@ interface SitemapEntry {
   lastmod: string | null;
 }
 
-const PUBLIC_HTML_CACHE_CONTROL = 'public, max-age=300, stale-while-revalidate=86400';
 const PUBLIC_XML_CACHE_CONTROL = 'public, max-age=1800, stale-while-revalidate=86400';
 const PUBLIC_LIST_LIMIT = 50;
 // Owner-level app sections (and removed legacy pages) the SPA owns: new entity
@@ -654,31 +652,23 @@ async function getRecordType(
 }
 
 async function getPublicEntityTypeList(
-  organizationId: string,
   env: Env,
   ctx: ToolContext,
-  entityTypeSlug: string
+  entityType: PublicEntityTypeDefinition
 ): Promise<PublicEntityListResult> {
-  const sql = getDb();
+  const result = await listEntities(
+    {
+      entity_type: entityType.slug,
+      limit: PUBLIC_LIST_LIMIT,
+      offset: 0,
+      sort_by: 'created_at',
+      sort_order: 'desc',
+    },
+    env,
+    ctx
+  );
 
-  const [result, entityTypeRow] = await Promise.all([
-    listEntities(
-      {
-        entity_type: entityTypeSlug,
-        limit: PUBLIC_LIST_LIMIT,
-        offset: 0,
-        sort_by: 'created_at',
-        sort_order: 'desc',
-      },
-      env,
-      ctx
-    ),
-    sql`SELECT metadata_schema FROM entity_types WHERE slug = ${entityTypeSlug} AND organization_id = ${organizationId} AND deleted_at IS NULL LIMIT 1`.then(
-      (r) => r[0] ?? null
-    ),
-  ]);
-
-  const schema = entityTypeRow?.metadata_schema as Record<string, unknown> | null;
+  const schema = entityType.metadata_schema as Record<string, unknown> | null;
   const relSpecs = (schema?.['x-table-relationships'] ?? []) as RelationshipColumnSpec[];
   const entityIds = result.entities.map((e) => e.id);
   const relMap =
@@ -821,7 +811,6 @@ function buildWorkspaceModel(
       kind: 'workspace',
       resolvedPath,
     },
-    cacheControl: PUBLIC_HTML_CACHE_CONTROL,
   };
 }
 
@@ -919,7 +908,6 @@ function buildEntityTypeModel(params: {
       entityType: params.entityType,
       entityList: params.entityList,
     },
-    cacheControl: PUBLIC_HTML_CACHE_CONTROL,
   };
 }
 
@@ -1052,7 +1040,6 @@ function buildEntityModel(
       kind: 'entity',
       resolvedPath,
     },
-    cacheControl: PUBLIC_HTML_CACHE_CONTROL,
   };
 }
 
@@ -1138,7 +1125,6 @@ function buildWorkspaceViewModel(params: {
       kind: 'workspace',
       ownerResolvedPath: params.ownerResolvedPath,
     },
-    cacheControl: PUBLIC_HTML_CACHE_CONTROL,
   };
 }
 
@@ -1181,7 +1167,6 @@ function buildNotFoundModel(
       ownerSlug: organization.slug,
       kind: 'workspace',
     },
-    cacheControl: 'public, max-age=60, stale-while-revalidate=300',
   };
 }
 
@@ -1348,7 +1333,7 @@ export async function buildPublicPageModel(
       }
       const [ownerResolvedPath, entityList] = await Promise.all([
         resolvePublicPath({ path: `/${organization.slug}`, include_bootstrap: true }, env, toolCtx),
-        getPublicEntityTypeList(organization.id, env, toolCtx, entityTypeDefinition.slug),
+        getPublicEntityTypeList(env, toolCtx, entityTypeDefinition),
       ]);
       const totalCount = entityList.metadata.total_count;
       const entityType: PublicEntityTypeDetails = {

@@ -1,5 +1,6 @@
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import { resolveRunConnectorPolicy } from "../../authz/operation-run-policy";
+import { getOperationForConnection } from "../../operations/connector-operations";
 import { connectionOperationsExecutor } from "../../gateway/connections/platforms/connector-chat-platform";
 import type { PlatformConnection } from "../../gateway/connections/types";
 import GoogleCalendarConnector from "@lobu/connectors/google_calendar";
@@ -13,7 +14,8 @@ import { MCP_PROTOCOL_VERSION, REDACTED_SENTINEL } from "@lobu/core";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Env } from "../../index";
 import * as dbClient from "../../db/client";
-import { createAutomationRun } from "../../runs/queue-service";
+import { createAutomationRun, createConnectorOperationRun } from "../../runs/queue-service";
+import * as classifier from "../../gateway/inference/predict-classifier";
 import { BROWSER_GROUP_TITLE_PREFIX } from "../../worker-api/browser-action-context";
 import { manageConnections } from "../../tools/admin/manage_connections";
 import { manageOperations } from "../../tools/admin/manage_operations";
@@ -23,7 +25,7 @@ import { getAutomation } from "../../tools/get_automation";
 import { getContent } from "../../tools/get_content/handler";
 import { initWorkspaceProvider } from "../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
-import { post } from "../setup/test-helpers";
+import { captureOperationFailures, post } from "../setup/test-helpers";
 import { serveWorkerJobs } from "../setup/worker-poll";
 import {
 	addUserToOrganization,
@@ -74,6 +76,7 @@ describe("operations.execute backend lifecycle", () => {
 	let sourceRunId: number;
 	let failedTransportCallCount = 0;
 	let failDiscoveryConnectionId: number | null = null;
+	let openApiSpecDown = false;
 
 	beforeAll(async () => {
 		await cleanupTestDatabase();
@@ -347,6 +350,9 @@ describe("operations.execute backend lifecycle", () => {
 						return jsonResponse({ id: "deleted-file", name: "notes.txt", mimeType: "text/plain", size: "12" });
 					}
 					return jsonResponse({ error: { code: 404, message: "File not found: deleted-file.", status: "NOT_FOUND" } }, 404);
+				}
+				if (openApiSpecDown && url.startsWith("https://api.example.test/openapi-")) {
+					return new Response("spec host unavailable", { status: 503 });
 				}
 				if (url === "https://api.example.test/openapi-execute-backends.json") {
 					return jsonResponse({
@@ -1102,38 +1108,71 @@ describe("operations.execute backend lifecycle", () => {
 		);
 	});
 
-	it("carries the Automation author through private browser target authorization", async () => {
+	/** Pair one of the user's browsers, with its own Chrome connection unless chromeStatus is null. */
+	async function pairBrowser({ workerId, label, appVersion = "9.9.0", offline = false, chromeStatus = "active" }: {
+		workerId: string; label: string; appVersion?: string | null; offline?: boolean; chromeStatus?: "active" | "paused" | null;
+	}) {
 		const sql = getTestDb();
-		const [worker] = await sql`
+		const [device] = await sql`
 			INSERT INTO device_workers (
-				user_id, worker_id, platform, capabilities, label,
+				user_id, worker_id, platform, app_version, capabilities, label,
 				organization_id, last_seen_at
 			) VALUES (
-				${userId}, 'automation-private-browser', 'chrome-extension',
-				${sql.json(["browser.tabs", "browser.debugger"])}, 'Automation Browser',
-				${orgId}, NOW() - INTERVAL '1 day'
+				${userId}, ${workerId}, 'chrome-extension', ${appVersion},
+				${sql.json(["browser.tabs", "browser.debugger"])}, ${label},
+				${orgId}, NOW() - ${offline ? "1 day" : "0 days"}::interval
 			)
 			RETURNING id
 		`;
-		const [browserConnection] = await sql`
+		const [connection] = chromeStatus === null ? [] : await sql`
 			INSERT INTO connections (
 				organization_id, connector_key, slug, display_name, status,
 				created_by, visibility, device_worker_id, created_at, updated_at
 			) VALUES (
-				${orgId}, 'chrome', 'automation-private-browser', 'Automation Browser', 'active',
-				${userId}, 'private', ${worker.id}::uuid, NOW(), NOW()
+				${orgId}, 'chrome', ${workerId}, ${label}, ${chromeStatus},
+				${userId}, 'private', ${device.id}::uuid, NOW(), NOW()
 			)
 			RETURNING id
 		`;
+		return { id: device.id as string, connectionId: Number(connection?.id) };
+	}
+
+	/** Answer every step `until` sends to a paired browser with `completion`; returns the steps it was handed. */
+	async function serveBrowser({ workerId, appVersion = "9.9.0", until, completion }: {
+		workerId: string; appVersion?: string; until: Promise<unknown>; completion: Record<string, unknown>;
+	}): Promise<string[]> {
+		const handed: string[] = [];
+		await serveWorkerJobs({
+			until,
+			deadlineMs: 15_000,
+			poll: async () => (await post("/api/workers/poll", { body: {
+				worker_id: workerId, platform: "chrome-extension", app_version: appVersion,
+				capabilities: { "browser.debugger": true, "browser.tabs": true },
+			} })).json(),
+			handle: async (job) => {
+				handed.push(job.operation_key);
+				const response = await post("/api/workers/complete-action", {
+					body: { run_id: job.run_id, worker_id: workerId, ...completion },
+				});
+				expect(response.status).toBe(200);
+				return undefined;
+			},
+		});
+		return handed;
+	}
+
+	it("carries the Automation author through private browser target authorization", async () => {
+		const sql = getTestDb();
+		const browser = await pairBrowser({ workerId: "automation-private-browser", label: "Automation Browser", appVersion: null, offline: true });
 
 		await sql`UPDATE connector_definitions SET browser = ${sql.json({ origins: ["https://example.test"] })} WHERE organization_id = ${orgId} AND key = ${LOCAL}`;
-		await sql`UPDATE connections SET device_worker_id = ${worker.id}::uuid WHERE id = ${localConnectionId}`;
+		await sql`UPDATE connections SET device_worker_id = ${browser.id}::uuid WHERE id = ${localConnectionId}`;
 
 		const execution = {
 			action: "execute",
 			connection_id: localConnectionId,
 			operation_key: "stage_browser",
-			input: { browser_connection_id: Number(browserConnection.id) },
+			input: { browser_connection_id: browser.connectionId },
 		};
 		const result = (await manageOperations(execution, {} as Env, {
 			...ctx,
@@ -1161,19 +1200,9 @@ describe("operations.execute backend lifecycle", () => {
 
 		// A person's own run is the one counted as an issue, and it stays under
 		// the reason it was already grouped by.
-		const write = vi.spyOn(process.stdout, "write");
-		let logged: string;
-		let direct: Record<string, unknown>;
-		try {
-			direct = (await manageOperations(execution, {} as Env, ctx)) as Record<string, unknown>;
-			logged = write.mock.calls.map(([line]) => String(line)).join("");
-		} finally {
-			write.mockRestore();
-		}
-		const recorded = logged
-			.split("\n")
-			.filter((line) => line.includes('"operation_failure"'))
-			.map((line) => JSON.parse(line.slice(line.indexOf("{"))));
+		const { result: direct, recorded } = await captureOperationFailures(
+			() => manageOperations(execution, {} as Env, ctx) as Promise<Record<string, unknown>>,
+		);
 		expect(direct).toMatchObject({ status: "failed", error_code: "UPSTREAM_UNAVAILABLE" });
 		expect(recorded).toEqual([
 			expect.objectContaining({ run_id: direct.run_id, error_code: "browser_offline", error_kind: "dependency" }),
@@ -1187,11 +1216,11 @@ describe("operations.execute backend lifecycle", () => {
 			title: "Inspect browser failure", script: `export default async (_ctx, client) => { ${body} }`,
 		}, {} as Env, ctx);
 		const call = `await client.operations.execute({ connection_id: ${localConnectionId}, operation_key: "stage_browser",
-			input: { browser_connection_id: ${Number(browserConnection.id)} }, idempotency_key: "offline-browser-fix" })`;
+			input: { browser_connection_id: ${browser.connectionId} }, idempotency_key: "offline-browser-fix" })`;
 		const owner = await invoke(call);
 		expect(owner.error).toMatchObject({
-			fix: { action: "wake_device", who: "you", url: expect.stringContaining(`/connectors/device/${worker.id}`) },
-			details: { next_action: expect.stringContaining(`/connectors/device/${worker.id}`) },
+			fix: { action: "wake_device", who: "you", url: expect.stringContaining(`/connectors/device/${browser.id}`) },
+			details: { next_action: expect.stringContaining(`/connectors/device/${browser.id}`) },
 		});
 		const unrelated = await invoke(`try { ${call} } catch {} throw new Error("separate error");`);
 		expect(unrelated.error).not.toHaveProperty("fix");
@@ -1202,17 +1231,7 @@ describe("operations.execute backend lifecycle", () => {
 		// fails closed, and the guidance offers it as the user's choice next to
 		// waking the bound browser.
 		const repairedWorkerId = "automation-repaired-browser";
-		const [repaired] = await sql`
-			INSERT INTO device_workers (
-				user_id, worker_id, platform, app_version, capabilities, label,
-				organization_id, last_seen_at
-			) VALUES (
-				${userId}, ${repairedWorkerId}, 'chrome-extension', '9.9.0',
-				${sql.json(["browser.tabs", "browser.debugger"])}, 'Repaired Browser',
-				${orgId}, NOW()
-			)
-			RETURNING id
-		`;
+		const repaired = await pairBrowser({ workerId: repairedWorkerId, label: "Repaired Browser", chromeStatus: null });
 		await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({ navigate: { name: "Navigate", kind: "write" } })}
 			WHERE organization_id = ${orgId} AND key = 'chrome'`;
 		const choice = (await manageOperations(execution, {} as Env, ctx)) as Record<string, unknown>;
@@ -1222,38 +1241,23 @@ describe("operations.execute backend lifecycle", () => {
 			status: "failed",
 			error_code: "UPSTREAM_UNAVAILABLE",
 			error_message: expect.stringContaining("example.test"),
-			fix: { action: "wake_device", url: expect.stringContaining(`/connectors/device/${worker.id}`) },
+			fix: { action: "wake_device", url: expect.stringContaining(`/connectors/device/${browser.id}`) },
 		});
 		expect(String(choice.next_action).indexOf("example.test")).toBeLessThan(String(choice.next_action).indexOf(repaired.id));
 		expect(choice.next_action).toEqual(expect.stringContaining(repaired.id));
-		expect(choice.next_action).toEqual(expect.stringContaining(`/connectors/device/${worker.id}`));
-		expect((await sql`SELECT device_worker_id FROM connections WHERE id = ${localConnectionId}`)[0].device_worker_id).toBe(worker.id);
+		expect(choice.next_action).toEqual(expect.stringContaining(`/connectors/device/${browser.id}`));
+		expect((await sql`SELECT device_worker_id FROM connections WHERE id = ${localConnectionId}`)[0].device_worker_id).toBe(browser.id);
 
 		// Once the user confirms, the named call moves both pins and the same
 		// operation runs in the chosen browser.
 		try {
-			for (const connectionId of [localConnectionId, Number(browserConnection.id)]) {
+			for (const connectionId of [localConnectionId, browser.connectionId]) {
 				expect(await manageConnections({ action: "update", connection_id: connectionId, device_worker_id: repaired.id }, {} as Env, ctx))
 					.toMatchObject({ action: "update", connection: { device_worker_id: repaired.id } });
 			}
 			const executing = manageOperations(execution, {} as Env, ctx) as Promise<Record<string, unknown>>;
-			const navigated = await serveWorkerJobs<boolean>({
-				until: executing,
-				deadlineMs: 15_000,
-				poll: async () => (await post("/api/workers/poll", { body: {
-					worker_id: repairedWorkerId, platform: "chrome-extension", app_version: "9.9.0",
-					capabilities: { "browser.debugger": true, "browser.tabs": true },
-				} })).json(),
-				handle: async (job) => {
-					expect(job.operation_key).toBe("navigate");
-					const completion = await post("/api/workers/complete-action", { body: {
-						run_id: job.run_id, worker_id: repairedWorkerId, status: "success", action_output: { tab_id: 1 },
-					} });
-					expect(completion.status).toBe(200);
-					return { done: true };
-				},
-			});
-			expect(navigated).toBe(true);
+			expect(await serveBrowser({ workerId: repairedWorkerId, until: executing, completion: { status: "success", action_output: { tab_id: 1 } } }))
+				.toEqual(["navigate"]);
 			expect(await executing).toMatchObject({ status: "completed" });
 		} finally {
 			await sql`UPDATE device_workers SET last_seen_at = NOW() - INTERVAL '1 day' WHERE id = ${repaired.id}`;
@@ -1263,54 +1267,19 @@ describe("operations.execute backend lifecycle", () => {
 		// connection. The old Chrome connection cannot move there, so the
 		// guidance names the browser's own one as the explicit target.
 		const occupiedWorkerId = "automation-occupied-browser";
-		const [occupied] = await sql`
-			INSERT INTO device_workers (
-				user_id, worker_id, platform, app_version, capabilities, label,
-				organization_id, last_seen_at
-			) VALUES (
-				${userId}, ${occupiedWorkerId}, 'chrome-extension', '9.9.0',
-				${sql.json(["browser.tabs", "browser.debugger"])}, 'Occupied Browser',
-				${orgId}, NOW()
-			)
-			RETURNING id
-		`;
-		const [occupiedChrome] = await sql`
-			INSERT INTO connections (
-				organization_id, connector_key, slug, display_name, status,
-				created_by, visibility, device_worker_id, created_at, updated_at
-			) VALUES (
-				${orgId}, 'chrome', 'automation-occupied-browser', 'Occupied Browser', 'active',
-				${userId}, 'private', ${occupied.id}::uuid, NOW(), NOW()
-			)
-			RETURNING id
-		`;
+		const occupied = await pairBrowser({ workerId: occupiedWorkerId, label: "Occupied Browser" });
 		try {
 			const occupiedChoice = (await manageOperations(execution, {} as Env, ctx)) as Record<string, unknown>;
 			expect(occupiedChoice).toMatchObject({ status: "failed", error_code: "UPSTREAM_UNAVAILABLE", fix: { action: "wake_device" } });
-			expect(occupiedChoice.next_action).toEqual(expect.stringContaining(`Chrome connection ${occupiedChrome.id}`));
-			expect(await manageConnections({ action: "update", connection_id: Number(browserConnection.id), device_worker_id: occupied.id }, {} as Env, ctx))
+			expect(occupiedChoice.next_action).toEqual(expect.stringContaining(`Chrome connection ${occupied.connectionId}`));
+			expect(await manageConnections({ action: "update", connection_id: browser.connectionId, device_worker_id: occupied.id }, {} as Env, ctx))
 				.toMatchObject({ error: expect.stringContaining("already assigned to that device") });
 			expect(await manageConnections({ action: "update", connection_id: localConnectionId, device_worker_id: occupied.id }, {} as Env, ctx))
 				.toMatchObject({ action: "update", connection: { device_worker_id: occupied.id } });
-			const retargeted = { ...execution, input: { browser_connection_id: Number(occupiedChrome.id) } };
+			const retargeted = { ...execution, input: { browser_connection_id: occupied.connectionId } };
 			const executing = manageOperations(retargeted, {} as Env, ctx) as Promise<Record<string, unknown>>;
-			const navigated = await serveWorkerJobs<boolean>({
-				until: executing,
-				deadlineMs: 15_000,
-				poll: async () => (await post("/api/workers/poll", { body: {
-					worker_id: occupiedWorkerId, platform: "chrome-extension", app_version: "9.9.0",
-					capabilities: { "browser.debugger": true, "browser.tabs": true },
-				} })).json(),
-				handle: async (job) => {
-					expect(job.operation_key).toBe("navigate");
-					const completion = await post("/api/workers/complete-action", { body: {
-						run_id: job.run_id, worker_id: occupiedWorkerId, status: "success", action_output: { tab_id: 1 },
-					} });
-					expect(completion.status).toBe(200);
-					return { done: true };
-				},
-			});
-			expect(navigated).toBe(true);
+			expect(await serveBrowser({ workerId: occupiedWorkerId, until: executing, completion: { status: "success", action_output: { tab_id: 1 } } }))
+				.toEqual(["navigate"]);
 			expect(await executing).toMatchObject({ status: "completed" });
 		} finally {
 			await sql`UPDATE device_workers SET last_seen_at = NOW() - INTERVAL '1 day' WHERE id = ${occupied.id}`;
@@ -1319,28 +1288,9 @@ describe("operations.execute backend lifecycle", () => {
 		// A browser whose Chrome slot is held by a paused connection can take
 		// neither an explicit target nor a moved Chrome connection: it is not
 		// offered, and the owner is sent to wake the bound browser as before.
-		const [held] = await sql`
-			INSERT INTO device_workers (
-				user_id, worker_id, platform, app_version, capabilities, label,
-				organization_id, last_seen_at
-			) VALUES (
-				${userId}, 'automation-held-browser', 'chrome-extension', '9.9.0',
-				${sql.json(["browser.tabs", "browser.debugger"])}, 'Held Browser',
-				${orgId}, NOW()
-			)
-			RETURNING id
-		`;
-		await sql`
-			INSERT INTO connections (
-				organization_id, connector_key, slug, display_name, status,
-				created_by, visibility, device_worker_id, created_at, updated_at
-			) VALUES (
-				${orgId}, 'chrome', 'automation-held-browser', 'Held Browser', 'paused',
-				${userId}, 'private', ${held.id}::uuid, NOW(), NOW()
-			)
-		`;
+		const held = await pairBrowser({ workerId: "automation-held-browser", label: "Held Browser", chromeStatus: "paused" });
 		try {
-			const onOccupied = { ...execution, input: { browser_connection_id: Number(occupiedChrome.id) } };
+			const onOccupied = { ...execution, input: { browser_connection_id: occupied.connectionId } };
 			const heldChoice = (await manageOperations(onOccupied, {} as Env, ctx)) as Record<string, unknown>;
 			expect(heldChoice).toMatchObject({
 				status: "failed",
@@ -1359,40 +1309,17 @@ describe("operations.execute backend lifecycle", () => {
 		const workerId = "coded-step-browser";
 		await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({ navigate: { name: "Navigate", kind: "write" } })}
 			WHERE organization_id = ${orgId} AND key = 'chrome'`;
-		const [worker] = await sql`
-			INSERT INTO device_workers (
-				user_id, worker_id, platform, app_version, capabilities, label,
-				organization_id, last_seen_at
-			) VALUES (
-				${userId}, ${workerId}, 'chrome-extension', '9.9.0',
-				${sql.json(["browser.tabs", "browser.debugger"])}, 'Coded Step Browser',
-				${orgId}, NOW()
-			)
-			RETURNING id
-		`;
-		const [browserConnection] = await sql`
-			INSERT INTO connections (
-				organization_id, connector_key, slug, display_name, status,
-				created_by, visibility, device_worker_id, created_at, updated_at
-			) VALUES (
-				${orgId}, 'chrome', 'coded-step-browser', 'Coded Step Browser', 'active',
-				${userId}, 'private', ${worker.id}::uuid, NOW(), NOW()
-			)
-			RETURNING id
-		`;
+		const browser = await pairBrowser({ workerId, label: "Coded Step Browser" });
 		await sql`UPDATE connector_definitions SET browser = ${sql.json({ origins: ["https://example.test"] })} WHERE organization_id = ${orgId} AND key = ${LOCAL}`;
-		await sql`UPDATE connections SET device_worker_id = ${worker.id}::uuid WHERE id = ${localConnectionId}`;
+		await sql`UPDATE connections SET device_worker_id = ${browser.id}::uuid WHERE id = ${localConnectionId}`;
 
-		const write = vi.spyOn(process.stdout, "write");
-		let result: Record<string, unknown>;
-		let logged: string;
-		try {
+		const { result, recorded } = await captureOperationFailures(async () => {
 			const executing = manageOperations(
 				{
 					action: "execute",
 					connection_id: localConnectionId,
 					operation_key: "stage_browser",
-					input: { browser_connection_id: Number(browserConnection.id) },
+					input: { browser_connection_id: browser.connectionId },
 					idempotency_key: "operation-backend-test:coded-chrome-step",
 				},
 				{} as Env,
@@ -1400,34 +1327,13 @@ describe("operations.execute backend lifecycle", () => {
 			) as Promise<Record<string, unknown>>;
 			// The paired extension claims the step and reports Chrome's refusal
 			// through the real completion route, code and all.
-			const stepped = await serveWorkerJobs<boolean>({
-				until: executing,
-				deadlineMs: 15_000,
-				poll: async () => (await post("/api/workers/poll", { body: {
-					worker_id: workerId, platform: "chrome-extension", app_version: "9.9.0",
-					capabilities: { "browser.debugger": true, "browser.tabs": true },
-				} })).json(),
-				handle: async (job) => {
-					expect(job.operation_key).toBe("navigate");
-					const completion = await post("/api/workers/complete-action", { body: {
-						run_id: job.run_id, worker_id: workerId, status: "failed",
-						error_message: "navigate: Chrome refused to open https://example.test/: Not allowed",
-						error_code: "ACTION_FAILED",
-					} });
-					expect(completion.status).toBe(200);
-					return { done: true };
-				},
-			});
-			expect(stepped).toBe(true);
-			result = await executing;
-			logged = write.mock.calls.map(([line]) => String(line)).join("");
-		} finally {
-			write.mockRestore();
-		}
-		const recorded = logged
-			.split("\n")
-			.filter((line) => line.includes('"operation_failure"'))
-			.map((line) => JSON.parse(line.slice(line.indexOf("{"))));
+			expect(await serveBrowser({ workerId, until: executing, completion: {
+				status: "failed",
+				error_message: "navigate: Chrome refused to open https://example.test/: Not allowed",
+				error_code: "ACTION_FAILED",
+			} })).toEqual(["navigate"]);
+			return executing;
+		});
 		expect(result).toMatchObject({
 			status: "failed",
 			error_code: "ACTION_FAILED",
@@ -1448,30 +1354,11 @@ describe("operations.execute backend lifecycle", () => {
 			navigate: { name: "Navigate", kind: "write" },
 			type_ref: { name: "Type into element by ref", kind: "write" },
 			get_accessibility_tree: { name: "Get accessibility tree", kind: "read" },
+			screenshot: { name: "Screenshot", kind: "read" },
 		})} WHERE organization_id = ${orgId} AND key = 'chrome'`;
-		const [worker] = await sql`
-			INSERT INTO device_workers (
-				user_id, worker_id, platform, app_version, capabilities, label,
-				organization_id, last_seen_at
-			) VALUES (
-				${userId}, ${workerId}, 'chrome-extension', '0.9.20',
-				${sql.json(["browser.tabs", "browser.debugger"])}, 'Ref Contract Browser',
-				${orgId}, NOW()
-			)
-			RETURNING id
-		`;
-		const [browserConnection] = await sql`
-			INSERT INTO connections (
-				organization_id, connector_key, slug, display_name, status,
-				created_by, visibility, device_worker_id, created_at, updated_at
-			) VALUES (
-				${orgId}, 'chrome', 'ref-contract-browser', 'Ref Contract Browser', 'active',
-				${userId}, 'private', ${worker.id}::uuid, NOW(), NOW()
-			)
-			RETURNING id
-		`;
+		const browser = await pairBrowser({ workerId, label: "Ref Contract Browser", appVersion: "0.9.20" });
 		await sql`UPDATE connector_definitions SET browser = ${sql.json({ origins: ["https://example.test"] })} WHERE organization_id = ${orgId} AND key = ${LOCAL}`;
-		await sql`UPDATE connections SET device_worker_id = ${worker.id}::uuid WHERE id = ${localConnectionId}`;
+		await sql`UPDATE connections SET device_worker_id = ${browser.id}::uuid WHERE id = ${localConnectionId}`;
 
 		const typeRef = (input: Record<string, unknown>) =>
 			({ action: "type_ref", input: { ref: { document_epoch: 1, ref_id: 2 }, text: "hello", ...input } });
@@ -1479,14 +1366,13 @@ describe("operations.execute backend lifecycle", () => {
 		// appVersion, answers as done. Returns the run's result and the steps
 		// the extension was handed.
 		const stage = async (key: string, step: Record<string, unknown>, appVersion: string) => {
-			const handed: string[] = [];
 			const executing = manageOperations(
 				{
 					action: "execute",
 					connection_id: localConnectionId,
 					operation_key: "stage_browser",
 					input: {
-						browser_connection_id: Number(browserConnection.id),
+						browser_connection_id: browser.connectionId,
 						step,
 					},
 					idempotency_key: `operation-backend-test:ref-contract:${key}`,
@@ -1494,22 +1380,9 @@ describe("operations.execute backend lifecycle", () => {
 				{} as Env,
 				ctx,
 			) as Promise<Record<string, unknown>>;
-			await serveWorkerJobs<boolean>({
-				until: executing,
-				deadlineMs: 15_000,
-				poll: async () => (await post("/api/workers/poll", { body: {
-					worker_id: workerId, platform: "chrome-extension", app_version: appVersion,
-					capabilities: { "browser.debugger": true, "browser.tabs": true },
-				} })).json(),
-				handle: async (job) => {
-					handed.push(job.operation_key);
-					const completion = await post("/api/workers/complete-action", { body: {
-						run_id: job.run_id, worker_id: workerId, status: "success",
-						action_output: { tab_id: 1, outcome: "confirmed" },
-					} });
-					expect(completion.status).toBe(200);
-					return undefined;
-				},
+			const handed = await serveBrowser({
+				workerId, appVersion, until: executing,
+				completion: { status: "success", action_output: { tab_id: 1, outcome: "confirmed" } },
 			});
 			return { result: await executing, handed };
 		};
@@ -1539,6 +1412,15 @@ describe("operations.execute backend lifecycle", () => {
 		const requireEmptyRefused = await stage("mid-gated", typeRef({ require_empty: true, clear_first: false }), "0.9.23");
 		expect(requireEmptyRefused).toMatchObject({ result: { status: "failed", error_code: "PRECONDITION_FAILED" }, handed: [] });
 
+		// An extension before 0.9.27 would answer full_page with the visible part.
+		const fullPage = (full_page: boolean) => ({ action: "screenshot", input: { tab_id: 1, full_page } });
+		const fullPageRefused = await stage("old-full-page", fullPage(true), "0.9.26");
+		expect(fullPageRefused).toMatchObject({ result: { status: "failed", error_code: "PRECONDITION_FAILED" }, handed: [] });
+		const visiblePart = await stage("old-visible-part", fullPage(false), "0.9.26");
+		expect(visiblePart).toMatchObject({ result: { status: "completed" }, handed: ["screenshot"] });
+		const fullPageServed = await stage("new-full-page", fullPage(true), "0.9.27");
+		expect(fullPageServed).toMatchObject({ result: { status: "completed" }, handed: ["screenshot"] });
+
 		// The same extension still serves type_ref without the gated input, and
 		// an updated one serves it with it.
 		const ungated = await stage("old-ungated", typeRef({ require_empty: false, clear_first: false }), "0.9.20");
@@ -1549,11 +1431,11 @@ describe("operations.execute backend lifecycle", () => {
 		// A held type_ref is released under the input its reviewer approves, not
 		// the one it was saved with: an edit adding require_empty is refused for
 		// an older extension, and the run stays held, unchanged.
-		await sql`UPDATE device_workers SET app_version = '0.9.20' WHERE id = ${worker.id}::uuid`;
+		await sql`UPDATE device_workers SET app_version = '0.9.20' WHERE id = ${browser.id}::uuid`;
 		await upsertEntityApprovalPolicy(orgId, { resourceClass: "connector_action", operationKey: "chrome::type_ref", effects: { execute: "approval" } });
 		try {
 			const held = await manageOperations({
-				action: "execute", connection_id: Number(browserConnection.id), operation_key: "type_ref",
+				action: "execute", connection_id: browser.connectionId, operation_key: "type_ref",
 				input: typeRef({ clear_first: false }).input, idempotency_key: "operation-backend-test:ref-contract:held",
 			}, {} as Env, ctx) as { status: string; run_id: number };
 			expect(held.status).toBe("pending_approval");
@@ -1567,6 +1449,100 @@ describe("operations.execute backend lifecycle", () => {
 			expect(heldRun.action_input).not.toHaveProperty("require_empty");
 		} finally {
 			await upsertEntityApprovalPolicy(orgId, { resourceClass: "connector_action", operationKey: "chrome::type_ref", effects: { execute: "auto" } });
+		}
+	});
+
+	it.each(["org_shared", "classified"] as const)("respects %s admission when taking an approval review picture", async (mode) => {
+		const sql = getTestDb();
+		const workerId = `review-picture-${mode}`;
+		const [worker] = await sql`INSERT INTO device_workers (
+			user_id, worker_id, platform, app_version, capabilities, label, organization_id, last_seen_at
+		) VALUES (${userId}, ${workerId}, 'chrome-extension', '0.9.27', ${sql.json(["browser.tabs", "browser.debugger"])},
+			'Review picture browser', ${orgId}, NOW()) RETURNING id`;
+		await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({
+			click_ref: { name: "Click", kind: "write", input_schema: { type: "object", properties: {
+				tab_id: { type: "integer" }, ref: { type: "object" },
+			} } },
+			screenshot: { name: "Screenshot", kind: "read", input_schema: { type: "object", properties: { tab_id: { type: "integer" } } } },
+		})} WHERE organization_id = ${orgId} AND key = 'chrome'`;
+		const connection = await createTestConnection({
+			organization_id: orgId, connector_key: "chrome", created_by: userId,
+			visibility: "private",
+		});
+		await sql`UPDATE connections SET device_worker_id = ${worker.id}::uuid WHERE id = ${connection.id}`;
+		await upsertEntityApprovalPolicy(orgId, {
+			resourceClass: "connector_action", connectionId: connection.id, effects: { execute: "auto" },
+		});
+		await upsertEntityApprovalPolicy(orgId, {
+			resourceClass: "connector_action", connectionId: connection.id, operationKey: "chrome::click_ref", effects: { execute: "approval" },
+		});
+		if (mode === "classified") await upsertEntityApprovalPolicy(orgId, {
+			resourceClass: "connector_action", connectionId: connection.id, operationKey: "chrome::screenshot",
+			kind: "guardrail", effects: { execute: "approval" },
+			condition: [{ classify: "review-page", field: "/tab_id", is: ["private"], model: "fixture/model" }],
+		});
+		const snapshot = await createConnectorOperationRun({
+			organizationId: orgId, connectionId: connection.id, connectorKey: "chrome",
+			operationKey: "get_accessibility_tree", operationInput: { tab_id: 1 }, approvalMode: "device",
+			policyPrincipalKind: "user", policyPrincipalId: userId, createdByUserId: userId,
+		});
+		await sql`UPDATE runs SET status = 'completed', action_output = ${sql.json({
+			document_epoch: 1, tab_id: 1, current_url: "https://example.test/", title: "Review fixture",
+			tree: [{ ref_id: 2, role: "button", name: "Submit" }],
+		})} WHERE id = ${snapshot.runId}`;
+		const directory = await mkdtemp(join(tmpdir(), "lobu-review-picture-test-"));
+		const store = new ArtifactStore(directory);
+		const services = vi.spyOn(gateway, "getLobuCoreServices").mockReturnValue({ getArtifactStore: () => store });
+		// Only inference is synthetic; admission, persistence, claim and completion use the real paths.
+		const prediction = vi.spyOn(classifier, "predictClassifier").mockResolvedValue({
+			ok: true, value: "public", reasoning: "", model: "fixture/model", classifierHash: "fixture-classifier",
+		});
+		try {
+			const executing = manageOperations({
+				action: "execute", connection_id: connection.id, operation_key: "click_ref",
+				input: { tab_id: 1, ref: { document_epoch: 1, ref_id: 2 } },
+			}, {} as Env, mode === "org_shared" ? {
+				...ctx, sourceContext: { platform: "slack", chatAccess: "org_shared" },
+			} as ToolContext : ctx) as Promise<{ status: string; run_id: number }>;
+			await serveWorkerJobs({
+				until: executing, deadlineMs: 10_000,
+				poll: async () => (await post("/api/workers/poll", { body: {
+					worker_id: workerId, platform: "chrome-extension", app_version: "0.9.27",
+					capabilities: { "browser.debugger": true, "browser.tabs": true },
+				} })).json(),
+				handle: async (job) => {
+					expect(job.operation_key).toBe("screenshot");
+					const artifact = await store.publish({
+						binding: runArtifactBinding(job.run_id), contentType: "image/png", buffer: Buffer.from("review picture"),
+						filename: "page.png", publicGatewayUrl: "https://gateway.test/lobu",
+					});
+					const completion = await post("/api/workers/complete-action", { body: {
+						run_id: job.run_id, worker_id: workerId, status: "success",
+						action_output: { attachments: [{ artifact_id: artifact.artifactId }] },
+					} });
+					expect(completion.status).toBe(200);
+					return undefined;
+				},
+			});
+			const result = await executing;
+			expect(result.status).toBe("pending_approval");
+			const pictures = await sql`SELECT status, approval_status, run_metadata FROM runs
+				WHERE connection_id = ${connection.id} AND action_key = 'screenshot'`;
+			const [card] = await sql`SELECT attachments FROM current_event_records
+				WHERE run_id = ${result.run_id} AND interaction_type = 'approval'`;
+			if (mode === "org_shared") {
+				expect(pictures).toEqual([]);
+				expect(card.attachments).toEqual([]);
+			} else {
+				expect(pictures).toMatchObject([{ status: "completed", approval_status: "auto",
+					run_metadata: { policy_classify: [{ result: "not" }], policy_person_id: userId },
+				}]);
+				expect(card.attachments).toHaveLength(1);
+			}
+		} finally {
+			prediction.mockRestore();
+			services.mockRestore();
+			await rm(directory, { recursive: true, force: true });
 		}
 	});
 
@@ -1927,6 +1903,36 @@ describe("operations.execute backend lifecycle", () => {
 		]);
 	});
 
+	it("keeps the caller's own heading on the card of a held and of an admitted request, and none when it gave none", async () => {
+		const { runSdkScript } = await import("../../tools/sdk_run");
+		const cardOf = async (runId: number) => (await getTestDb()`
+			SELECT metadata FROM current_event_records
+			WHERE organization_id = ${orgId} AND run_id = ${runId} AND interaction_type = 'approval'
+		`)[0].metadata as Record<string, unknown>;
+		const outcome = (await runSdkScript({
+			title: "  Send the\nsynthetic report ",
+			script: `export default async (_ctx, client) => {
+				const run = (operation_key, input) => client.operations.execute({ connection_id: ${localConnectionId}, operation_key, input });
+				return [await run("needs_approval", {}), await run("echo", { value: "titled" })].map((result) => result.run_id);
+			}`,
+		}, {} as Env, ctx)) as { return_value: [number, number] };
+		const [heldId, admittedId] = outcome.return_value;
+		const held = await cardOf(heldId);
+		expect(held).toMatchObject({
+			status: "pending_approval",
+			request_title: "Send the synthetic report",
+			operation_name: "Needs approval",
+		});
+		// The heading is the caller's claim, so it never joins the fields that say what the request does.
+		expect(JSON.stringify(held.review_fields)).not.toContain("synthetic report");
+		expect((await cardOf(admittedId)).request_title).toBe("Send the synthetic report");
+
+		const direct = await manageOperations({
+			action: "execute", connection_id: localConnectionId, operation_key: "needs_approval", input: {},
+		}, {} as Env, ctx) as { run_id: number };
+		expect(await cardOf(direct.run_id)).not.toHaveProperty("request_title");
+	});
+
 	it("keeps connector inputs that collide with review headers visible", async () => {
 		const result = await manageOperations(
 			{
@@ -2117,11 +2123,8 @@ describe("operations.execute backend lifecycle", () => {
 
 	it("finalizes an upstream MCP run as failed when transport setup throws", async () => {
 		failedTransportCallCount = 0;
-		const write = vi.spyOn(process.stdout, "write");
-		let result: Awaited<ReturnType<typeof manageOperations>>;
-		let logged: string;
-		try {
-			result = await manageOperations(
+		const { result, recorded } = await captureOperationFailures(() =>
+			manageOperations(
 				{
 					action: "execute",
 					connection_id: mcpConnectionId,
@@ -2130,11 +2133,8 @@ describe("operations.execute backend lifecycle", () => {
 				},
 				{} as Env,
 				ctx,
-			);
-			logged = write.mock.calls.map(([line]) => String(line)).join("");
-		} finally {
-			write.mockRestore();
-		}
+			),
+		);
 		expect(result).toMatchObject({
 			action: "execute",
 			status: "failed",
@@ -2143,10 +2143,6 @@ describe("operations.execute backend lifecycle", () => {
 			next_action: expect.stringContaining("Retrying the same input rarely helps"),
 		});
 		// The terminal write recorded the failure under the fingerprint the caller got.
-		const recorded = logged
-			.split("\n")
-			.filter((line) => line.includes('"operation_failure"'))
-			.map((line) => JSON.parse(line.slice(line.indexOf("{"))));
 		expect(recorded).toEqual([
 			expect.objectContaining({
 				run_id: (result as { run_id: number }).run_id,
@@ -2174,23 +2170,12 @@ describe("operations.execute backend lifecycle", () => {
 			action: "execute", connection_id: mcpConnectionId, operation_key: "remote_echo",
 			input: { fail_transport: true }, idempotency_key: "operation-backend-test:approved-failure",
 		}, {} as Env, ctx) as Promise<Record<string, unknown>>;
-		const write = vi.spyOn(process.stdout, "write");
-		let logged: string;
-		let runId: number;
-		try {
+		const { result: runId, recorded } = await captureOperationFailures(async () => {
 			const queued = await execute();
 			expect(queued.status).toBe("pending_approval");
-			runId = queued.run_id as number;
-			await manageOperations({ action: "approve", run_id: runId }, {} as Env, ctx);
-			logged = write.mock.calls.map(([line]) => String(line)).join("");
-		} finally {
-			write.mockRestore();
-			await upsertEntityApprovalPolicy(orgId, { resourceClass: "connector_action", operationKey: policyKey, effects: { execute: "auto" } });
-		}
-		const recorded = logged
-			.split("\n")
-			.filter((line) => line.includes('"operation_failure"'))
-			.map((line) => JSON.parse(line.slice(line.indexOf("{"))));
+			await manageOperations({ action: "approve", run_id: queued.run_id as number }, {} as Env, ctx);
+			return queued.run_id as number;
+		}).finally(() => upsertEntityApprovalPolicy(orgId, { resourceClass: "connector_action", operationKey: policyKey, effects: { execute: "auto" } }));
 		expect(recorded).toEqual([expect.objectContaining({ run_id: runId })]);
 
 		const replay = await execute();
@@ -2232,19 +2217,9 @@ describe("operations.execute backend lifecycle", () => {
 			input,
 			idempotency_key: `operation-backend-test:failure-code:${backend}:${JSON.stringify(input)}`,
 		};
-		const write = vi.spyOn(process.stdout, "write");
-		let result: Record<string, unknown>;
-		let logged: string;
-		try {
-			result = (await manageOperations(args, {} as Env, ctx)) as Record<string, unknown>;
-			logged = write.mock.calls.map(([line]) => String(line)).join("");
-		} finally {
-			write.mockRestore();
-		}
-		const recorded = logged
-			.split("\n")
-			.filter((line) => line.includes('"operation_failure"'))
-			.map((line) => JSON.parse(line.slice(line.indexOf("{"))));
+		const { result, recorded } = await captureOperationFailures(
+			() => manageOperations(args, {} as Env, ctx) as Promise<Record<string, unknown>>,
+		);
 		expect(result).toMatchObject({ status: "failed" });
 		expect(result.error_code).toBe(code);
 		if (backend === "mcp" && "value" in input && input.value === "tool-error") {
@@ -2364,6 +2339,50 @@ describe("operations.execute backend lifecycle", () => {
 		}
 	});
 
+	it("reports a spec outage as an upstream failure, never as a missing operation", async () => {
+		const sql = getTestDb();
+		const execute = (operation_key: string, path: Record<string, string>) => manageOperations(
+			{ action: "execute", connection_id: httpConnectionId, operation_key, input: { path } }, {} as Env, ctx);
+		const read = () => execute("get_repo", { owner: "acme", repo: "widgets" });
+		const [original] = await sql<{ openapi_config: Record<string, unknown>; actions_schema: Record<string, unknown> | null }>`
+			SELECT openapi_config, actions_schema FROM connector_definitions WHERE organization_id = ${orgId} AND key = ${HTTP}
+		`;
+		expect(await read()).toMatchObject({ status: "completed" });
+		const held = await execute("delete_item", { id: "held-in-outage" }) as { run_id: number };
+		openApiSpecDown = true;
+		const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+		try {
+			// A replica that has loaded the spec before keeps using that copy.
+			expect(await read()).toMatchObject({ status: "completed" });
+
+			// One that never has cannot tell whether the operation exists.
+			await sql`
+				UPDATE connector_definitions
+				SET openapi_config = ${sql.json({ ...original.openapi_config, specUrl: "https://api.example.test/openapi-never-loaded.json" })},
+					actions_schema = ${sql.json({ local_echo: { name: "Local echo", kind: "read" } })}
+				WHERE organization_id = ${orgId} AND key = ${HTTP}
+			`;
+			const unavailable = { code: "UPSTREAM_UNAVAILABLE", retryable: true };
+			await expect(read()).rejects.toMatchObject(unavailable);
+			await expect(manageOperations({ action: "approve", run_id: held.run_id }, {} as Env, ctx)).rejects.toMatchObject(unavailable);
+			expect(await manageOperations({
+				action: "approve_batch", scope: { connection_id: httpConnectionId, action_key: "delete_item" },
+			}, {} as Env, ctx)).toMatchObject({ approved_count: 0, failed_count: expect.any(Number) });
+			const [run] = await sql`SELECT status, approval_status FROM runs WHERE id = ${held.run_id}`;
+			expect(run).toEqual({ status: "pending", approval_status: "pending" });
+			expect((await getOperationForConnection(orgId, httpConnectionId, "local_echo"))?.operation.backend).toBe("local_action");
+		} finally {
+			clock.mockRestore();
+			openApiSpecDown = false;
+			await sql`
+				UPDATE connector_definitions
+				SET openapi_config = ${sql.json(original.openapi_config)},
+					actions_schema = ${original.actions_schema === null ? null : sql.json(original.actions_schema)}
+				WHERE organization_id = ${orgId} AND key = ${HTTP}
+			`;
+		}
+	});
+
 	it("follows a read's redirect without the connection's credentials", async () => {
 		const execute = (repo: string) =>
 			manageOperations(
@@ -2388,6 +2407,31 @@ describe("operations.execute backend lifecycle", () => {
 		expect(
 			fetchMock.mock.calls.slice(before).map(([input]) => new URL(String(input)).hostname),
 		).toEqual(["api.example.test"]);
+	});
+
+	it("refuses an HTTP server before the connection's credential is sent", async () => {
+		const sql = getTestDb();
+		const [{ openapi_config: original }] = await sql<{ openapi_config: Record<string, unknown> }>`
+			SELECT openapi_config FROM connector_definitions
+			WHERE organization_id = ${orgId} AND key = ${HTTP} AND status = 'active'
+		`;
+		const setConfig = (config: Record<string, unknown>) => sql`
+			UPDATE connector_definitions SET openapi_config = ${sql.json(config as never)}
+			WHERE organization_id = ${orgId} AND key = ${HTTP}
+		`;
+		await setConfig({ ...original, serverUrl: "http://api.example.test" });
+		try {
+			expect(await manageOperations(
+				{ action: "execute", connection_id: httpConnectionId, operation_key: "get_repo", input: { path: { owner: "acme", repo: "app" } } },
+				{} as Env,
+				ctx,
+			)).toMatchObject({ status: "failed", error_message: expect.stringMatching(/require HTTPS/i) });
+			expect(
+				vi.mocked(globalThis.fetch).mock.calls.filter(([input]) => String(input).startsWith("http://")),
+			).toEqual([]);
+		} finally {
+			await setConfig(original);
+		}
 	});
 
 	it("keeps every OpenAPI path parameter inside its template segment", async () => {

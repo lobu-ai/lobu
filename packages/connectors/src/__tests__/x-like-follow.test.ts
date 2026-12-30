@@ -25,6 +25,11 @@ const profileUrl = "https://x.com/synthetic_peer";
 function dom(html: string, url: string, account: string | null = SELF) {
 	const page = new JSDOM(html, { url, runScripts: "outside-only" });
 	if (account) page.window.document.cookie = `twid=u%3D${account}`;
+	// The page polls on its own timer; run each poll at once instead of waiting.
+	page.window.setTimeout = ((run: () => void) => {
+		queueMicrotask(run);
+		return 1;
+	}) as any;
 	return page;
 }
 
@@ -126,7 +131,7 @@ describe("X set_like", () => {
 		).rejects.toThrow("not found");
 		expect(counter.clicks).toBe(0);
 		page.window.close();
-	}, 20000);
+	});
 
 	test("re-reads after reload and closes only its scratch tab when the like did not persist", async () => {
 		const calls: Array<{ key: string; input: Record<string, unknown> }> = [];
@@ -182,16 +187,16 @@ describe("X set_like", () => {
 			},
 		};
 		try {
-			const result = await new XConnector().execute({
-				actionKey: "set_like",
-				input: { tweet_url: postUrl, liked: true },
-				credentials: null,
-				config: {},
-				sessionState: { account_id: SELF },
-				browser,
-			});
-			expect(result.success).toBe(false);
-			expect(result.error).toContain("another account");
+			await expect(
+				new XConnector().execute({
+					actionKey: "set_like",
+					input: { tweet_url: postUrl, liked: true },
+					credentials: null,
+					config: {},
+					sessionState: { account_id: SELF },
+					browser,
+				}),
+			).rejects.toThrow("another account");
 			expect(clicks()).toBe(0);
 			expect(calls).toEqual(["navigate", "evaluate", "close_tab"]);
 		} finally {

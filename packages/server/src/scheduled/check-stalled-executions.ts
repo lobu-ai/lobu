@@ -55,6 +55,7 @@ import {
   recordEmbeddingOutboxRetriesAtThreshold,
 } from './embedding-outbox-retry';
 import type { ReservedSql } from 'postgres';
+import { sqlLiteral } from '../authz/connection-visibility';
 import { intervals } from '../config/intervals';
 import {
   announceFeedAutoPause,
@@ -150,39 +151,41 @@ const FEED_READ_ORPHAN_MESSAGE =
 export async function sweepAbandonedDeviceFeedReadRuns(
   sql: Pick<DbClient, 'unsafe'>
 ): Promise<number> {
+  // Keep the protocol keys literal in the filter so a generic plan can
+  // prove the predicate of idx_runs_transient_reads. The grace period and update values stay bound.
   const result = await sql.unsafe(
     `UPDATE runs
-     SET ${sourceReadScrubAssignmentsSql('$5')},
+     SET ${sourceReadScrubAssignmentsSql('$4')},
          status = CASE WHEN status IN ${FEED_READ_IN_FLIGHT_STATUSES}
                     THEN 'timeout' ELSE status END,
          outcome = CASE WHEN status IN ${FEED_READ_IN_FLIGHT_STATUSES}
-                     THEN $2 ELSE outcome END,
+                     THEN $1 ELSE outcome END,
          completed_at = CASE WHEN status IN ${FEED_READ_IN_FLIGHT_STATUSES}
                           THEN current_timestamp ELSE completed_at END,
-         error_message = CASE WHEN run_metadata->>$5 = 'true' THEN NULL
+         error_message = CASE WHEN run_metadata->>$4 = 'true' THEN NULL
                            WHEN status IN ${FEED_READ_IN_FLIGHT_STATUSES}
-                           THEN $3 ELSE error_message END
+                           THEN $2 ELSE error_message END
      WHERE run_type = 'action'
-       AND (action_key = $1 OR run_metadata->>$5 = 'true')
+       AND (action_key = ${sqlLiteral(DEVICE_FEED_READ_ACTION_KEY)}
+         OR run_metadata->>${sqlLiteral(SOURCE_FEED_READ_METADATA_KEY)} = 'true')
        -- Already-clean rows must not match, or every tick would rewrite them.
        AND (
          action_output IS NOT NULL
          OR (action_input IS NOT NULL AND action_input - 'feed_key' <> '{"scrubbed":true}'::jsonb)
-         OR (run_metadata->>$5 = 'true' AND action_input <> '{"scrubbed":true}'::jsonb)
-         OR (run_metadata->>$5 = 'true'
+         OR (run_metadata->>$4 = 'true' AND action_input <> '{"scrubbed":true}'::jsonb)
+         OR (run_metadata->>$4 = 'true'
            AND (error_message IS NOT NULL OR status IN ${FEED_READ_IN_FLIGHT_STATUSES}))
        )
        AND (
          (status NOT IN ${FEED_READ_IN_FLIGHT_STATUSES}
           AND COALESCE(completed_at, created_at)
-              <= current_timestamp - ($4::int * interval '1 second'))
+              <= current_timestamp - ($3::int * interval '1 second'))
          OR (status = ${FEED_READ_EXPIRABLE_STATUS}
              AND expires_at IS NOT NULL
              AND expires_at <= current_timestamp)
-         OR (run_metadata->>$5 = 'true' AND expires_at <= current_timestamp)
+         OR (run_metadata->>$4 = 'true' AND expires_at <= current_timestamp)
        )`,
     [
-      DEVICE_FEED_READ_ACTION_KEY,
       classifyRunOutcome({ status: 'timeout' }),
       FEED_READ_ORPHAN_MESSAGE,
       DEVICE_FEED_READ_SCRUB_GRACE_SECONDS,
@@ -544,17 +547,8 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
       // RETURNING + per-row INSERT loop) could leave a row in `timeout` with
       // no retry queued when a crash landed between the two writes (lobu#862).
       //
-      // The retry INSERT uses `WHERE NOT EXISTS (SELECT 1 FROM runs ...)`
-      // to dedupe against any currently-active sync run on the same
-      // feed. The partial unique index `idx_runs_active_sync_per_feed`
-      // still backs this (it's the same predicate, and the index is
-      // what makes the check cheap); the NOT EXISTS shape avoids
-      // PostgreSQL `ON CONFLICT` inference quirks against partial
-      // unique indexes inside a CTE — which can throw the constraint
-      // violation instead of DO NOTHING. NOT EXISTS evaluates the
-      // dedup predicate against the same snapshot as the surrounding
-      // CTE, so the cross-CTE visibility rule that breaks ON CONFLICT
-      // doesn't apply here.
+      // The retry INSERT needs no dedupe: `idx_runs_active_sync_per_feed` allows
+      // one active sync per feed, and the reaped row holds that slot until here.
       //
       // The advisory lock still serialises cross-pod sweeps — the CTE
       // narrows the window to "one transaction tick" but doesn't replace
@@ -648,19 +642,6 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
           WHERE f.consecutive_failures = 1
             AND f.status = 'active'
             AND f.deleted_at IS NULL
-            AND NOT EXISTS (
-              -- Look for an unrelated active sync run on the same feed.
-              -- Exclude timed_out.id because in PostgreSQL the sibling
-              -- CTE UPDATE is not visible here (all CTEs see the same
-              -- snapshot), so the row we just reaped still appears as
-              -- running. Without this exclusion, every reap would
-              -- dedupe against itself and no retries would ever land.
-              SELECT 1 FROM public.runs r
-              WHERE r.feed_id = t.feed_id
-                AND r.run_type = 'sync'
-                AND r.status IN ('pending', 'claimed', 'running')
-                AND r.id NOT IN (SELECT id FROM timed_out)
-            )
           RETURNING id, feed_id
         )
         SELECT
@@ -668,10 +649,6 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
           (SELECT count(*)::int FROM retries) AS retries_created,
           (SELECT count(*)::int FROM charged_embedding_events
             WHERE attempts >= ${EMBEDDING_OUTBOX_RETRY_ALERT_THRESHOLD}) AS high_embedding_retries,
-          (SELECT count(*)::int FROM charged_feeds
-            WHERE consecutive_failures = 1
-              AND status = 'active'
-              AND deleted_at IS NULL) AS sync_eligible,
           (SELECT coalesce(
              json_agg(json_build_object(
                'feedId', feed_id,
@@ -690,9 +667,8 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
         reaped: number;
         retries_created: number;
         high_embedding_retries: number;
-        sync_eligible: number;
-        charged_feeds: unknown;
-        never_claimed_run_ids: unknown;
+        charged_feeds: Array<{ feedId: number; runId: number; consecutiveFailures: number }>;
+        never_claimed_run_ids: number[];
       }>;
 
       const reapedRow = reaped[0];
@@ -701,7 +677,6 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
         actionsReaped +
         (reapedRow?.reaped ?? 0);
       const retriesCreated = reapedRow?.retries_created ?? 0;
-      const syncEligible = reapedRow?.sync_eligible ?? 0;
       recordEmbeddingOutboxRetriesAtThreshold(reapedRow?.high_embedding_retries ?? 0);
 
       if (reapedCount === 0) {
@@ -710,32 +685,11 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
 
       // After the reap committed, like every other lane: the feed is already
       // paused, and a lost announcement must never undo that.
-      const chargedFeedsRaw = reapedRow?.charged_feeds;
-      const chargedFeeds = Array.isArray(chargedFeedsRaw)
-        ? chargedFeedsRaw
-        : typeof chargedFeedsRaw === 'string'
-          ? JSON.parse(chargedFeedsRaw)
-          : [];
-      for (const charged of chargedFeeds as Array<{
-        feedId: number;
-        runId: number;
-        consecutiveFailures: number;
-      }>) {
-        await announceFeedAutoPause({
-          feedId: Number(charged.feedId),
-          runId: Number(charged.runId),
-          consecutiveFailures: Number(charged.consecutiveFailures),
-        });
+      for (const charged of reapedRow?.charged_feeds ?? []) {
+        await announceFeedAutoPause(charged);
       }
 
-      const neverClaimedRaw = reapedRow?.never_claimed_run_ids;
-      neverClaimedRunIds.push(
-        ...((Array.isArray(neverClaimedRaw)
-          ? neverClaimedRaw
-          : typeof neverClaimedRaw === 'string'
-            ? JSON.parse(neverClaimedRaw)
-            : []) as number[])
-      );
+      neverClaimedRunIds.push(...(reapedRow?.never_claimed_run_ids ?? []));
       const dispatchFailures = await describeDispatchFailures(reserved, neverClaimedRunIds);
       for (const failure of dispatchFailures) {
         incrementCounter('lobu_worker_dispatch_failures_total', {
@@ -771,16 +725,6 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
         },
         '[reaper] Marked stale connector runs as timeout'
       );
-
-      // The delta is eligible charged feeds that did not produce a retry
-      // because the NOT EXISTS guard observed another active sync.
-      const skippedRetries = syncEligible - retriesCreated;
-      if (skippedRetries > 0) {
-        logger.info(
-          { count: skippedRetries },
-          '[reaper] Skipped sync retries — another active sync run exists'
-        );
-      }
 
       return {
         acquired: true,
@@ -834,7 +778,7 @@ function stopStaleRunReaper(): void {
 /**
  * Periodic housekeeping run by the 5-minute `check-stalled-executions`
  * TaskScheduler cron: automation reconcile + stale automation sweep + connect-token
- * expiry + 30-day retention. These don't justify a dedicated interval each.
+ * expiry + run retention. These don't justify a dedicated interval each.
  *
  * Stale-run reaping is NOT done here — it is owned exclusively by the 30s
  * `startStaleRunReaper` setInterval (server-lifecycle.ts), which is the single
@@ -865,18 +809,24 @@ export async function checkStalledExecutions(_env: Env): Promise<void> {
     logger.error({ error: connectTokenError }, '[StalledRuns] Error expiring connect tokens');
   }
 
-  // Clean up old completed runs (keep last 30 days). Delete in bounded
-  // batches to avoid long-held locks.
+  // Clean up old ended runs of every lane. A longer configured retention
+  // applies; a shorter one is for the lobu-queue lanes, which their own sweep
+  // prunes, so the other lanes keep 30 days. Delete in bounded batches to
+  // avoid long-held locks.
+  const retentionDays = Math.max(30, intervals.runsRetentionDays);
+  const failedRetentionDays = Math.max(30, intervals.failedRunsRetentionDays);
   const deleted = await sql`
     DELETE FROM runs
     WHERE id IN (
       SELECT id FROM runs
       WHERE status IN ('completed', 'failed', 'timeout', 'cancelled')
-        AND completed_at < current_timestamp - INTERVAL '30 days'
+        AND completed_at < current_timestamp - ${retentionDays}::int * interval '1 day'
+        AND (status <> 'failed'
+          OR completed_at < current_timestamp - ${failedRetentionDays}::int * interval '1 day')
       LIMIT 1000
     )
   `;
   if (deleted.count > 0) {
-    logger.info(`[StalledRuns] Cleaned up ${deleted.count} old runs (> 30 days)`);
+    logger.info(`[StalledRuns] Cleaned up ${deleted.count} old runs (> ${retentionDays} days)`);
   }
 }

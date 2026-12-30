@@ -72,7 +72,6 @@ function button(innerText: string, label = "") {
 	return {
 		innerText,
 		getAttribute: (name: string) => (name === "aria-label" ? label || null : null),
-		scrollIntoView() {},
 		click() {},
 	};
 }
@@ -185,7 +184,7 @@ async function syncWith(options: Parameters<typeof harness>[0]) {
 
 describe("Maps saved list parsing", () => {
 	test("reads one place on one list from the page payload", () => {
-		const list = parseMapsList(listBody({ places: [place({ note: "Window seat" })], declared: 1 }), "Private");
+		const list = parseMapsList(listBody({ places: [place({ note: "Window seat" })], declared: 1 }));
 		expect(list).toMatchObject({
 			listId: LIST_ID,
 			name: "Example list",
@@ -196,37 +195,15 @@ describe("Maps saved list parsing", () => {
 		expect(list.places[0]).toMatchObject({
 			originId: `${LIST_ID}:${CID}`,
 			name: "Example Cafe",
-			note: "Window seat",
-			address: "1 Example Road",
-			lat: 41.01,
-			lng: 28.97,
 			sourceUrl: `https://www.google.com/maps?cid=${CID}`,
 			occurredAt: new Date(1700000100500),
 		});
-		expect(list.places[0]?.metadata).toEqual({
-			list_id: LIST_ID,
-			list_name: "Example list",
-			visibility: "Private",
-			address: "1 Example Road",
-			lat: 41.01,
-			lng: 28.97,
-			note: "Window seat",
-			cid: CID,
-			place_key: "/g/exampleplace",
-		});
-	});
-
-	test("strips the response prefix and omits an empty note", () => {
-		const list = parseMapsList(listBody({ places: [place()], declared: 1 }), "Shared");
-		expect(list.places[0]?.metadata.note).toBeUndefined();
-		expect(list.places[0]?.metadata.visibility).toBe("Shared");
 	});
 
 	test("uses rounded coordinates when the place has no feature id", () => {
 		const listedId = "200000000000000000001";
 		const list = parseMapsList(
 			listBody({ places: [place({ cid: null, kg: null, listedId })], declared: 1 }),
-			"Private",
 		);
 		expect(list.places[0]?.originId).toBe(`${LIST_ID}:@41.01000,28.97000`);
 		expect(list.places[0]?.sourceUrl).toBe("https://www.google.com/maps/search/?api=1&query=41.01%2C28.97");
@@ -239,7 +216,6 @@ describe("Maps saved list parsing", () => {
 				places: [place({ name: "Old name", updated: 1_700_000_100 }), place({ name: "New name", updated: 1_700_000_200 })],
 				declared: 2,
 			}),
-			"Private",
 		);
 		expect(list.rows).toBe(2);
 		expect(list.places).toHaveLength(1);
@@ -256,13 +232,13 @@ describe("Maps saved list parsing", () => {
 		const south = place({ cid, name: "South", lat: 41.02, lng: 29.01, updated: 1_700_000_200 });
 		const moved = place({ cid, name: "North", lat: 41.0101, lng: 28.97, updated: 1_700_000_100 });
 		const missing = place({ cid, name: "North", lat: null, lng: null, updated: 1_700_000_100 });
-		const list = parseMapsList(listBody({ places: [north, south], declared: 2 }), "Private");
+		const list = parseMapsList(listBody({ places: [north, south], declared: 2 }));
 		expect(list.rows).toBe(2);
 		expect(list.places).toHaveLength(1);
 		expect(list.places[0]).toMatchObject({ originId: feature, name: "South" });
 		expect(listNeedsRemainder(list)).toBe(false);
 		for (const row of [north, south, moved, missing]) {
-			const alone = parseMapsList(listBody({ places: [row], declared: 1 }), "Private");
+			const alone = parseMapsList(listBody({ places: [row], declared: 1 }));
 			expect(alone.places[0]?.originId).toBe(feature);
 		}
 	});
@@ -270,34 +246,28 @@ describe("Maps saved list parsing", () => {
 	test("uses the knowledge-graph id when the feature id is absent", () => {
 		const list = parseMapsList(
 			listBody({ places: [place({ cid: null, lat: null, lng: null })], declared: 1 }),
-			"Private",
 		);
 		expect(list.places[0]?.originId).toBe(`${LIST_ID}:/g/exampleplace`);
 		expect(list.places[0]?.sourceUrl).toBe("https://www.google.com/maps/search/?api=1&query=Example%20Cafe");
-		expect(list.places[0]?.metadata.cid).toBeUndefined();
-		expect(list.places[0]?.metadata.lat).toBeUndefined();
 	});
 
 	test("keeps the same place on two lists as two items", () => {
-		const first = parseMapsList(listBody({ places: [place()], declared: 1 }), "Private");
-		const second = parseMapsList(listBody({ places: [place()], declared: 1, listId: OTHER_ID, name: "Other list" }), "Shared");
+		const first = parseMapsList(listBody({ places: [place()], declared: 1 }));
+		const second = parseMapsList(listBody({ places: [place()], declared: 1, listId: OTHER_ID, name: "Other list" }));
 		expect(first.places[0]?.originId).not.toBe(second.places[0]?.originId);
 	});
 
 	test("keeps a saved pin that Maps returned without a name", () => {
 		const namedByFeature = parseMapsList(
 			listBody({ places: [place({ name: "", note: "Window seat" })], declared: 1 }),
-			"Private",
 		);
 		expect(namedByFeature.places[0]).toMatchObject({
 			originId: `${LIST_ID}:${CID}`,
 			name: "Saved place",
-			note: "Window seat",
 			sourceUrl: `https://www.google.com/maps?cid=${CID}`,
 		});
 		const namedByCoordinate = parseMapsList(
 			listBody({ places: [place({ name: "  ", cid: null, kg: null, note: "" })], declared: 1 }),
-			"Private",
 		);
 		expect(namedByCoordinate.places[0]).toMatchObject({
 			originId: `${LIST_ID}:@41.01000,28.97000`,
@@ -306,14 +276,13 @@ describe("Maps saved list parsing", () => {
 	});
 
 	test("rejects a place row that cannot be identified", () => {
-		expect(() => parseMapsList(listBody({ places: [place({ cid: null, kg: null, lat: null, lng: null })], declared: 1 }), "Private")).toThrow(/without an id/);
-		expect(() => parseMapsList(listBody({ places: [place({ name: "", cid: null, kg: null, lat: null, lng: null })], declared: 1 }), "Private")).toThrow(/without an id/);
+		expect(() => parseMapsList(listBody({ places: [place({ cid: null, kg: null, lat: null, lng: null })], declared: 1 }))).toThrow(/without an id/);
+		expect(() => parseMapsList(listBody({ places: [place({ name: "", cid: null, kg: null, lat: null, lng: null })], declared: 1 }))).toThrow(/without an id/);
 		const repeated = parseMapsList(
 			listBody({
 				places: [place({ name: "First", lat: null, lng: null }), place({ name: "Second", lat: 41.2, lng: 29.1 })],
 				declared: 2,
 			}),
-			"Private",
 		);
 		expect(repeated.rows).toBe(2);
 		expect(repeated.places).toHaveLength(1);
@@ -323,7 +292,6 @@ describe("Maps saved list parsing", () => {
 	test("drops a list link that does not belong to the list", () => {
 		const list = parseMapsList(
 			listBody({ places: [place()], declared: 1, url: "https://www.google.com/maps/placelists/list/different1" }),
-			"Private",
 		);
 		expect(list.listUrl).toBeNull();
 	});
@@ -351,16 +319,16 @@ describe("Maps saved list parsing", () => {
 	});
 
 	test("reads list rows from the drawer text", () => {
-		expect(listRowFromText("★\nExample list\nPrivate·2 places")).toEqual({ name: "Example list", visibility: "Private", count: 2 });
-		expect(listRowFromText("Example list Private·2 places")).toEqual({ name: "Example list", visibility: "Private", count: 2 });
+		expect(listRowFromText("★\nExample list\nPrivate·2 places")).toEqual({ name: "Example list", count: 2 });
+		expect(listRowFromText("Example list Private·2 places")).toEqual({ name: "Example list", count: 2 });
 		expect(listRowFromText("Starred places\nPrivate")).toBeNull();
 		expect(listRowFromText("Example list Private")).toBeNull();
-		expect(listRowFromText("E&L Wedding\nShared·3 places")).toEqual({ name: "E&L Wedding", visibility: "Shared", count: 3 });
-		expect(listRowFromText("★\nSaved\nPrivate·1 place")).toEqual({ name: "Saved", visibility: "Private", count: 1 });
-		expect(listRowFromText("★ Saved\nPrivate·1 place")).toEqual({ name: "★ Saved", visibility: "Private", count: 1 });
+		expect(listRowFromText("E&L Wedding\nShared·3 places")).toEqual({ name: "E&L Wedding", count: 3 });
+		expect(listRowFromText("★\nSaved\nPrivate·1 place")).toEqual({ name: "Saved", count: 1 });
+		expect(listRowFromText("★ Saved\nPrivate·1 place")).toEqual({ name: "★ Saved", count: 1 });
 		for (const name of ["🍜 Food", "!Food", "★ Saved", "🍜"]) {
 			for (const value of [`★\n${name}\nPrivate·1 place`, `${name} Private·1 place`]) {
-				expect(listRowFromText(value)).toEqual({ name, visibility: "Private", count: 1 });
+				expect(listRowFromText(value)).toEqual({ name, count: 1 });
 			}
 		}
 		expect(listRowFromText("Private·2 places")).toBeNull();
@@ -368,9 +336,9 @@ describe("Maps saved list parsing", () => {
 	});
 
 	test("treats a full 500-place page with no declared length as incomplete", () => {
-		const complete = parseMapsList(listBody({ places: [place()], declared: 1 }), "Private");
+		const complete = parseMapsList(listBody({ places: [place()], declared: 1 }));
 		expect(listNeedsRemainder(complete)).toBe(false);
-		const short = parseMapsList(listBody({ places: [place()], declared: 2 }), "Private");
+		const short = parseMapsList(listBody({ places: [place()], declared: 2 }));
 		expect(listNeedsRemainder(short)).toBe(true);
 		expect(() => assertCompleteList(short)).toThrow('Maps list "Example list" returned 1 of 2 places');
 		const uncapped = { ...complete, declared: null, rows: 500 };
@@ -395,34 +363,6 @@ describe("Maps saved page reader", () => {
 			button("Saved places\nPrivate·1 places", "Saved places"),
 		]) as { hasSaved: boolean };
 		expect(listOnly.hasSaved).toBe(false);
-		const reveal = runPage(`(${mapsSavedPage.toString()})("reveal", ${JSON.stringify({ text: "★\nExample list\nPrivate·1 places" })})`);
-		expect(reveal).toEqual({ found: true });
-		let top = 0;
-		const scroller = {
-			scrollHeight: 800,
-			clientHeight: 200,
-			parentElement: null,
-			get scrollTop() {
-				return top;
-			},
-			set scrollTop(value: number) {
-				top = value;
-			},
-			getBoundingClientRect: () => ({ left: 80, top: 100, width: 300, height: 200 }),
-		};
-		const row = {
-			innerText: "Example list\nPrivate·1 places",
-			getAttribute: () => null,
-			scrollIntoView() {},
-			parentElement: scroller,
-			getBoundingClientRect: () => ({ left: 80, top: 500 - top, width: 300, height: 48 }),
-		};
-		const brought = runPage(`(${mapsSavedPage.toString()})("reveal", ${JSON.stringify({ text: row.innerText, occurrence: 1 })})`, [button(row.innerText), row]) as {
-			found: boolean;
-			inView: boolean;
-		};
-		expect(brought).toEqual({ found: true, inView: true, scrolled: true });
-		expect(top).toBeGreaterThan(0);
 		expect(() => runPage(`(${mapsSavedPage.toString()})("missing", {})`)).toThrow(/Unknown Maps page command/);
 		expect(runPage(`(${mapsSavedPage.toString()})("scrollLists", {})`)).toEqual({ scrolled: false, moved: false });
 	});

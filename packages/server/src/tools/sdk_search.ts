@@ -153,42 +153,32 @@ export const SdkSearchResultSchema = Type.Object({
 
 export type SdkSearchResult = Static<typeof SdkSearchResultSchema>;
 
-async function agentConfigBlanketDenied(
-	ctx: AccountToolContext,
-	action: WriteAction
-): Promise<boolean> {
-	if (!ctx.organizationId || (!ctx.agentId && !ctx.actingAutomationId)) {
-		return false;
-	}
+/** Paths hidden for this agent principal by agent_config blanket policy. */
+async function deniedAgentsSdkPaths(ctx: AccountToolContext): Promise<Set<string>> {
+	const denied = new Set<string>();
+	if (!ctx.organizationId || (!ctx.agentId && !ctx.actingAutomationId)) return denied;
 	const actor = await resolveActingPrincipal(getDb(), {
 		organizationId: ctx.organizationId,
 		userId: ctx.userId,
 		agentId: ctx.agentId,
 		sessionAutomationId: ctx.actingAutomationId ?? null,
 	});
-	if (actor.kind === "user") return false;
-	const effect = await resolveWriteEffect({
-		organizationId: ctx.organizationId,
-		resourceClass: "agent_config",
-		principalKind: actor.kind,
-		principalId: actor.id,
-		ownerAgentId: actor.ownerAgentId,
-		ownerResolved: actor.ownerResolved,
-		action,
-		targetAgentId: null,
-	});
-	return effect === "deny";
-}
-
-/** Paths hidden for this agent principal by agent_config blanket policy. */
-async function deniedAgentsSdkPaths(ctx: AccountToolContext): Promise<Set<string>> {
-	const denied = new Set<string>();
-	if (!ctx.agentId && !ctx.actingAutomationId) return denied;
+	if (actor.kind === "user") return denied;
 
 	const actions: WriteAction[] = ["read", "create", "update", "delete"];
 	const denyByAction = new Map<WriteAction, boolean>();
 	for (const action of actions) {
-		denyByAction.set(action, await agentConfigBlanketDenied(ctx, action));
+		const effect = await resolveWriteEffect({
+			organizationId: ctx.organizationId,
+			resourceClass: "agent_config",
+			principalKind: actor.kind,
+			principalId: actor.id,
+			ownerAgentId: actor.ownerAgentId,
+			ownerResolved: actor.ownerResolved,
+			action,
+			targetAgentId: null,
+		});
+		denyByAction.set(action, effect === "deny");
 	}
 	const allDenied = actions.every((a) => denyByAction.get(a));
 
@@ -202,16 +192,16 @@ async function deniedAgentsSdkPaths(ctx: AccountToolContext): Promise<Set<string
 	return denied;
 }
 
-async function catalogForCaller(
+function catalogForCaller(
 	ctx: AccountToolContext,
-	mode: SdkDiscoveryMode
-): Promise<Array<[string, MethodMetadata]>> {
+	mode: SdkDiscoveryMode,
+	policyDenied: Set<string>
+): Array<[string, MethodMetadata]> {
 	const callerMax = resolveSdkMaxAccessLevel(
 		ctx.memberRole,
 		ctx.scopes,
 		ctx.allowCrossOrg,
 	);
-	const policyDenied = await deniedAgentsSdkPaths(ctx);
 	return Object.entries(SDK_DISCOVERY_METADATA).filter(([path, meta]) => {
 		if (!sdkMethodVisible(meta.access, callerMax, mode)) return false;
 		if (policyDenied.has(path)) return false;
@@ -423,8 +413,8 @@ async function sdkMethodSearch(
 		.filter(Boolean);
 	const lower = normalizeQueryTerm(lookup);
 	const mode: SdkDiscoveryMode = args.mode ?? "full";
-	const catalog = await catalogForCaller(ctx, mode);
 	const policyDenied = await deniedAgentsSdkPaths(ctx);
+	const catalog = catalogForCaller(ctx, mode, policyDenied);
 	const callerMax = resolveSdkMaxAccessLevel(
 		ctx.memberRole,
 		ctx.scopes,
@@ -537,9 +527,7 @@ async function sdkMethodSearch(
 		// case-sensitive prefix match would misreport those as hidden.
 		const prefix = `${lower}.`;
 		const ns = catalog.filter(([p]) => p.toLowerCase().startsWith(prefix));
-		const topLevel = catalog.filter(([p]) => p.toLowerCase() === lower);
-		const combined = [...topLevel, ...ns];
-		if (combined.length === 0) {
+		if (ns.length === 0) {
 			const hiddenNs = Object.entries(SDK_DISCOVERY_METADATA).filter(([p]) =>
 				p.toLowerCase().startsWith(prefix)
 			);
@@ -563,14 +551,14 @@ async function sdkMethodSearch(
 				hiddenNamespaceNote = `${lower}.* exists (${hiddenNs.length} method(s), access: ${accessLabels}) but none are visible${mode === "read" ? " in mode='read'" : ""} at your tier. ${nextStep ?? ""}`.trim();
 			}
 		}
-		if (combined.length > 0) {
+		if (ns.length > 0) {
 			return {
 				query,
-				match_count: combined.length,
-				results: combined.slice(0, limit).map(([p, m]) => renderListLine(p, m)),
+				match_count: ns.length,
+				results: ns.slice(0, limit).map(([p, m]) => renderListLine(p, m)),
 				notes:
-					combined.length > limit
-						? `${combined.length - limit} more matches; raise \`limit\` or refine the query.`
+					ns.length > limit
+						? `${ns.length - limit} more matches; raise \`limit\` or refine the query.`
 						: mode === "read"
 							? "Showing query_sdk-safe methods only. Pass mode='full' for write/admin methods."
 							: undefined,
@@ -617,21 +605,11 @@ async function sdkMethodSearch(
 	}
 
 	if (matches.length === 0) {
-		// Connector intent-search is handled by the sdkSearchImpl wrapper, which
-		// merges live-connector hits ahead of these method results — so a
-		// zero-method query like "website" still returns the connector.
-		const hiddenExact = METADATA_BY_LOWER_PATH.get(lower);
-		const existsButHidden = hiddenExact
-			? hiddenMethodNote(hiddenExact[0], hiddenExact[1], mode, policyDenied, ctx)
-			: undefined;
 		return {
 			query,
 			match_count: 0,
 			results: [],
-			notes:
-				hiddenNamespaceNote ??
-				existsButHidden ??
-				noNameMatchNote(mode),
+			notes: hiddenNamespaceNote ?? noNameMatchNote(mode),
 		};
 	}
 

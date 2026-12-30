@@ -17,7 +17,7 @@ import type { ToolContext } from '../../../tools/registry';
 import * as workspaceGrants from '../../../auth/oauth/workspace-grants';
 import { ensureMcpSession, get, post, mcpRequest, mcpToolsCall } from '../../setup/test-helpers';
 import { cleanupTestDatabase } from '../../setup/test-db';
-import { addUserToOrganization, createTestAccessToken, createTestConnectorDefinition, createTestSession, createTestOAuthClient, createTestOrganization, createTestUser, seedSystemEntityTypes } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestAccessToken, createTestConnectorDefinition, createTestSession, createTestOAuthClient, createTestOrganization, createTestUser } from '../../setup/test-fixtures';
 
 describe('account MCP dispatch', () => {
   let auth: AuthContext;
@@ -26,7 +26,6 @@ describe('account MCP dispatch', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     first = await createTestOrganization({ slug: 'account-dispatch-first' });
     second = await createTestOrganization({ slug: 'account-dispatch-second' });
     const user = await createTestUser({ email: 'account-dispatch@example.test' });

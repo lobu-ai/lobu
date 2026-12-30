@@ -1,8 +1,7 @@
 import type { DestinationAudienceSource } from "@lobu/connector-sdk";
-import { getDb } from "../../db/client.js";
 import { orgContext } from "../../lobu/stores/org-context.js";
-import { PostgresSecretStore } from "../../lobu/stores/postgres-secret-store.js";
-import { resolveSecretValue, SecretStoreRegistry } from "../secrets/index.js";
+import { resolveSecretValue } from "../secrets/index.js";
+import { loadBotTokenRef, slackSecretStore } from "./slack-bot-token.js";
 import { createSlackWebApi } from "./slack-web.js";
 
 /**
@@ -18,22 +17,9 @@ export const slackDestinationAudienceSource: DestinationAudienceSource = {
   connectorKey: "slack",
   async destinationAudience(connection, channelId) {
     const { organizationId, connectionId } = connection;
-    const [row] = await getDb()<{ bot_token_ref: string | null }>`
-      SELECT COALESCE(config->>'botToken', config->'chatMetadata'->>'botToken') AS bot_token_ref
-      FROM connections
-      WHERE id = ${connectionId}
-        AND organization_id = ${organizationId}
-        AND connector_key = 'slack'
-        AND deleted_at IS NULL
-      LIMIT 1
-    `;
-    // Bot tokens are stored under the default (Postgres) scheme, as the gateway's store reads them.
-    const store = new PostgresSecretStore();
+    const tokenRef = await loadBotTokenRef(connectionId, organizationId);
     const botToken = await orgContext.run({ organizationId }, () =>
-      resolveSecretValue(
-        new SecretStoreRegistry(store, { secret: store }),
-        row?.bot_token_ref
-      )
+      resolveSecretValue(slackSecretStore(), tokenRef)
     );
     if (!botToken) throw new Error("Slack bot token is missing");
     const channel = await createSlackWebApi().conversationInfo(

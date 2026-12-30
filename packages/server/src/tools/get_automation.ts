@@ -1,5 +1,5 @@
 import { compileRunConnectionVisibility } from '../authz/connection-visibility';
-import { eventReadScopeFromToolContext } from '../authz/event-read-scope';
+import { eventReadScopeFromToolContext, eventReadSqlLiteral } from '../authz/event-read-scope';
 import { visibleAutomationReactions } from '../utils/automation-reactions';
 import { identityMemberIdsSql } from '../utils/entity-identity';
 import { resolveAutomationExecutor } from './admin/manage_automations/executors';
@@ -11,7 +11,7 @@ import { resolveAutomationExecutor } from './admin/manage_automations/executors'
  */
 
 import { type Static, Type } from '@sinclair/typebox';
-import { createDbClientFromEnv, type DbClient, getDb } from '../db/client';
+import { type DbClient, getDb } from '../db/client';
 import type { Env } from '../index';
 import type {
   AutomationTrigger,
@@ -303,10 +303,10 @@ export const getAutomation = withValidatedArgs(
 
 async function getAutomationImpl(
   args: GetAutomationArgs,
-  env: Env,
+  _env: Env,
   ctx: ToolContext
 ): Promise<GetAutomationResult> {
-  const pgSql = createDbClientFromEnv(env);
+  const pgSql = getDb();
   const sql = getDb();
   const baseUrl = getPublicWebUrl(ctx.requestUrl, ctx.baseUrl);
 
@@ -370,12 +370,7 @@ async function getAutomationImpl(
     return `$${params.length}`;
   };
 
-  if (args.automation_id) {
-    whereClauses.push(`iw.automation_id = ${addParam(args.automation_id)}`);
-  } else if (args.entity_id) {
-    whereClauses.push(`${addParam(args.entity_id)} = ANY(i.entity_ids)`);
-    whereClauses.push(`i.status = 'active'`);
-  }
+  whereClauses.push(`iw.automation_id = ${addParam(args.automation_id)}`);
 
   if (parsedSince) {
     whereClauses.push(`(iw.approved_input->>'window_end')::timestamptz >= ${addParam(parsedSince)}`);
@@ -385,7 +380,7 @@ async function getAutomationImpl(
     whereClauses.push(`(iw.approved_input->>'window_start')::timestamptz <= ${addParam(parsedUntil)}`);
   }
 
-  const whereClause = whereClauses.length > 0 ? whereClauses.join(' AND ') : '1=1';
+  const whereClause = whereClauses.join(' AND ');
 
   // Output sizes are measured by the outer select, over the page only: inside
   // the paged select Postgres would evaluate them before LIMIT, for every one
@@ -544,9 +539,8 @@ async function getAutomationImpl(
   const requestedVersion = args.template_version ?? null;
   const requestedVersionId = args.template_version_id ?? null;
   const namespacesLiteral = STANDARD_IDENTITY_NAMESPACES.map((n) => `'${n}'`).join(',');
-  const automationQueryPromise = args.automation_id
-    ? sql.unsafe(
-        `
+  const automationQueryPromise = sql.unsafe(
+    `
       SELECT
         i.id as automation_id,
         i.name,
@@ -613,20 +607,14 @@ async function getAutomationImpl(
                 LIMIT 1)
            )
        AND sv.automation_id = i.automation_group_id
-      ${buildLatestAutomationRunJoinSql('i', 'wr')}
+      ${buildLatestAutomationRunJoinSql(read, 'i', 'wr')}
       WHERE i.id = $1
     `,
-        [args.automation_id, requestedVersion, requestedVersionId]
-      )
-    : null;
-
-  logger.info(
-    { runIds, includeClassificationSummary },
-    '[get_automation] Checking classification stats'
+    [args.automation_id, requestedVersion, requestedVersionId]
   );
+
   if (runIds.length > 0 && includeClassificationSummary) {
     try {
-      logger.info({ runCount: runIds.length }, '[get_automation] Fetching classification stats');
       const statsResult = await sql.unsafe(
         `
         SELECT
@@ -645,10 +633,6 @@ async function getAutomationImpl(
         runIds
       );
 
-      logger.info(
-        { statsResultCount: statsResult.length },
-        '[get_automation] Got classification stats'
-      );
       for (const row of statsResult as unknown as ClassificationStatsRow[]) {
         const runId = ensureNumber(row.run_id);
         let runStats = classificationStatsMap.get(runId);
@@ -661,13 +645,6 @@ async function getAutomationImpl(
         }
         runStats[row.classifier_slug][row.value] = row.count;
       }
-      logger.info(
-        {
-          mapSize: classificationStatsMap.size,
-          mapKeys: Array.from(classificationStatsMap.keys()),
-        },
-        '[get_automation] Classification stats map built'
-      );
     } catch (error) {
       // Log but don't fail if classification stats query fails
       logger.warn({ error, runIds }, '[get_automation] Failed to fetch classification stats');
@@ -678,11 +655,8 @@ async function getAutomationImpl(
   // Step 4.6: Await automation details (query fired before classification stats)
   // ============================================
 
-  let automationRow: AutomationQueryRow | null = null;
-  if (automationQueryPromise) {
-    const automationQuery = await automationQueryPromise;
-    automationRow = automationQuery.length > 0 ? (automationQuery[0] as unknown as AutomationQueryRow) : null;
-  }
+  const [firstAutomationRow] = await automationQueryPromise;
+  const automationRow = (firstAutomationRow as unknown as AutomationQueryRow | undefined) ?? null;
 
   // ============================================
   // Step 5: Format results
@@ -729,7 +703,7 @@ async function getAutomationImpl(
 
   let automationMetadata: AutomationMetadata | undefined;
 
-  if (args.automation_id && automationRow) {
+  if (automationRow) {
     const pinnedVersion = automationRow.version;
 
     // The selected version row (prompt/schema/template) was folded into the
@@ -874,7 +848,7 @@ async function getAutomationImpl(
 
   let pendingAnalysis: PendingAnalysis | undefined;
 
-  if (args.automation_id && automationRow) {
+  if (automationRow) {
     const automationEntityIds = parseBigintArray(automationRow.entity_ids);
     const automationEntityId = automationEntityIds[0] ?? 0;
 
@@ -902,8 +876,10 @@ async function getAutomationImpl(
       scopes: entityScopes,
       baseParamIndex: 1,
     });
-    const entityScopeCondition = entityLinkAutomationScoped.sql;
-    const entityScopeOnlyCondition = entityLinkOnly.sql;
+    // Count what the caller can open.
+    const readable = eventReadSqlLiteral(read, 'f');
+    const entityScopeCondition = `${entityLinkAutomationScoped.sql} ${readable}`;
+    const entityScopeOnlyCondition = `${entityLinkOnly.sql} ${readable}`;
     const entityLinkParams = entityLinkAutomationScoped.params;
     const entityLinkOnlyParams = entityLinkOnly.params;
 
@@ -950,7 +926,7 @@ async function getAutomationImpl(
         SELECT 1
         FROM current_event_records f
         WHERE ${entityScopeCondition}
-          ${occurredAtBound ? `AND ${occurredAtBound}` : ''}
+          AND ${occurredAtBound}
           AND ${notInWindowClause}
         LIMIT ${UNPROCESSED_COUNT_CAP}
       ) capped`,
@@ -963,7 +939,7 @@ async function getAutomationImpl(
             `SELECT DATE_TRUNC('month', f.occurred_at) as month, COUNT(*) as total
               FROM current_event_records f
               WHERE ${entityScopeOnlyCondition}
-                ${occurredAtBoundNoAutomation ? `AND ${occurredAtBoundNoAutomation}` : ''}
+                AND ${occurredAtBoundNoAutomation}
               GROUP BY DATE_TRUNC('month', f.occurred_at)
               ORDER BY month`,
             noAutomationParams
@@ -973,7 +949,7 @@ async function getAutomationImpl(
               FROM current_event_records f
               JOIN automation_run_events iwc ON f.id = iwc.event_id
               WHERE ${entityScopeCondition}
-                ${occurredAtBound ? `AND ${occurredAtBound}` : ''}
+                AND ${occurredAtBound}
                 AND iwc.automation_id = $1
               GROUP BY DATE_TRUNC('month', f.occurred_at)`,
             automationScopedParams
@@ -1091,7 +1067,7 @@ async function getAutomationImpl(
       total: totalCount,
     },
     metadata: {
-      query_type: args.automation_id ? 'specific' : 'all_for_entity',
+      query_type: 'specific',
       date_range: {
         content_since: parsedSince || null,
         content_until: parsedUntil || null,

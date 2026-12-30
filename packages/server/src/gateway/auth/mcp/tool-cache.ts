@@ -1,7 +1,4 @@
-import { createLogger } from "@lobu/core";
 import { getOrgId } from "../../../lobu/stores/org-context.js";
-
-const logger = createLogger("mcp-tool-cache");
 
 export interface McpTool {
   name: string;
@@ -37,19 +34,7 @@ interface CacheEntry {
 export class McpToolCache {
   private readonly entries = new Map<string, CacheEntry>();
 
-  get(mcpId: string, agentId?: string): McpTool[] | null {
-    const info = this.getServerInfo(mcpId, agentId);
-    return info ? info.tools : null;
-  }
-
-  set(mcpId: string, tools: McpTool[], agentId?: string): void {
-    this.setServerInfo(mcpId, { tools }, agentId);
-  }
-
-  getServerInfo(
-    mcpId: string,
-    agentId?: string
-  ): CachedMcpServer | null {
+  getServerInfo(mcpId: string, agentId: string): CachedMcpServer | null {
     const key = this.buildKey(mcpId, agentId);
     const entry = this.entries.get(key);
     if (!entry) return null;
@@ -63,25 +48,12 @@ export class McpToolCache {
   setServerInfo(
     mcpId: string,
     info: CachedMcpServer,
-    agentId?: string
+    agentId: string
   ): void {
-    const key = this.buildKey(mcpId, agentId);
-    try {
-      this.entries.set(key, {
-        info,
-        expiresAt: Date.now() + CACHE_TTL_MS,
-      });
-    } catch (error) {
-      logger.error("Failed to write tool cache", { key, error });
-    }
-  }
-
-  getInstructions(
-    mcpId: string,
-    agentId?: string
-  ): string | undefined {
-    const info = this.getServerInfo(mcpId, agentId);
-    return info?.instructions;
+    this.entries.set(this.buildKey(mcpId, agentId), {
+      info,
+      expiresAt: Date.now() + CACHE_TTL_MS,
+    });
   }
 
   /**
@@ -94,11 +66,7 @@ export class McpToolCache {
    * rather than threading it through every signature (which could be forgotten
    * at a call site).
    */
-  private buildKey(mcpId: string, agentId?: string): string {
-    const orgId = getOrgId();
-    if (agentId) {
-      return `mcp:tools:${orgId}:${agentId}:${mcpId}`;
-    }
-    return `mcp:tools:${orgId}:${mcpId}`;
+  private buildKey(mcpId: string, agentId: string): string {
+    return `mcp:tools:${getOrgId()}:${agentId}:${mcpId}`;
   }
 }

@@ -46,6 +46,16 @@ export type AutomationEditArgs<Action extends AutomationEditAction> = Pick<
   'action' | 'automation_id' | AutomationEditField<Action>
 >;
 
+/**
+ * `create_version` fields written to the Automation itself, never to the version
+ * row. A draft (`set_as_current: false`) leaves the Automation alone and nothing
+ * activates it later, so it has nowhere to keep them.
+ */
+const CURRENT_VERSION_FIELDS: readonly string[] = [
+  'sources',
+  'triggers',
+] satisfies AutomationEditField<'create_version'>[];
+
 /** Where a refused field belongs when it is not a field of the other edit action. */
 const OTHER_FIELD_HOMES: Partial<Record<keyof ManageAutomationsArgs, string>> = {
   reaction_script: "use action: 'set_reaction_script'",
@@ -84,6 +94,14 @@ export function assertAutomationEditFields(args: ManageAutomationsArgs): void {
     throw new ToolUserError(
       `${action} does not apply ${explained.join(', ')}, so nothing was changed. ${action} applies only: ${applied.join(', ')}.`
     );
+  }
+  if (action === 'create_version' && args.set_as_current === false) {
+    const dropped = passed.filter((field) => CURRENT_VERSION_FIELDS.includes(field));
+    if (dropped.length > 0) {
+      throw new ToolUserError(
+        `create_version with set_as_current: false does not apply ${dropped.map((field) => `'${field}'`).join(', ')}, so nothing was changed. ${CURRENT_VERSION_FIELDS.join(' and ')} apply only when the version becomes current: omit them, or publish with set_as_current: true.`
+      );
+    }
   }
   if (action === 'update' && passed.length === 0) {
     throw new ToolUserError(

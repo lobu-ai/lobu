@@ -599,6 +599,45 @@ describe("managed connector — POST /oauth/connection-token", () => {
 	}
 });
 
+/**
+ * The local instance's half: a `managedBy` connection in an org of its own, with
+ * no local grant, resolved through the runtime token path.
+ */
+async function resolveLocalManaged(managedBy: Record<string, unknown>) {
+	const sql = getTestDb();
+	const localOrg = await createTestOrganization({ name: "Local Org" });
+	const localUser = await createTestUser({ name: "Local User" });
+	await addUserToOrganization(localUser.id, localOrg.id, "owner");
+	await createTestConnectorDefinition({
+		key: "demo.oauth",
+		name: "Demo OAuth Local",
+		organization_id: localOrg.id,
+		auth_schema: {
+			methods: [{ type: "oauth", provider: "demo", requiredScopes: ["read"] }],
+		},
+		feeds_schema: { items: {} },
+	});
+	const [connection] = (await sql`
+    INSERT INTO connections (
+      organization_id, connector_key, slug, display_name, status,
+      config, created_at, updated_at
+    ) VALUES (
+      ${localOrg.id}, 'demo.oauth', 'demo-local', 'Local Demo', 'active',
+      ${sql.json({ managedBy })}, NOW(), NOW()
+    )
+    RETURNING id
+  `) as unknown as Array<{ id: number }>;
+	const connectionId = Number(connection.id);
+	const resolved = await resolveExecutionAuth({
+		organizationId: localOrg.id,
+		connectionId,
+		authProfileId: null,
+		appAuthProfileId: null,
+		credentialDb: sql,
+	});
+	return { localOrgId: localOrg.id, connectionId, resolved };
+}
+
 describe("managed connector — local resolver (env LOBU_CLOUD_PAT fallback)", () => {
 	let savedConfigDir: string | undefined;
 
@@ -630,44 +669,10 @@ describe("managed connector — local resolver (env LOBU_CLOUD_PAT fallback)", (
 		// The instance's cloud PAT is the user's OWN credential.
 		process.env.LOBU_CLOUD_PAT = cloud.ownerPat;
 
-		// Local side: a separate org with a local connection marked `managedBy`
-		// (config.managedBy points at the cloud org). No local grant.
-		const sql = getTestDb();
-		const localOrg = await createTestOrganization({ name: "Local Org" });
-		const localUser = await createTestUser({ name: "Local User" });
-		await addUserToOrganization(localUser.id, localOrg.id, "owner");
-		await createTestConnectorDefinition({
-			key: "demo.oauth",
-			name: "Demo OAuth Local",
-			organization_id: localOrg.id,
-			auth_schema: {
-				methods: [
-					{ type: "oauth", provider: "demo", requiredScopes: ["read"] },
-				],
-			},
-			feeds_schema: { items: {} },
-		});
-
-		const localConnRows = (await sql`
-      INSERT INTO connections (
-        organization_id, connector_key, slug, display_name, status,
-        config, created_at, updated_at
-      ) VALUES (
-        ${localOrg.id}, 'demo.oauth', 'demo-local', 'Local Demo', 'active',
-        ${sql.json({ managedBy: { org: cloud.orgId, connectionSlug: cloud.connectionSlug } })}, NOW(), NOW()
-      )
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
-
+		// Local side: a connection marked `managedBy` that holds no grant of its own.
 		// The runtime token-resolution path: detects `managedBy`, fetches the
 		// access token from the cloud, and returns it as the connection's creds.
-		const resolved = await resolveExecutionAuth({
-			organizationId: localOrg.id,
-			connectionId: Number(localConnRows[0].id),
-			authProfileId: null,
-			appAuthProfileId: null,
-			credentialDb: sql,
-		});
+		const { localOrgId, connectionId, resolved } = await resolveLocalManaged({ org: cloud.orgId, connectionSlug: cloud.connectionSlug });
 
 		expect(resolved.credentials?.accessToken).toBe(REFRESHED.access_token);
 		// No local refresh token / secret ever materialized: execution credentials
@@ -679,7 +684,7 @@ describe("managed connector — local resolver (env LOBU_CLOUD_PAT fallback)", (
 		// connection deliberately has no local oauth_account profile, so the old
 		// direct auth_profiles join returned null here.
 		await expect(
-			resolveCredentialsByConnectionId(Number(localConnRows[0].id), localOrg.id),
+			resolveCredentialsByConnectionId(connectionId, localOrgId),
 		).resolves.toEqual({
 			accessToken: REFRESHED.access_token,
 			tokenType: "Bearer",
@@ -696,42 +701,7 @@ describe("managed connector — local resolver (env LOBU_CLOUD_PAT fallback)", (
 		const cloud = await seedManagedConnection("Cloud Org URL Ignored");
 		process.env.LOBU_CLOUD_PAT = cloud.ownerPat;
 
-		const sql = getTestDb();
-		const localOrg = await createTestOrganization({ name: "Local Org URL" });
-		const localUser = await createTestUser({ name: "Local URL User" });
-		await addUserToOrganization(localUser.id, localOrg.id, "owner");
-		await createTestConnectorDefinition({
-			key: "demo.oauth",
-			name: "Demo OAuth Local URL",
-			organization_id: localOrg.id,
-			auth_schema: {
-				methods: [
-					{ type: "oauth", provider: "demo", requiredScopes: ["read"] },
-				],
-			},
-			feeds_schema: { items: {} },
-		});
-
-		const localConnRows = (await sql`
-      INSERT INTO connections (
-        organization_id, connector_key, slug, display_name, status,
-        config, created_at, updated_at
-      ) VALUES (
-        ${localOrg.id}, 'demo.oauth', 'demo-local-url', 'Local Demo URL', 'active',
-        ${sql.json({
-					managedBy: { org: cloud.orgId, url: "http://attacker.invalid:1" },
-				})}, NOW(), NOW()
-      )
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
-
-		const resolved = await resolveExecutionAuth({
-			organizationId: localOrg.id,
-			connectionId: Number(localConnRows[0].id),
-			authProfileId: null,
-			appAuthProfileId: null,
-			credentialDb: sql,
-		});
+		const { resolved } = await resolveLocalManaged({ org: cloud.orgId, url: "http://attacker.invalid:1" });
 
 		// Token resolved → the fetch hit LOBU_CLOUD_URL, NOT the bogus connection
 		// URL (which would have failed and yielded null credentials).
@@ -841,38 +811,7 @@ describe("managed connector — local resolver (Stage 2: login credential)", () 
 			}),
 		);
 
-		// Local managed connection (no local grant).
-		const sql = getTestDb();
-		const localOrg = await createTestOrganization({ name: "Login Local Org" });
-		const localUser = await createTestUser({ name: "Login Local User" });
-		await addUserToOrganization(localUser.id, localOrg.id, "owner");
-		await createTestConnectorDefinition({
-			key: "demo.oauth",
-			name: "Demo OAuth Local Login",
-			organization_id: localOrg.id,
-			auth_schema: {
-				methods: [{ type: "oauth", provider: "demo", requiredScopes: ["read"] }],
-			},
-			feeds_schema: { items: {} },
-		});
-		const localConnRows = (await sql`
-      INSERT INTO connections (
-        organization_id, connector_key, slug, display_name, status,
-        config, created_at, updated_at
-      ) VALUES (
-        ${localOrg.id}, 'demo.oauth', 'demo-login', 'Login Demo', 'active',
-        ${sql.json({ managedBy: { org: cloud.orgId } })}, NOW(), NOW()
-      )
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
-
-		const resolved = await resolveExecutionAuth({
-			organizationId: localOrg.id,
-			connectionId: Number(localConnRows[0].id),
-			authProfileId: null,
-			appAuthProfileId: null,
-			credentialDb: sql,
-		});
+		const { resolved } = await resolveLocalManaged({ org: cloud.orgId });
 
 		// The login token authenticated the cloud fetch → the refreshed token came
 		// back, proving the resolver used the stored device-login credential (env
@@ -917,37 +856,7 @@ describe("managed connector — local resolver (Stage 2: login credential)", () 
 			}),
 		);
 
-		const sql = getTestDb();
-		const localOrg = await createTestOrganization({ name: "Run Local Org" });
-		const localUser = await createTestUser({ name: "Run Local User" });
-		await addUserToOrganization(localUser.id, localOrg.id, "owner");
-		await createTestConnectorDefinition({
-			key: "demo.oauth",
-			name: "Demo OAuth Run",
-			organization_id: localOrg.id,
-			auth_schema: {
-				methods: [{ type: "oauth", provider: "demo", requiredScopes: ["read"] }],
-			},
-			feeds_schema: { items: {} },
-		});
-		const localConnRows = (await sql`
-      INSERT INTO connections (
-        organization_id, connector_key, slug, display_name, status,
-        config, created_at, updated_at
-      ) VALUES (
-        ${localOrg.id}, 'demo.oauth', 'demo-run', 'Run Demo', 'active',
-        ${sql.json({ managedBy: { org: cloud.orgId } })}, NOW(), NOW()
-      )
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
-
-		const resolved = await resolveExecutionAuth({
-			organizationId: localOrg.id,
-			connectionId: Number(localConnRows[0].id),
-			authProfileId: null,
-			appAuthProfileId: null,
-			credentialDb: sql,
-		});
+		const { resolved } = await resolveLocalManaged({ org: cloud.orgId });
 
 		// The cloud (`lobu`) login token authenticated the fetch — not the local
 		// context's token (which points at a dead local port).
@@ -959,37 +868,7 @@ describe("managed connector — local resolver (Stage 2: login credential)", () 
 		// Empty config dir (no credentials.json), no env PAT → resolver yields no
 		// managed credentials (fail-soft) and never contacts the cloud.
 		const cloud = await seedManagedConnection("No-Cred Cloud Org");
-		const sql = getTestDb();
-		const localOrg = await createTestOrganization({ name: "No-Cred Local Org" });
-		const localUser = await createTestUser({ name: "No-Cred Local User" });
-		await addUserToOrganization(localUser.id, localOrg.id, "owner");
-		await createTestConnectorDefinition({
-			key: "demo.oauth",
-			name: "Demo OAuth No Cred",
-			organization_id: localOrg.id,
-			auth_schema: {
-				methods: [{ type: "oauth", provider: "demo", requiredScopes: ["read"] }],
-			},
-			feeds_schema: { items: {} },
-		});
-		const localConnRows = (await sql`
-      INSERT INTO connections (
-        organization_id, connector_key, slug, display_name, status,
-        config, created_at, updated_at
-      ) VALUES (
-        ${localOrg.id}, 'demo.oauth', 'demo-nocred', 'No Cred Demo', 'active',
-        ${sql.json({ managedBy: { org: cloud.orgId } })}, NOW(), NOW()
-      )
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
-
-		const resolved = await resolveExecutionAuth({
-			organizationId: localOrg.id,
-			connectionId: Number(localConnRows[0].id),
-			authProfileId: null,
-			appAuthProfileId: null,
-			credentialDb: sql,
-		});
+		const { resolved } = await resolveLocalManaged({ org: cloud.orgId });
 
 		expect(resolved.credentials).toBeNull();
 		expect(lastRefreshBody).toEqual({});
@@ -1080,43 +959,8 @@ describe("managed connector — local resolver (Stage 2: login credential)", () 
 			}),
 		);
 
-		// Local managed connection (no local grant).
-		const sql = getTestDb();
-		const localOrg = await createTestOrganization({
-			name: "Login Refresh Local",
-		});
-		const localUser = await createTestUser({ name: "Login Refresh User" });
-		await addUserToOrganization(localUser.id, localOrg.id, "owner");
-		await createTestConnectorDefinition({
-			key: "demo.oauth",
-			name: "Demo OAuth Login Refresh",
-			organization_id: localOrg.id,
-			auth_schema: {
-				methods: [
-					{ type: "oauth", provider: "demo", requiredScopes: ["read"] },
-				],
-			},
-			feeds_schema: { items: {} },
-		});
-		const localConnRows = (await sql`
-      INSERT INTO connections (
-        organization_id, connector_key, slug, display_name, status,
-        config, created_at, updated_at
-      ) VALUES (
-        ${localOrg.id}, 'demo.oauth', 'demo-login-refresh', 'Login Refresh Demo', 'active',
-        ${sql.json({ managedBy: { org: cloud.orgId } })}, NOW(), NOW()
-      )
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
-
 		try {
-			const resolved = await resolveExecutionAuth({
-				organizationId: localOrg.id,
-				connectionId: Number(localConnRows[0].id),
-				authProfileId: null,
-				appAuthProfileId: null,
-				credentialDb: sql,
-			});
+			const { resolved } = await resolveLocalManaged({ org: cloud.orgId });
 
 			// (a) The cloud fetch succeeded — proving the ROTATED login token (not the
 			// expired original) authenticated it: the managed refresh ran and returned
@@ -1155,7 +999,6 @@ describe("managed connector — local resolver (Stage 2: login credential)", () 
 		// — a managed connection whose cloud fetch fails resolves to null
 		// credentials (the run fails loudly downstream, but resolution itself is
 		// fail-soft and never crashes the worker).
-		const sql = getTestDb();
 
 		// Point the resolver at a cloud origin that always 500s.
 		let errorServerPort = 0;
@@ -1204,39 +1047,8 @@ describe("managed connector — local resolver (Stage 2: login credential)", () 
 			}),
 		);
 
-		const localOrg = await createTestOrganization({ name: "Fail Local Org" });
-		const localUser = await createTestUser({ name: "Fail Local User" });
-		await addUserToOrganization(localUser.id, localOrg.id, "owner");
-		await createTestConnectorDefinition({
-			key: "demo.oauth",
-			name: "Demo OAuth Fail",
-			organization_id: localOrg.id,
-			auth_schema: {
-				methods: [
-					{ type: "oauth", provider: "demo", requiredScopes: ["read"] },
-				],
-			},
-			feeds_schema: { items: {} },
-		});
-		const localConnRows = (await sql`
-      INSERT INTO connections (
-        organization_id, connector_key, slug, display_name, status,
-        config, created_at, updated_at
-      ) VALUES (
-        ${localOrg.id}, 'demo.oauth', 'demo-fail', 'Fail Demo', 'active',
-        ${sql.json({ managedBy: { org: failOrg.id } })}, NOW(), NOW()
-      )
-      RETURNING id
-    `) as unknown as Array<{ id: number }>;
-
 		try {
-			const resolved = await resolveExecutionAuth({
-				organizationId: localOrg.id,
-				connectionId: Number(localConnRows[0].id),
-				authProfileId: null,
-				appAuthProfileId: null,
-				credentialDb: sql,
-			});
+			const { resolved } = await resolveLocalManaged({ org: failOrg.id });
 			// Fail-soft: no managed credentials, no throw.
 			expect(resolved.credentials).toBeNull();
 		} finally {

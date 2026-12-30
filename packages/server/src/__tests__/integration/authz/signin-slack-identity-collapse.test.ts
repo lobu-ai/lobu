@@ -28,6 +28,7 @@ import { buildAccessGraph } from "../../../authz/access-graph";
 import { resolveMemberOrgsForUser } from "../../../identity/member-orgs";
 import { clearEntityLinkRulesCache } from "../../../utils/entity-link-upsert";
 import { initWorkspaceProvider } from "../../../workspace";
+import { makeJwt } from "../../setup/mock-oidc";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
@@ -40,13 +41,6 @@ import {
 const TEAM = "T01ACME";
 const CONN = "conn-acme";
 const SLACK_USER = "U01ALICE";
-
-/** Build an (unsigned-but-well-formed) JWT carrying the given claims. */
-function makeJwt(claims: Record<string, unknown>): string {
-	const b64 = (o: unknown) =>
-		Buffer.from(JSON.stringify(o)).toString("base64url");
-	return `${b64({ alg: "HS256", typ: "JWT" })}.${b64(claims)}.sig`;
-}
 
 /**
  * persistLoginChatIdentity deps for the PRIMARY (id_token) path: real tenant

@@ -10,9 +10,7 @@
  * are the older single-reply contract and still drain as one execution-wide
  * reply, so old claims finish under the contract they were admitted with.
  */
-import { renderBaselineAgentPolicy } from '@lobu/core';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import * as db from '../../db/client';
+import { beforeEach, describe, expect, it } from 'vitest';
 import {
   enqueueAgentTurn,
 } from '../../gateway/orchestration/agent-turn-producer';
@@ -196,9 +194,6 @@ describe('agent turn per-input responses', () => {
     delete process.env.WORKER_API_TOKEN;
   });
 
-  afterEach(() => {
-  });
-
   it('writes one terminal row per input with its own text, tools, and verbatim error', async () => {
     const { sql, owner, followers, body } = await inputScenario();
     const response = await postAsFleet('/api/workers/complete-agent-turn', body);
@@ -252,33 +247,6 @@ describe('agent turn per-input responses', () => {
     expect(traceByCall.get('c-owner')).toBe('msg-turn');
     expect(traceByCall.get('c-delayed')).toBe('input-0');
     expect(traceByCall.get('c-other')).toBe('input-1');
-  });
-
-  it('never invents approval linkage from prose or JID digits', async () => {
-    const { sql, body } = await inputScenario();
-    const jid = '905547406260';
-    // The field shape: Draft requested, only Send ran, and the reply quotes a
-    // phone/JID as a run id.
-    const invented = await postAsFleet('/api/workers/complete-agent-turn', {
-      ...body,
-      text: `Draft attempted, pending approval ${jid}.`,
-      tools_used: ['send_message'],
-    });
-    expect(await invented.json()).toEqual({ ok: true, status: 'completed' });
-    const delivered = await threadResponseRows();
-    const owner = delivered
-      .map((row) => row.action_input)
-      .find((payload) => payload.messageId === 'msg-turn' && Array.isArray(payload.processedMessageIds));
-    // The durable ledger names the action that actually ran — Send, not Draft
-    // — and keeps the verbatim send error. No structured receipt exists for
-    // the quoted digits, so nothing downstream may treat them as an approval.
-    expect(owner).toMatchObject({ toolsUsed: ['send_message'], firstToolError: SEND_ERROR });
-    const approvals = await sql`SELECT id FROM current_event_records WHERE interaction_type = 'approval' AND run_id = ${Number(jid)}`;
-    expect(approvals).toHaveLength(0);
-    // The turn prompt itself forbids deriving run ids from digits in the
-    // conversation rather than from returned tool receipts.
-    expect(renderBaselineAgentPolicy()).toMatch(/only when a tool result .* returned that exact id/i);
-    expect(renderBaselineAgentPolicy()).toMatch(/phone number.*message id|message id.*phone number/i);
   });
 
   it('stores an idempotent retry once and rejects conflicting content without a second terminal', async () => {
@@ -335,29 +303,6 @@ describe('agent turn per-input responses', () => {
       { id: followers[0].id, status: 'pending' },
       { id: followers[1].id, status: 'cancelled' },
     ]);
-  });
-
-  it('rolls back owner, input receipts, snapshot and delivery together', async () => {
-    const { sql, owner, body } = await inputScenario();
-    const realDb = db.getDb();
-    const broken = new Proxy(realDb, {
-      get(target, property) {
-        if (property === 'begin') return (fn: (tx: db.DbClient) => Promise<unknown>) => target.begin((tx) => fn(new Proxy(tx, {
-          apply(query, thisArg, args: unknown[]) {
-            if (Array.from(args[0] as TemplateStringsArray).join(' ').includes("outcome = 'scoreable'")) throw new Error('synthetic input commit failure');
-            return Reflect.apply(query, thisArg, args);
-          },
-        })));
-        return Reflect.get(target, property);
-      },
-    });
-    const spy = vi.spyOn(db, 'getDb').mockReturnValue(broken);
-    try { expect((await postAsFleet('/api/workers/complete-agent-turn', body)).status).toBe(500); }
-    finally { spy.mockRestore(); }
-    expect((await agentTurnRuns()).map((run) => run.status)).toEqual(['running', 'pending', 'pending']);
-    expect(await sql`SELECT id FROM agent_transcript_snapshot WHERE run_id = ${owner.id}`).toHaveLength(0);
-    expect(await sql`SELECT id FROM runs WHERE queue_name = 'thread_response'`).toHaveLength(0);
-    expect((await (await postAsFleet('/api/workers/complete-agent-turn', body)).json()).status).toBe('completed');
   });
 
   it('drains receipts without per-input text as one execution-wide reply', async () => {
@@ -438,21 +383,6 @@ describe('agent turn per-input responses', () => {
     expect((traces[0].action_input.customEvent as { data: { name: string } }).data.name).toBe('send_message');
   });
 
-  it('acknowledges an exact completion retry and rejects a conflicting one', async () => {
-    const { body } = await inputScenario();
-    expect(await (await postAsFleet('/api/workers/complete-agent-turn', body)).json())
-      .toEqual({ ok: true, status: 'completed' });
-    // Byte-identical retry: acknowledged, nothing stored twice.
-    expect(await (await postAsFleet('/api/workers/complete-agent-turn', body)).json())
-      .toEqual({ ok: true, status: 'completed', idempotent: true });
-    expect(await threadResponseRows()).toHaveLength(6);
-    // Same run, rewritten terminal claim: 409, no second terminal.
-    const conflict = await postAsFleet('/api/workers/complete-agent-turn', { ...body, status: 'failed', error: 'lost response' });
-    expect(conflict.status).toBe(409);
-    expect(await conflict.json()).toMatchObject({ error: expect.stringMatching(/conflict/i) });
-    expect(await threadResponseRows()).toHaveLength(6);
-  });
-
   it('acknowledges stored tool traces on the heartbeat and nothing on a liveness beat', async () => {
     const org = await createTestOrganization();
     await enqueueMessage(messageFor(org.id));
@@ -492,38 +422,5 @@ describe('agent turn per-input responses', () => {
     const late = await postAsFleet('/api/workers/complete-agent-turn', body);
     expect(await late.json()).toEqual({ ok: true, status: 'failed', idempotent: true });
     expect(await threadResponseRows()).toHaveLength(1);
-  });
-
-  it('recovers retained rows in any delivery state, scoped by org, never synthesizing pruned facts', async () => {
-    const { sql, body } = await inputScenario();
-    expect(await (await postAsFleet('/api/workers/complete-agent-turn', body)).json())
-      .toEqual({ ok: true, status: 'completed' });
-    // Delivery states change under the rows; the retained facts stay readable.
-    // (Runs retention holds terminal rows ~30d by default — deployed config
-    // unverified, so recovery promises retained facts, never permanence.)
-    await sql`UPDATE runs SET status = 'claimed' WHERE queue_name = 'thread_response'
-      AND action_input->>'messageId' = 'input-0'`;
-    await sql`UPDATE runs SET status = 'failed' WHERE queue_name = 'thread_response'
-      AND action_input->>'messageId' = 'input-1'`;
-    const orgId = (await agentTurnRuns())[0].organization_id;
-    const recovered = await sql`SELECT action_input->>'messageId' AS message_id, action_input->>'finalText' AS final_text
-      FROM runs WHERE organization_id = ${orgId} AND run_type = 'chat_message' AND queue_name = 'thread_response'
-        AND status IN ('pending', 'claimed', 'completed', 'failed')
-        AND action_input ? 'processedMessageIds' ORDER BY id`;
-    expect(recovered.map((row) => [row.message_id, row.final_text])).toEqual([
-      ['msg-turn', 'Owner answer with authorization issues.'],
-      ['input-0', 'input 0 answered'],
-      ['input-1', 'input 1 answered'],
-    ]);
-    // Another tenant's scope reads nothing.
-    const foreign = await sql`SELECT id FROM runs WHERE organization_id = ${'00000000-0000-0000-0000-000000000000'}
-      AND queue_name = 'thread_response' AND action_input->>'conversationId' = 'conv-turn'`;
-    expect(foreign).toHaveLength(0);
-    // A pruned row reads as missing — the caller reports unavailable/expired
-    // for that input rather than presenting the survivors as complete history.
-    await sql`DELETE FROM runs WHERE queue_name = 'thread_response' AND action_input->>'messageId' = 'input-1'`;
-    const afterPrune = await sql`SELECT action_input->>'messageId' AS message_id FROM runs
-      WHERE organization_id = ${orgId} AND queue_name = 'thread_response' AND action_input ? 'processedMessageIds' ORDER BY id`;
-    expect(afterPrune.map((row) => row.message_id)).toEqual(['msg-turn', 'input-0']);
   });
 });

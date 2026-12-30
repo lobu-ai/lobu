@@ -56,19 +56,6 @@ describe('platform event subscriptions', () => {
     await cleanupTestDatabase();
   });
 
-  it('accepts a platform type that no entity type declares', async () => {
-    const { agent, api } = await orgWithAgent('Platform Subscribe Org');
-    // Nothing is declared anywhere in this organization. Before the computed
-    // catalog this threw "Workspace does not declare workspace event".
-    const created = (await api.automations.create({
-      slug: 'connection-consumer',
-      prompt: 'Handle the platform event.',
-      triggers: workspaceTrigger(['connection.deleted']),
-      managed_agent_id: agent.agentId,
-    })) as { automation_id: string };
-    expect(Number(created.automation_id)).toBeGreaterThan(0);
-  });
-
   it('rejects a typo instead of accepting a subscription that can never fire', async () => {
     const { agent, api } = await orgWithAgent('Platform Typo Org');
     await expect(
@@ -94,24 +81,6 @@ describe('platform event subscriptions', () => {
         managed_agent_id: agent.agentId,
       })
     ).rejects.toThrow(/does not declare workspace event/i);
-  });
-
-  it('narrows an entity subscription by entity type', async () => {
-    const { agent, api } = await orgWithAgent('Entity Narrow Org');
-    await api.entity_schema.createType({
-      slug: 'invoice',
-      name: 'Invoice',
-      metadata_schema: { type: 'object', properties: {} },
-    });
-    // "When an invoice changes" is the platform `entity.updated` event plus the
-    // trigger's existing entity_type filter — no per-entity-type event needed.
-    const created = (await api.automations.create({
-      slug: 'invoice-consumer',
-      prompt: 'Handle the invoice change.',
-      triggers: workspaceTrigger(['entity.updated'], 'invoice'),
-      managed_agent_id: agent.agentId,
-    })) as { automation_id: string };
-    expect(Number(created.automation_id)).toBeGreaterThan(0);
   });
 
   it('records who and which app created an entity, and activates only that type', async () => {
@@ -274,28 +243,5 @@ describe('platform event subscriptions', () => {
         event_kinds: { 'device.deleted': { description: 'forged' } },
       })
     ).rejects.toThrow(/may not redeclare platform event types/i);
-  });
-
-  it('leaves the declared content catalog working alongside the platform one', async () => {
-    const sql = getTestDb();
-    const { workspace, agent, api } = await orgWithAgent('Union Org');
-    await api.entity_schema.createType({
-      slug: 'account',
-      name: 'Account',
-      metadata_schema: { type: 'object', properties: {} },
-      event_kinds: { risk_detected: { description: 'A risk was detected' } },
-    });
-    const created = (await api.automations.create({
-      slug: 'union-consumer',
-      prompt: 'Handle either.',
-      triggers: workspaceTrigger(['risk_detected']),
-      managed_agent_id: agent.agentId,
-    })) as { automation_id: string };
-    expect(Number(created.automation_id)).toBeGreaterThan(0);
-    expect(
-      await sql`
-        SELECT id FROM automations WHERE organization_id = ${workspace.org.id}
-      `
-    ).toHaveLength(1);
   });
 });

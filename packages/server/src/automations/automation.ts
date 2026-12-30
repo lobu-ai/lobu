@@ -9,6 +9,8 @@ import {
 	automationTriggerSignals,
 	isWorkspaceEventTriggerSignal,
 } from "../automations/workspace-event-contract";
+import { compileRunConnectionVisibility } from "../authz/connection-visibility";
+import type { EventReadScope } from "../authz/event-read-scope";
 import { intervals } from "../config/intervals";
 import type { DbClient } from "../db/client";
 import { getDb, pgBigintArray, pgTextArray } from "../db/client";
@@ -141,13 +143,21 @@ interface QueueAutomationRunResult {
 	windowEnd: Date;
 }
 
+/**
+ * The Automation's latest run, for its health and status. The error text can
+ * quote what the run read, so it is null unless the caller may open the run.
+ */
 export function buildLatestAutomationRunJoinSql(
+	read: Pick<EventReadScope, "scope" | "restrictions">,
 	automationAlias = "i",
 	runAlias = "wr"
 ): string {
 	return `
     LEFT JOIN LATERAL (
-      SELECT r.id, r.status, r.outcome, r.error_message, r.created_at, r.completed_at
+      SELECT r.id, r.status, r.outcome, r.created_at, r.completed_at,
+        CASE WHEN r.error_message IS NOT NULL
+          ${compileRunConnectionVisibility(read.scope, "r", read.restrictions)}
+        THEN r.error_message END AS error_message
       FROM runs r
       WHERE r.automation_id = ${automationAlias}.id
         AND r.run_type = 'automation'
@@ -1422,7 +1432,7 @@ async function dispatchAutomationRun(
 		return failAutomationRun(sql, run, "Embedded Lobu is not available.");
 	}
 
-	const serviceToken = await getLobuServiceToken(run.organization_id);
+	const serviceToken = await getLobuServiceToken(run.organization_id, payload.agent_id);
 	if (!serviceToken) {
 		return failAutomationRun(
 			sql,
@@ -1610,19 +1620,26 @@ export async function dispatchNextPendingAutomationRuns(
 	if (ids.length === 0) return;
 	const sql = db ?? getDb();
 	try {
-		const pending = await sql<{ id: string }>`
-			SELECT id FROM runs
+		const pending = await sql<{ id: string; automation_id: string; run_type: string }>`
+			SELECT id, automation_id, run_type FROM runs
 			WHERE automation_id = ANY(${pgBigintArray(ids)}::bigint[])
 			  AND run_type = ANY(${AUTOMATION_RUN_TYPES_PG}::text[])
 			  AND status = 'pending'
 			ORDER BY created_at ASC
 			LIMIT 100
 		`;
-		if (pending.length === 0) return;
-		await dispatchPendingAutomationRuns({
-			db: sql,
-			runIds: pending.map((row) => Number(row.id)),
-		});
+		// The claim guard admits one active run per Automation and run type, so
+		// after a dispatch the rest of that lane cannot be claimed in this pass.
+		const activeLanes = new Set<string>();
+		for (const row of pending) {
+			const lane = `${row.automation_id}:${row.run_type}`;
+			if (activeLanes.has(lane)) continue;
+			const { dispatched } = await dispatchPendingAutomationRuns({
+				db: sql,
+				runIds: [Number(row.id)],
+			});
+			if (dispatched > 0) activeLanes.add(lane);
+		}
 	} catch (error) {
 		logger.warn(
 			{ error, automationIds: ids },

@@ -5,17 +5,11 @@
  *     check, then module init and construction in the host bridge). Any that
  *     cannot is rejected with the offending Node builtin named, and the pinned
  *     set of those is empty;
- *  2. hackernews syncs against the live Algolia API, producing events and a
- *     checkpoint via the hooks, and `executeCompiledConnector` -- the entry
- *     point the server actually calls -- agrees with a directly constructed
- *     `IsolateExecutor` on the same config. There is one lane; what this pins
- *     is that executor selection wires options, hooks and env through
- *     unchanged;
- *  3. a fixture connector exercises each boundary: chunked emit, checkpoint
+ *  2. a fixture connector exercises each boundary: chunked emit, checkpoint
  *     hooks, chrome dispatch, auth artifacts/signals, domain-restricted fetch,
  *     bodies streamed chunk by chunk (with abort and cancel), the body cap,
  *     wall-clock and heap limits, error shape parity, redaction;
- *  4. the guest's URL / URLSearchParams / TextEncoder / TextDecoder / atob /
+ *  3. the guest's URL / URLSearchParams / TextEncoder / TextDecoder / atob /
  *     btoa are compared against Node's over 100+ inputs each. The host computes
  *     them for the guest, so this checks the bridge wiring (typed arrays, error
  *     names and codes across the boundary), not a reimplementation.
@@ -385,51 +379,6 @@ describe("isolate lane: bundled connectors", () => {
 		expect(loaded.length).toBe(files.length - Object.keys(ISOLATE_INELIGIBLE_CONNECTORS).length);
 		expect(loaded.length).toBeGreaterThan(15);
 	}, 180_000);
-});
-
-describe("isolate lane: hackernews against the live API", () => {
-	it("syncs stories live, and the runtime facade agrees with the executor built directly", async () => {
-		const path = join(CONNECTORS_DIR, "hackernews.ts");
-		const isolateCode = await createIsolateConnectorCompiler().compileConnectorForIsolateFromFile(path);
-		const config = {
-			search_query: "postgres",
-			story_type: "story",
-			lookback_days: 3,
-			search_fields: ["title"],
-			min_score: 0,
-		};
-		const job: ExecutorJob = { ...syncJob(config), feedKey: "stories" };
-		const domains = ["hn.algolia.com", "news.ycombinator.com"];
-		const [isolate, proc] = await Promise.all([
-			runIsolate(isolateCode, job, { allowedDomains: domains }),
-			runViaRuntime(isolateCode, job, { allowedDomains: domains }),
-		]);
-
-		expect(isolate.result.mode).toBe("sync");
-		expect(isolate.events.length).toBeGreaterThan(0);
-		expect(isolate.chunks.length).toBeGreaterThan(0);
-		for (const event of isolate.events) {
-			expect(["story", "ask_hn", "show_hn"]).toContain(event.origin_type);
-			expect(typeof event.origin_id).toBe("string");
-			expect(typeof event.title).toBe("string");
-			expect(typeof event.occurred_at).toBe("string");
-		}
-		const checkpoint = checkpointOf(isolate);
-		expect(typeof checkpoint.last_sync_at).toBe("string");
-		expect(Number.isNaN(Date.parse(String(checkpoint.last_sync_at)))).toBe(false);
-		if (isolate.result.mode === "sync") {
-			expect(isolate.result.metadata?.items_found).toBe(isolate.events.length);
-		}
-
-		// Same connector, same config, same minute: the lanes must agree on what
-		// a story is and, within the API's churn, on how many there were.
-		const kinds = (c: Captured) => [...new Set(c.events.map((e) => e.origin_type))].sort();
-		expect(kinds(isolate)).toEqual(kinds(proc));
-		expect(Math.abs(isolate.events.length - proc.events.length)).toBeLessThanOrEqual(2);
-		const isolateIds = new Set(isolate.events.map((e) => e.origin_id));
-		const shared = proc.events.filter((e) => isolateIds.has(e.origin_id)).length;
-		expect(shared).toBeGreaterThanOrEqual(Math.min(isolate.events.length, proc.events.length) - 2);
-	}, 120_000);
 });
 
 describe("isolate lane: fixture connector", () => {

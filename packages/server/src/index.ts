@@ -24,7 +24,6 @@ import { mcpAuth } from "./auth/middleware";
 import { oauthRoutes } from "./auth/oauth/routes";
 import { findExistingPersonalOrg } from "./auth/personal-org-provisioning";
 import { credentialRoutes } from "./auth/routes";
-import { compareWorkerToken } from "./auth/worker-token";
 import {
 	type EntityApprovalPolicy,
 	listEntityApprovalPolicies,
@@ -32,7 +31,7 @@ import {
 import { eventReadScopeFromToolContext, eventReadSql } from "./authz/event-read-scope";
 import {
 	explainPermissionPolicy,
-	permissionPolicyCatalog,
+	permissionMatrixOptions,
 	requireHumanWorkspaceAdmin,
 	requireOrganizationSettingsAdmin,
 	requirePolicyFloorReader,
@@ -129,6 +128,7 @@ import {
 	restUpdateContentClassification,
 } from "./rest-api";
 import { getSchedulerHealth } from "./scheduled/scheduler-health";
+import { constantTimeEqual } from "./utils/constant-time-equal";
 import { isCloudMode } from "./utils/cloud-mode";
 import { entityLinkMatchSql } from "./utils/content-search";
 import {
@@ -355,11 +355,23 @@ async function serveStaticFile(
 	const body = await fs.readFile(filePath);
 	const extension = path.extname(filePath).toLowerCase();
 	const isHtml = extension === ".html";
+	// Built assets carry a content hash in their name, and the entry page links
+	// the icons and manifest with one in `?v=`. Any other file (the logo, fonts)
+	// keeps its URL when it changes.
+	const isFingerprinted =
+		path.posix.normalize(c.req.path).startsWith("/assets/") || Boolean(c.req.query("v"));
 
 	c.header("Content-Type", getContentTypeForStaticFile(filePath));
 	// The HTML references assets from the current image. After a rollout, an
 	// older entry page can point to chunks that no longer exist at the origin.
-	c.header("Cache-Control", isHtml ? "no-store" : "public, max-age=31536000, immutable");
+	c.header(
+		"Cache-Control",
+		isHtml
+			? "no-store"
+			: isFingerprinted
+				? "public, max-age=31536000, immutable"
+				: "public, max-age=86400",
+	);
 	if (isHtml) {
 		return c.html(injectRuntimeConfig(body.toString("utf-8")));
 	}
@@ -371,6 +383,10 @@ async function serveStaticFile(
 }
 
 const app = new Hono<{ Bindings: Env }>();
+// Outermost, so every sign-in and token check below, the mounted gateway's
+// included, records the person it admitted (`auth/sso/access.ts`).
+app.use("/*", (_c, next) => withRequestPerson(next));
+
 app.use("/*", compress({ threshold: 1024 }));
 
 // Browser-origin validation is a security boundary for Streamable HTTP MCP.
@@ -749,7 +765,8 @@ app.use("/api/workers/*", async (c, next) => {
 	const expected = c.env.WORKER_API_TOKEN;
 	const provided = c.req.header("Authorization")?.replace("Bearer ", "");
 
-	if (compareWorkerToken(provided, expected)) {
+	// An unset WORKER_API_TOKEN never matches, so it never grants trusted access.
+	if (constantTimeEqual(provided, expected)) {
 		c.set("workerAuthMode", "trusted");
 		c.set("workerUserId", null);
 		c.set("workerOrgIds", null);
@@ -783,9 +800,9 @@ app.use("/api/workers/*", async (c, next) => {
 				);
 			}
 			// User-scoped workers can only hit the endpoints needed to run a job
-			// end-to-end. Auth-artifact / embeddings / repair-thread endpoints are
-			// for server-side fleets and would leak across orgs without per-handler
-			// scoping (which we haven't added). Block them at the door.
+			// end-to-end. Embeddings / repair-thread endpoints are for server-side
+			// fleets and would leak across orgs without per-handler scoping (which
+			// we haven't added). Block them at the door.
 			const allowedPathsForUserWorker = new Set([
 				"/api/workers/poll",
 				"/api/workers/activate-page",
@@ -798,6 +815,13 @@ app.use("/api/workers/*", async (c, next) => {
 				// it claimed. Required for chrome-extension action tools to
 				// return their observation back to the gateway.
 				"/api/workers/complete-action",
+				// Sign-in runs (run_type='auth'): /poll hands a device the sign-in
+				// its own user started for a connector that runs on it. Each handler
+				// goes through authorizeRunForWorker, which admits only the
+				// device that claimed the run.
+				"/api/workers/emit-auth-artifact",
+				"/api/workers/poll-auth-signal",
+				"/api/workers/complete-auth",
 			]);
 			const requestPath = new URL(c.req.url).pathname;
 			// /api/workers/me/runs/<runId>/complete-automation — device-side Automation
@@ -849,9 +873,12 @@ app.use("/api/workers/*", async (c, next) => {
 			// personal org alone is a valid scope.
 			const boundOrgId = c.var.organizationId;
 			const personalOrg = await findExistingPersonalOrg(userId, getDb());
-			const orgIds = Array.from(
-				new Set(
-					[boundOrgId, personalOrg?.id].filter((id): id is string => !!id),
+			const orgIds = await openWorkspaces(
+				userId,
+				Array.from(
+					new Set(
+						[boundOrgId, personalOrg?.id].filter((id): id is string => !!id),
+					),
 				),
 			);
 			if (orgIds.length === 0) {
@@ -903,6 +930,7 @@ import { executeWorkerOperation } from "./worker-api/execute-operation";
 import { dispatchChromeAction } from "./worker-api/dispatch-chrome-action";
 import { stampSlackIdentityForUser } from "./auth/subject-identities";
 import { resolveSession, serveAuthRequest } from './auth/resolve-session';
+import { mayOpenWorkspace, openWorkspaces, withRequestPerson } from './auth/sso/access';
 import { organizationLiveSql } from './workspace/deletion-state';
 
 app.post("/api/workers/dispatch-chrome-action", dispatchChromeAction);
@@ -1013,7 +1041,9 @@ app.get("/api/organizations", async (c) => {
 	let userId: string | null = null;
 	try {
 		const auth = await createAuth(c.env);
-		const session = await resolveSession(auth, c.req.raw.headers);
+		const session = await resolveSession(auth, c.req.raw.headers, {
+			workspaceScoped: true,
+		});
 		userId = session?.session?.userId || null;
 	} catch {
 		// No session
@@ -1217,46 +1247,10 @@ app.get("/api/:orgSlug/agent/:agentId/permissions", mcpAuth, async (c) => {
 			p.principalId === agentId &&
 			typeScoped(p),
 	);
-	// Types the org can create/update entities for: its own PLUS any public-catalog
-	// org's (visibility='public') — the same local-or-public resolution entity
-	// creation uses. The write gate keys on the slug, so a catalog-backed type
-	// (e.g. `company`) must be offerable as a per-type exception. Dedupe by slug,
-	// preferring the org-owned row. `$`-prefixed types are platform-managed
-	// system types, so omit them from operator-authored entity mutation policies.
-	const typeRows = await getDb()<{
-		slug: string;
-		name: string;
-		icon: string | null;
-	}>`
-    SELECT slug, name, icon FROM (
-      SELECT DISTINCT ON (et.slug) et.slug, et.name, et.icon
-      FROM entity_types et
-      LEFT JOIN organization o ON o.id = et.organization_id
-      WHERE et.deleted_at IS NULL
-        AND et.slug NOT LIKE '$%'
-        AND (et.organization_id = ${organizationId} OR o.visibility = 'public')
-      ORDER BY et.slug, (et.organization_id = ${organizationId}) DESC, et.id ASC
-    ) t
-    ORDER BY name ASC
-  `;
-	const catalog = await permissionPolicyCatalog(organizationId, c.get("user")?.id ?? null);
-	// Agents in this org (for agent_config target exceptions). Exclude the agent
-	// whose envelope we're editing so self-target rows aren't offered by default.
-	const agentRows = await getDb()<{ id: string; name: string }>`
-    SELECT id, name FROM agents
-    WHERE organization_id = ${organizationId}
-    ORDER BY name ASC, id ASC
-  `;
 	return c.json({
 		floor: floor.map(serializeEntityApprovalPolicy),
 		agent: agent.map(serializeEntityApprovalPolicy),
-		entity_types: typeRows.map((r) => ({
-			slug: r.slug,
-			name: r.name,
-			icon: r.icon,
-		})),
-		...catalog,
-		agents: agentRows.map((a) => ({ id: a.id, name: a.name })),
+		...(await permissionMatrixOptions(organizationId, c.get("user")?.id ?? null)),
 	});
 });
 
@@ -1284,41 +1278,13 @@ app.get("/api/:orgSlug/write-permissions", mcpAuth, async (c) => {
 			(p.principalKind === null ||
 				(p.principalKind === "agent" && p.principalId === null)),
 	);
-	const typeRows = await getDb()<{
-		slug: string;
-		name: string;
-		icon: string | null;
-	}>`
-    SELECT slug, name, icon FROM (
-      SELECT DISTINCT ON (et.slug) et.slug, et.name, et.icon
-      FROM entity_types et
-      LEFT JOIN organization o ON o.id = et.organization_id
-      WHERE et.deleted_at IS NULL
-        AND et.slug NOT LIKE '$%'
-        AND (et.organization_id = ${organizationId} OR o.visibility = 'public')
-      ORDER BY et.slug, (et.organization_id = ${organizationId}) DESC, et.id ASC
-    ) t
-    ORDER BY name ASC
-  `;
-	const catalog = await permissionPolicyCatalog(organizationId, c.get("user")?.id ?? null);
-	const agentRows = await getDb()<{ id: string; name: string }>`
-    SELECT id, name FROM agents
-    WHERE organization_id = ${organizationId}
-    ORDER BY name ASC, id ASC
-  `;
 	return c.json({
 		// Matrix adapter: floor is empty (no parent bound); `agent` holds the
 		// editable org-floor rows so the shared UI model can treat them as the
 		// override layer with no floor-tightening bound.
 		floor: [],
 		agent: floor.map(serializeEntityApprovalPolicy),
-		entity_types: typeRows.map((r) => ({
-			slug: r.slug,
-			name: r.name,
-			icon: r.icon,
-		})),
-		...catalog,
-		agents: agentRows.map((a) => ({ id: a.id, name: a.name })),
+		...(await permissionMatrixOptions(organizationId, c.get("user")?.id ?? null)),
 	});
 });
 
@@ -1526,7 +1492,7 @@ async function resolveClaimSessionUser(
 ): Promise<string | null> {
 	try {
 		const auth = await createAuth(env);
-		const session = await resolveSession(auth, req.headers);
+		const session = await resolveSession(auth, req.headers, { workspaceScoped: true });
 		return session?.user?.id ?? null;
 	} catch {
 		return null;
@@ -1537,8 +1503,8 @@ async function resolveClaimSessionUser(
 // provider-agnostic, shared by every claim provider.
 function claimEngineDeps(): ClaimEngineDeps {
 	return {
-		resolveMemberOrgs: async (userId) =>
-			(await getDb()`
+		resolveMemberOrgs: async (userId) => {
+			const orgs = (await getDb()`
 				SELECT o.id, o.slug, o.name,
 					(o.metadata::jsonb)->>'personal_org_for_user_id' IS NOT NULL
 						AS "isPersonal"
@@ -1546,7 +1512,10 @@ function claimEngineDeps(): ClaimEngineDeps {
 				WHERE m."userId" = ${userId}
 					AND ${getDb().unsafe(organizationLiveSql("o"))}
 				ORDER BY "isPersonal", o.name
-			`) as ClaimEligibleOrg[],
+			`) as ClaimEligibleOrg[];
+			const open = new Set(await openWorkspaces(userId, orgs.map((org) => org.id)));
+			return orgs.filter((org) => open.has(org.id));
+		},
 		resolveOrgIfMember: async (userId, orgSlugOrId) => {
 			const rows = (await getDb()`
 				SELECT o.id
@@ -1556,7 +1525,7 @@ function claimEngineDeps(): ClaimEngineDeps {
 					AND ${getDb().unsafe(organizationLiveSql("o"))}
 				LIMIT 1
 			`) as Array<{ id: string }>;
-			return rows[0]?.id ?? null;
+			return rows[0] && (await mayOpenWorkspace(rows[0].id, userId)) ? rows[0].id : null;
 		},
 		resolveOrgSlug: async (organizationId) => {
 			const orgRows = (await getDb()`
@@ -1972,7 +1941,10 @@ app.get("*", async (c) => {
 						? await viteDev.transformIndexHtml(c.req.path, rendered)
 						: rendered,
 				);
-				c.header("Cache-Control", publicPageModel.cacheControl);
+				// Rendered into the same shell as `serveStaticFile` sends: it names
+				// this release's chunks, which the next deploy deletes. A cache that
+				// replays it breaks the page, and reloading replays it again.
+				c.header("Cache-Control", "no-store");
 				c.header("Vary", "Accept, Cookie");
 				return c.html(html, publicPageModel.status as 200 | 404);
 			}

@@ -142,13 +142,18 @@ describe('HTTP delivery using env profiles', () => {
       await getTestDb()`UPDATE connections SET status = 'paused',
         config = '{"webhook_external_id":"synthetic-subscription","keep":"public"}'::jsonb
         WHERE id = ${f.connection.id}`;
+      transport.mockImplementationOnce(async () => {
+        // Someone edits the connection while the provider is answering.
+        await getTestDb()`UPDATE connections SET config = config || '{"keep":"edited","added":true}'::jsonb WHERE id = ${f.connection.id}`;
+        return new Response('ok');
+      });
       const { unregisterConnectorWebhook } = await import('../../connect/webhook-registration');
       await unregisterConnectorWebhook({ organizationId: f.org.id, connectionId: f.connection.id, throwOnError: true });
       expect(String(transport.mock.calls[0][0])).toBe('https://api.example.com/webhooks/synthetic-subscription');
       expect(transport.mock.calls[0][1].method).toBe('DELETE');
       expect(new Headers(transport.mock.calls[0][1].headers).get('authorization')).toBe(secret);
       const [stored] = await getTestDb()`SELECT config FROM connections WHERE id = ${f.connection.id}`;
-      expect(stored.config).toEqual({ keep: 'public' });
+      expect(stored.config).toEqual({ keep: 'edited', added: true });
     } finally {
       code.mockRestore();
     }
@@ -173,6 +178,8 @@ describe('HTTP delivery using env profiles', () => {
         if (state === 'deleted') {
           await requestWorkspaceDeletion(getTestDb(), { organizationId: f.org.id, requestedBy: null, actorSource: 'ui' });
         }
+        // Someone edits the connection while the provider is answering.
+        await getTestDb()`UPDATE connections SET config = config || '{"added":true}'::jsonb WHERE id = ${f.connection.id}`;
         return new Response('ok');
       });
       const { registerConnectorWebhook } = await import('../../connect/webhook-registration');
@@ -182,6 +189,7 @@ describe('HTTP delivery using env profiles', () => {
       const secrets = await getTestDb()`SELECT name FROM agent_secrets WHERE organization_id = ${f.org.id} AND name LIKE 'webhook/%'`;
       expect(secrets.length).toBe(state === 'live' ? 1 : 0);
       expect(connection.config.webhook_external_id).toBe(state === 'live' ? 'synthetic-subscription' : undefined);
+      expect(connection.config).toMatchObject({ webhook_enabled: true, added: true });
     } finally {
       code.mockRestore();
     }

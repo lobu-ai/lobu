@@ -46,6 +46,7 @@ import {
 import logger from './logger';
 import { getValueAtPath } from './object-path';
 import type { ConnectorRelationshipDeclaration } from './relationship-claims';
+import { resolveEntityCreator } from './resolve-entity-creator';
 import { TtlCache } from './ttl-cache';
 
 interface BatchItem {
@@ -189,17 +190,7 @@ const creatorCache = new TtlCache<string | null>(RULES_CACHE_TTL_MS);
  * own caller-owned handle.
  */
 async function resolveOrgCreator(sql: DbClient, orgId: string): Promise<string | null> {
-  return creatorCache.getOrSet(orgId, async () => {
-    const rows = await sql<{ userId: string }>`
-      SELECT "userId"
-      FROM "member"
-      WHERE "organizationId" = ${orgId}
-      ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
-               "createdAt" ASC
-      LIMIT 1
-    `;
-    return rows.length > 0 ? rows[0].userId : null;
-  });
+  return creatorCache.getOrSet(orgId, () => resolveEntityCreator(sql, orgId, null));
 }
 
 function randomSlug(entityType: string): string {

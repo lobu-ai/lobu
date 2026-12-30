@@ -28,6 +28,7 @@ import {
   TURN_TOOL_EVENT_QUEUE_MAX,
 } from '@lobu/core/contracts/worker/protocol';
 import { agentGuestBundle } from '../agent-turn/bundle.js';
+import { withPdfText } from '../agent-turn/pdf-text.js';
 import type { HeartbeatResponse } from '@lobu/core/contracts/worker/protocol';
 import type {
   AgentTurnEvent,
@@ -336,19 +337,24 @@ async function runAgentTurn(
    *
    * Bounded on BOTH axes. `TURN_DELTA_DRAIN_BATCHES` caps how many batches it
    * will push, so a long reply cannot make the turn's completion wait on its
-   * whole backlog; and the loop stops the moment a batch fails to retire, so a
-   * server that is refusing cannot spin here. Whatever is left is not lost —
-   * the terminal `finalText` is the authoritative reply and repairs it.
+   * whole backlog; and the loop stops the moment a beat retires neither text
+   * nor traces, so a server that is refusing cannot spin here. Whatever is left
+   * is not lost — the terminal `finalText` is the authoritative reply, and the
+   * completion carries the traces.
    */
   const drainDeltas = async (): Promise<void> => {
     for (let batch = 0; batch < TURN_DELTA_DRAIN_BATCHES; batch += 1) {
       if (!pending && !inFlight && toolEvents.length === 0) return;
       const before = inFlight;
+      const hadText = Boolean(pending || inFlight);
+      const tracesBefore = toolEvents.length;
       await flushDelta();
-      // No progress — the batch is still in flight under the same sequence —
-      // means the server is not taking it, and retrying inline would only
-      // delay the completion the client is actually waiting for.
-      if (inFlight && inFlight === before) return;
+      // No progress — the batch is still in flight under the same sequence, or
+      // a beat with only traces left them all queued — means the server is not
+      // taking it, and retrying inline would only delay the completion the
+      // client is actually waiting for.
+      const stuck = hadText ? inFlight !== null && inFlight === before : toolEvents.length >= tracesBefore;
+      if (stuck) return;
     }
   };
 
@@ -494,15 +500,19 @@ async function runAgentTurn(
           // Non-image attachments WITH their bytes, which the guest seeds into
           // the turn's `input/` directory. A file
           // whose bytes the gateway could not resolve arrives named but without
-          // `data`, and the guest tells the model it cannot open that one.
+          // `data`, and the guest tells the model it cannot open that one. A
+          // PDF also gets its text, which is what the file tools can read.
           ...(turn.message_files && turn.message_files.length > 0
             ? {
-                files: turn.message_files.map((file) => ({
-                  name: file.name,
-                  mimeType: file.mime_type,
-                  ...(file.size !== undefined ? { size: file.size } : {}),
-                  ...(file.data !== undefined ? { data: file.data } : {}),
-                })),
+                files: await withPdfText(
+                  turn.message_files.map((file) => ({
+                    name: file.name,
+                    mimeType: file.mime_type,
+                    ...(file.size !== undefined ? { size: file.size } : {}),
+                    ...(file.data !== undefined ? { data: file.data } : {}),
+                  })),
+                  cancel.signal
+                ),
               }
             : {}),
           // The agent's enabled skills, seeded as `.skills/<name>/SKILL.md`.

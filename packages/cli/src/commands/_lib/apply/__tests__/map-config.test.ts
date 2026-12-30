@@ -1573,7 +1573,10 @@ describe("mapProjectToDesiredState", () => {
   });
 
   test("--only memory validates Automation handles without reconciling connections", () => {
-    const crm = defineAgent({ id: "crm" });
+    const crm = defineAgent({
+      id: "crm",
+      providers: [{ id: "claude", model: "m", key: secret("UNSET_KEY") }],
+    });
     const github = defineConnection({
       slug: "github-main",
       connector: "github",
@@ -1606,6 +1609,10 @@ describe("mapProjectToDesiredState", () => {
       connectionSlug: "github-main",
     });
     expect(state.connectors.connections).toEqual([]);
+    // The agent stays in the deployment snapshot, but its provider key is never
+    // pushed on this path, so apply must not demand it.
+    expect(state.agents.map((a) => a.metadata.agentId)).toEqual(["crm"]);
+    expect(state.requiredSecrets).toEqual([]);
   });
 
   test("maps network allow/deny domains", () => {
@@ -2031,7 +2038,7 @@ describe("mapProjectToDesiredState", () => {
       // Conditions are checked against the server's condition language.
       [
         [{ ...rule, when: [{ field: "/to", op: "starts_with", value: "a" }] }],
-        /when\[0\]\.op must be one of eq, neq, in, not_in, contains, ends_with, not_ends_with, exists/,
+        /when\[0\]\.op must be one of eq, neq, in, not_in, contains, has_word, ends_with, not_ends_with, exists/,
       ],
       [
         [{ ...rule, when: [{ field: "to", op: "exists" }] }],
@@ -2048,6 +2055,26 @@ describe("mapProjectToDesiredState", () => {
       [
         [{ ...rule, when: [{ field: "/to", op: "in", value: "a" }] }],
         /when\[0\]\.value must be a non-empty array with op in/,
+      ],
+      [
+        [{ ...rule, when: [{ field: "/to", op: "has_word", value: [""] }] }],
+        /when\[0\]\.value must be a non-empty list of non-empty text with op has_word/,
+      ],
+      [
+        [{ ...rule, when: [{ field: "/$target/name", op: "exists" }] }],
+        /when\[0\]\.field must be one of \/\$target\/label/,
+      ],
+      [
+        [
+          {
+            key: "m",
+            kind: "message_rule",
+            hook: "tool_call",
+            mode: "block",
+            when: [{ field: "/$target/label", op: "exists" }],
+          },
+        ],
+        /when\[0\]\.field: \$target is only accepted on kind: rule/,
       ],
       [
         [

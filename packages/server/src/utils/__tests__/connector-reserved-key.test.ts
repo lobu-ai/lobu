@@ -20,21 +20,6 @@ describe('validateConnectorMetadata reserved keys', () => {
     expect(() => validateConnectorMetadata({ ...base, key })).toThrow(/reserved/);
   });
 
-  // The guard must cover every segment the router actually declares, not a
-  // hand-copied subset: a new `/connectors/<segment>/$id` route added without
-  // touching the reserved list is exactly the case that would slip through.
-  // `deployments` is a retired route kept reserved so stale bookmarks resolve
-  // to the not-installed fallback rather than a connector of that name.
-  test('covers every declared subroute segment', () => {
-    expect([...CONNECTOR_SUBROUTE_SEGMENTS].sort()).toEqual([
-      'app',
-      'client',
-      'create',
-      'deployments',
-      'device',
-    ]);
-  });
-
   // The router matches static segments case-insensitively, so casing must not
   // sneak a reserved key past the guard.
   test('rejects a reserved key regardless of case', () => {

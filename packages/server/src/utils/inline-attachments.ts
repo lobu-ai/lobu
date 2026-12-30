@@ -22,6 +22,7 @@
  */
 import { getDb } from "../db/client";
 import { getLobuCoreServices } from "../lobu/gateway";
+import { runInKnownOrg } from "../lobu/stores/org-context";
 import {
   runArtifactBinding,
   parseRunArtifactBinding,
@@ -58,7 +59,7 @@ import {
  * and the Mac capture path peaks at ~1.9MB, within 5% of the old cap. Anything
  * legitimately larger than 8MB belongs in a multipart upload, not inline base64.
  */
-const MAX_INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+export const MAX_INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 
 interface InlineAttachment {
   kind?: string;
@@ -465,7 +466,9 @@ async function pickTranscriptionAgent(
     ORDER BY created_at ASC
   `) as Array<{ id: string }>;
   for (const row of rows) {
-    const cfg = await transcriptionService.getConfig(row.id);
+    const cfg = await runInKnownOrg(organizationId, () =>
+      transcriptionService.getConfig(row.id)
+    );
     if (cfg) return row.id;
   }
   return null;
@@ -503,10 +506,8 @@ export async function transcribeOne(
     );
     return "failed";
   }
-  const result = await transcriptionService.transcribe(
-    stored.bytes,
-    agentId,
-    job.mimeType
+  const result = await runInKnownOrg(organizationId, () =>
+    transcriptionService.transcribe(stored.bytes, agentId, job.mimeType)
   );
   if ("error" in result) {
     // Record provider health from the STATUS, never the wording. This path

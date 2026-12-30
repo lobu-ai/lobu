@@ -403,7 +403,10 @@ export class LobuProvider {
         }
       }
 
-      return finalize();
+      // Only a terminal event ends a turn, so the text so far is not the answer.
+      return finalize({
+        error: "Event stream closed before the agent finished",
+      });
     } catch (err: unknown) {
       if (err instanceof Error && err.name === "AbortError") {
         return { text: "", latencyMs: Date.now() - start, error: "Timeout" };

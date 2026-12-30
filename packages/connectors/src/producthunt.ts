@@ -86,6 +86,8 @@ interface ProductHuntPostsResponse {
 
 interface ProductHuntCheckpoint {
   last_cursor?: string;
+  /** Creation time of the newest launch read so far, matching the query or not. */
+  newest_posted_at?: string;
   last_sync_at?: string;
 }
 
@@ -253,7 +255,13 @@ export default class ProductHuntConnector extends ConnectorRuntime {
 
     const events: EventEnvelope[] = [];
     const seenIds = new Set<string>();
-    let cursor: string | null = previousCheckpoint?.last_cursor ?? null;
+    let cursor: string | null = null;
+    let newestPostedAt = previousCheckpoint?.newest_posted_at;
+    // Every run starts at the newest launch, then rejoins the traversal an
+    // earlier run left unfinished once it is back at launches already read.
+    let pending = newestPostedAt && previousCheckpoint?.last_cursor
+      ? { knownFrom: Date.parse(newestPostedAt), cursor: previousCheckpoint.last_cursor }
+      : null;
     let reachedCutoff = false;
 
     const pages = paginateByCursor<ProductHuntPostEdge, string>(
@@ -295,13 +303,22 @@ export default class ProductHuntConnector extends ConnectorRuntime {
 
         const edges = result.data.posts.edges;
         const pageInfo = result.data.posts.pageInfo;
-        const nextCursor = edges.length > 0 && pageInfo.hasNextPage ? pageInfo.endCursor : null;
+        let nextCursor = edges.length > 0 && pageInfo.hasNextPage ? pageInfo.endCursor : null;
+        if (pageCursor === null) newestPostedAt = edges[0]?.node.createdAt ?? newestPostedAt;
+        if (nextCursor && pending) {
+          const { knownFrom } = pending;
+          if (edges.some((edge) => Date.parse(edge.node.createdAt) <= knownFrom)) {
+            nextCursor = pending.cursor;
+            pending = null;
+          }
+        }
         // Retain only pending traversal state. Once exhausted, the next sync
         // must start at the newest posts instead of replaying the final page.
         cursor = nextCursor;
         return { items: edges, nextCursor };
       },
-      { maxPages, initialCursor: cursor, delayMs: this.RATE_LIMIT_MS }
+      // The extra page keeps an unfinished traversal moving when max_pages is 1.
+      { maxPages: pending ? maxPages + 1 : maxPages, delayMs: this.RATE_LIMIT_MS }
     );
 
     const queryLower = searchQuery.toLowerCase();
@@ -355,6 +372,7 @@ export default class ProductHuntConnector extends ConnectorRuntime {
 
     const checkpoint: ProductHuntCheckpoint = {
       last_cursor: cursor ?? undefined,
+      newest_posted_at: newestPostedAt,
       last_sync_at: new Date().toISOString(),
     };
 

@@ -16,6 +16,7 @@ import {
 import {
   batchSize,
   type LocalTakeoutConfig,
+  localTakeoutSchema,
   maxEventCursor,
   stableId,
   stripHtml,
@@ -87,7 +88,7 @@ export default class InstagramTakeoutConnector extends ConnectorRuntime<
   > = {
     key: "instagram.takeout",
     name: "Instagram Takeout",
-    version: "1.1.0",
+    version: "1.1.1",
     description:
       "Ingests local Instagram export HTML for messages and activity.",
     authSchema: { methods: [{ type: "none" }] },
@@ -347,11 +348,7 @@ export default class InstagramTakeoutConnector extends ConnectorRuntime<
         html.match(/<title>([\s\S]*?)<\/title>/i)?.[1] ??
           path.basename(path.dirname(file))
       );
-      const cards =
-        html.match(
-          /<div class="pam _3-95 _2ph- _a6-g uiBoxWhite noborder">[\s\S]*?(?=<div class="pam _3-95 _2ph- _a6-g uiBoxWhite noborder">|<\/main>)/g
-        ) ?? [];
-      return cards.flatMap((card) => {
+      return htmlCards(html).flatMap((card) => {
         const sender = stripHtml(
           card.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i)?.[1] ?? ""
         );
@@ -453,11 +450,7 @@ export default class InstagramTakeoutConnector extends ConnectorRuntime<
     const files = listFiles(root, (file) => file.endsWith(".html"));
     return files.flatMap((file) => {
       const html = readFileSync(file, "utf8");
-      const cards =
-        html.match(
-          /<div class="pam _3-95 _2ph- _a6-g uiBoxWhite noborder">[\s\S]*?(?=<div class="pam _3-95 _2ph- _a6-g uiBoxWhite noborder">|<\/main>)/g
-        ) ?? [];
-      return cards.flatMap((card) => {
+      return htmlCards(html).flatMap((card) => {
         const text = stripHtml(card);
         if (!text) return [];
         const dateMatch = text.match(
@@ -490,8 +483,7 @@ export default class InstagramTakeoutConnector extends ConnectorRuntime<
     const files = listFiles(options.root, (file) => file.endsWith(".html"));
     return files.flatMap((file) => {
       const html = readFileSync(file, "utf8");
-      const cards = htmlCards(html);
-      return cards.flatMap((card) => {
+      return htmlCards(html).flatMap((card) => {
         const text = stripHtml(card);
         if (!text) return [];
         const occurredAt = parseInstagramDate(text) ?? snapshotDate();
@@ -558,20 +550,4 @@ function parseInstagramDate(text: string): Date | undefined {
   if (!match) return undefined;
   const date = new Date(match[1] ?? match[0]);
   return Number.isNaN(date.getTime()) ? undefined : date;
-}
-
-function localTakeoutSchema(description: string): Record<string, unknown> {
-  return {
-    type: "object",
-    properties: {
-      takeout_dir: { type: "string", description },
-      batch_size: {
-        type: "integer",
-        minimum: 1,
-        maximum: 5000,
-        default: 1000,
-        description: "Maximum events to emit per sync run.",
-      },
-    },
-  };
 }

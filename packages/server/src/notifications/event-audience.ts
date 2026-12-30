@@ -19,7 +19,7 @@ export interface ConversationAudience {
 	/** The member whose own direct message this is; null for any other conversation. */
 	userId: string | null;
 	/** The posting agent and Automation, whose record read blocks apply. */
-	agentId: string;
+	agentId: string | null;
 	automationId: number | null;
 	teamId: string | null;
 }

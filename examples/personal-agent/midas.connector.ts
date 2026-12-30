@@ -12,7 +12,7 @@ import {
 export const MIDAS_DASHBOARD_URL = "https://atlas.getmidas.com/dashboard";
 
 /**
- * Origins the Owletto extension may touch for this connector. Forwarded on
+ * Origins the Lobu Chrome extension may touch for this connector. Forwarded on
  * every chrome action so the extension's origin gate stays locked down.
  */
 export const MIDAS_ALLOWED_ORIGINS = [
@@ -295,11 +295,6 @@ export function parseAtlasAmount(raw: string | null | undefined): number {
   return Number.isFinite(n) ? sign * n : 0;
 }
 
-/** Share quantity — same European rendering as money on Atlas TR. */
-export function parseShares(raw: string | null | undefined): number {
-  return parseAtlasAmount(raw);
-}
-
 /**
  * A holding-row cell (shares / price / value) is structurally valid only if it
  * carries at least one digit. This distinguishes a genuine zero value (`$0,00`,
@@ -358,7 +353,7 @@ const HOLDING_ROW_LINES = 7;
  *   <section total return>
  *   per TR holding × 7 (same shape)
  *
- * Pure function so unit tests can fixture the DOM text without Owletto.
+ * Pure function so unit tests can fixture the DOM text without the extension.
  */
 export function parseMidasDashboardText(text: string): MidasDashboardSnapshot {
   const lines = text
@@ -441,7 +436,7 @@ export function parseMidasDashboardText(text: string): MidasDashboardSnapshot {
       ) {
         break;
       }
-      const shares = parseShares(lines[currentIdx]);
+      const shares = parseAtlasAmount(lines[currentIdx]);
       const price = parseAtlasAmount(lines[currentIdx + 1]);
       const avgCost = parseAtlasAmount(lines[currentIdx + 2]);
       const value = parseAtlasAmount(lines[currentIdx + 3]);
@@ -565,22 +560,9 @@ function checkpointHoldings(
   return [...byOrigin.values()];
 }
 
-function validMidasAccountFields(
-  value: MidasAccountFields
-): MidasAccountFields {
-  const fields: MidasAccountFields = {};
-  for (const key of ["cash_usd", "cash_try", "account_total_usd"] as const) {
-    const amount = value[key];
-    if (typeof amount === "number" && Number.isFinite(amount) && amount >= 0) {
-      fields[key] = amount;
-    }
-  }
-  return fields;
-}
-
 export function balanceToEvent(
-  snapshot: Pick<MidasDashboardSnapshot, "total_usd" | "total_try"> &
-    MidasAccountFields,
+  snapshot: Pick<MidasDashboardSnapshot, "total_usd" | "total_try">,
+  accountFields: MidasAccountFields,
   occurredAt: Date = new Date()
 ): EventEnvelope {
   return {
@@ -594,7 +576,7 @@ export function balanceToEvent(
       balance: snapshot.total_usd,
       currency: "USD",
       total_try: snapshot.total_try,
-      ...validMidasAccountFields(snapshot),
+      ...accountFields,
     },
   };
 }
@@ -637,8 +619,8 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
     key: "midas",
     name: "Midas",
     description:
-      "Syncs Midas portfolio holdings via the Owletto Chrome extension.",
-    version: "1.1.4",
+      "Syncs Midas portfolio holdings via the Lobu Chrome extension.",
+    version: "1.1.5",
     faviconDomain: "atlas.getmidas.com",
     browser: {
       origins: ["https://atlas.getmidas.com", "https://sso.getmidas.com"],
@@ -728,7 +710,7 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
 
     if (typeof nav.tab_id !== "number") {
       throw new Error(
-        "Midas navigate did not return a tab_id — Owletto may have failed to open the dashboard."
+        "Midas navigate did not return a tab_id — the Lobu Chrome extension may have failed to open the dashboard."
       );
     }
 
@@ -868,7 +850,7 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
     const events: EventEnvelope[] = [
       ...snapshot.holdings.map((h) => holdingToEvent(h, occurredAt)),
       ...closedEvents,
-      balanceToEvent({ ...snapshot, ...accountFields }, occurredAt),
+      balanceToEvent(snapshot, accountFields, occurredAt),
     ];
 
     const checkpoint: MidasCheckpoint = {

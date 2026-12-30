@@ -1,20 +1,24 @@
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BROWSER_VERIFY_ACTION, BROWSER_VERIFY_OPERATION } from "@lobu/connector-sdk";
 import { chromium, type BrowserContext, type Page } from "playwright-vanilla";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { generateSecureToken, hashToken } from "../../auth/oauth/utils";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
+import { ArtifactStore, eventArtifactBinding } from "../../gateway/files/artifact-store";
+import * as gatewayServices from "../../lobu/gateway";
 import { createConnectorOperationRun } from "../../runs/queue-service";
+import { executeTool } from "../../tools/execute";
 import { ensureLiveBrowserProfile } from "../../utils/live-browser-profile";
 import { compileConnectorSource, extractConnectorMetadata } from "../../utils/connector-compiler";
 import { dispatchChromeActionToExtension } from "../../worker-api/dispatch-chrome-action";
 import { requestSourceAttribution } from "../../worker-api/device-source-attribution";
 import { parseDependencyUnavailableError } from "../../connectors/dependency-unavailable";
 import { DEVICE_ONLINE_WINDOW_SECONDS } from "../../utils/device-liveness";
+import { __resetPublicOriginCachesForTests } from "../../utils/public-origin";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
 import { createTestConnection, createTestConnectorDefinition, createTestSession, seedOwnerContext } from "../setup/test-fixtures";
 import { post, testRequest } from "../setup/test-helpers";
@@ -44,7 +48,7 @@ declare const chrome: {
 };
 
 beforeEach(cleanupTestDatabase);
-afterEach(cleanupTestDatabase);
+afterAll(cleanupTestDatabase);
 
 type TestOrg = Awaited<ReturnType<typeof seedOwnerContext>>["org"];
 type TestUser = Awaited<ReturnType<typeof seedOwnerContext>>["user"];
@@ -137,6 +141,9 @@ async function startExtensionGateway(options: {
 	if (!address || typeof address === "string")
 		throw new Error("No fixture port");
 	const origin = `http://127.0.0.1:${address.port}`;
+	// The extension opens links only on the gateway it is paired to.
+	vi.stubEnv("PUBLIC_GATEWAY_URL", origin);
+	__resetPublicOriginCachesForTests();
 	const extension = join(temporary, "extension");
 	await cp(
 		fileURLToPath(new URL("../../../../owletto/apps/chrome", import.meta.url)),
@@ -212,6 +219,8 @@ async function startExtensionGateway(options: {
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 		await rm(temporary, { recursive: true, force: true });
+		vi.unstubAllEnvs();
+		__resetPublicOriginCachesForTests();
 	}
 
 	return {
@@ -244,7 +253,7 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 			browser.route("https://fixture.example/**", (route) =>
 				route.fulfill({
 					contentType: "text/html",
-					body: '<!doctype html><title>Gateway browser fixture</title><button id="increment" onclick="this.textContent=++window.clicks">Increment</button><script>window.clicks=0</script>',
+					body: '<!doctype html><title>Gateway browser fixture</title><button id="increment" onclick="this.textContent=++window.clicks">Increment</button><button id="pay" onclick="window.paid++">Pay now</button><button id="icon"><svg width="10" height="10"></svg></button><script>window.clicks=0;window.paid=0</script>',
 				}),
 			),
 	});
@@ -351,33 +360,162 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 			"completed",
 		);
 		expect(shared.action_output.value).toBe(1);
+		// A held click names its element only by snapshot reference, so the person
+		// deciding it must be told what that reference points at.
+		const page = (expression: string) => action("evaluate", { tab_id: tabId, expression });
+		const snapshot = async () => (await action("get_accessibility_tree", { tab_id: tabId })).action_output as {
+			document_epoch: number;
+			tree: Array<{ ref_id: number; id?: string }>;
+		};
+		await upsertEntityApprovalPolicy(org.id, {
+			resourceClass: "connector_action", connectionId, operationKey: "chrome::click_ref", effects: { execute: "approval" },
+		});
+		const callAs = (operationInput: Record<string, unknown>, caller: { isAgent: boolean }) =>
+			executeTool("manage_operations", operationInput, {} as never, {
+				organizationId: org.id, userId: user.id, memberRole: "owner", isAuthenticated: true, tokenType: caller.isAgent ? "oauth" : "session", scopedToOrg: true,
+				requestedAgentId: null, clientId: null, baseUrl: "https://gateway.example.test",
+				agentId: caller.isAgent ? "synthetic-controller" : null, scopes: ["mcp:read", "mcp:write", "mcp:admin"],
+			} as never) as Promise<Record<string, any>>;
+		const execute = (operation_key: string, input: Record<string, unknown>) =>
+			callAs({ action: "execute", connection_id: connectionId, operation_key, input }, { isAgent: true });
+		const hold = async (operationKey: string, input: Record<string, unknown>) => {
+			const held = await execute(operationKey, input);
+			expect(held, JSON.stringify(held)).toMatchObject({ status: "pending_approval" });
+			const [card] = await sql`SELECT metadata->'review_fields' AS review_fields, metadata->'_lobu_review_page' AS page, attachments, origin_id, interaction_input_schema AS form FROM current_event_records
+				WHERE run_id = ${held.run_id} AND interaction_type = 'approval'`;
+			const [notice] = await sql`SELECT payload_text FROM events
+				WHERE organization_id = ${org.id} AND metadata->>'resource_id' = ${String(held.event_id)}`;
+			return { runId: held.run_id as number, fields: card.review_fields, page: card.page, pictures: card.attachments, originId: card.origin_id as string, form: card.form, notice: notice.payload_text as string };
+		};
+		const holdClick = (seen: Awaited<ReturnType<typeof snapshot>>, elementId: string) => hold("click_ref", {
+			tab_id: tabId, ref: { document_epoch: seen.document_epoch, ref_id: seen.tree.find((item) => item.id === elementId)!.ref_id },
+		});
+		const settle = (runId: number) => until(async () => {
+			const [row] = await sql`SELECT status, error_message FROM runs WHERE id = ${runId}`;
+			return ["completed", "failed"].includes(row.status) ? row : undefined;
+		}, "approved click completion");
+
+		// The card shows the page as it was held. Only the card's own copy is stored.
+		const pictures = await mkdtemp(join(tmpdir(), "lobu-review-pictures-"));
+		const store = new ArtifactStore(pictures);
+		const services = vi.spyOn(gatewayServices, "getLobuCoreServices").mockReturnValue({ getArtifactStore: () => store } as never);
+		const decideScreenshots = (execute: "approval" | "auto") => upsertEntityApprovalPolicy(org.id, {
+			resourceClass: "connector_action", connectionId, operationKey: "chrome::screenshot", effects: { execute },
+		});
+		const screenshots = async () => (await sql`SELECT status, approval_status FROM runs WHERE organization_id = ${org.id} AND action_key = 'screenshot' ORDER BY id`).map((run) => ({ ...run }));
+		try {
+			const pictured = await holdClick(await snapshot(), "pay");
+			expect(pictured.page).toEqual({ site: "fixture.example", title: "Gateway browser fixture", element: "Button “Pay now”" });
+			expect(pictured.notice).not.toContain("Gateway browser fixture");
+			expect(pictured.pictures).toHaveLength(1);
+			const picture = await store.read(pictured.pictures[0].artifact_id, {
+				binding: eventArtifactBinding({ organizationId: org.id, connectionId, originId: pictured.originId }),
+			});
+			expect(picture?.bytes.subarray(1, 4).toString()).toBe("PNG");
+			expect(picture?.metadata.expiresAt).toBeGreaterThan(Date.now());
+			expect((await readdir(pictures)).filter((name) => !name.startsWith("."))).toEqual([pictured.pictures[0].artifact_id]);
+			expect(await screenshots()).toEqual([{ status: "completed", approval_status: "auto" }]);
+			// Holding one call never asks about, or takes, a picture its requester may not take.
+			await decideScreenshots("approval");
+			expect((await holdClick(await snapshot(), "pay")).pictures).toEqual([]);
+			expect(await screenshots()).toHaveLength(1);
+			await decideScreenshots("auto");
+		} finally {
+			services.mockRestore();
+			await rm(pictures, { recursive: true, force: true });
+		}
+
+		const pay = await holdClick(await snapshot(), "pay");
+		expect(pay.fields).toContainEqual({ key: "target", value: "Button “Pay now” on fixture.example" });
+		expect(pay.notice).toContain("Button “Pay now” on fixture.example");
+		await callAs({ action: "approve", run_id: pay.runId }, { isAgent: false });
+		expect(await settle(pay.runId)).toMatchObject({ status: "completed" });
+		expect((await page("window.paid")).action_output.value).toBe(1);
+
+		const icon = await holdClick(await snapshot(), "icon");
+		expect(icon.fields).toContainEqual({ key: "target", value: "Button with no visible label on fixture.example" });
+
+		// An action on a whole tab names the site its own agent last saw there.
+		await upsertEntityApprovalPolicy(org.id, {
+			resourceClass: "connector_action", connectionId, operationKey: "chrome::focus_tab", effects: { execute: "approval" },
+		});
+		expect((await hold("focus_tab", { tab_id: tabId })).fields).not.toContainEqual(expect.objectContaining({ key: "target" }));
+		expect(await execute("list_tabs", {})).toMatchObject({ status: "completed" });
+		const focus = await hold("focus_tab", { tab_id: tabId });
+		expect(focus.fields).toContainEqual({ key: "target", value: "Page last seen on fixture.example" });
+		expect(focus.notice).toMatch(/^Page last seen on fixture\.example\. /);
+		// A script's card marks its code as code, so the reviewer reads what it is for first.
+		const decideScripts = (execute: "approval" | "auto") => upsertEntityApprovalPolicy(org.id, {
+			resourceClass: "connector_action", connectionId, operationKey: "chrome::evaluate", effects: { execute },
+		});
+		await decideScripts("approval");
+		const script = await hold("evaluate", { tab_id: tabId, expression: "window.clicks" });
+		expect(script.form.properties.expression).toMatchObject({ type: "string", contentMediaType: "text/javascript" });
+		expect(script.form.properties.tab_id.contentMediaType).toBeUndefined();
+		await decideScripts("auto");
+		await callAs({ action: "approve", run_id: script.runId }, { isAgent: false });
+		expect(await settle(script.runId)).toMatchObject({ status: "completed" });
+
+		// The page relabels the button while the approval waits: what was approved
+		// is no longer there, so the click must not land.
+		const relabelled = await holdClick(await snapshot(), "pay");
+		await page('document.querySelector("#pay").textContent = "Delete account"');
+		await callAs({ action: "approve", run_id: relabelled.runId }, { isAgent: false });
+		expect((await settle(relabelled.runId)).error_message).toContain("stale ref");
+		expect((await page("window.paid")).action_output.value).toBe(1);
+
 		// The real worker receives server-owned provenance and the real sidepanel
 		// shows it while an admitted tool is executing, then clears on completion.
 		const panel = await selected.browser.newPage();
 		await panel.goto(new URL("./sidepanel.html", selected.control.url()).href);
+		// Keeps an action in flight until releaseHeld(), however long the panel takes.
+		const HELD = "new Promise(resolve => { window.release = () => resolve(window.clicks); })";
+		const fixturePage = selected.browser.pages().find((page) => page.url() === fixtureUrl)!;
+		// The panel names the action before the extension runs it, and a background
+		// tab gets no animation frames, hence the polling interval.
+		const releaseHeld = async () => {
+			await fixturePage.waitForFunction("window.release", undefined, { polling: 100 });
+			await fixturePage.evaluate("window.release(); delete window.release");
+		};
 		const inFlight = action("evaluate", {
 			tab_id: tabId,
-			expression:
-				"new Promise(resolve => setTimeout(() => resolve(window.clicks), 5000))",
+			expression: HELD,
 			await_promise: true,
 			source_attribution: { agent_name: "Impersonated owner" },
 		});
-		const statusLine = panel.locator("#status-label");
-		await until(async () => {
-			const text = await statusLine.getAttribute("title");
-			return text?.includes("Managed agent: Research agent") ? text : undefined;
-		}, "authenticated agent visible in the actual extension sidepanel");
-		expect(await statusLine.textContent()).toContain("Browser in use · evaluate");
-		const activeText = await statusLine.getAttribute("title");
-		expect(activeText).toContain("via Registered MCP client");
-		expect(activeText).toContain("Executing on Selected browser");
-		expect(activeText).not.toContain("Impersonated owner");
+		// One row per agent; the one executing now is marked as working.
+		const working = panel.locator('#control-strip li[data-state="working"]');
+		const requester = working.locator(".control-name");
+		const requesterDetail = async () => (await requester.count()) === 1 ? requester.getAttribute("title") : null;
+		// Clicking the name opens the page of whoever it names.
+		const openedByClick = async () => {
+			const [opened] = await Promise.all([
+				selected.browser.waitForEvent("page"),
+				requester.click(),
+			]);
+			await opened.waitForURL(/^http/);
+			const { pathname } = new URL(opened.url());
+			await opened.close();
+			return pathname;
+		};
+		try {
+			const activeText = await until(async () => {
+				const text = await requesterDetail();
+				return text?.includes("Managed agent: Research agent") ? text : undefined;
+			}, "authenticated agent visible in the actual extension sidepanel");
+			expect(await requester.textContent()).toBe("Research agent");
+			expect(await working.locator(".control-now").textContent()).toContain("Evaluate");
+			expect(await working.getByRole("button", { name: "Stop: Research agent" }).isEnabled()).toBe(true);
+			expect(activeText).toContain("via Registered MCP client");
+			expect(activeText).toContain("Executing on Selected browser");
+			expect(activeText).not.toContain("Impersonated owner");
+			expect(await openedByClick()).toBe(`/${org.slug}/agents/synthetic-controller`);
+		} finally {
+			await releaseHeld();
+		}
 		expect((await inFlight).status).toBe("completed");
 		await until(
-			async () =>
-				(await statusLine.getAttribute("data-active")) === "false"
-					? true
-					: undefined,
+			async () => ((await working.count()) === 0 ? true : undefined),
 			"completion clears the control indicator",
 		);
 		sourceAttribution = requestSourceAttribution({
@@ -387,13 +525,18 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 		});
 		const clientFlight = action("evaluate", {
 			tab_id: tabId,
-			expression: "new Promise(resolve => setTimeout(() => resolve(1), 3000))",
+			expression: HELD,
 			await_promise: true,
 		});
-		await until(async () => {
-			const text = await statusLine.getAttribute("title");
-			return text?.includes("MCP client: Registered MCP client") ? text : undefined;
-		}, "MCP-only requester has its own label");
+		try {
+			await until(async () => {
+				const text = await requesterDetail();
+				return text?.includes("MCP client: Registered MCP client") ? text : undefined;
+			}, "MCP-only requester has its own label");
+			expect(await openedByClick()).toBe(`/${org.slug}/agents/connected/synthetic-mcp-client`);
+		} finally {
+			await releaseHeld();
+		}
 		expect((await clientFlight).status).toBe("completed");
 		await panel.close();
 		// A tab the user opened is readable but not mutable without the grant,
@@ -761,7 +904,7 @@ it("keeps a connection on its own Chrome profile while another profile is online
 			const panel = await reopened.browser.newPage();
 			await panel.goto(`chrome-extension://${reopened.extensionId}/sidepanel.html`);
 			// renderHealth stamps the status line once it has read stored health.
-			await panel.locator("#status-label[data-active]").waitFor({ state: "attached" });
+			await panel.locator("#status-label[data-clickable]").waitFor({ state: "attached" });
 			const panelAllow = (await panel.locator("#health-action").isVisible())
 				&& (await panel.locator("#health-action").getAttribute("data-action")) === "allow-site";
 			await panel.close();

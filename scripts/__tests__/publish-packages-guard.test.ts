@@ -25,7 +25,6 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "bun:test";
 import { __testing, rewriteWorkspaceRefs } from "../publish-packages.mjs";
-import { canaryVersion, prepareManifests } from "../canary-publish.mjs";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -37,7 +36,7 @@ function unpublishableManifest() {
       "@lobu/core": "workspace:*",
       "@lobu/plugin-api": "workspace:*",
       "@lobu/plugin-host": "workspace:*",
-      "@lobu/plugin-mcp": "workspace:*",
+      "@lobu/plugin-media": "workspace:*",
       "@lobu/plugin-memory": "workspace:*",
     },
   };
@@ -74,9 +73,9 @@ describe("rewriteWorkspaceRefs publishability guard", () => {
         rewriteWorkspaceRefs({
           name: "@lobu/unpublishable-fixture",
           version: "14.3.0",
-          [section]: { "@lobu/plugin-mcp": "1.2.3" },
+          [section]: { "@lobu/plugin-media": "1.2.3" },
         })
-      ).toThrow(/@lobu\/plugin-mcp/);
+      ).toThrow(/@lobu\/plugin-media/);
     }
   });
 
@@ -98,9 +97,11 @@ describe("rewriteWorkspaceRefs publishability guard", () => {
       name: "@lobu/cli",
       version: "14.3.0",
       dependencies: {},
-      devDependencies: { "@lobu/plugin-mcp": "workspace:*" },
+      devDependencies: { "@lobu/plugin-media": "workspace:*" },
     }) as { devDependencies: Record<string, string> };
-    expect(pkg.devDependencies["@lobu/plugin-mcp"]).not.toContain("workspace:");
+    expect(pkg.devDependencies["@lobu/plugin-media"]).not.toContain(
+      "workspace:"
+    );
   });
 
   it("still rejects a workspace ref outside the @lobu scope", () => {
@@ -549,85 +550,9 @@ describe("bump-version input validation (subprocess)", () => {
     expect(result.status).toBe(0);
     expect(wrote).toBe(true);
   });
-
-  it("leaves every workspace manifest byte-identical, not just the published ones", () => {
-    // Re-enumerates the filesystem rather than reusing `manifests`, so it
-    // still sees writes to a package that list does not cover.
-    //
-    // What it guards changed with the temp-tree runner. It no longer catches a
-    // narrowed restore list — narrowing `manifests` now fails the accepted-semver
-    // assertions instead, because the sandbox copy would omit a package
-    // bump-version writes. What it catches now is the subprocess being pointed
-    // back at the checkout. Measured, not assumed: restoring `cwd` to REPO_ROOT
-    // takes this suite to 24 pass / 4 fail and leaves 10 real manifests dirty,
-    // the root one included.
-    const everyManifest = readdirSync(join(REPO_ROOT, "packages"), {
-      withFileTypes: true,
-    })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => join(REPO_ROOT, "packages", entry.name, "package.json"))
-      .filter((file) => existsSync(file));
-
-    const before = new Map(
-      everyManifest.map((file) => [file, readFileSync(file, "utf8")])
-    );
-
-    runBump("9.9.9");
-
-    const dirty = everyManifest.filter(
-      (file) => readFileSync(file, "utf8") !== before.get(file)
-    );
-    expect(dirty).toEqual([]);
-  });
 });
 
-/**
- * The public @lobu/views authoring runtime was built in the workspace but
- * never selected by the release pipeline: not in the publisher list, not in
- * the canary preparation, and not in the stable version propagation. These
- * pin all three selections plus the packed artifact a consumer installs.
- */
 describe("@lobu/views release selection", () => {
-  const viewsEntry = __testing.PACKAGES.find(
-    (p: { dir: string }) => p.dir === "packages/views"
-  );
-
-  it("is published before the CLI entry", () => {
-    expect(viewsEntry).toBeDefined();
-    const dirs = __testing.PACKAGES.map((p: { dir: string }) => p.dir);
-    expect(dirs.indexOf("packages/views")).toBeLessThan(
-      dirs.indexOf("packages/cli")
-    );
-  });
-
-  it("passes the publishability gate on its real manifest", () => {
-    // publishedPackageNames() throws for a missing or private manifest, so a
-    // successful rewrite proves the selection actually resolves @lobu/views.
-    const manifest = JSON.parse(
-      readFileSync(join(REPO_ROOT, "packages/views/package.json"), "utf8")
-    );
-    const rewritten = rewriteWorkspaceRefs(manifest) as { version: string };
-    expect(rewritten.version).toBe(manifest.version);
-  });
-
-  it("receives the generated canary version", () => {
-    const sha = "b".repeat(40);
-    const version = canaryVersion("20.1.0", "1750000000", sha);
-    const manifests = __testing.PACKAGES.map(
-      (entry: { dir: string; transform?: (pkg: unknown) => unknown }) => {
-        const manifest = JSON.parse(
-          readFileSync(join(REPO_ROOT, entry.dir, "package.json"), "utf8")
-        );
-        return entry.transform ? entry.transform(manifest) : manifest;
-      }
-    );
-    const prepared = prepareManifests(manifests, version);
-    const views = prepared.find(
-      (p: { name: string }) => p.name === "@lobu/views"
-    );
-    expect(views?.version).toBe(version);
-  });
-
   it("participates in the stable version update", () => {
     const config = JSON.parse(
       readFileSync(join(REPO_ROOT, "release-please-config.json"), "utf8")

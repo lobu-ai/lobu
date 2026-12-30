@@ -42,7 +42,7 @@ export async function resolveLeasedExecEnv(params: {
 	runId?: number;
 }): Promise<Record<string, string>> {
 	try {
-		const resolved = await resolveAgentTooling({
+		return await resolveAgentTooling({
 			agentId: params.agentId,
 			organizationId: params.organizationId,
 			// Not a worker deployment name any more: nothing is deployed. The scope
@@ -52,7 +52,6 @@ export async function resolveLeasedExecEnv(params: {
 			leaseRegistry: getCredentialLeaseRegistry(),
 			runId: params.runId,
 		});
-		return resolved.env;
 	} catch (error) {
 		logger.warn(
 			{

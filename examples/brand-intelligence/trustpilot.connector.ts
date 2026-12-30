@@ -1,7 +1,7 @@
 /**
  * Trustpilot Connector (V1 runtime)
  *
- * Reads business reviews through the paired Owletto Chrome extension.
+ * Reads business reviews through the paired Lobu Chrome extension.
  *
  * Connector code runs in a V8 isolate with no browser in it, and Trustpilot
  * fronts its review pages with bot protection. `extensionDomScrape` reads the
@@ -79,14 +79,6 @@ const configSchema = {
       minLength: 1,
       description: "Business name for search-based lookup",
     },
-    lookback_days: {
-      type: "integer",
-      minimum: 1,
-      maximum: 730,
-      default: 365,
-      description:
-        "Number of days to look back for historical data. Default: 365 (1 year). Maximum: 730 (2 years).",
-    },
   },
 };
 
@@ -96,7 +88,7 @@ export default class TrustpilotConnector extends ConnectorRuntime {
     name: "Trustpilot",
     description:
       "Reads business reviews from Trustpilot through the paired Chrome extension.",
-    version: "2.1.1",
+    version: "2.1.2",
     faviconDomain: "trustpilot.com",
     browser: { origins: ["https://www.trustpilot.com"] },
     authSchema: {

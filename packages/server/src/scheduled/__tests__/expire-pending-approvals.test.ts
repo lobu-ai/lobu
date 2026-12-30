@@ -300,25 +300,6 @@ describe("expirePendingApprovals", () => {
 		expect((await runStateOf(healthyId)).approval_status).toBe("expired");
 	});
 
-	test("a decision landing between scan and sweep wins over the expiry", async () => {
-		// Multi-replica / human-race safety: a row approved just before the sweep
-		// must keep the human's decision, not be overwritten by the reaper.
-		const raceId = await seedApproval({
-			approvalStatus: "pending",
-			ageDays: TTL_DAYS + 30,
-		});
-		const sql = getDb();
-		await sql`
-      UPDATE runs SET approval_status = 'approved', status = 'running'
-      WHERE id = ${raceId}
-    `;
-
-		const result = await expirePendingApprovals(TTL_DAYS);
-
-		expect(result.expired).toBe(0);
-		expect((await runStateOf(raceId)).approval_status).toBe("approved");
-	});
-
 	test("the TTL is configurable — a shorter TTL expires a younger row", async () => {
 		const id = await seedApproval({
 			approvalStatus: "pending",

@@ -36,6 +36,7 @@ import { limitsForTargets } from "../authz/operation-quota-usage";
 import { resolvePolicyPerson } from "../authz/policy-person";
 import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import type { PolicyCallFacts, PolicyCodeResult } from "../authz/policy-code";
+import { TARGET_FIELD } from "../authz/policy-conditions";
 import { evaluatePolicyCodeConditions } from "../policies/custom";
 import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
 import { policyDryRun, policyWriteTransaction } from "./policy-dry-run";
@@ -176,6 +177,7 @@ function sampleInput(value: string | undefined): Record<string, unknown> | undef
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
 		throw new Error("input must be a JSON object of at most 16 KB.");
+	if (Object.hasOwn(parsed, TARGET_FIELD)) throw new Error(`input can't contain "${TARGET_FIELD}", which Lobu sets itself.`);
 	return parsed as Record<string, unknown>;
 }
 
@@ -481,6 +483,35 @@ export async function permissionPolicyCatalog(organizationId: string, discoveryU
 	};
 }
 
+/** Everything a permission matrix can offer as an exception: entity types, the connector catalog and agents. */
+export async function permissionMatrixOptions(organizationId: string, discoveryUserId: string | null) {
+	// Types the org can create/update entities for: its own PLUS any public-catalog
+	// org's (visibility='public') — the same local-or-public resolution entity
+	// creation uses. The write gate keys on the slug, so a catalog-backed type
+	// (e.g. `company`) must be offerable as a per-type exception. Dedupe by slug,
+	// preferring the org-owned row. `$`-prefixed types are platform-managed
+	// system types, so omit them from operator-authored entity mutation policies.
+	const entityTypes = await getDb()<{ slug: string; name: string; icon: string | null }>`
+    SELECT slug, name, icon FROM (
+      SELECT DISTINCT ON (et.slug) et.slug, et.name, et.icon
+      FROM entity_types et
+      LEFT JOIN organization o ON o.id = et.organization_id
+      WHERE et.deleted_at IS NULL
+        AND et.slug NOT LIKE '$%'
+        AND (et.organization_id = ${organizationId} OR o.visibility = 'public')
+      ORDER BY et.slug, (et.organization_id = ${organizationId}) DESC, et.id ASC
+    ) t
+    ORDER BY name ASC
+  `;
+	const catalog = await permissionPolicyCatalog(organizationId, discoveryUserId);
+	const agents = await getDb()<{ id: string; name: string }>`
+    SELECT id, name FROM agents
+    WHERE organization_id = ${organizationId}
+    ORDER BY name ASC, id ASC
+  `;
+	return { entity_types: entityTypes, ...catalog, agents };
+}
+
 /** Admin inspection resolves stored metadata; query parameters cannot relabel operations. */
 export async function explainPermissionPolicy(c: Context) {
 	const authError = await requireOrganizationSettingsAdmin(c);
@@ -527,7 +558,7 @@ export async function explainPermissionPolicy(c: Context) {
 	const caller = { kind: actor.kind, id: actor.id };
 	// With a sample input, code conditions run live on it with the evaluator admission uses. An
 	// agent's preview call starts a conversation with nothing in it yet; other callers have none.
-	const facts: PolicyCallFacts | null = input === undefined ? null : {
+	const facts: Omit<PolicyCallFacts, "target"> | null = input === undefined ? null : {
 		connector: resolved.connection.connector_key, operation: resolved.operation.operation_key, connection_id: connectionId,
 		input, caller, person, conversation: actor.kind === "agent" ? { id: "preview", operations: [], truncated: false } : null,
 	};

@@ -7,6 +7,7 @@ import { parsePositiveIntegerId, ToolUserError } from '../utils/errors';
 import { insertEvent, type InsertEventParams } from '../utils/insert-event';
 import logger from '../utils/logger';
 import { sanitizeAuditArgs } from './audit-args';
+import { isFailedOperationStatus } from './result-failure';
 import { AUDIT_SEMANTIC_TYPE } from './constants';
 import { getTool, type ToolContext } from './registry';
 import { resolveTurnInitiatingInput } from './turn-write-idempotency';
@@ -184,20 +185,18 @@ function errorWithRedactedMessage(error: unknown, fallbackName: string): Record<
   return named && payload ? { ...named, message: payload.message } : null;
 }
 
-function manageAutomationsIdentity(args: Record<string, unknown>): {
+function manageAutomationsIdentity(params: ToolInvocationAuditParams): {
   action: string | null;
   automation_id: string | null;
   automation_ids: string[];
 } {
-  const validActions = new Set([
-    'list', 'create', 'update', 'create_version', 'create_from_version',
-    'claim_next_window', 'complete_window', 'trigger', 'delete',
-    'set_reaction_script', 'get_versions', 'get_version_details',
-    'get_component_reference', 'submit_feedback', 'get_feedback', 'list_promoted',
-  ]);
-  const action = typeof args.action === 'string' && validActions.has(args.action)
-    ? args.action
-    : null;
+  const args = asObject(params.args);
+  // The sanitizer keeps an action only when the tool's own schema declares it.
+  const { action: declared } = asObject(
+    sanitizeAuditArgs({ action: args.action }, getTool(params.toolName)?.inputSchema)
+  );
+  const action =
+    typeof declared === 'string' && declared !== REDACTED_SENTINEL ? declared : null;
   const validId = (value: unknown): string | null => {
     if (typeof value !== 'string' && typeof value !== 'number') return null;
     const text = String(value);
@@ -219,7 +218,7 @@ function buildManageAutomationsInvocationPayload(
   params: ToolInvocationAuditParams,
   result: Record<string, unknown>
 ): Record<string, unknown> | null {
-  const identity = manageAutomationsIdentity(params.args as Record<string, unknown>);
+  const identity = manageAutomationsIdentity(params);
   const sanitizedArgsJson = JSON.stringify(
     sanitizeAuditArgs(params.args, getTool(params.toolName)?.inputSchema)
   );
@@ -340,9 +339,7 @@ function buildPayload(params: ToolInvocationAuditParams): Record<string, unknown
   const reportedFailure =
     result.error != null ||
     result.success === false ||
-    result.status === 'failed' ||
-    result.status === 'error' ||
-    result.status === 'timeout';
+    isFailedOperationStatus(result);
   const auditError = params.toolName === 'query_sdk' ? errorWithRedactedMessage : errorNameOnly;
   const softError = reportedFailure ? auditError(result.error, 'ToolError') ?? { name: 'ToolError' } : null;
   const thrownError = errorNameOnly(params.error, 'Error');
@@ -385,7 +382,7 @@ export async function recordToolInvocationAudit(
     const success = payload.success === true;
     const identity =
       params.toolName === 'manage_automations'
-        ? manageAutomationsIdentity(params.args as Record<string, unknown>)
+        ? manageAutomationsIdentity(params)
         : null;
     // Request-bearing tools and call headings can carry personal DM content
     // in scripts, previews, traces and errors, including on failures. Generic

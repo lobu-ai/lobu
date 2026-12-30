@@ -7,21 +7,17 @@
  */
 
 import { randomUUID } from "node:crypto";
-import {
-  createLogger,
-  getCurrentSpan,
-  getTraceparent,
-  type InstructionProvider,
-  type ThreadResponsePayload,
-} from "@lobu/core";
+import { createLogger, type InstructionProvider } from "@lobu/core";
 import type { IMessageQueue } from "../infrastructure/queue/index.js";
 import { TERMINAL_DELIVERY_SEND_OPTS } from "../infrastructure/queue/index.js";
-import type { CoreServices, PlatformAdapter } from "../platform.js";
+import type { CoreServices, FileDelivery, PlatformAdapter } from "../platform.js";
 import type { ResponseRenderer } from "../platform/response-renderer.js";
+import { isHeadlessSource } from "../automation-run-session.js";
 import {
   buildMessagePayload,
   resolveAgentOptions,
 } from "../services/platform-helpers.js";
+import { buildApiInteractionCard } from "./interaction-card.js";
 import { ApiResponseRenderer } from "./response-renderer.js";
 
 const logger = createLogger("api-platform");
@@ -56,10 +52,9 @@ export class ApiPlatform implements PlatformAdapter {
 
     // Subscribe to interaction events and deliver them to SSE clients.
     //
-    // These cards (ask_user question, tool-approval, link-button, status
-    // message) are raised by the worker on ITS pod, but the browser's SSE
-    // stream is pinned by ClientIP
-    // affinity to a possibly DIFFERENT pod. The SseManager is per-pod and
+    // These cards (ask_user question, link-button) are raised by the worker on
+    // ITS pod, but the browser's SSE stream is pinned by ClientIP affinity to a
+    // possibly DIFFERENT pod. The SseManager is per-pod and
     // in-memory, so broadcasting directly here would land the card on the
     // worker's pod, which the browser is not connected to — the user never sees
     // it and the turn hangs. Instead we enqueue each card onto the Postgres
@@ -89,46 +84,10 @@ export class ApiPlatform implements PlatformAdapter {
       });
     });
 
-    // Durable approval card (runs/events-backed — an agent's manage_agents
-    // write gate). The owner-gated "tool-approval" thread_response payload
-    // carries run_id + action + the proposed-vs-current diff so the SPA
-    // ToolApprovalPart renders the interactive Approve/Reject card. The chat
-    // bridge does NOT subscribe to this event, so it never mis-renders it.
-    interactionService.on("tool:durable-approval-card", (event: any) => {
-      if (event.platform !== "api") return;
-      const resourceKind: string | null = event.resourceKind ?? null;
-      const toolName =
-        event.fields
-          ? "manage_entity"
-          : resourceKind === "automation"
-            ? "manage_automations"
-            : "manage_agents";
-      this.enqueueInteractionCard(queue, event, "tool-approval", {
-        type: "tool-approval",
-        requestId: event.id,
-        runId: event.runId,
-        action: event.cardAction,
-        proposal: event.proposal ?? null,
-        current: event.current ?? null,
-        // entity_field_change carries a human-owned-field diff + attribution;
-        // the SPA routes on `fields` (non-empty) to the entity-field-change
-        // card. manage_agents leaves these null and renders its agent-row diff.
-        fields: event.fields ?? null,
-        attribution: event.attribution ?? null,
-        resourceKind,
-        toolName,
-      });
-    });
-
     logger.debug("✅ API platform initialized");
   }
 
-  /**
-   * Enqueue an interaction card onto the thread_response queue so the pod that
-   * owns the browser's SSE connection delivers it (cross-replica safe). The
-   * consumer broadcasts `customEvent.name` on `conversationId`; the
-   * `requireSseOwner` flag makes a non-owning pod re-queue rather than drop it.
-   */
+  /** Enqueue an interaction card for the pod that owns the browser's SSE connection. */
   private enqueueInteractionCard(
     queue: IMessageQueue,
     event: {
@@ -141,39 +100,43 @@ export class ApiPlatform implements PlatformAdapter {
     name: string,
     data: Record<string, unknown>
   ): void {
-    const traceparent = getTraceparent(getCurrentSpan() ?? null);
-    const payload: ThreadResponsePayload = {
-      messageId: randomUUID(),
-      conversationId: event.conversationId,
-      // For the API platform channelId == conversationId == the SSE key.
-      channelId: event.conversationId,
-      userId: event.userId ?? "api",
-      organizationId: event.organizationId,
-      platform: "api",
-      teamId: "api",
-      timestamp: Date.now(),
-      // Stamp the headless run origin so the owner-gate exempts cards from
-      // headless turns — no browser SSE exists on any pod for them, so an
-      // owner-gated card would re-queue 30x and dead-letter. Interactive turns
-      // carry no source and stay owner-routed.
-      ...(event.source || traceparent
-        ? {
-            platformMetadata: {
-              ...(event.source ? { source: event.source } : {}),
-              ...(traceparent ? { traceparent } : {}),
-            },
-          }
-        : {}),
-      customEvent: { name, data: { ...data, turnMessageId: event.turnMessageId }, requireSseOwner: true },
-    };
     void queue
-      .send("thread_response", payload, TERMINAL_DELIVERY_SEND_OPTS)
+      .send("thread_response", buildApiInteractionCard(event, name, data), TERMINAL_DELIVERY_SEND_OPTS)
       .catch((err) => {
         logger.error(
           `Failed to enqueue ${name} interaction card for ${event.conversationId}:`,
           err
         );
       });
+  }
+
+  /**
+   * The API client never sees an uploaded file unless it is told: unlike a chat
+   * platform, uploading here only stores the file behind a signed link.
+   *
+   * The upload call waits until this is published, so the notice leaves before
+   * the agent can finish its turn. Queued like a card, a row that a non-owning
+   * pod claims is retried a second later, and `complete` could overtake it: the
+   * client would close its stream without the file. If no pod with the client's
+   * connection could be told, the upload fails rather than report a delivery.
+   * A headless turn has no client to miss it.
+   */
+  async notifyFileDelivered(delivery: FileDelivery): Promise<void> {
+    if (!this.services) throw new Error("API platform is not initialized");
+    const sseManager = this.services.getSseManager();
+    const published = await sseManager.broadcast(delivery.conversationId, "file-uploaded", {
+      ...delivery.file,
+      platform: this.name,
+      messageId: delivery.messageId,
+      timestamp: Date.now(),
+    });
+    if (
+      !published &&
+      !sseManager.hasActiveConnection(delivery.conversationId) &&
+      !isHeadlessSource(delivery.source)
+    ) {
+      throw new Error("The file was stored, but its client could not be notified");
+    }
   }
 
   /**

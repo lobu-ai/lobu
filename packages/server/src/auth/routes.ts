@@ -12,14 +12,16 @@
 import { createHmac } from 'node:crypto';
 import { encrypt } from '@lobu/core';
 import { type Context, Hono } from 'hono';
-import { createDbClientFromEnv } from '../db/client';
+import type { ContentfulStatusCode } from 'hono/utils/http-status';
+import { type DbClient, getDb } from '../db/client';
 import type { Env } from '../index';
-import { errorMessage } from '../utils/errors';
+import { errorMessage, ToolUserError } from '../utils/errors';
 import { resolveBaseUrl } from './base-url';
 import { createAuth, SESSION_LIFETIME_SECONDS } from './index';
-import { mcpAuth, requireAuth } from './middleware';
+import { mcpAuth, requireAuth, requireWorkspaceAuth } from './middleware';
 import { findExistingPersonalOrg } from './personal-org-provisioning';
-import { organizationIdLiveSql, organizationLiveSql } from '../workspace/deletion-state';
+import { isExpiredSsoSession, ssoProviderIdOf, ssoWorkspaceOfSession, ssoWorkspaceOfToken } from './sso/access';
+import { getMembershipRole, getOrgBySlug, resolveDefaultOrgId } from '../workspace/multi-tenant';
 import { hostOnlyExpiry } from './session-cookie-scope';
 import { OAuthClientsStore } from './oauth/clients';
 import { OAuthProvider } from './oauth/provider';
@@ -53,7 +55,7 @@ function getAuthenticatedUser(c: Context<{ Bindings: Env }>) {
  */
 credentialRoutes.get('/accounts', requireAuth, async (c) => {
   const user = getAuthenticatedUser(c);
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
 
   const result = await sql`
     SELECT
@@ -79,42 +81,26 @@ credentialRoutes.get('/accounts', requireAuth, async (c) => {
 /**
  * List OAuth agents (clients) for an organization
  */
-credentialRoutes.get('/agents', requireAuth, async (c) => {
+credentialRoutes.get('/agents', requireWorkspaceAuth, async (c) => {
   const user = getAuthenticatedUser(c);
   const orgSlug = c.req.query('org_slug');
 
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
 
   let organizationId: string;
 
   if (orgSlug) {
-    const membership = await sql`
-      SELECT m."organizationId" as organization_id
-      FROM "member" m
-      JOIN "organization" o ON o.id = m."organizationId"
-      WHERE m."userId" = ${user.id}
-        AND o.slug = ${orgSlug}
-        AND ${sql.unsafe(organizationLiveSql('o'))}
-      LIMIT 1
-    `;
-    if (membership.length === 0) {
+    const org = await getOrgBySlug(orgSlug);
+    if (!org || !(await getMembershipRole(org.id, user.id))) {
       return c.json({ error: `Not a member of organization '${orgSlug}'` }, 403);
     }
-    organizationId = membership[0].organization_id as string;
+    organizationId = org.id;
   } else {
-    // Fall back to user's first org membership
-    const defaultOrg = await sql`
-      SELECT m."organizationId" as organization_id
-      FROM "member" m
-      WHERE m."userId" = ${user.id}
-        AND ${sql.unsafe(organizationIdLiveSql('m."organizationId"'))}
-      ORDER BY m."createdAt" ASC
-      LIMIT 1
-    `;
-    if (defaultOrg.length === 0) {
+    const defaultOrgId = await resolveDefaultOrgId(user.id);
+    if (!defaultOrgId) {
       return c.json({ error: 'No organization membership found' }, 404);
     }
-    organizationId = defaultOrg[0].organization_id as string;
+    organizationId = defaultOrgId;
   }
   const clientsStore = new OAuthClientsStore(sql);
   const agents = await clientsStore.listClientsByOrganization(organizationId);
@@ -237,7 +223,7 @@ credentialRoutes.post('/:orgSlug/tokens', mcpAuth, async (c) => {
   }
 
   const description = typeof body.description === 'string' ? body.description.trim() : undefined;
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
   const patService = new PersonalAccessTokenService(sql);
 
   try {
@@ -279,6 +265,7 @@ credentialRoutes.post('/:orgSlug/tokens', mcpAuth, async (c) => {
     );
     return c.json({ token }, 201);
   } catch (error) {
+    if (error instanceof ToolUserError) return c.json({ error: error.message }, error.httpStatus as ContentfulStatusCode);
     return c.json({ error: errorMessage(error) }, 400);
   }
 });
@@ -294,7 +281,7 @@ credentialRoutes.get('/:orgSlug/tokens', mcpAuth, async (c) => {
     return c.json({ error: 'Unauthorized', message: 'Authentication required' }, 401);
   }
 
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
   const tokens = await new PersonalAccessTokenService(sql).list(user.id, organizationId);
   return c.json({ tokens });
 });
@@ -317,7 +304,7 @@ credentialRoutes.delete('/:orgSlug/tokens/:id', mcpAuth, async (c) => {
     return c.json({ error: 'Token not found' }, 404);
   }
 
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
   const patService = new PersonalAccessTokenService(sql);
   const token = await patService.findInOrganization(id, organizationId);
   if (!token) {
@@ -427,20 +414,34 @@ function assertLoopbackClient(
 async function createSessionToken(
   c: Context<{ Bindings: Env }>,
   userId: string,
-  options: { activeOrganizationId: string | null; tokenDerived: boolean; patPrincipalId?: string | null }
+  options: SessionOrigin & { activeOrganizationId: string | null }
 ): Promise<string | null> {
   const auth = await createAuth(c.env, c.req.raw);
   const ctx = await auth.$context;
   const session = await ctx.internalAdapter.createSession(userId, undefined, {
     ...(options.activeOrganizationId ? { activeOrganizationId: options.activeOrganizationId } : {}),
     ...sessionOriginFields(options),
-  });
+  }, true);
   return session?.token ?? null;
 }
 
-/** See `isTokenDerivedSession`; every session this file mints states its origin. */
-function sessionOriginFields(options: { tokenDerived: boolean; patPrincipalId?: string | null }): { userAgent?: string } {
-  return options.tokenDerived ? { userAgent: tokenDerivedSessionUserAgent(options.patPrincipalId) } : {};
+/** What a session this file mints was made from. */
+interface SessionOrigin {
+  /** See `isTokenDerivedSession`. */
+  tokenDerived: boolean;
+  patPrincipalId?: string | null;
+  /** The one workspace the credential it came from opens (`auth/sso/access.ts`). */
+  ssoWorkspace?: string | null;
+  /** When that company sign-in began, so a hop does not extend it. */
+  ssoStartedAt?: Date | null;
+}
+
+function sessionOriginFields(origin: SessionOrigin) {
+  return {
+    ...(origin.tokenDerived ? { userAgent: tokenDerivedSessionUserAgent(origin.patPrincipalId) } : {}),
+    ...(origin.ssoWorkspace ? { ssoProviderId: ssoProviderIdOf(origin.ssoWorkspace) } : {}),
+    ...(origin.ssoStartedAt ? { createdAt: origin.ssoStartedAt } : {}),
+  };
 }
 
 /**
@@ -453,7 +454,7 @@ function sessionOriginFields(options: { tokenDerived: boolean; patPrincipalId?: 
 async function mintSessionCookieValue(
   c: Context<{ Bindings: Env }>,
   userId: string,
-  options: { tokenDerived: boolean; patPrincipalId?: string | null }
+  options: SessionOrigin
 ): Promise<
   | {
       cookieName: string;
@@ -461,7 +462,7 @@ async function mintSessionCookieValue(
       hostOnlyExpiryHeader: string | null;
       sessionToken: string;
     }
-  | { error: string }
+  | { error: string; sessionToken?: undefined }
 > {
   if (!c.env.BETTER_AUTH_SECRET) return { error: 'BETTER_AUTH_SECRET not set' };
   const auth = await createAuth(c.env, c.req.raw);
@@ -469,7 +470,8 @@ async function mintSessionCookieValue(
   const session = await authContext.internalAdapter.createSession(
     userId,
     undefined,
-    sessionOriginFields(options)
+    sessionOriginFields(options),
+    true
   );
   const sessionToken = session?.token;
   if (!sessionToken) return { error: 'failed to mint session' };
@@ -512,7 +514,7 @@ async function mintSessionCookieValue(
  * (`device_workers.app_version`); then delete this.
  */
 async function isPre094ChromePanelCredential(
-  sql: ReturnType<typeof createDbClientFromEnv>,
+  sql: DbClient,
   authInfo: AuthInfo
 ): Promise<boolean> {
   if (!authInfo.scopes.includes('device_worker:run') || authInfo.resource) return false;
@@ -536,6 +538,8 @@ async function isPre094ChromePanelCredential(
   return rows.length > 0;
 }
 
+type DeepLinkIdentity = Required<SessionOrigin> & { userId: string; organizationId: string | null };
+
 /**
  * Resolve a `?token=…` deep-link credential to its user and organization.
  * Accepts all three credential shapes the deep-link callers hold:
@@ -553,10 +557,8 @@ async function resolveDeepLinkToken(
   c: Context<{ Bindings: Env }>,
   token: string,
   options: { acceptPre094ChromePanel?: boolean } = {}
-): Promise<
-  { userId: string; organizationId: string | null; tokenDerived: boolean; patPrincipalId: string | null } | 'insufficient_scope' | null
-> {
-  const sql = createDbClientFromEnv(c.env);
+): Promise<DeepLinkIdentity | 'insufficient_scope' | null> {
+  const sql = getDb();
   const baseUrl = resolveBaseUrl({ request: c.req.raw });
   const authInfo = await new OAuthProvider(sql, baseUrl).verifyAccessToken(token);
   if (authInfo?.userId) {
@@ -565,11 +567,14 @@ async function resolveDeepLinkToken(
       (options.acceptPre094ChromePanel === true &&
         (await isPre094ChromePanelCredential(sql, authInfo)));
     if (!allowed) return 'insufficient_scope';
+    const ssoWorkspace = await ssoWorkspaceOfToken({ ...authInfo, userId: authInfo.userId });
     return {
       userId: authInfo.userId,
       organizationId: authInfo.organizationId,
       tokenDerived: true,
       patPrincipalId: patPrincipalOfBearer(authInfo),
+      ssoWorkspace,
+      ssoStartedAt: null,
     };
   }
   // Otherwise treat it as a Better Auth session token. Better Auth's adapter
@@ -577,14 +582,45 @@ async function resolveDeepLinkToken(
   const auth = await createAuth(c.env, c.req.raw);
   const ctx = await auth.$context;
   const session = await ctx.internalAdapter.findSession(token);
-  if (!session?.session?.userId) return null;
+  if (!session?.session?.userId || isExpiredSsoSession(session.session)) return null;
   return {
     userId: session.session.userId,
     organizationId: session.session.activeOrganizationId ?? null,
     // A session hop keeps the origin of the session it came from.
     tokenDerived: isTokenDerivedSession(session.session),
     patPrincipalId: patPrincipalFromSession(session.session),
+    ssoWorkspace: ssoWorkspaceOfSession(session.session),
+    ssoStartedAt: ssoWorkspaceOfSession(session.session) ? session.session.createdAt : null,
   };
+}
+
+/**
+ * Resolve a deep-link token and mint from it, then hand the result over only if
+ * the token still holds. Requiring or removing company sign-in revokes tokens
+ * and ends the sessions made from them: a session it did not see yet belongs to
+ * a token that this second look finds revoked.
+ */
+async function exchangeDeepLinkToken<T>(
+  c: Context<{ Bindings: Env }>,
+  token: string,
+  options: { acceptPre094ChromePanel?: boolean },
+  mint: (identity: DeepLinkIdentity) => Promise<T & { sessionToken?: string | null }>
+): Promise<T | 'insufficient_scope' | null> {
+  const identity = await resolveDeepLinkToken(c, token, options);
+  if (!identity || identity === 'insufficient_scope') return identity;
+  const minted = await mint(identity);
+  if (identity.ssoWorkspace) {
+    // Waits for such a change to finish. Nothing stays locked, and no
+    // connection is held while another is needed.
+    await getDb()`SELECT 1 FROM organization WHERE id = ${identity.ssoWorkspace} FOR SHARE`;
+  }
+  const current = await resolveDeepLinkToken(c, token, options);
+  if (current && current !== 'insufficient_scope') return minted;
+  if (minted.sessionToken) {
+    const auth = await createAuth(c.env, c.req.raw);
+    await (await auth.$context).internalAdapter.deleteSession(minted.sessionToken);
+  }
+  return current;
 }
 
 /**
@@ -619,23 +655,20 @@ async function handleExchangeToken(
   const next = rawNext ?? '/';
   const safeNext = next.startsWith('/') && !next.startsWith('//') ? next : '/';
 
-  const identity = await resolveDeepLinkToken(c, trimmed);
-  if (identity === 'insufficient_scope') {
+  const minted = await exchangeDeepLinkToken(c, trimmed, {}, (identity) =>
+    mintSessionCookieValue(c, identity.userId, identity)
+  );
+  if (minted === 'insufficient_scope') {
     // Not an error for the person clicking the link: send them through the
     // normal sign-in and on to where they were going.
     return c.redirect(`/auth/login?callbackUrl=${encodeURIComponent(safeNext)}`, 302);
   }
-  if (!identity) {
+  if (!minted) {
     return c.json(
       { error: 'invalid_token', error_description: 'token is invalid, expired, or revoked' },
       401
     );
   }
-
-  const minted = await mintSessionCookieValue(c, identity.userId, {
-    tokenDerived: identity.tokenDerived,
-    patPrincipalId: identity.patPrincipalId,
-  });
   if ('error' in minted) {
     return c.json(
       { error: 'session_create_failed', error_description: minted.error },
@@ -679,8 +712,13 @@ credentialRoutes.post('/extension-session', async (c) => {
     );
   }
 
-  const identity = await resolveDeepLinkToken(c, token, { acceptPre094ChromePanel: true });
-  if (identity === 'insufficient_scope') {
+  const minted = await exchangeDeepLinkToken(c, token, { acceptPre094ChromePanel: true }, async (identity) => ({
+    sessionToken: await createSessionToken(c, identity.userId, {
+      ...identity,
+      activeOrganizationId: identity.organizationId,
+    }),
+  }));
+  if (minted === 'insufficient_scope') {
     return c.json(
       {
         error: 'insufficient_scope',
@@ -689,25 +727,19 @@ credentialRoutes.post('/extension-session', async (c) => {
       403
     );
   }
-  if (!identity) {
+  if (!minted) {
     return c.json(
       { error: 'invalid_token', error_description: 'token is invalid, expired, or revoked' },
       401
     );
   }
-
-  const sessionToken = await createSessionToken(c, identity.userId, {
-    activeOrganizationId: identity.organizationId,
-    tokenDerived: identity.tokenDerived,
-    patPrincipalId: identity.patPrincipalId,
-  });
-  if (!sessionToken) {
+  if (!minted.sessionToken) {
     return c.json(
       { error: 'session_create_failed', error_description: 'failed to mint session' },
       500
     );
   }
-  return c.json({ session_token: sessionToken });
+  return c.json({ session_token: minted.sessionToken });
 });
 
 // TTL for SSE tickets — long enough to cover a single agent response (incl.
@@ -739,8 +771,21 @@ credentialRoutes.get('/sse-ticket', async (c) => {
     );
   }
 
-  const identity = await resolveDeepLinkToken(c, bearer);
-  if (identity === 'insufficient_scope') {
+  // platform: 'external' matches the owletto web/cookie session shape so the
+  // agent-ownership check (`verifyOwnedAgentAccess`, which keys on platform)
+  // resolves the SAME owner it would for a first-party web session. No jti →
+  // no revocation lookup needed; the short TTL is the bound.
+  const minted = await exchangeDeepLinkToken(c, bearer, {}, async (identity) => ({
+    ticket: encrypt(
+      JSON.stringify({
+        userId: identity.userId,
+        platform: 'external',
+        exp: Date.now() + SSE_TICKET_TTL_MS,
+        ...(identity.ssoWorkspace ? { ssoWorkspace: identity.ssoWorkspace } : {}),
+      })
+    ),
+  }));
+  if (minted === 'insufficient_scope') {
     return c.json(
       {
         error: 'insufficient_scope',
@@ -749,25 +794,14 @@ credentialRoutes.get('/sse-ticket', async (c) => {
       403
     );
   }
-  if (!identity) {
+  if (!minted) {
     return c.json(
       { error: 'invalid_token', error_description: 'token is invalid, expired, or revoked' },
       401
     );
   }
 
-  // platform: 'external' matches the owletto web/cookie session shape so the
-  // agent-ownership check (`verifyOwnedAgentAccess`, which keys on platform)
-  // resolves the SAME owner it would for a first-party web session. No jti →
-  // no revocation lookup needed; the short TTL is the bound.
-  const ticket = encrypt(
-    JSON.stringify({
-      userId: identity.userId,
-      platform: 'external',
-      exp: Date.now() + SSE_TICKET_TTL_MS,
-    })
-  );
-  return c.json({ ticket });
+  return c.json(minted);
 });
 
 /**
@@ -990,7 +1024,7 @@ credentialRoutes.post('/local-init', async (c) => {
     return c.json(guardError, 403);
   }
 
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
   // Find the single user this install belongs to. Prefer the real human
   // (if one has signed up via /sign-up) over the synthetic install_operator
   // row (auto-provisioned at boot in ensureInstallOperator). Ordering by

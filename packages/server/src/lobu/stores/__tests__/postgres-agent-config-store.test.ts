@@ -5,11 +5,8 @@
  * their reset on deleteSettings().
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  cleanupTestDatabase,
-  getTestDb,
-} from '../../../__tests__/setup/test-db';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { cleanupTestDatabase } from '../../../__tests__/setup/test-db';
 import {
   createTestAgent,
   createTestOrganization,
@@ -27,11 +24,6 @@ describe('PostgresAgentConfigStore — apply-fields round-trip', () => {
     orgId = org.id;
     const agent = await createTestAgent({ organizationId: orgId });
     agentId = agent.agentId;
-  });
-
-  afterEach(async () => {
-    const db = getTestDb();
-    await db`TRUNCATE agents CASCADE`;
   });
 
   it('round-trips starters and clears them on deleteSettings', async () => {

@@ -31,8 +31,7 @@
  *                    source reads only; does not import tweet events)
  *   - home_feed:        personalized x.com home timeline (extension only — the
  *                    API does not expose the algorithmic "For you" timeline;
- *                    read via content-script scrape because CDP network capture
- *                    blocks the feed from rendering, same as LinkedIn home_feed)
+ *                    read from the page's own timeline response)
  */
 
 import {
@@ -51,7 +50,6 @@ import {
 	type EventAttributionRule,
 	type EventAttributionTargetSpec,
 	type EventEnvelope,
-	extensionDomScrape,
 	extensionNetworkSync,
 	type FeedObserveContext,
 	type FeedReadContext,
@@ -65,6 +63,7 @@ import {
 	type SyncResult,
 	truncateHandoffReason as truncateSharedHandoffReason,
 } from "@lobu/connector-sdk";
+import { ActionRefusal, InputError, refusalResult } from "./action-refusal.js";
 import {
 	prepareActivatedDraft,
 	runDraftPageProgram,
@@ -122,6 +121,8 @@ interface XCheckpoint {
 	/** Following walk position; absent when the next run starts at the top. */
 	following_cursor?: string;
 	following_walk_completed_at?: Date | string;
+	/** First row of the last OAuth list read, and the page budget it was read with. */
+	oauth_list?: { head_id: string; max_pages: number };
 }
 
 type XLikesBackfillStatus = "in_progress" | "complete";
@@ -157,10 +158,11 @@ interface XTweet {
 	authorDisplayName?: string;
 	/** Profile photo URL (pbs.twimg.com) as X rendered it for this tweet. */
 	authorAvatarUrl?: string;
-	likes: number;
-	retweets: number;
-	replies: number;
-	quotes: number;
+	/** Engagement counts. Absent when the source did not send one, never 0. */
+	likes?: number;
+	retweets?: number;
+	replies?: number;
+	quotes?: number;
 	publishedAt: Date;
 	isRetweet: boolean;
 	isReply: boolean;
@@ -264,6 +266,8 @@ const X_ALLOWED_ORIGINS = ["x.com", "*.x.com", "twitter.com", "*.twitter.com"];
 const X_LIKES_INTERCEPT_PATTERN = "/i/api/graphql/[^/]+/[^?]*Like";
 // Exactly the `Following` operation; `Followers` and `FollowersYouKnow` differ.
 const X_FOLLOWING_INTERCEPT_PATTERN = "/i/api/graphql/[^/]+/Following\\?";
+/** HomeTimeline (For you) or HomeLatestTimeline (Following), whichever tab is open. */
+export const X_HOME_INTERCEPT_PATTERN = "(?:/i/api|//api\\.x\\.com)/graphql/[^/]+/Home[A-Za-z]*Timeline";
 const X_RESPONSE_SHAPE_MAX_PATHS = 20;
 const X_RESPONSE_SHAPE_MAX_DEPTH = 6;
 const X_RESPONSE_SHAPE_MAX_SAMPLES = 3;
@@ -532,24 +536,6 @@ const X_DM_COUNTERPARTY_ATTRIBUTIONS: EventAttributionRule[] = [
 	},
 ];
 
-// ── Home-feed content-script scrape contract ────────────────────
-//
-// The personalized home timeline is the ONE feed that can't be read via
-// network capture: attaching the CDP debugger stops the feed from rendering,
-// so the GraphQL responses never arrive. Instead we drive the extension's
-// `cs_scrape` op (a content script, no debugger) with a declarative selector
-// config defined here.
-
-/** A row produced by the extension's cs_scrape from HOME_FEED_SCRAPE_CONFIG. */
-interface HomeFeedRow {
-	id?: string;
-	body?: string;
-	author?: string;
-	avatar_url?: string;
-	status_path?: string;
-	published_at?: string;
-}
-
 /** Where X holds a still-signed-in account it locked until a person completes its check. */
 const X_ACCOUNT_CHECK_PATH = "/account/access";
 
@@ -566,96 +552,6 @@ const X_AUTH_WALL_PATHS = [
 	"/i/flow/signup",
 	X_ACCOUNT_CHECK_PATH,
 ] as const;
-
-/**
- * Selectors for the virtualized x.com/home DOM. These live here, not in the
- * extension — the scrape engine is site-agnostic.
- */
-const HOME_FEED_SCRAPE_CONFIG = {
-	scroll: { max: 8, stall: 3, waitMs: 1500 },
-	loggedOutWhen: { pathRegex: `^(?:${X_AUTH_WALL_PATHS.join("|")})(?:/|$)` },
-	rowSelector: 'article[data-testid="tweet"]',
-	id: {
-		source: "field",
-		field: "status_path",
-		regex: "/status/(\\d+)",
-		group: 1,
-	},
-	requireFields: ["body", "status_path"],
-	fields: {
-		body: { selector: '[data-testid="tweetText"]', take: "text" },
-		author: {
-			selector: '[data-testid="User-Name"]',
-			take: "text",
-			firstLine: true,
-		},
-		// X only loads avatar images once the tab is visible, so a background
-		// scrape can leave this empty. It is optional and never gates a row.
-		avatar_url: {
-			selector: '[data-testid="Tweet-User-Avatar"] img',
-			take: "attr",
-			attr: "src",
-		},
-		status_path: {
-			selector: 'a[href*="/status/"]',
-			take: "attr",
-			attr: "href",
-		},
-		published_at: {
-			selector: "time[datetime]",
-			take: "attr",
-			attr: "datetime",
-		},
-	},
-} as const;
-
-/** Pull @handle from a status permalink like `/alice/status/123`. */
-export function parseUsernameFromStatusPath(statusPath: string): string {
-	if (!statusPath) return "";
-	const match = statusPath.match(/\/([^/]+)\/status\//);
-	return match?.[1] ?? "";
-}
-
-/**
- * The home feed mixes in ads and suggestion noise. Drop them before emitting.
- */
-export function isHomeFeedNoise(body: string): boolean {
-	if (!body || body.trim().length < 5) return true;
-	if (/\bPromoted\b/i.test(body.slice(0, 80))) return true;
-	return false;
-}
-
-/** Map cs_scrape home-feed rows to XTweet objects for finalizeSyncResult. */
-export function buildHomeFeedTweets(rows: HomeFeedRow[]): XTweet[] {
-	const seen = new Set<string>();
-	const tweets: XTweet[] = [];
-	for (const row of rows) {
-		if (!row?.id || !row.body || seen.has(row.id)) continue;
-		if (isHomeFeedNoise(row.body)) continue;
-		seen.add(row.id);
-		const username =
-			parseUsernameFromStatusPath(row.status_path ?? "") ||
-			(row.author ?? "").replace(/^@+/, "").trim();
-		const publishedAt = row.published_at
-			? new Date(row.published_at)
-			: new Date();
-		tweets.push({
-			id: row.id,
-			text: row.body,
-			username,
-			...(row.avatar_url ? { authorAvatarUrl: row.avatar_url } : {}),
-			likes: 0,
-			retweets: 0,
-			replies: 0,
-			quotes: 0,
-			publishedAt,
-			isRetweet: false,
-			isReply: false,
-			isQuote: false,
-		});
-	}
-	return tweets;
-}
 
 // ── Helpers ────────────────────────────────────────────────────
 
@@ -716,10 +612,10 @@ function buildApiTweet(
 		text: tweet.text,
 		username,
 		authorId,
-		likes: publicMetrics.like_count ?? 0,
-		retweets: publicMetrics.retweet_count ?? 0,
-		replies: publicMetrics.reply_count ?? 0,
-		quotes: publicMetrics.quote_count ?? 0,
+		likes: publicMetrics.like_count,
+		retweets: publicMetrics.retweet_count,
+		replies: publicMetrics.reply_count,
+		quotes: publicMetrics.quote_count,
 		publishedAt: new Date(tweet.created_at),
 		isRetweet: referenced.some((ref) => ref.type === "retweeted"),
 		isReply: Boolean(inReplyToId),
@@ -745,10 +641,35 @@ function parseApiListResponse(
 		.filter((tweet): tweet is XTweet => tweet !== null);
 }
 
+/**
+ * The tweet inside a `tweet_results.result`. X's phone web app sends the same
+ * tweet with its `legacy` fields split into `details`, `counts` and `*_entities`;
+ * those are put back so every reader below sees one shape.
+ */
 function unwrapGraphqlTweetResult(result: any): any {
-	return result?.__typename === "TweetWithVisibilityResults"
-		? result.tweet
-		: result;
+	const tweet =
+		result?.__typename === "TweetWithVisibilityResults"
+			? result.tweet
+			: result;
+	const details = tweet?.details;
+	if (!details) return tweet;
+	return {
+		...tweet,
+		quoted_status_result: tweet.quoted_tweet_results,
+		legacy: {
+			...tweet.legacy,
+			...tweet.counts,
+			retweeted_status_result:
+				tweet.legacy?.retweeted_status_result ??
+				tweet.legacy?.retweeted_status_results,
+			full_text: details.full_text,
+			display_text_range: details.display_text_range,
+			created_at: details.created_at_ms,
+			in_reply_to_status_id_str: tweet.reply_to_results?.rest_id,
+			is_quote_status: Boolean(tweet.quoted_tweet_results),
+			entities: { urls: tweet.url_entities, media: tweet.media_entities2 },
+		},
+	};
 }
 
 function graphqlReferencedTweetId(result: any): string | undefined {
@@ -911,10 +832,10 @@ function extractTweetFromGraphqlResult(result: any): XTweet | null {
 		authorId: author.id,
 		authorDisplayName: author.name,
 		authorAvatarUrl: author.avatarUrl,
-		likes: legacy.favorite_count ?? 0,
-		retweets: legacy.retweet_count ?? 0,
-		replies: legacy.reply_count ?? 0,
-		quotes: legacy.quote_count ?? 0,
+		likes: legacy.favorite_count,
+		retweets: legacy.retweet_count,
+		replies: legacy.reply_count,
+		quotes: legacy.quote_count,
 		publishedAt: new Date(legacy.created_at),
 		isRetweet: !!legacy.retweeted_status_result,
 		isReply: !!legacy.in_reply_to_status_id_str,
@@ -935,44 +856,129 @@ function extractTweetFromGraphqlResult(result: any): XTweet | null {
 	};
 }
 
+/** A post's text as x.com displays it, not the raw text with t.co links. */
+function displayedTweetText(node: any): string {
+	const note = node.note_tweet?.note_tweet_results?.result;
+	const legacy = node.legacy;
+	const entities = note ? note.entity_set : legacy.entities;
+	const characters = Array.from((note?.text ?? legacy.full_text) as string);
+	const media = [
+		entities?.media,
+		note ? undefined : legacy.extended_entities?.media,
+	].flatMap((rows) => (Array.isArray(rows) ? rows : []));
+	// Media can fall inside the display range. Blank its code points without
+	// shifting the indices used by the range, before decoding or expanding URLs.
+	for (const entity of media) {
+		const [start, end] = entity?.indices ?? [];
+		if (
+			Number.isInteger(start) &&
+			Number.isInteger(end) &&
+			start >= 0 &&
+			end > start
+		) {
+			characters.fill("", start, end);
+		}
+	}
+	const text = (
+		note ? characters : characters.slice(...(legacy.display_text_range ?? []))
+	).join("");
+	const urls = extractGraphqlUrls({ entities });
+	return urls
+		.reduce(
+			(out, { url, expanded_url }) => out.replaceAll(url, () => expanded_url ?? url),
+			text
+				.replaceAll("&lt;", "<")
+				.replaceAll("&gt;", ">")
+				.replaceAll("&amp;", "&"),
+		)
+		.trim();
+}
+
 /**
- * Iterate the `instructions[].entries[]` shape shared by x.com's GraphQL
+ * Extract one home timeline post. A repost is read as the original post, which
+ * is what the timeline shows and what keeps its `origin_id` the same however
+ * many accounts repost it.
+ */
+function extractHomeTweet(result: any): XTweet | null {
+	const node = unwrapGraphqlTweetResult(result);
+	const shown = unwrapGraphqlTweetResult(
+		node?.legacy?.retweeted_status_result?.result ?? node,
+	);
+	const tweet = extractTweetFromGraphqlResult(shown);
+	return tweet && { ...tweet, text: displayedTweetText(shown) };
+}
+
+/**
+ * Every entry of a timeline response in order. Desktop and phone instructions
+ * wrap entries in different containers, and a replacement takes the place of
+ * the entry it names.
+ */
+function timelineEntries(instructions: any[]): any[] {
+	const entries: any[] = [];
+	for (const instruction of instructions) {
+		const replacedId = instruction?.entry_id_to_replace;
+		const replaced = replacedId
+			? entries.findIndex(
+					(entry) => (entry?.entryId ?? entry?.entry_id) === replacedId,
+				)
+			: -1;
+		if (replaced >= 0 && instruction.entry) {
+			entries[replaced] = instruction.entry;
+			continue;
+		}
+		for (const rows of [
+			instruction?.entries,
+			instruction?.entry ? [instruction.entry] : [],
+			instruction?.moduleItems,
+			instruction?.module_items,
+		]) {
+			if (Array.isArray(rows)) entries.push(...rows);
+		}
+	}
+	return entries;
+}
+
+/**
+ * Iterate the instruction containers shared by x.com's GraphQL
  * timelines (search + home). Entries may be tweet items, conversation modules
  * (a root + its threaded replies), or cursors — we only want tweet items, and
  * recurse one level into module items. Promoted entries are dropped.
  */
-export function extractTweetsFromInstructions(instructions: any[]): XTweet[] {
+export function extractTweetsFromInstructions(
+	instructions: any[],
+	extractTweet = extractTweetFromGraphqlResult,
+): XTweet[] {
 	const tweets: XTweet[] = [];
 	if (!Array.isArray(instructions)) return tweets;
 
-	for (const instruction of instructions) {
-		const entries = instruction.entries ?? instruction.moduleItems ?? [];
-		for (const entry of entries) {
-			// Skip promoted entries by entryId prefix (promoted-tweet-…, promotedTweet-…).
-			const entryId: string = entry?.entryId ?? "";
-			if (/^promoted/i.test(entryId)) continue;
+	for (const entry of timelineEntries(instructions)) {
+		// Skip promoted entries by entryId prefix (promoted-tweet-…, promotedTweet-…).
+		const entryId: string = entry?.entryId ?? entry?.entry_id ?? "";
+		if (/^promoted/i.test(entryId)) continue;
 
-			// A single tweet item.
-			const itemResult =
-				entry?.content?.itemContent?.tweet_results?.result ??
-				entry?.item?.itemContent?.tweet_results?.result;
-			if (itemResult) {
-				const tweet = extractTweetFromGraphqlResult(itemResult);
+		// A single tweet item.
+		const itemResult =
+			entry?.content?.itemContent?.tweet_results?.result ??
+			entry?.content?.content?.tweet_results?.result ??
+			entry?.item?.itemContent?.tweet_results?.result ??
+			entry?.item?.content?.tweet_results?.result;
+		if (itemResult) {
+			const tweet = extractTweet(itemResult);
+			if (tweet && !tweet.promoted) tweets.push(tweet);
+			continue;
+		}
+
+		// A conversation module: a root tweet + threaded replies, each under
+		// its own `item.itemContent` (desktop) or `item.content` (phone).
+		const moduleItems = entry?.content?.items ?? entry?.items ?? [];
+		if (Array.isArray(moduleItems)) {
+			for (const modItem of moduleItems) {
+				const modResult =
+					modItem?.item?.itemContent?.tweet_results?.result ??
+					modItem?.item?.content?.tweet_results?.result ??
+					modItem?.itemContent?.tweet_results?.result;
+				const tweet = modResult && extractTweet(modResult);
 				if (tweet && !tweet.promoted) tweets.push(tweet);
-				continue;
-			}
-
-			// A conversation module: a root tweet + threaded replies, each under
-			// its own `item.itemContent.tweet_results.result`.
-			const moduleItems = entry?.content?.items ?? entry?.items ?? [];
-			if (Array.isArray(moduleItems)) {
-				for (const modItem of moduleItems) {
-					const modResult =
-						modItem?.item?.itemContent?.tweet_results?.result ??
-						modItem?.itemContent?.tweet_results?.result;
-					const tweet = modResult && extractTweetFromGraphqlResult(modResult);
-					if (tweet && !tweet.promoted) tweets.push(tweet);
-				}
 			}
 		}
 	}
@@ -1045,26 +1051,17 @@ function summarizeXResponseShape(json: unknown): string {
 
 export function extractBottomCursor(instructions: any[]): string | undefined {
 	if (!Array.isArray(instructions)) return undefined;
-	for (const instruction of instructions) {
-		const entries = [
-			...(Array.isArray(instruction?.entries) ? instruction.entries : []),
-			...(instruction?.entry ? [instruction.entry] : []),
-			...(Array.isArray(instruction?.moduleItems)
-				? instruction.moduleItems
-				: []),
-		];
-		for (const entry of entries) {
-			const content = entry?.content ?? entry?.item?.content ?? entry;
-			const cursorType = content?.cursorType ?? content?.cursor_type;
-			const value = content?.value ?? content?.cursorValue;
-			if (
-				typeof value === "string" &&
-				value.length > 0 &&
-				typeof cursorType === "string" &&
-				cursorType.toLowerCase() === "bottom"
-			) {
-				return value;
-			}
+	for (const entry of timelineEntries(instructions)) {
+		const content = entry?.content ?? entry?.item?.content ?? entry;
+		const cursorType = content?.cursorType ?? content?.cursor_type;
+		const value = content?.value ?? content?.cursorValue;
+		if (
+			typeof value === "string" &&
+			value.length > 0 &&
+			typeof cursorType === "string" &&
+			cursorType.toLowerCase() === "bottom"
+		) {
+			return value;
 		}
 	}
 	return undefined;
@@ -1261,9 +1258,11 @@ const TWEET_FIELDS =
 
 function tweetToEvent(tweet: XTweet, originType?: string): EventEnvelope {
 	const engagementData = {
-		reply_count: tweet.replies,
-		upvotes: tweet.likes,
-		score: tweet.retweets * 2 + tweet.likes,
+		...(tweet.replies !== undefined ? { reply_count: tweet.replies } : {}),
+		...(tweet.likes !== undefined ? { upvotes: tweet.likes } : {}),
+		...(tweet.likes !== undefined && tweet.retweets !== undefined
+			? { score: tweet.retweets * 2 + tweet.likes }
+			: {}),
 	};
 
 	return {
@@ -1273,13 +1272,17 @@ function tweetToEvent(tweet: XTweet, originType?: string): EventEnvelope {
 		author_name: tweet.username ? `@${tweet.username}` : undefined,
 		occurred_at: tweet.publishedAt,
 		origin_type: originType ?? (tweet.isReply ? "reply" : "tweet"),
-		score: calculateEngagementScore("x", engagementData),
+		...(engagementData.score !== undefined
+			? { score: calculateEngagementScore("x", engagementData) }
+			: {}),
 		source_url: `https://x.com/${tweet.username || "i"}/status/${tweet.id}`,
 		origin_parent_id: tweet.inReplyToId || undefined,
 		metadata: {
 			...engagementData,
-			retweet_count: tweet.retweets,
-			quote_count: tweet.quotes,
+			...(tweet.retweets !== undefined
+				? { retweet_count: tweet.retweets }
+				: {}),
+			...(tweet.quotes !== undefined ? { quote_count: tweet.quotes } : {}),
 			is_retweet: tweet.isRetweet,
 			is_reply: tweet.isReply,
 			is_quote: tweet.isQuote,
@@ -1804,8 +1807,9 @@ function requireXBrowser(
 	ctx: Pick<SyncContext, "browser">,
 ): ChromeActionDispatcher {
 	if (!ctx.browser) {
-		throw new Error(
+		throw new ActionRefusal(
 			"Use a separate X connection authenticated through your paired Chrome browser for browser-only feeds and actions.",
+			"PRECONDITION_FAILED",
 		);
 	}
 	return requireBrowser(ctx);
@@ -2195,23 +2199,75 @@ async function readFollowingTimeline(
 	};
 }
 
-async function resolveAccountHandle(
-	config: Record<string, unknown>,
-	http?: HttpClient,
-): Promise<string> {
+function resolveAccountHandle(config: Record<string, unknown>): string {
 	const configured = normalizeHandle(
 		typeof config.account_handle === "string"
 			? config.account_handle
 			: undefined,
 	);
 	if (configured) return configured;
-	if (!http) {
-		throw new Error(
-			"account_handle is required when OAuth is unavailable for this feed",
-		);
+	throw new Error(
+		"account_handle is required when OAuth is unavailable for this feed",
+	);
+}
+
+/** The account a user-scoped OAuth feed reads: the configured handle, or the signed-in user. */
+async function resolveOAuthAccount(
+	config: Record<string, unknown>,
+	http: HttpClient,
+): Promise<{ userId: string; accountHandle: string }> {
+	const authUser = await resolveAuthenticatedUser(http);
+	const accountHandle =
+		normalizeHandle(
+			typeof config.account_handle === "string"
+				? config.account_handle
+				: undefined,
+		) ?? authUser.username;
+	const userId =
+		accountHandle.toLowerCase() === authUser.username.toLowerCase()
+			? authUser.id
+			: await resolveUserId(accountHandle, http);
+	return { userId, accountHandle };
+}
+
+/** Pages read even when nothing is new, so counters on recent rows stay fresh. */
+const OAUTH_MIN_PAGES = 2;
+
+/**
+ * Collect a newest-first list that has no lower bound to ask for, stopping
+ * after the page that holds the head of the previous read. A head that is gone,
+ * or a larger page budget than that read had, reads the full budget again.
+ */
+async function collectNewestFirst<T extends { id: string }>(
+	pages: AsyncIterable<T[]>,
+	maxPages: number,
+	known: XCheckpoint["oauth_list"],
+): Promise<{ items: T[]; list: XCheckpoint["oauth_list"] }> {
+	const items: T[] = [];
+	let pageCount = 0;
+	let reachedKnown = false;
+	for await (const page of pages) {
+		items.push(...page);
+		pageCount += 1;
+		reachedKnown ||= page.some((item) => item.id === known?.head_id);
+		if (
+			known &&
+			reachedKnown &&
+			maxPages <= known.max_pages &&
+			pageCount >= OAUTH_MIN_PAGES
+		)
+			break;
 	}
-	const user = await resolveAuthenticatedUser(http);
-	return user.username;
+	const head = items[0]?.id;
+	if (!head) return { items, list: known };
+	return {
+		items,
+		list: {
+			head_id: head,
+			max_pages:
+				known && reachedKnown ? Math.max(known.max_pages, maxPages) : maxPages,
+		},
+	};
 }
 
 async function paginateTweetEndpoint(
@@ -2219,8 +2275,12 @@ async function paginateTweetEndpoint(
 	buildUrl: (nextToken?: string) => URL,
 	maxPages: number,
 	defaultUsername?: string,
-): Promise<{ tweets: XTweet[]; pageCount: number }> {
-	const tweets: XTweet[] = [];
+	known?: XCheckpoint["oauth_list"],
+): Promise<{
+	tweets: XTweet[];
+	pageCount: number;
+	list: XCheckpoint["oauth_list"];
+}> {
 	let pageCount = 0;
 
 	const pages = paginateByCursor<XTweet, string>(
@@ -2236,11 +2296,27 @@ async function paginateTweetEndpoint(
 		{ maxPages },
 	);
 
-	for await (const items of pages) {
-		tweets.push(...items);
-	}
+	const { items, list } = await collectNewestFirst(pages, maxPages, known);
+	return { tweets: items, pageCount, list };
+}
 
-	return { tweets, pageCount };
+function userTweetsUrl(
+	userId: string,
+	checkpoint: XCheckpoint,
+	nextToken?: string,
+): URL {
+	const url = new URL(
+		`https://api.x.com/2/users/${encodeURIComponent(userId)}/tweets`,
+	);
+	url.searchParams.set("max_results", "100");
+	url.searchParams.set("tweet.fields", TWEET_FIELDS);
+	if (checkpoint.last_tweet_id) {
+		url.searchParams.set("since_id", checkpoint.last_tweet_id);
+	}
+	if (nextToken) {
+		url.searchParams.set("pagination_token", nextToken);
+	}
+	return url;
 }
 
 async function syncViaOAuthApi(
@@ -2263,44 +2339,20 @@ async function syncViaOAuthApi(
 	const explicitSearchQuery =
 		typeof config.search_query === "string" ? config.search_query.trim() : "";
 
-	const tweets: XTweet[] = [];
-	let pageCount = 0;
-
+	let result: { tweets: XTweet[]; pageCount: number };
 	if (explicitSearchQuery.length === 0 && accountHandle) {
 		const userId = await resolveUserId(accountHandle, http);
-
-		const pages = paginateByCursor<XTweet, string>(
-			async (nextToken) => {
-				const url = new URL(
-					`https://api.x.com/2/users/${encodeURIComponent(userId)}/tweets`,
-				);
-				url.searchParams.set("max_results", "100");
-				url.searchParams.set("tweet.fields", TWEET_FIELDS);
-				if (checkpoint.last_tweet_id) {
-					url.searchParams.set("since_id", checkpoint.last_tweet_id);
-				}
-				if (nextToken) {
-					url.searchParams.set("pagination_token", nextToken);
-				}
-
-				const json = await http.get<XApiListResponse>(url.toString());
-				pageCount += 1;
-				return {
-					items: parseApiListResponse(json, accountHandle),
-					nextCursor: json.meta?.next_token,
-				};
-			},
-			{ maxPages },
+		result = await paginateTweetEndpoint(
+			http,
+			(nextToken) => userTweetsUrl(userId, checkpoint, nextToken),
+			maxPages,
+			accountHandle,
 		);
-
-		for await (const items of pages) {
-			tweets.push(...items);
-		}
 	} else {
 		const searchQuery = buildSearchQuery(config);
-
-		const pages = paginateByCursor<XTweet, string>(
-			async (nextToken) => {
+		result = await paginateTweetEndpoint(
+			http,
+			(nextToken) => {
 				const url = new URL("https://api.x.com/2/tweets/search/recent");
 				url.searchParams.set("query", searchQuery);
 				url.searchParams.set("max_results", "100");
@@ -2313,25 +2365,15 @@ async function syncViaOAuthApi(
 				if (nextToken) {
 					url.searchParams.set("next_token", nextToken);
 				}
-
-				const json = await http.get<XApiListResponse>(url.toString());
-				pageCount += 1;
-				return {
-					items: parseApiListResponse(json),
-					nextCursor: json.meta?.next_token,
-				};
+				return url;
 			},
-			{ maxPages },
+			maxPages,
 		);
-
-		for await (const items of pages) {
-			tweets.push(...items);
-		}
 	}
 
-	return finalizeSyncResult(tweets, checkpoint, {
+	return finalizeSyncResult(result.tweets, checkpoint, {
 		backend: "oauth_api",
-		api_calls: pageCount,
+		api_calls: result.pageCount,
 	});
 }
 
@@ -2411,29 +2453,11 @@ async function syncMyTweetsViaOAuthApi(
 
 	const http = createOAuthHttpClient(accessToken);
 	const maxPages = readMaxPages(config);
-	const authUser = await resolveAuthenticatedUser(http);
-	const accountHandle = await resolveAccountHandle(config, http);
-	const userId =
-		accountHandle === authUser.username
-			? authUser.id
-			: await resolveUserId(accountHandle, http);
+	const { userId, accountHandle } = await resolveOAuthAccount(config, http);
 
 	const { tweets, pageCount } = await paginateTweetEndpoint(
 		http,
-		(nextToken) => {
-			const url = new URL(
-				`https://api.x.com/2/users/${encodeURIComponent(userId)}/tweets`,
-			);
-			url.searchParams.set("max_results", "100");
-			url.searchParams.set("tweet.fields", TWEET_FIELDS);
-			if (checkpoint.last_tweet_id) {
-				url.searchParams.set("since_id", checkpoint.last_tweet_id);
-			}
-			if (nextToken) {
-				url.searchParams.set("pagination_token", nextToken);
-			}
-			return url;
-		},
+		(nextToken) => userTweetsUrl(userId, checkpoint, nextToken),
 		maxPages,
 		accountHandle,
 	);
@@ -2451,7 +2475,7 @@ async function syncMyTweetsViaExtension(
 	config: Record<string, unknown>,
 	checkpoint: XCheckpoint,
 ): Promise<XSyncPage> {
-	const accountHandle = await resolveAccountHandle(config);
+	const accountHandle = resolveAccountHandle(config);
 	const maxScrolls = readMaxPages(config);
 	const profileUrl = `https://x.com/${encodeURIComponent(accountHandle)}`;
 
@@ -2521,7 +2545,7 @@ async function syncLikedTweetsViaExtension(
 	config: Record<string, unknown>,
 	checkpoint: XCheckpoint,
 ): Promise<XSyncPage> {
-	const accountHandle = await resolveAccountHandle(config);
+	const accountHandle = resolveAccountHandle(config);
 	const likesUrl = `https://x.com/${encodeURIComponent(accountHandle)}/likes`;
 	const dispatcher = requireXBrowser(ctx);
 	const previouslyComplete = checkpoint.likes_backfill_status === "complete";
@@ -2637,7 +2661,7 @@ async function syncFollowingViaExtension(
 ): Promise<XSyncPage> {
 	const accountId = requireXAccount(ctx);
 	const dispatcher = requireXBrowser(ctx);
-	const accountHandle = await resolveAccountHandle(config);
+	const accountHandle = resolveAccountHandle(config);
 	const followingUrl = `https://x.com/${encodeURIComponent(accountHandle)}/following`;
 	const pageBudget = readPositiveInteger(config.pages_per_run, 5, 30);
 	const resumeCursor = checkpoint.following_cursor;
@@ -2740,14 +2764,9 @@ async function syncLikedTweetsViaOAuthApi(
 
 	const http = createOAuthHttpClient(accessToken);
 	const maxPages = readMaxPages(config);
-	const authUser = await resolveAuthenticatedUser(http);
-	const accountHandle = await resolveAccountHandle(config, http);
-	const userId =
-		accountHandle === authUser.username
-			? authUser.id
-			: await resolveUserId(accountHandle, http);
+	const { userId, accountHandle } = await resolveOAuthAccount(config, http);
 
-	const { tweets, pageCount } = await paginateTweetEndpoint(
+	const { tweets, pageCount, list } = await paginateTweetEndpoint(
 		http,
 		(nextToken) => {
 			const url = new URL(
@@ -2763,6 +2782,8 @@ async function syncLikedTweetsViaOAuthApi(
 			return url;
 		},
 		maxPages,
+		undefined,
+		checkpoint.oauth_list,
 	);
 
 	// Stamp the liker on every row: the `liker` attribution reads
@@ -2795,6 +2816,7 @@ async function syncLikedTweetsViaOAuthApi(
 		checkpoint: {
 			...checkpoint,
 			...result.checkpoint,
+			oauth_list: list,
 		} as unknown as Record<string, unknown>,
 	};
 }
@@ -2813,7 +2835,7 @@ async function syncBookmarksViaOAuthApi(
 	const maxPages = readMaxPages(config);
 	const authUser = await resolveAuthenticatedUser(http);
 
-	const { tweets, pageCount } = await paginateTweetEndpoint(
+	const { tweets, pageCount, list } = await paginateTweetEndpoint(
 		http,
 		(nextToken) => {
 			const url = new URL(
@@ -2829,9 +2851,11 @@ async function syncBookmarksViaOAuthApi(
 			return url;
 		},
 		maxPages,
+		undefined,
+		checkpoint.oauth_list,
 	);
 
-	return finalizeSyncResult(
+	const result = finalizeSyncResult(
 		tweets,
 		checkpoint,
 		{
@@ -2841,6 +2865,7 @@ async function syncBookmarksViaOAuthApi(
 		},
 		{ originType: "bookmark" },
 	);
+	return { ...result, checkpoint: { ...result.checkpoint, oauth_list: list } };
 }
 
 async function syncBookmarksViaExtension(
@@ -2892,7 +2917,6 @@ async function syncDirectMessagesViaOAuthApi(
 	const http = createOAuthHttpClient(accessToken);
 	const maxPages = readMaxPages(config);
 	const authUser = await resolveAuthenticatedUser(http);
-	const messages: XDmMessage[] = [];
 	let pageCount = 0;
 
 	const pages = paginateByCursor<XDmMessage, string>(
@@ -2920,11 +2944,12 @@ async function syncDirectMessagesViaOAuthApi(
 		{ maxPages },
 	);
 
-	for await (const items of pages) {
-		messages.push(...items);
-	}
-
-	return finalizeDmSyncResult(messages, checkpoint, {
+	const { items, list } = await collectNewestFirst(
+		pages,
+		maxPages,
+		checkpoint.oauth_list,
+	);
+	return finalizeDmSyncResult(items, { ...checkpoint, oauth_list: list }, {
 		backend: "oauth_api",
 		api_calls: pageCount,
 		feed: "direct_messages",
@@ -2973,48 +2998,65 @@ async function syncDirectMessagesViaExtension(
 	});
 }
 
+/** Shorter posts carry nothing to read, e.g. a photo without a caption. */
+const X_HOME_MIN_TEXT_LENGTH = 5;
+
 /**
- * Personalized home timeline via the extension's content-script scrape.
- * Network capture can't read it (the CDP debugger stops the feed rendering).
+ * Personalized home timeline, read from the timeline response x.com/home loads
+ * for itself. The rendered page is no source for this: X leaves avatars out of
+ * a background tab and never renders quote counts.
  */
-async function syncHomeFeedViaDomScrape(
+async function syncHomeFeedViaExtension(
 	ctx: SyncContext,
 	config: Record<string, unknown>,
 	checkpoint: XCheckpoint,
 ): Promise<XSyncPage> {
-	const maxScrolls = readScrollBudget(config, { defaultMax: 10, cap: 30 });
-	const {
-		items: rows,
-		loggedIn,
-		landedUrl,
-	} = await extensionDomScrape<HomeFeedRow>({
+	const maxPosts = readScrollBudget(config, { defaultMax: 10, cap: 30 });
+	let recognized = false;
+	const result = await extensionNetworkSync<XTweet>({
 		dispatcher: requireXBrowser(ctx),
-		url: "https://x.com/home",
 		config: {
-			...HOME_FEED_SCRAPE_CONFIG,
-			scroll: { ...HOME_FEED_SCRAPE_CONFIG.scroll, max: maxScrolls },
+			interceptPatterns: [{ regex: X_HOME_INTERCEPT_PATTERN }],
+			allowedOrigins: X_ALLOWED_ORIGINS,
+			// The first response holds more posts than the largest budget.
+			maxScrolls: 0,
+			responseTimeoutMs: 8000,
+			// Home includes full author and media objects. A single response can
+			// exceed the 1 MiB default, cutting the JSON before it can be parsed.
+			maxBodyBytes: 4 * 1024 * 1024,
 		},
-		parseRows: (raw) => raw as HomeFeedRow[],
-		allowedOrigins: X_ALLOWED_ORIGINS,
+		url: "https://x.com/home",
+		parseResponse: (_url, json) => {
+			const data = (json as any)?.data;
+			const instructions =
+				data?.home?.home_timeline_urt?.instructions ??
+				data?.home_timeline?.home_timeline_urt?.instructions;
+			if (!Array.isArray(instructions)) return [];
+			recognized = true;
+			return extractTweetsFromInstructions(instructions, extractHomeTweet);
+		},
+		checkAuth: assertXPageOpen,
 	});
-
-	assertXPageOpen(landedUrl);
-	if (!loggedIn) {
-		throw Object.assign(
-			new Error(
-				"Not logged into X. Sign in to x.com in the paired Chrome profile, then re-run the sync.",
-			),
-			{ code: "AUTH_MISSING" as const },
+	if (!recognized) {
+		throw new Error(
+			`X home timeline captured ${result.apiCallCount} matching response(s) but no recognizable timeline (pattern=${X_HOME_INTERCEPT_PATTERN})`,
 		);
 	}
 
-	const tweets = buildHomeFeedTweets(rows);
-	const page = finalizeSyncResult(tweets, checkpoint, {
-		backend: "extension-cs-scrape",
-		items_scraped: rows.length,
-		scrolls_this_run: maxScrolls,
-		timeline: "home",
-	});
+	const tweets = result.items
+		.filter((tweet) => tweet.text.length >= X_HOME_MIN_TEXT_LENGTH)
+		.slice(0, maxPosts);
+	const page = finalizeSyncResult(
+		tweets,
+		checkpoint,
+		{
+			backend: result.backend,
+			api_calls: result.apiCallCount,
+			timeline: "home",
+		},
+		// The feed declares one event kind; replies carry `is_reply`.
+		{ originType: "tweet" },
+	);
 	// Stamp the connection's author setting for the home-feed author gate.
 	const createAuthors = config.create_authors === true;
 	return {
@@ -3098,14 +3140,14 @@ const homeFeedConfigSchema = {
 			maximum: 30,
 			default: 10,
 			description:
-				"Maximum scroll iterations for the home timeline (default: 10). Upper end of the range when min_scrolls is set.",
+				"Maximum posts to keep from the top of the home timeline per run, about one per screen scrolled (default: 10). Upper end of the range when min_scrolls is set.",
 		},
 		min_scrolls: {
 			type: "integer",
 			minimum: 1,
 			maximum: 30,
 			description:
-				"Optional lower bound. When set below max_scrolls, each sync picks a uniform random scroll count in [min_scrolls, max_scrolls].",
+				"Optional lower bound. When set below max_scrolls, each sync picks a uniform random budget in [min_scrolls, max_scrolls].",
 		},
 		create_authors: {
 			type: "boolean",
@@ -3364,7 +3406,8 @@ export function assertXPageOpen(url: string | undefined): true {
 	const wall = X_AUTH_WALL_PATHS.find(
 		(wall) => path === wall || path.startsWith(`${wall}/`),
 	);
-	if (wall === X_ACCOUNT_CHECK_PATH) throw new Error(X_ACCOUNT_CHECK_MESSAGE);
+	if (wall === X_ACCOUNT_CHECK_PATH)
+		throw new ActionRefusal(X_ACCOUNT_CHECK_MESSAGE, "BROWSER_INTERRUPTED");
 	if (wall) {
 		throw Object.assign(
 			new Error(
@@ -3394,7 +3437,7 @@ export async function prepareXReply(
 ): Promise<PrepareReplyResult> {
 	const body = opts.body.trim();
 	if (!body) {
-		throw new Error("prepare_reply: body must be non-empty");
+		throw new InputError("prepare_reply: body must be non-empty");
 	}
 	// No length check here on purpose. X does not count UTF-16 code units: every
 	// URL counts as 23 regardless of its real length, CJK and emoji count 2, and
@@ -3405,7 +3448,7 @@ export async function prepareXReply(
 	// whether it will accept the draft, via `submit_blocked` below.
 	const tweetUrl = normalizeXPostUrl(opts.tweetUrl);
 	if (!tweetUrl) {
-		throw new Error(
+		throw new InputError(
 			`prepare_reply: invalid tweet_url / tweet_id: ${JSON.stringify(opts.tweetUrl)}`,
 		);
 	}
@@ -3507,8 +3550,9 @@ function requireXAccount(ctx: {
 }): string {
 	const account = ctx.sessionState?.account_id;
 	if (typeof account !== "string" || !/^[0-9]{1,20}$/.test(account))
-		throw new Error(
+		throw new ActionRefusal(
 			"X saved account identity is unavailable; reconnect this connection",
+			"PRECONDITION_FAILED",
 		);
 	return account;
 }
@@ -3735,6 +3779,35 @@ async function syncXNotifications(ctx: SyncContext): Promise<SyncResult> {
 }
 
 // ── Connector ──────────────────────────────────────────────────
+
+type XFeedSync = (
+	ctx: SyncContext,
+	config: Record<string, unknown>,
+	checkpoint: XCheckpoint,
+) => Promise<XSyncPage>;
+
+/** Feeds with both backends; any other feed key is a tweet search. */
+const X_FEED_BACKENDS: Record<
+	string,
+	{ oauth: XFeedSync; extension: XFeedSync }
+> = {
+	my_tweets: {
+		oauth: syncMyTweetsViaOAuthApi,
+		extension: syncMyTweetsViaExtension,
+	},
+	liked_tweets: {
+		oauth: syncLikedTweetsViaOAuthApi,
+		extension: syncLikedTweetsViaExtension,
+	},
+	bookmarks: {
+		oauth: syncBookmarksViaOAuthApi,
+		extension: syncBookmarksViaExtension,
+	},
+	direct_messages: {
+		oauth: syncDirectMessagesViaOAuthApi,
+		extension: syncDirectMessagesViaExtension,
+	},
+};
 
 export default class XConnector extends ConnectorRuntime {
 	readonly definition: RuntimeConnectorDefinition = {
@@ -4209,7 +4282,7 @@ export default class XConnector extends ConnectorRuntime {
 		try {
 			if (ctx.actionKey === "set_like") {
 				if (typeof ctx.input.liked !== "boolean")
-					return { success: false, error: "liked must be a boolean" };
+					throw new InputError("liked must be a boolean");
 				const tweetRef =
 					(typeof ctx.input.tweet_url === "string" &&
 						ctx.input.tweet_url.trim()) ||
@@ -4218,10 +4291,9 @@ export default class XConnector extends ConnectorRuntime {
 					"";
 				const tweetUrl = tweetRef ? normalizeXPostUrl(tweetRef) : null;
 				if (!tweetUrl)
-					return {
-						success: false,
-						error: "tweet_url or tweet_id must identify an exact X post",
-					};
+					throw new InputError(
+						"tweet_url or tweet_id must identify an exact X post",
+					);
 				const browser = requireXBrowser(ctx);
 				const output = await setXLike(browser, {
 					tweetUrl,
@@ -4233,16 +4305,15 @@ export default class XConnector extends ConnectorRuntime {
 			}
 			if (ctx.actionKey === "set_follow") {
 				if (typeof ctx.input.following !== "boolean")
-					return { success: false, error: "following must be a boolean" };
+					throw new InputError("following must be a boolean");
 				const handle =
 					typeof ctx.input.handle === "string"
 						? parseXHandleInput(ctx.input.handle)
 						: null;
 				if (!handle)
-					return {
-						success: false,
-						error: "handle must be an X handle or x.com profile URL",
-					};
+					throw new InputError(
+						"handle must be an X handle or x.com profile URL",
+					);
 				const browser = requireXBrowser(ctx);
 				const output = await setXFollow(browser, {
 					handle,
@@ -4274,7 +4345,7 @@ export default class XConnector extends ConnectorRuntime {
 			const body =
 				typeof ctx.input.body === "string" ? ctx.input.body.trim() : "";
 			if (!body) {
-				return { success: false, error: "body is required" };
+				throw new InputError("body is required");
 			}
 			const tweetRef =
 				(typeof ctx.input.tweet_url === "string" &&
@@ -4282,7 +4353,7 @@ export default class XConnector extends ConnectorRuntime {
 				(typeof ctx.input.tweet_id === "string" && ctx.input.tweet_id.trim()) ||
 				"";
 			if (!tweetRef) {
-				return { success: false, error: "tweet_url or tweet_id is required" };
+				throw new InputError("tweet_url or tweet_id is required");
 			}
 			const output = await prepareXReply(requireXBrowser(ctx), {
 				tweetUrl: tweetRef,
@@ -4294,15 +4365,7 @@ export default class XConnector extends ConnectorRuntime {
 			});
 			return { success: true, output: { ...output } };
 		} catch (error) {
-			// Keep a sign-in code: operation recovery reads it, never the text.
-			const code = (error as { code?: unknown } | null)?.code;
-			return {
-				success: false,
-				error: error instanceof Error ? error.message : String(error),
-				...(code === "AUTH_MISSING" || code === "AUTH_INVALID"
-					? { error_code: code }
-					: {}),
-			};
+			return refusalResult(error);
 		}
 	}
 
@@ -4321,78 +4384,33 @@ export default class XConnector extends ConnectorRuntime {
 		const config = ctx.config as Record<string, unknown>;
 		const checkpoint = (ctx.checkpoint ?? {}) as XCheckpoint;
 		const feedKey = ctx.feedKey ?? "tweets";
-		const oauthScopes = X_OAUTH_FEED_SCOPES[feedKey];
 
-		// This feed reads the home page through the browser, regardless of
-		// whether an OAuth token is present.
+		// These two are read in the browser only, whether or not an OAuth token
+		// is present.
 		if (feedKey === "home_feed") {
-			return syncHomeFeedViaDomScrape(ctx, config, checkpoint);
+			return syncHomeFeedViaExtension(ctx, config, checkpoint);
 		}
-
-		if (feedKey === "my_tweets") {
-			if (resolveSyncBackend(ctx, config, oauthScopes) === "oauth_api") {
-				return syncOAuthWithOptionalFallback(
-					ctx,
-					config,
-					() => syncMyTweetsViaOAuthApi(ctx, config, checkpoint),
-					() => syncMyTweetsViaExtension(ctx, config, checkpoint),
-				);
-			}
-			return syncMyTweetsViaExtension(ctx, config, checkpoint);
-		}
-
-		// The Following list is read in the browser only.
 		if (feedKey === "following") {
 			return syncFollowingViaExtension(ctx, config, checkpoint);
 		}
 
-		if (feedKey === "liked_tweets") {
-			if (resolveSyncBackend(ctx, config, oauthScopes) === "oauth_api") {
-				return syncOAuthWithOptionalFallback(
-					ctx,
-					config,
-					() => syncLikedTweetsViaOAuthApi(ctx, config, checkpoint),
-					() => syncLikedTweetsViaExtension(ctx, config, checkpoint),
-				);
-			}
-			return syncLikedTweetsViaExtension(ctx, config, checkpoint);
-		}
-
-		if (feedKey === "bookmarks") {
-			if (resolveSyncBackend(ctx, config, oauthScopes) === "oauth_api") {
-				return syncOAuthWithOptionalFallback(
-					ctx,
-					config,
-					() => syncBookmarksViaOAuthApi(ctx, config, checkpoint),
-					() => syncBookmarksViaExtension(ctx, config, checkpoint),
-				);
-			}
-			return syncBookmarksViaExtension(ctx, config, checkpoint);
-		}
-
-		if (feedKey === "direct_messages") {
-			if (resolveSyncBackend(ctx, config, oauthScopes) === "oauth_api") {
-				return syncOAuthWithOptionalFallback(
-					ctx,
-					config,
-					() => syncDirectMessagesViaOAuthApi(ctx, config, checkpoint),
-					() => syncDirectMessagesViaExtension(ctx, config, checkpoint),
-				);
-			}
-			return syncDirectMessagesViaExtension(ctx, config, checkpoint);
-		}
-
-		// OAuth connections stay on the API even when scopes are missing; browser
-		// search requires this connection's browser grant.
-		if (resolveSyncBackend(ctx, config, oauthScopes) === "oauth_api") {
+		const { oauth, extension } = X_FEED_BACKENDS[feedKey] ?? {
+			oauth: syncViaOAuthApi,
+			extension: syncSearchViaExtension,
+		};
+		// OAuth connections stay on the API even when scopes are missing; a
+		// browser read requires this connection's browser grant.
+		if (
+			resolveSyncBackend(ctx, config, X_OAUTH_FEED_SCOPES[feedKey]) ===
+			"oauth_api"
+		) {
 			return syncOAuthWithOptionalFallback(
 				ctx,
 				config,
-				() => syncViaOAuthApi(ctx, config, checkpoint),
-				() => syncSearchViaExtension(ctx, config, checkpoint),
+				() => oauth(ctx, config, checkpoint),
+				() => extension(ctx, config, checkpoint),
 			);
 		}
-
-		return syncSearchViaExtension(ctx, config, checkpoint);
+		return extension(ctx, config, checkpoint);
 	}
 }

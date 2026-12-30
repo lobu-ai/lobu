@@ -1,4 +1,13 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
+import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { chatCommand } from "../commands/chat.js";
 
@@ -94,6 +103,12 @@ function installFetch(sseFor: (signal?: AbortSignal | null) => Response): void {
   ) as unknown as typeof fetch;
 }
 
+beforeEach(() => {
+  // A finished chat is remembered in the developer's own ~/.config/lobu.
+  spyOn(fs, "mkdir").mockResolvedValue(undefined);
+  spyOn(fs, "writeFile").mockResolvedValue(undefined);
+});
+
 afterEach(() => {
   globalThis.fetch = originalFetch;
   process.stdout.write = originalStdoutWrite;
@@ -171,46 +186,6 @@ describe("chat stream idle timeout", () => {
         { close: true }
       )
     );
-
-    await chatCommand(exampleDir, "run it", {
-      gateway: "http://gateway.test",
-      new: true,
-    });
-
-    expect(stderr.join("")).not.toContain("timed out");
-    expect(process.exitCode ?? 0).toBe(0);
-  });
-
-  test("slow output rendering does not count as stream silence", async () => {
-    process.env.LOBU_API_TOKEN = "test-token";
-    process.env.LOBU_CHAT_IDLE_TIMEOUT_MS = "100";
-
-    const stdout: string[] = [];
-    const stderr: string[] = [];
-    captureTerminal({ stdout, stderr }, 150);
-
-    installFetch((signal) => {
-      const encoder = new TextEncoder();
-      return new Response(
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(
-              encoder.encode(sse("output", { content: "rendering..." }))
-            );
-            setTimeout(
-              () => controller.enqueue(encoder.encode(sse("complete", {}))),
-              10
-            );
-            signal?.addEventListener("abort", () => {
-              controller.error(
-                new DOMException("The operation was aborted.", "AbortError")
-              );
-            });
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "text/event-stream" } }
-      );
-    });
 
     await chatCommand(exampleDir, "run it", {
       gateway: "http://gateway.test",

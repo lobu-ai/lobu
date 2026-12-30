@@ -16,10 +16,9 @@ import {
 } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import * as context from "../../../../internal/context.js";
-import * as credentials from "../../../../internal/credentials.js";
 import { ValidationError } from "../../../memory/_lib/errors.js";
 import { applyCommand } from "../apply-cmd.js";
+import { stubCliContext } from "./fixtures.js";
 
 // Silence printText / printError during tests.
 const silentWrite = (): boolean => true;
@@ -120,6 +119,22 @@ function makeAuthFetch(
       }
     }
     if (method === "POST") {
+      if (urlStr.includes("/manage_catalog")) {
+        const github = {
+          id: "github",
+          name: "GitHub",
+          detail: { installed: true, connector_definition_id: 7 },
+        };
+        return Response.json({
+          installed: { connectors: { items: [github] } },
+        });
+      }
+      if (String(init?.body).includes('"action":"create')) {
+        return Response.json({
+          connection: { id: 91, slug: "github-main" },
+          feed: { id: 92, connection_id: 91, feed_key: "issues" },
+        });
+      }
       if (urlStr.includes("/manage_connections")) {
         return new Response(JSON.stringify({ connections }), { status: 200 });
       }
@@ -146,66 +161,68 @@ function makeAuthFetch(
 
 describe("applyCommand orchestration", () => {
   beforeEach(() => {
-    silenceOutput();
-    spyOn(context, "resolveContext").mockResolvedValue({
-      name: "prod",
-      url: "https://app.lobu.ai/api/v1",
-      source: "config",
-    });
-    spyOn(credentials, "getToken").mockResolvedValue("tok");
-    spyOn(context, "getActiveOrg").mockResolvedValue("acme");
-    spyOn(context, "loadContextConfig").mockResolvedValue({
-      currentContext: "prod",
-      contexts: { prod: { url: "https://app.lobu.ai/api/v1" } },
-    });
+    stubCliContext("acme");
   });
 
-  test("dry-run with one agent: no resource-creating/mutating API calls are made", async () => {
-    const dir = mkProject(minimalConfig());
+  test("dry-run makes no writes while the plan has every kind to create", async () => {
+    const dir =
+      mkProject(`import { defineAgent, defineAutomation, defineConfig, defineConnection, defineEntityType, defineRelationshipType } from "@lobu/cli/config";
+const agent = defineAgent({ id: "triage", name: "Triage", dir: "./agents/triage" });
+const lead = defineEntityType({ key: "lead", name: "Lead" });
+export default defineConfig({
+  agents: [agent],
+  entities: [lead],
+  relationships: [defineRelationshipType({ key: "knows", name: "Knows", rules: [{ source: lead, target: lead }] })],
+  connections: [defineConnection({ slug: "github-main", connector: "github", feeds: [{ feed: "issues" }] })],
+  automations: [defineAutomation({ agent, slug: "digest", prompt: "Summarize" })],
+});
+`);
     mkdirSync(join(dir, "agents", "triage"), { recursive: true });
 
     const { fetchStub, mutateCalls } = makeAuthFetch([
       { id: "org_1", slug: "acme", name: "Acme" },
     ]);
+    const run = (dryRun: boolean) =>
+      applyCommand({
+        cwd: dir,
+        dryRun,
+        yes: true,
+        url: "https://app.lobu.ai",
+        org: "acme",
+        fetchImpl: fetchStub,
+      });
+    // The snapshot reads through POST too, so only the action tells them apart.
+    // A PATCH, a PUT or a POST without an action is a write.
+    const writes = () =>
+      mutateCalls
+        .map((c) => ({
+          call: `${c.method} ${new URL(c.url).pathname}`,
+          action: c.body ? JSON.parse(c.body).action : undefined,
+        }))
+        .filter(
+          (c) =>
+            ![
+              "list",
+              "list_installed",
+              "list_feeds",
+              "list_auth_profiles",
+              "list_rules",
+            ].includes(c.action)
+        );
 
-    await applyCommand({
-      cwd: dir,
-      dryRun: true,
-      yes: true,
-      url: "https://app.lobu.ai",
-      org: "acme",
-      fetchImpl: fetchStub,
-    });
-
-    // The snapshot phase uses POST for manage_entity_schema (list), manage_automations,
-    // manage_connections (list) — these are read-only POSTs. The key invariant is:
-    // no agent-create (POST /agents), no agent-patch (PATCH /agents/*), no settings
-    // patch, no automation create, and no connection/feed creates.
-    const writingCalls = mutateCalls.filter((c) => {
-      // PATCH always writes
-      if (c.method === "PATCH") return true;
-      // PUT always writes
-      if (c.method === "PUT") return true;
-      // POST to agent-creation or entity-schema action=create/update
-      if (c.method === "POST") {
-        // List-action POSTs are OK (snapshot)
-        if (c.url.includes("manage_entity_schema")) return false;
-        if (c.url.includes("manage_automations")) return false;
-        if (c.url.includes("manage_connections")) return false;
-        if (c.url.includes("manage_feeds")) return false;
-        if (c.url.includes("manage_auth_profiles")) return false;
-        if (c.url.includes("manage_views")) return false;
-        // The skill library is read with `list`; any other action writes.
-        if (c.url.includes("manage_skills")) {
-          return JSON.parse(String(c.body)).action !== "list";
-        }
-        // POST to /agents (create) is a write
-        return true;
-      }
-      return false;
-    });
-
-    expect(writingCalls).toEqual([]);
+    await run(true);
+    expect(writes()).toEqual([]);
+    // The same project does write once it is applied for real.
+    await run(false);
+    expect([...new Set(writes().map((w) => w.call))].sort()).toEqual([
+      "PATCH /api/acme/agents/triage/config",
+      "POST /api/acme/agents",
+      "POST /api/acme/deployments",
+      "POST /api/acme/manage_automations",
+      "POST /api/acme/manage_connections",
+      "POST /api/acme/manage_entity_schema",
+      "POST /api/acme/manage_feeds",
+    ]);
   });
 
   test("--only memory fetches connection IDs for Automations without reconciling connectors", async () => {
@@ -289,18 +306,7 @@ export default defineConfig({ agents: [] });
 
 describe("applyCommand org resolution", () => {
   beforeEach(() => {
-    silenceOutput();
-    spyOn(context, "resolveContext").mockResolvedValue({
-      name: "prod",
-      url: "https://app.lobu.ai/api/v1",
-      source: "config",
-    });
-    spyOn(credentials, "getToken").mockResolvedValue("tok");
-    spyOn(context, "getActiveOrg").mockResolvedValue(undefined);
-    spyOn(context, "loadContextConfig").mockResolvedValue({
-      currentContext: "prod",
-      contexts: { prod: { url: "https://app.lobu.ai/api/v1" } },
-    });
+    stubCliContext(undefined);
   });
 
   test("throws ValidationError when the target org is not in the user's org list", async () => {
@@ -417,18 +423,7 @@ describe("applyCommand org resolution", () => {
 
 describe("applyCommand — missing lobu.config.ts", () => {
   beforeEach(() => {
-    silenceOutput();
-    spyOn(context, "resolveContext").mockResolvedValue({
-      name: "prod",
-      url: "https://app.lobu.ai/api/v1",
-      source: "config",
-    });
-    spyOn(credentials, "getToken").mockResolvedValue("tok");
-    spyOn(context, "getActiveOrg").mockResolvedValue("acme");
-    spyOn(context, "loadContextConfig").mockResolvedValue({
-      currentContext: "prod",
-      contexts: { prod: { url: "https://app.lobu.ai/api/v1" } },
-    });
+    stubCliContext("acme");
   });
 
   test("throws a ValidationError when lobu.config.ts is absent", async () => {

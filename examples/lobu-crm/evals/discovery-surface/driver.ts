@@ -86,7 +86,7 @@ export interface BuiltSession {
   session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 }
 
-/** Build the discovery agent: the ~6 default MCP tools, routed to real handlers. */
+/** Build the discovery agent: the default MCP tools, routed to real handlers. */
 export async function buildDiscoveryAgent(
   scn: ScenarioOrg
 ): Promise<BuiltSession> {

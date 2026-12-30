@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
 import { passkey } from "@better-auth/passkey";
-import { APIError, betterAuth } from "better-auth";
+import { type Account, APIError, betterAuth } from "better-auth";
 import { getOAuthState } from "better-auth/api";
 import { magicLink, organization, phoneNumber } from "better-auth/plugins";
 import { bearer } from "better-auth/plugins/bearer";
@@ -30,7 +30,7 @@ import { notifyInvitationReceived } from "../notifications/triggers";
 import { recordLifecycleEvent, recordWorkspaceChangeEvent } from "../utils/insert-event";
 import logger from "../utils/logger";
 import {
-	deleteMemberEntity,
+	deleteInviteeEntity,
 	ensureMemberEntity,
 	updateMemberEntityStatus,
 } from "../utils/member-entity";
@@ -54,7 +54,7 @@ import {
 	withAuthRequestScope,
 } from "./endpoint-error-log";
 import { withGenericOAuthRoutes } from "./generic-oauth-routes";
-import { memberRolePlugin } from "./member-roles";
+import { memberRolePlugin, recordMemberDeparture } from "./member-roles";
 import { bindOAuthOrganization } from "./oauth-organization-context";
 import { workspaceDeletionPlugin } from "./organization-delete";
 import { findExistingPersonalOrg } from "./personal-org-provisioning";
@@ -63,6 +63,10 @@ import { persistLoginChatIdentity } from "./subject-identities";
 import { AUTH_CLIENT_IP_HEADER, authAbuseProtection, authRateLimitStorage, withTrustedAuthIP } from "./abuse-protection";
 import { accountDeletionPlugin } from "./account-delete";
 import { accountSecurity } from "./account-security";
+import { isSsoCallbackPath, isSsoProviderId } from "./sso/access";
+import { companySignIn } from "./sso/login";
+import { ssoSessionGuard } from "./sso/session-guard";
+import { DISABLED_SSO_PATHS, guardProviderMutation, ssoSetup } from "./sso/setup";
 
 /** SPA page the magic-link email opens; it forwards to verify on click. */
 const MAGIC_LINK_CONFIRM_PATH = "/auth/magic-link";
@@ -261,6 +265,50 @@ export async function createAuth(
 	// instance's API (see `workspaceDeletionPlugin`); it is bound once built.
 	let sessionApi: { api: { getSession: (opts: { headers: Headers }) => Promise<any> } } | null =
 		null;
+	// `ssoSessionGuard` keeps a company sign-in to its own workspace on these.
+	const resolveRequestSession = (headers: Headers) =>
+		sessionApi
+			? resolveSession(sessionApi, headers, { workspaceScoped: true })
+			: Promise.resolve(null);
+
+	const afterAccountWrite = async (
+		account: Account,
+		context: { request?: Request | null } | null,
+	) => {
+		if (isSsoProviderId(account.providerId)) return;
+		const { id, userId, providerId, accessToken, scope, accountId, idToken } =
+			account;
+		const accountSummary = {
+			id,
+			userId,
+			providerId,
+			accessToken,
+			scope,
+			accountId,
+			idToken,
+		};
+		try {
+			const { provisionConnectorFromSocialLogin } = await import(
+				"./social-login-provisioning"
+			);
+			await provisionConnectorFromSocialLogin({
+				env,
+				organizationId,
+				request: context?.request ?? undefined,
+				account: accountSummary,
+			});
+		} catch (error) {
+			console.error(
+				"[Auth] Failed to auto-provision connector from social login:",
+				error,
+			);
+		}
+		// Chat sign-in (Slack, Google, …): collapse the platform member onto this
+		// $member by stamping the provider's chat identity, and keep it stamped on a
+		// re-link or token refresh. Which providers qualify comes from the registry.
+		// Fire-and-forget.
+		void persistLoginChatIdentity(accountSummary);
+	};
 
 	const auth = betterAuth({
 		...(env.BETTER_AUTH_SECRET ? { secret: env.BETTER_AUTH_SECRET } : {}),
@@ -274,7 +322,7 @@ export async function createAuth(
 		}),
 		baseURL: resolveBaseUrl({ request }),
 		basePath: "/api/auth",
-		disabledPaths: ["/two-factor/send-otp", "/two-factor/verify-otp"],
+		disabledPaths: ["/two-factor/send-otp", "/two-factor/verify-otp", ...DISABLED_SSO_PATHS],
 
 		emailAndPassword: {
 			enabled: authConfig.emailPassword,
@@ -369,6 +417,11 @@ export async function createAuth(
 		// Plugins
 		plugins: [
 			authAbuseProtection(env),
+			// Company sign-in (SAML or OIDC), one provider per workspace. The guard
+			// comes before every plugin whose endpoints it limits.
+			ssoSessionGuard(resolveRequestSession),
+			ssoSetup(resolveRequestSession),
+			companySignIn(guardProviderMutation),
 			// Self-describing login providers (Slack, …) that Better Auth has no
 			// built-in for. Same library + same downstream as `socialProviders`
 			// (account rows → the account.create hook → connector provisioning +
@@ -389,19 +442,20 @@ export async function createAuth(
 			// `POST /organization/delete` hides and stops the workspace and keeps its
 			// rows (`organization-delete.ts`). Better Auth's own synchronous cascade
 			// is disabled so it can never run.
-			workspaceDeletionPlugin((headers) =>
-				sessionApi ? resolveSession(sessionApi, headers) : Promise.resolve(null),
-			),
+			workspaceDeletionPlugin(resolveRequestSession),
 			// After the deletion guard, so a deleting workspace refuses role
 			// changes first.
-			memberRolePlugin((headers) =>
-				sessionApi ? resolveSession(sessionApi, headers) : Promise.resolve(null),
-			),
+			memberRolePlugin(resolveRequestSession),
 			// Organization plugin with teams support
 			organization({
 				allowUserToCreateOrganization: true,
 				creatorRole: "owner",
 				disableOrganizationDeletion: true,
+				// Declared so `guardProviderMutation` can read it in the SSO
+				// plugin's transaction. Better Auth never writes or returns it.
+				schema: { organization: { additionalFields: {
+					ssoRequiredAt: { type: "date", required: false, input: false, returned: false },
+				} } },
 				organizationHooks: {
 					// If a user manually creates a private org while they have no
 					// personal-org marker yet, tag it as their personal one. Without
@@ -532,7 +586,7 @@ export async function createAuth(
 							entityId: member.id,
 							summary: `Member "${user.name || 'a member'}" added`,
 							extra: { user_id: user.id, role: member.role },
-							matchFields: { resource_kind: "member", resource_id: member.id, actor_source: "ui" },
+							matchFields: { actor_source: "ui" },
 						});
 					},
 					afterAcceptInvitation: async ({
@@ -605,36 +659,7 @@ export async function createAuth(
 						}
 					},
 					afterRemoveMember: async ({ member, user, organization: org }) => {
-						// The member row is already deleted when this hook fires. Audit
-						// first so the removal survives projection drift. `user` is the
-						// removed member (subject), not the acting session user.
-						recordWorkspaceChangeEvent({
-							organizationId: org.id,
-							resourceKind: "member",
-							resourceId: member.id,
-							op: "deleted",
-							summary: `Member "${user.name || 'a member'}" removed`,
-							state: null,
-							actorSource: "ui",
-							hasLifecycleEvent: true,
-						});
-						try {
-							await deleteMemberEntity(org.id, user.email);
-						} catch (err) {
-							console.error(
-								"[Auth] Failed to clean up $member entity after removeMember:",
-								err,
-							);
-						}
-						// Outside the try for the same reason as in afterAddMember.
-						recordLifecycleEvent({
-							organizationId: org.id,
-							entityType: "member",
-							op: "deleted",
-							entityId: user.id,
-							summary: `Member "${user.name || 'a member'}" removed`,
-							matchFields: { resource_kind: "member", resource_id: member.id, actor_source: "ui" },
-						});
+						await recordMemberDeparture(org.id, member.id, user);
 					},
 					afterCreateInvitation: async ({
 						invitation,
@@ -709,7 +734,7 @@ export async function createAuth(
 							createdBy: cancelledBy.id,
 						});
 						try {
-							await deleteMemberEntity(org.id, invitation.email);
+							await deleteInviteeEntity(org.id, invitation.email);
 						} catch (err) {
 							console.error(
 								"[Auth] Failed to delete $member entity after cancelInvitation:",
@@ -737,7 +762,7 @@ export async function createAuth(
 							createdBy: user.id,
 						});
 						try {
-							await deleteMemberEntity(org.id, invitation.email);
+							await deleteInviteeEntity(org.id, invitation.email);
 						} catch (err) {
 							console.error(
 								"[Auth] Failed to delete $member entity after rejectInvitation:",
@@ -805,11 +830,12 @@ export async function createAuth(
 					// and admitting a magic-link would let any caller who can guess
 					// the hostname mint an operator session via the email channel,
 					// bypassing the ENCRYPTION_KEY guard. See
-					// docs/plans/install-operator-bootstrap.md.
+					// docs/plans/install-operator-bootstrap.md. Better Auth passes the
+					// address as typed but resolves it lowercased when the link opens.
 					const sql = getDb();
 					const rows = (await sql`
 						SELECT principal_kind FROM "user"
-						 WHERE email = ${email} LIMIT 1
+						 WHERE email = ${email.toLowerCase()} LIMIT 1
 					`) as unknown as Array<{ principal_kind: string }>;
 					if (rows[0]?.principal_kind === "install_operator") {
 						throw new APIError("FORBIDDEN", {
@@ -928,18 +954,8 @@ export async function createAuth(
 			// origin verification accurate for Vite dev (SPA on a different
 			// port than the API) and prod.
 			passkey({
-				rpID: (() => {
-					const origin = getConfiguredPublicOrigin();
-					if (origin) {
-						try {
-							const host = new URL(origin).hostname;
-							if (host) return host;
-						} catch {
-							/* fallthrough to default */
-						}
-					}
-					return "localhost";
-				})(),
+				rpID:
+					safeParseUrl(getConfiguredPublicOrigin())?.hostname || "localhost",
 				rpName: "Lobu",
 				origin: null,
 			}),
@@ -1020,6 +1036,9 @@ export async function createAuth(
 							console.error("[Auth] Failed to provision personal org:", error);
 						}
 						noteUserCreated(user.id, personalOrgId);
+						// Their company brought them in, and the welcome email is about a
+						// personal workspace that company sign-in does not open.
+						if (isSsoCallbackPath(context?.path)) return;
 
 						if ((!env.CLOUDFLARE_EMAIL_API_TOKEN || !env.CLOUDFLARE_EMAIL_ACCOUNT_ID) && runtimeNodeEnv !== "production") {
 							console.info(
@@ -1094,84 +1113,10 @@ export async function createAuth(
 						}
 						return { data: account };
 					},
-					after: async (account, context) => {
-						const accountSummary = {
-							id: account.id,
-							userId: account.userId,
-							providerId: account.providerId,
-							accessToken: (account as Record<string, unknown>).accessToken as
-								| string
-								| null,
-							scope: (account as Record<string, unknown>).scope as
-								| string
-								| null,
-							accountId: (account as Record<string, unknown>).accountId as
-								| string
-								| null,
-							idToken: (account as Record<string, unknown>).idToken as
-								| string
-								| null,
-						};
-						try {
-							const { provisionConnectorFromSocialLogin } = await import(
-								"./social-login-provisioning"
-							);
-							await provisionConnectorFromSocialLogin({
-								env,
-								organizationId,
-								request: context?.request ?? undefined,
-								account: accountSummary,
-							});
-						} catch (error) {
-							console.error(
-								"[Auth] Failed to auto-provision connector from social login:",
-								error,
-							);
-						}
-						// Chat sign-in (Slack, Google, …): collapse the platform member onto
-						// this $member by stamping the provider's chat identity. Which
-						// providers qualify comes from the registry. Fire-and-forget.
-						void persistLoginChatIdentity(accountSummary);
-					},
+					after: afterAccountWrite,
 				},
 				update: {
-					after: async (account, context) => {
-						const accountSummary = {
-							id: account.id,
-							userId: account.userId,
-							providerId: account.providerId,
-							accessToken: (account as Record<string, unknown>).accessToken as
-								| string
-								| null,
-							scope: (account as Record<string, unknown>).scope as
-								| string
-								| null,
-							accountId: (account as Record<string, unknown>).accountId as
-								| string
-								| null,
-							idToken: (account as Record<string, unknown>).idToken as
-								| string
-								| null,
-						};
-						try {
-							const { provisionConnectorFromSocialLogin } = await import(
-								"./social-login-provisioning"
-							);
-							await provisionConnectorFromSocialLogin({
-								env,
-								organizationId,
-								request: context?.request ?? undefined,
-								account: accountSummary,
-							});
-						} catch (error) {
-							console.error(
-								"[Auth] Failed to refresh connector provisioning from social login:",
-								error,
-							);
-						}
-						// Re-link / token refresh: keep the chat identity stamped.
-						void persistLoginChatIdentity(accountSummary);
-					},
+					after: afterAccountWrite,
 				},
 			},
 		},

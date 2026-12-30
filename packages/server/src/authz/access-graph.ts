@@ -51,8 +51,10 @@ import {
   connectionRelationshipClaimKey,
   lockLiveConnectionForRelationshipClaims,
   lockOrganizationForRelationshipClaims,
+  RELATIONSHIP_CLAIMS_METADATA_KEY,
   retractRelationshipClaimFromDepartures,
 } from '../utils/relationship-claims.js';
+import { resolveEntityCreator } from '../utils/resolve-entity-creator.js';
 import {
   PURPOSE_AUTHORIZATION,
   withAclEdgeWrite,
@@ -83,21 +85,6 @@ const EMPTY_RESULT: AccessGraphResult = {
   createdEdges: 0,
   removedEdges: 0,
 };
-
-/** Resolve an org owner/admin as `entities.created_by` / edge `created_by`
- * (NOT NULL). Same query both source builders used. */
-async function resolveOrgCreator(orgId: string): Promise<string | null> {
-  const sql = getDb();
-  const rows = await sql<{ userId: string }>`
-		SELECT "userId"
-		FROM "member"
-		WHERE "organizationId" = ${orgId}
-		ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
-		         "createdAt" ASC
-		LIMIT 1
-	`;
-  return rows.length > 0 ? rows[0].userId : null;
-}
 
 /** Ensure the org has a `person` entity type — the type new (genuinely-unknown)
  * members are auto-created as. Prod seeds default types at org creation, but a
@@ -385,6 +372,71 @@ async function resolveMembers(
   return byKey;
 }
 
+async function resolveStoredConnectionId(
+  organizationId: string,
+  connectorKey: string,
+  connectionId: string,
+): Promise<number | null> {
+  // ACL state uses a runtime connection id, while identity provenance references
+  // the stored numeric row. Resolve by slug (chat connections) or id text (data
+  // connectors) without assuming the runtime id itself is numeric.
+  const [storedConnection] = await getDb()<{ id: number }>`
+    SELECT id
+    FROM connections
+    WHERE organization_id = ${organizationId}
+      AND connector_key = ${connectorKey}
+      AND deleted_at IS NULL
+      AND (
+        slug = ${runtimeConnectionIdToSlug(connectionId)}
+        OR id::text = ${connectionId}
+      )
+    LIMIT 1
+  `;
+  return storedConnection ? Number(storedConnection.id) : null;
+}
+
+// Connection cleanup is keyed by the stored row id. Chat ACL syncs use a
+// runtime id derived from the row slug, so claiming under that runtime id
+// would leave authorization edges behind when the numeric row is deleted.
+// Synthetic direct callers have no row and retain their supplied id.
+function accessGraphClaimKey(storedConnectionId: number | null, connectionId: string): string {
+  return connectionRelationshipClaimKey(
+    storedConnectionId ?? connectionId,
+    'config:access-graph',
+  );
+}
+
+/**
+ * Keys of the resources this connection still grants membership of. A build
+ * reconciles only the resources it is given, so a caller whose captured set can
+ * shrink must pass every key here it no longer captures, with no members.
+ */
+export async function listGrantedResourceKeys(params: {
+  organizationId: string;
+  connectionId: string;
+  connectorKey: string;
+  resourceNamespace: string;
+}): Promise<string[]> {
+  const { organizationId, connectionId, connectorKey, resourceNamespace } = params;
+  const claimKey = accessGraphClaimKey(
+    await resolveStoredConnectionId(organizationId, connectorKey, connectionId),
+    connectionId,
+  );
+  const rows = await getDb()<{ identifier: string }>`
+    SELECT DISTINCT resource.identifier
+    FROM entity_identities resource
+    JOIN entity_relationships r
+      ON r.to_entity_id = resource.entity_id
+     AND r.organization_id = resource.organization_id
+     AND r.deleted_at IS NULL
+     AND (r.metadata -> ${RELATIONSHIP_CLAIMS_METADATA_KEY}) ? ${claimKey}
+    WHERE resource.organization_id = ${organizationId}
+      AND resource.namespace = ${resourceNamespace}
+      AND resource.deleted_at IS NULL
+  `;
+  return rows.map((row) => row.identifier);
+}
+
 /**
  * Materialize a source's resource→audience graph and mark the connection
  * ACL-enforced. The CALLER normalizes its raw API shape into `resources`
@@ -425,7 +477,7 @@ export async function buildAccessGraph(params: {
   // fallback serves direct callers that build from data already in hand.
   const syncFence = params.syncFence ?? (await captureAclSyncFence(organizationId));
 
-  const creatorUserId = await resolveOrgCreator(organizationId);
+  const creatorUserId = await resolveEntityCreator(getDb(), organizationId, null);
   if (!creatorUserId) {
     logger.warn(
       { organization_id: organizationId, connector: connectorKey },
@@ -437,24 +489,11 @@ export async function buildAccessGraph(params: {
   await ensureResourceEntityType(getDb(), organizationId);
   await ensurePersonEntityType(organizationId);
 
-  // ACL state uses a runtime connection id, while identity provenance references
-  // the stored numeric row. Resolve by slug (chat connections) or id text (data
-  // connectors) without assuming the runtime id itself is numeric.
-  const [storedConnection] = await getDb()<{ id: number }>`
-    SELECT id
-    FROM connections
-    WHERE organization_id = ${organizationId}
-      AND connector_key = ${connectorKey}
-      AND deleted_at IS NULL
-      AND (
-        slug = ${runtimeConnectionIdToSlug(connectionId)}
-        OR id::text = ${connectionId}
-      )
-    LIMIT 1
-  `;
-  const identityConnectionId = storedConnection
-    ? Number(storedConnection.id)
-    : null;
+  const identityConnectionId = await resolveStoredConnectionId(
+    organizationId,
+    connectorKey,
+    connectionId,
+  );
 
   // 1) Resolve every resource to its entity, keyed on the source identity namespace.
   const resourceItems = resources.map((r) => ({
@@ -597,14 +636,7 @@ export async function buildAccessGraph(params: {
           identityConnectionId
         );
       }
-      // Connection cleanup is keyed by the stored row id. Chat ACL syncs use a
-      // runtime id derived from the row slug, so claiming under that runtime id
-      // would leave authorization edges behind when the numeric row is deleted.
-      // Synthetic direct callers have no row and retain their supplied id.
-      const claimKey = connectionRelationshipClaimKey(
-        identityConnectionId ?? connectionId,
-        'config:access-graph',
-      );
+      const claimKey = accessGraphClaimKey(identityConnectionId, connectionId);
       const created = await upsertEdges({
         db: tx,
         organizationId,

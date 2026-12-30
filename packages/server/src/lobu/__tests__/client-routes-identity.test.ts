@@ -7,13 +7,8 @@
  * and it reflects the PROCESS holding the connection — so an Owletto Mac build
  * driven by the Claude Code SDK reports `claude-code`.
  *
- * Letting clientInfo win made two things wrong at once, both measured on prod
- * 2026-07-30 (19 rows, all 19 mismatched):
- *   - the displayed vendor was the driver, not the app: "Owletto for Mac" and
- *     "Lobu CLI" both rendered as "claude-code", ChatGPT as "openai-mcp"
- *   - `firstParty` keyed off that polluted name, so Lobu's own surfaces lost
- *     their badge whenever a third-party runtime drove them — that field is
- *     now deleted rather than repaired (see the third test)
+ * Letting clientInfo win displayed the driver, not the app: "Owletto for Mac"
+ * and "Lobu CLI" both rendered as "claude-code", ChatGPT as "openai-mcp".
  *
  * Both fixtures below are copied from real prod rows.
  */
@@ -193,20 +188,5 @@ describe('MCP client identity', () => {
     expect(clients.get(CLI_CLIENT)?.details?.authorizationGrantType).toBe('device_code');
     expect(clients.get(MAC_CLIENT)?.details?.authorizationGrantType).toBe('authorization_code');
     expect(clients.get(CHATGPT_CLIENT)?.details?.authorizationGrantType).toBe('authorization_code');
-  });
-
-  test('no client is classified as first-party by its self-asserted name', async () => {
-    // `firstParty` used to be derived from a hardcoded software-id allowlist
-    // plus a "lobu*" name-prefix match. The allowlist went stale at the
-    // Lobu→Owletto rename (that staleness was half this bug), and the prefix
-    // fallback let any registration claim the category by naming itself.
-    // Both signals are supplied by the client at registration, so neither can
-    // classify anything. Its only consumers were two cosmetic labels; the
-    // field is gone rather than re-derived.
-    const clients = await listClients();
-
-    for (const client of clients.values()) {
-      expect(client).not.toHaveProperty('firstParty');
-    }
   });
 });

@@ -11,7 +11,12 @@
  */
 
 import { WAREHOUSE_CONNECTION_SLUG } from "./lib/env.ts";
-import { callTool, connectLocalGateway, type Gateway } from "./lib/gateway.ts";
+import {
+  callTool,
+  connectLocalGateway,
+  type Gateway,
+  runSdkSource,
+} from "./lib/gateway.ts";
 
 const QUESTION =
   "Churn spiked to 550 in March 2026. Is that real, and what should the number be?";
@@ -135,18 +140,12 @@ async function main(): Promise<void> {
   const gw = await connectLocalGateway();
   console.log(`Connected to local gateway (org: ${gw.org})`);
 
-  const ctxRes = await callTool<{
-    return_value?: { events: BusinessEvent[] };
-    success: boolean;
-    error?: { message: string };
-  }>(gw, "run_sdk", { script: CONTEXT_SCRIPT, timeout_ms: 60_000 });
-  if (!ctxRes.success || !ctxRes.return_value) {
-    throw new Error(
-      `context read failed: ${ctxRes.error?.message ?? "unknown"}`
-    );
-  }
+  const { events } = await runSdkSource<{ events: BusinessEvent[] }>(
+    gw,
+    CONTEXT_SCRIPT
+  );
   const march = await warehouseMarch(gw);
-  const cases = buildEvaluationCases(ctxRes.return_value.events, march);
+  const cases = buildEvaluationCases(events, march);
 
   // Assert on actual context, never on a fabricated model answer. The runtime
   // fixture separately checks isolated turns with a synthetic provider.

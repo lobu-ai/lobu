@@ -24,11 +24,9 @@ interface DeclaredAgentEntry {
 }
 
 /**
- * In-memory registry of agents declared by `GatewayConfig.agents` when the
- * gateway is embedded as a library (SDK-mode).
- *
- * `lobu.config.ts` is no longer read at gateway boot — file-declared agents
- * enter Postgres via `lobu apply` and are read through `AgentConfigStore`.
+ * In-memory registry of declared agents. The gateway starts it empty: agents
+ * live in Postgres (file-declared ones enter through `lobu apply`) and are read
+ * through `AgentConfigStore`.
  *
  * Declared agents own their settings and credentials at runtime — there is
  * no second copy to drift.
@@ -63,8 +61,7 @@ export class DeclaredAgentRegistry {
 }
 
 /**
- * Build a registry entry from an embedded SDK `AgentConfig`. The settings
- * shape mirrors `buildSettingsFromAgentConfig` in `core-services`.
+ * Build a registry entry from an `AgentConfig`.
  */
 export function entryFromAgentConfig(agent: AgentConfig): DeclaredAgentEntry {
   const settings: Partial<AgentSettings> = {};
@@ -139,8 +136,7 @@ export function entryFromAgentConfig(agent: AgentConfig): DeclaredAgentEntry {
 }
 
 /**
- * Build a fresh registry map from a list of SDK config agents. Used by
- * `core-services` on startup.
+ * Build a fresh registry map from a list of declared agents.
  */
 export function buildRegistryMap(
   configAgents: AgentConfig[]

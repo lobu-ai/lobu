@@ -812,3 +812,42 @@ describe("ProviderCatalogService.resolveDispatchModel — provider health", () =
     expect(r.replaced).toBe(false);
   });
 });
+
+describe("ProviderCatalogService.resolveDispatchModel — routability", () => {
+  afterEach(() => clearRegistry());
+
+  test("several models of one provider share one credential lookup, without sharing it across providers", async () => {
+    const lookups: string[] = [];
+    const registerKeyedModule = (providerId: string, hasCredentials: boolean) =>
+      moduleRegistry.register({
+        name: `${providerId}-provider`,
+        isEnabled: () => true,
+        providerId,
+        providerDisplayName: providerId,
+        providerIconUrl: "",
+        authType: "api-key",
+        sdkCompat: "openai",
+        hasSystemKey: () => false,
+        getSecretEnvVarNames: () => [],
+        hasCredentials: async () => {
+          lookups.push(providerId);
+          return hasCredentials;
+        },
+      } as unknown as ModuleInterface);
+    registerKeyedModule("keyless", false);
+    registerKeyedModule("keyed", true);
+    const catalog = makeCatalog({
+      models: ["keyless/a", "keyed/a", "keyless/b", "keyed/b", "keyless/c"],
+    });
+
+    const replaced = await catalog.resolveDispatchModel("agent-1", "org-1", "other/x");
+    expect(replaced.model).toBe("keyed/a");
+    expect(lookups.sort()).toEqual(["keyed", "keyless"]);
+
+    // Nothing outlives the call: the next turn sees credentials as they are then.
+    lookups.length = 0;
+    const listed = await catalog.resolveDispatchModel("agent-1", "org-1", "keyed/b");
+    expect(listed.model).toBe("keyed/b");
+    expect(lookups.sort()).toEqual(["keyed", "keyless"]);
+  });
+});

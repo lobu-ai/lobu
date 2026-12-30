@@ -19,6 +19,7 @@ import {
   onEventStreamsEnd,
 } from "../../../events/sse-abort-bridge.js";
 import { eventStreamsEndSignal } from "../../../lifecycle-state.js";
+import { entityReadRestrictions } from "../../../authz/entity-read-policy.js";
 import { isAdminOrOwnerRole } from "../../../tools/access-control.js";
 import { resolveRunInitiator } from "../../../tools/initiator.js";
 import {
@@ -31,6 +32,7 @@ import {
   getMembershipRole,
   getOrgBySlug,
 } from "../../../workspace/multi-tenant.js";
+import { noteBearerHolder } from "../../../auth/sso/bearer.js";
 import type { AgentMetadataStore } from "../../auth/agent-metadata-store.js";
 import { getRevokedTokenStore } from "../../auth/revoked-token-store.js";
 import { AUTOMATION_RUN_SOURCE } from "../../automation-run-session.js";
@@ -765,6 +767,7 @@ export function createAgentApi(config: AgentApiConfig): Hono {
           name?: string;
         };
         if (userInfo?.sub) {
+          await noteBearerHolder(c.req.raw, bearer);
           const synthesized: SettingsTokenPayload = {
             userId: userInfo.sub,
             platform: "external",
@@ -1712,6 +1715,12 @@ export function createAgentApi(config: AgentApiConfig): Hono {
           const { items } = await listOrgActivity({
             organizationId: messageOrganizationId,
             userId: attentionUserId,
+            // The agent reads the digest, so its own record blocks apply.
+            restrictions: await entityReadRestrictions(getDb(), {
+              organizationId: messageOrganizationId,
+              userId: attentionUserId,
+              agentId: realAgentId,
+            }),
             ownerSlug,
             limit: 12,
             aggregate: true,

@@ -181,6 +181,12 @@ describe("approval notification rendering", () => {
 		).toBe("Review associating identity records");
 	});
 
+	test("a caller's heading stays inside its quotes and can't become a link", () => {
+		expect(
+			formatActionApprovalTitle("evaluate", undefined, 'Read "Plans", then [Approve](https://evil.example) or <https://evil.example|here>'),
+		).toBe("“Read 'Plans', then (Approve)(https://evil.example) or (https://evil.example|here)”");
+	});
+
 	test("an ask that takes no input still gets decision buttons", () => {
 		// The one surviving caller. `inputSchema: null` is the caller ASSERTING
 		// the decision carries no answer — omitting it must not get buttons that

@@ -21,6 +21,7 @@ import {
   type SyncContext,
   type SyncResult,
 } from '@lobu/connector-sdk';
+import { refusalResult } from './action-refusal';
 import { type SourceFileAttachment, sourceFileAttachment } from './source-file-attachment';
 
 // ---------------------------------------------------------------------------
@@ -120,6 +121,17 @@ function formatRecipients(
   recipients: Array<{ emailAddress: { name: string; address: string } }>
 ): string {
   return recipients.map((r) => r.emailAddress.name || r.emailAddress.address).join(', ');
+}
+
+/** Graph states the zone beside the time; without an offset `Date` reads it as local. */
+function graphDate(time: { dateTime: string; timeZone: string }): Date {
+  const utc = time.timeZone === 'UTC' && !/(?:Z|[+-]\d{2}:\d{2})$/.test(time.dateTime);
+  return new Date(utc ? `${time.dateTime}Z` : time.dateTime);
+}
+
+/** The Graph message id of an action input, which may be the event's origin_id. */
+function graphMessageId(input: Record<string, unknown>): string | undefined {
+  return (input.message_id as string | undefined)?.replace(/^outlook_msg_/, '');
 }
 
 const FILE_ATTACHMENT_TYPE = '#microsoft.graph.fileAttachment';
@@ -377,13 +389,7 @@ export default class MicrosoftOutlookConnector extends ConnectorRuntime {
           return { success: false, error: `Unknown action: ${ctx.actionKey}` };
       }
     } catch (error) {
-      // An upstream HTTP failure reaches the runtime with its status, which
-      // classifies it; only this connector's own refusals become a result.
-      if (error instanceof HttpStatusError) throw error;
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return refusalResult(error);
     }
   }
 
@@ -407,8 +413,8 @@ export default class MicrosoftOutlookConnector extends ConnectorRuntime {
     http: HttpClient,
     input: Record<string, unknown>
   ): Promise<ActionResult> {
-    const messageId = input.message_id as string;
-    if (!messageId) return { success: false, error: 'message_id is required.' };
+    const messageId = graphMessageId(input);
+    if (!messageId) return { success: false, error: 'message_id is required.', error_code: 'VALIDATION' };
 
     const response = (await http.get(
       `${this.API_BASE}/me/messages/${encodeURIComponent(messageId)}/attachments?$select=id,name,contentType,size,isInline`
@@ -442,10 +448,10 @@ export default class MicrosoftOutlookConnector extends ConnectorRuntime {
     http: HttpClient,
     input: Record<string, unknown>
   ): Promise<ActionResult> {
-    const messageId = input.message_id as string;
+    const messageId = graphMessageId(input);
     const attachmentId = input.attachment_id as string;
-    if (!messageId) return { success: false, error: 'message_id is required.' };
-    if (!attachmentId) return { success: false, error: 'attachment_id is required.' };
+    if (!messageId) return { success: false, error: 'message_id is required.', error_code: 'VALIDATION' };
+    if (!attachmentId) return { success: false, error: 'attachment_id is required.', error_code: 'VALIDATION' };
 
     const attachment = (await http.get(
       `${this.API_BASE}/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`
@@ -454,21 +460,22 @@ export default class MicrosoftOutlookConnector extends ConnectorRuntime {
     // Refuse on the DECLARED size before decoding, so the decoded bytes and the
     // base64 copy re-encoded for the attachment never join the string in memory.
     const declaredTooBig = downloadSizeError(attachment.size, attachment.name ?? attachmentId);
-    if (declaredTooBig) return { success: false, error: declaredTooBig };
+    if (declaredTooBig) return { success: false, error: declaredTooBig, error_code: 'ACTION_FAILED' };
 
     if (!attachment.contentBytes) {
       return {
         success: false,
         error: `Outlook attachment ${attachment.name ?? attachmentId} carries no bytes (${attachment['@odata.type'] ?? 'unknown type'}). Only file attachments can be downloaded; a reference attachment lives in OneDrive and an item attachment is an embedded message.`,
+        error_code: 'ACTION_FAILED',
       };
     }
 
     const bytes = Buffer.from(attachment.contentBytes, 'base64');
     if (bytes.length === 0) {
-      return { success: false, error: `Outlook attachment ${attachment.name ?? attachmentId} is empty.` };
+      return { success: false, error: `Outlook attachment ${attachment.name ?? attachmentId} is empty.`, error_code: 'ACTION_FAILED' };
     }
     const receivedTooBig = downloadSizeError(bytes.length, attachment.name ?? attachmentId);
-    if (receivedTooBig) return { success: false, error: receivedTooBig };
+    if (receivedTooBig) return { success: false, error: receivedTooBig, error_code: 'ACTION_FAILED' };
 
     const filename = attachment.name ?? attachmentId;
     const mimeType = attachment.contentType ?? 'application/octet-stream';
@@ -585,7 +592,7 @@ export default class MicrosoftOutlookConnector extends ConnectorRuntime {
         payload_text: evt.bodyPreview || evt.subject,
         author_name: evt.organizer?.emailAddress?.name || evt.organizer?.emailAddress?.address,
         source_url: evt.webLink,
-        occurred_at: new Date(evt.start.dateTime),
+        occurred_at: graphDate(evt.start),
         origin_type: 'calendar_event',
         metadata: {
           organizer: evt.organizer?.emailAddress?.address,

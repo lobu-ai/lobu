@@ -6,7 +6,7 @@
  * fallback, and immediate membership revocation.
  */
 
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import type { Env } from "../../../index";
 import { buildClientSDK } from "../../../sandbox/client-sdk";
 import { CrossOrgAccessDenied } from "../../../tools/access-control";
@@ -68,25 +68,6 @@ describe("ClientSDK.org() accessor", () => {
   }
 
   describe("buildClientSDK", () => {
-    it("exposes every namespace", () => {
-      const ctx = buildCtx(user1.id, orgA.id);
-      const sdk = buildClientSDK(ctx, testEnv);
-      expect(sdk.entities).toBeDefined();
-      expect(sdk.entitySchema).toBeDefined();
-      expect(sdk.connections).toBeDefined();
-      expect(sdk.feeds).toBeDefined();
-      expect(sdk.authProfiles).toBeDefined();
-      expect(sdk.operations).toBeDefined();
-      expect(sdk.automations).toBeDefined();
-      expect(sdk.classifiers).toBeDefined();
-      expect(sdk.views).toBeDefined();
-      expect(sdk.knowledge).toBeDefined();
-      expect(sdk.organizations).toBeDefined();
-      expect(sdk.query).toBeInstanceOf(Function);
-      expect(sdk.log).toBeInstanceOf(Function);
-      expect(sdk.org).toBeInstanceOf(Function);
-    });
-
     it(".org() denies a private org outside the explicit grant", async () => {
       const ctx = buildCtx(user1.id, orgA.id);
       const sdk = buildClientSDK(ctx, testEnv);

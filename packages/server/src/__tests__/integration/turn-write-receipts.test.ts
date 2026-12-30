@@ -47,7 +47,6 @@ import {
   insertChatConnectionRow,
   linkChatIdentityInGraph,
   ownerToolContext,
-  seedSystemEntityTypes,
 } from '../setup/test-fixtures';
 import { post } from '../setup/test-helpers';
 
@@ -156,7 +155,6 @@ const routes: Array<[string, string, () => unknown, () => ReturnType<typeof vi.f
 beforeAll(async () => {
   await cleanupTestDatabase();
   await initWorkspaceProvider();
-  await seedSystemEntityTypes();
   org = await createTestOrganization();
   owner = await createTestUser();
   await addUserToOrganization(owner.id, org.id, 'owner');
@@ -377,7 +375,8 @@ describe('turn write receipts over the real media services', () => {
   // same input must not call the provider again.
   const provider = vi.fn(async () => new Response(new ReadableStream({ start: (stream) => stream.error(new Error('connection reset')) }), { status: 200 }));
   let configured = true;
-  const source = async () => configured ? { apiKey: 'synthetic-key', baseUrl: 'https://provider.example.test/v1/endpoint', model: 'synthetic-model' } : null;
+  let model: string | undefined = 'synthetic-model';
+  const source = async () => configured ? { apiKey: 'synthetic-key', baseUrl: 'https://provider.example.test/v1/endpoint', model } : null;
   const profiles = { getBestProfile: async () => null } as never;
   const media = new Hono();
   media.route('/lobu', createImageRoutes(new ImageGenerationService(profiles, source as never)));
@@ -386,6 +385,7 @@ describe('turn write receipts over the real media services', () => {
 
   beforeEach(() => {
     configured = true;
+    model = 'synthetic-model';
     provider.mockClear();
     globalThis.fetch = provider as unknown as typeof fetch;
   });
@@ -425,6 +425,24 @@ describe('turn write receipts over the real media services', () => {
     const retry = await mediaCall(path, (await turn(`receipts-${path}-unconfigured`)).token, body);
     expect(retry.status, await retry.clone().text()).toBe(200);
     expect(provider).toHaveBeenCalledTimes(1);
+  });
+
+  // GPT image models take no response_format and always answer base64; others
+  // may answer a URL unless asked for base64.
+  it.each([undefined, 'gpt-image-1', 'dall-e-3'])('generates an image with model %s', async (configuredModel) => {
+    model = configuredModel;
+    provider.mockImplementationOnce((async (_url: string, init: RequestInit) => {
+      const sent = JSON.parse(String(init.body));
+      if (sent.model.startsWith('gpt-image')) {
+        return 'response_format' in sent
+          ? Response.json({ error: { message: "Unknown parameter: 'response_format'." } }, { status: 400 })
+          : Response.json({ data: [{ b64_json: 'AQID' }] });
+      }
+      return Response.json({ data: [sent.response_format === 'b64_json' ? { b64_json: 'AQID' } : { url: 'https://provider.example.test/i.png' }] });
+    }) as never);
+    const response = await mediaCall('/internal/images/generate', (await turn(`receipts-image-${configuredModel}`)).token, { prompt: 'a lighthouse' });
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]));
   });
 });
 

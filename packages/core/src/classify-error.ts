@@ -63,12 +63,7 @@ export function classifyErrorMessage(
   // event class, same remediation, so it takes the same code — without it the
   // user read a raw "…timed out after 600000ms" with no CTA (11 agent turns in
   // the 30 days to 2026-09-15, all of them wedged for the full 600s).
-  //
-  // The leading `(?:Feed )?` is not optional politeness: that message said
-  // "Feed execution timed out" until this change, workers deploy on their own
-  // cadence, and the server classifies whatever text the worker sent. Matching
-  // both spellings keeps a mid-rollout worker's failures classified.
-  if (/(?:feed )?execution timed out after \d+ms/i.test(message))
+  if (/execution timed out after \d+ms/i.test(message))
     return AgentErrorCode.WORKER_UNRESPONSIVE;
 
   // Provider usage/rate limit. Covers "429 Weekly/Monthly Limit

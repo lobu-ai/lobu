@@ -76,8 +76,8 @@ import {
   renderProgress,
 } from "./render.js";
 import {
-  declaredConnectorKeys,
   isRecord,
+  locallyDeclaredConnectorKeys,
   referencedConnectorKeys,
 } from "./shared.js";
 
@@ -173,131 +173,8 @@ async function loadProjectEnvFile(cwd: string): Promise<void> {
   }
 }
 
-// ── source_url: confirmed-before-fetch, https-only, bounded fetch ──────────
-
-const CONNECTOR_SOURCE_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB
-const CONNECTOR_SOURCE_FETCH_TIMEOUT_MS = 15_000;
-
 /**
- * Read a response body as a stream, counting *bytes* and aborting as soon as
- * the running total exceeds `maxBytes` — before buffering the rest. Decodes to
- * UTF-8 text only after the (bounded) body is in hand. Exported for testing.
- */
-export async function readBoundedBody(
-  res: Response,
-  maxBytes: number,
-  onOverflow: () => never
-): Promise<string> {
-  const reader = res.body?.getReader();
-  if (!reader) {
-    // No streaming body (rare; e.g. a mock). Fall back to text() + a byte check.
-    const text = await res.text();
-    if (Buffer.byteLength(text, "utf8") > maxBytes) onOverflow();
-    return text;
-  }
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => undefined);
-          onOverflow();
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    try {
-      reader.releaseLock?.();
-    } catch {
-      // already released by cancel() — ignore
-    }
-  }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
-}
-
-async function materializeConnectorSource(
-  defs: DesiredConnectorDefinition[],
-  fetchImpl: typeof fetch
-): Promise<void> {
-  for (const def of defs) {
-    if (def.sourceCode !== undefined || !def.sourceUrl) continue;
-    let url: URL;
-    try {
-      url = new URL(def.sourceUrl);
-    } catch {
-      throw new ValidationError(
-        `${def.sourceFile}: connector source_url is not a valid URL: ${def.sourceUrl}`
-      );
-    }
-    if (url.protocol !== "https:") {
-      throw new ValidationError(
-        `${def.sourceFile}: connector source_url must use https (got ${url.protocol}//): ${def.sourceUrl}`
-      );
-    }
-    const controller = new AbortController();
-    // Single timer covering the whole exchange — connect AND body consumption.
-    const timer = setTimeout(
-      () => controller.abort(),
-      CONNECTOR_SOURCE_FETCH_TIMEOUT_MS
-    );
-    let body: string;
-    try {
-      let res: Response;
-      try {
-        res = await fetchImpl(def.sourceUrl, { signal: controller.signal });
-      } catch (err) {
-        throw new ValidationError(
-          `${def.sourceFile}: failed to fetch connector source_url ${def.sourceUrl} — ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-      if (!res.ok) {
-        throw new ValidationError(
-          `${def.sourceFile}: connector source_url ${def.sourceUrl} returned HTTP ${res.status} ${res.statusText}`
-        );
-      }
-      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
-      if (
-        contentType &&
-        !/(text\/|application\/(typescript|javascript|x-typescript|octet-stream))/.test(
-          contentType
-        )
-      ) {
-        throw new ValidationError(
-          `${def.sourceFile}: connector source_url ${def.sourceUrl} returned unexpected content-type "${contentType}" — expected text/*, application/typescript, or application/javascript`
-        );
-      }
-      try {
-        body = await readBoundedBody(res, CONNECTOR_SOURCE_MAX_BYTES, () => {
-          throw new ValidationError(
-            `${def.sourceFile}: connector source_url ${def.sourceUrl} body exceeds the ${CONNECTOR_SOURCE_MAX_BYTES}-byte cap`
-          );
-        });
-      } catch (err) {
-        if (err instanceof ValidationError) throw err;
-        throw new ValidationError(
-          `${def.sourceFile}: failed to read connector source_url ${def.sourceUrl} — ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    } finally {
-      clearTimeout(timer);
-    }
-    if (!body.trim()) {
-      throw new ValidationError(
-        `${def.sourceFile}: connector source_url ${def.sourceUrl} returned an empty body`
-      );
-    }
-    def.sourceCode = body;
-  }
-}
-
-/**
- * Warn + require confirmation BEFORE the CLI fetches any `source_url` or
- * uploads any custom connector source for compilation on the gateway.
+ * Warn + require confirmation BEFORE the CLI uploads any custom connector.
  *
  * SECURITY: `install_connector` compiles + imports + instantiates the connector
  * runtime class on the gateway. The server-side compiler currently runs with
@@ -316,17 +193,11 @@ async function confirmCustomConnectorSource(
     )
   );
   for (const def of defs) {
-    printText(
-      chalk.yellow(
-        def.sourceUrl
-          ? `    - ${def.sourceFile} → fetches ${def.sourceUrl}`
-          : `    - ${def.sourceFile}`
-      )
-    );
+    printText(chalk.yellow(`    - ${def.sourceFile}`));
   }
   printText(
     chalk.yellow(
-      "  `lobu apply` will fetch (https) and UPLOAD this source; the gateway will COMPILE and EXECUTE it.\n  Only proceed if you trust this code."
+      "  `lobu apply` will UPLOAD this source; the gateway will COMPILE and EXECUTE it.\n  Only proceed if you trust this code."
     )
   );
   const ok = await confirmCustomConnectors(yes);
@@ -535,36 +406,19 @@ async function installConnectorDefinitions(
       row.verb === "update" && remote?.version
         ? { connector_key: remote.key, expected_version: remote.version }
         : undefined;
-    let result: Awaited<ReturnType<typeof client.installConnector>>;
-    if (def.sourcePath) {
-      const artifact = def.compiledArtifact;
-      if (!artifact) {
-        throw new Error(`Local connector was not prepared: ${def.sourcePath}`);
-      }
-      result = await client.installConnector(
-        {
-          sourceCode:
-            artifact.sourceFiles.files[artifact.sourceFiles.entrypoint],
-          compiledCode: artifact.compiledCode,
-          sourceFiles: artifact.sourceFiles,
-          dependencies: artifact.dependencies,
-        },
-        target
-      );
-    } else if (def.sourceCode !== undefined) {
-      // `source_url` connector: source was fetched into `sourceCode` and has no
-      // local project/node_modules to bundle against — upload it raw and let
-      // the gateway compile it (the pre-existing path).
-      result = await client.installConnector(
-        { sourceCode: def.sourceCode },
-        target
-      );
-    } else {
-      result = await client.installConnector(
-        { sourceUrl: def.sourceUrl },
-        target
-      );
+    const artifact = def.compiledArtifact;
+    if (!artifact) {
+      throw new Error(`Local connector was not prepared: ${def.sourcePath}`);
     }
+    const result = await client.installConnector(
+      {
+        sourceCode: artifact.sourceFiles.files[artifact.sourceFiles.entrypoint],
+        compiledCode: artifact.compiledCode,
+        sourceFiles: artifact.sourceFiles,
+        dependencies: artifact.dependencies,
+      },
+      target
+    );
     if (result.connectorKey) {
       locallySuppliedKeys.add(result.connectorKey);
       installedKeys.add(result.connectorKey);
@@ -598,10 +452,7 @@ async function installConnectorDefinitions(
     const wasInstalled = installedKeys.has(key);
     const installPayload = entry.managed_mcp_source
       ? { sourceCode: entry.managed_mcp_source }
-      : entry.source_uri
-        ? { sourceUri: entry.source_uri }
-        : null;
-    if (!installPayload) continue;
+      : { sourceUri: entry.source_uri ?? undefined };
     const result = await client.installConnector(installPayload);
     mutated = true;
     const origin = entry.managed_mcp_source ? "managed" : "bundled";
@@ -725,23 +576,6 @@ export function validateConnectorState(
     validateConnectionAgainstConnector(connection, authProfilesBySlug, schemas);
   }
   return warnings;
-}
-
-// Connector keys declared locally (`*.connector.ts` / `type: connector`).
-// A `type: connector` doc carries a resolved `key`; a `connectorFromFile()`
-// source has `key === null` (the server compiles it) but a best-effort
-// `declaredKeyHint` parsed statically from the source. Both belong in the
-// schema-skip set: a connection referencing a locally-supplied connector must
-// be validated against the FRESHLY-uploaded definition (post-install), not the
-// stale server schema — otherwise re-applying a connector whose feed set
-// changed rejects the new feeds. The hint only widens this skip set; the
-// authoritative key still comes from the server at install time.
-export function locallyDeclaredConnectorKeys(state: DesiredState): Set<string> {
-  const keys = declaredConnectorKeys(state.connectors.definitions);
-  for (const def of state.connectors.definitions) {
-    if (def.declaredKeyHint) keys.add(def.declaredKeyHint);
-  }
-  return keys;
 }
 
 /**
@@ -1487,15 +1321,12 @@ export async function applyCommand(opts: ApplyOptions = {}): Promise<void> {
       });
       if (!opts.dryRun) {
         for (const def of prepared.state.connectors.definitions) {
-          if (!def.sourcePath) continue;
           // Preserve the existing lazy compiler load: its heavy esbuild/worker
           // graph is needed only for local connectors. Compile under the
           // dependency lock; release before prompts or remote apply requests.
           const { compileConnectorArtifactFromFile } = await import(
             "../connector-loader.js"
           );
-          if (!def.sourceRoot)
-            throw new Error("Local connector is missing its project root");
           def.compiledArtifact = await compileConnectorArtifactFromFile(
             def.sourcePath,
             def.sourceRoot
@@ -1514,13 +1345,9 @@ async function applyProject(
 ): Promise<void> {
   const cwd = opts.cwd ?? process.cwd();
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const { state, configPath, warnings } = prepared;
+  const { state, configPath } = prepared;
 
   printText(chalk.dim(`Config: ${configPath}`));
-  for (const warning of warnings) {
-    printText(chalk.yellow(`Warning: ${warning}`));
-  }
-
   // Required secrets gate: fail before any network mutation.
   const { missing } = checkRequiredSecrets(state);
   if (missing.length > 0) {
@@ -1667,14 +1494,12 @@ async function applyProject(
   // lobu.config.ts (committed) plus the `.lobu/project.json` link — apply does
   // not rewrite the config file.
 
-  // SECURITY (#4): confirm BEFORE fetching any `source_url` or uploading custom
-  // connector source — `lobu apply --dry-run` should never hit a manifest URL.
+  // SECURITY (#4): confirm BEFORE uploading custom connector source.
   if (!opts.dryRun) {
     await confirmCustomConnectorSource(
       state.connectors.definitions,
       opts.yes ?? false
     );
-    await materializeConnectorSource(state.connectors.definitions, fetchImpl);
   }
 
   // Snapshot remote state. Connector-def rows in the plan are computed against
@@ -1769,14 +1594,16 @@ async function applyProject(
    *   - `--only memory` rebuilds memory but carries prior connector ownership.
    */
   const recordableBaseline = (
-    snapshot: RemoteSnapshot
+    snapshot: RemoteSnapshot,
+    installedConnectorKeys?: string[]
   ): BaselineRecord | undefined => {
     if (opts.only === "agents") return baselineRecord ?? undefined;
     const built = buildAttributionAndOwned(
       state,
       snapshot,
       resolvedOrg?.id,
-      prune
+      prune,
+      installedConnectorKeys
     );
     // Navigation is full-apply only: a partial run keeps the last record.
     if (opts.only !== undefined && baselineRecord?.attribution.navigation) {
@@ -2016,7 +1843,10 @@ async function applyProject(
           opts.only,
           prune
         );
-        baselineRecordForRecording = recordableBaseline(postRemote);
+        baselineRecordForRecording = recordableBaseline(
+          postRemote,
+          Object.keys(connectorVersions)
+        );
         skillsForRecording = recordableSkills(postRemote);
         if (!opts.only) {
           pins = {

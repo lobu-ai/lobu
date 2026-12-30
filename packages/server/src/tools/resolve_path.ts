@@ -87,7 +87,6 @@ const ViewTemplateTabSchema = Type.Object({
     Type.Null(),
   ]),
 });
-type ViewTemplateTab = Static<typeof ViewTemplateTabSchema>;
 
 // ResolvedEntityDetails = ResolvedPathEntity + detail fields. TypeBox has no
 // `extends`; compose via intersect so the derived type stays a single source.
@@ -288,22 +287,6 @@ export type ResolvePathResult = Static<typeof ResolvePathResultSchema>;
 
 const BOOTSTRAP_RECENT_LIMIT = 8;
 
-function parsePathAndQuery(rawPath: string): { path: string; query: Record<string, string> } {
-  if (!rawPath) return { path: '/', query: {} };
-  const [pathPart = '', queryString] = rawPath.split('?', 2);
-  const cleaned = pathPart.split('#')[0];
-  const path = `/${cleaned.replace(/^\/+|\/+$/g, '')}`;
-
-  const query: Record<string, string> = {};
-  if (queryString) {
-    for (const param of queryString.split('&')) {
-      const [key, ...rest] = param.split('=');
-      if (key) query[decodeURIComponent(key)] = decodeURIComponent(rest.join('='));
-    }
-  }
-  return { path, query };
-}
-
 export const resolvePath = withValidatedArgs(
   'resolve_path',
   ResolvePathSchema,
@@ -315,11 +298,11 @@ async function _resolvePath(
   args: ResolvePathArgs,
   ctx: AccountToolContext
 ): Promise<ResolvePathResult> {
-  const { path: normalized } = parsePathAndQuery(args.path);
+  const normalized = `/${args.path.split(/[?#]/, 1)[0].replace(/^\/+|\/+$/g, '')}`;
   // Split before decoding: a source key's %2F is part of its identity, not hierarchy.
   let segments: string[];
   try {
-    segments = normalized.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean).map(decodeURIComponent);
+    segments = normalized.split('/').filter(Boolean).map(decodeURIComponent);
   } catch {
     throw new ToolUserError('Invalid path encoding', 400, 'VALIDATION');
   }
@@ -433,7 +416,7 @@ async function _resolvePath(
       args.include_bootstrap
         ? fetchBootstrap(sql, workspaceCtx, workspace, null, eventRead)
         : null,
-      resolveWorkspaceCounts(sql, workspace, eventRead.scope, roleInResolvedWorkspace),
+      fetchWorkspaceCounts(sql, workspace.id, eventRead.scope, roleInResolvedWorkspace),
     ]);
     return emptyResult(workspace, bootstrap, counts);
   }
@@ -456,10 +439,6 @@ async function _resolvePath(
       entity_type: entitySegments[i],
       slug: entitySegments[i + 1],
     });
-  }
-
-  if (workspace.type !== 'organization') {
-    throw new ToolUserError('Entity paths require an organization namespace', 400);
   }
 
   let parentId: number | null = null;
@@ -526,8 +505,6 @@ async function _resolvePath(
     }
 
     const entityRow = row[0] as unknown as ResolvedEntityRow & {
-      json_template: Record<string, any> | null;
-      json_template_version: number | null;
       entity_type_metadata_schema: Record<string, any> | null;
     };
     resolvedPath.push({
@@ -566,9 +543,6 @@ async function _resolvePath(
               AND i.organization_id = ${workspace.id}
               AND i.status = 'active'`,
     ]);
-    const processedEntityTabs: ViewTemplateTab[] = [];
-    const entityCleanTpl = null;
-    const redactedTemplateData: Record<string, unknown[]> | null = null;
     if (entityRow.entity_type === MEMBER_ENTITY_TYPE_SLUG && !roleInResolvedWorkspace) {
       throw new ToolUserError(
         'Member details are only visible to members of this workspace. Join the workspace to see members.',
@@ -578,7 +552,7 @@ async function _resolvePath(
     const rawEntityMetadata = entityRow.metadata ?? {};
     let safeEntityMetadata = rawEntityMetadata;
     const canSeeEmail = isAdminOrOwnerRole(roleInResolvedWorkspace);
-    if (!canSeeEmail) {
+    if (!canSeeEmail && entityRow.entity_type === MEMBER_ENTITY_TYPE_SLUG) {
       const schemaRow = await sql`
         SELECT metadata_schema FROM entity_types
         WHERE slug = ${MEMBER_ENTITY_TYPE_SLUG} AND organization_id = ${workspace.id} AND deleted_at IS NULL
@@ -586,7 +560,7 @@ async function _resolvePath(
       `;
       const memberSchema = (schemaRow[0]?.metadata_schema as Record<string, unknown> | null) ?? null;
       const { emailField } = resolveMemberSchemaFieldsFromSchema(memberSchema);
-      if (entityRow.entity_type === MEMBER_ENTITY_TYPE_SLUG && emailField in safeEntityMetadata) {
+      if (emailField in safeEntityMetadata) {
         const { [emailField]: _drop, ...rest } = safeEntityMetadata;
         safeEntityMetadata = rest;
       }
@@ -600,11 +574,6 @@ async function _resolvePath(
     // properties yields null → the client keeps the dashboard overview.
     // Views resolve client-side from `manage_views` and ride outside this
     // payload.
-    const resolvedTemplate =
-      entityCleanTpl ??
-      (processedEntityTabs.length === 0
-        ? buildDefaultEntityTemplate(entityRow.entity_type_metadata_schema)
-        : null);
     resolvedEntity = {
       id: entityRow.id,
       entity_type: entityRow.entity_type,
@@ -613,10 +582,10 @@ async function _resolvePath(
       parent_id: entityRow.parent_id,
       metadata: safeEntityMetadata,
       field_controls: (entityRow.field_controls as ResolvedEntityDetails['field_controls']) ?? {},
-      json_template: resolvedTemplate,
-      json_template_version: toVersionNumber(entityRow.json_template_version),
-      template_data: redactedTemplateData,
-      tabs: processedEntityTabs,
+      json_template: buildDefaultEntityTemplate(entityRow.entity_type_metadata_schema),
+      json_template_version: null,
+      template_data: null,
+      tabs: [],
       created_at: createdAt,
       total_content: eventsCount,
       active_connections: Number(connectionsCount?.cnt) || 0,
@@ -638,6 +607,7 @@ async function _resolvePath(
         JOIN entity_types et ON et.id = e.entity_type_id
         WHERE e.organization_id = ${workspace.id}
           AND e.parent_id = ${resolvedEntity.id}
+          AND e.deleted_at IS NULL
         ORDER BY e.name ASC
       `,
       sql`
@@ -646,6 +616,7 @@ async function _resolvePath(
         JOIN entity_types et ON et.id = e.entity_type_id
         WHERE e.organization_id = ${workspace.id}
           AND et.slug = ${resolvedEntity.entity_type}
+          AND e.deleted_at IS NULL
           AND (
             (${resolvedEntity.parent_id}::bigint IS NULL AND e.parent_id IS NULL)
             OR e.parent_id = ${resolvedEntity.parent_id}
@@ -675,7 +646,7 @@ async function _resolvePath(
     args.include_bootstrap
       ? fetchBootstrap(sql, workspaceCtx, workspace, resolvedEntity, eventRead)
       : null,
-    resolveWorkspaceCounts(sql, workspace, eventRead.scope, roleInResolvedWorkspace),
+    fetchWorkspaceCounts(sql, workspace.id, eventRead.scope, roleInResolvedWorkspace),
   ]);
 
   return {
@@ -695,10 +666,6 @@ async function _resolvePath(
 // ============================================
 
 type DbClient = ReturnType<typeof getDb>;
-
-function toVersionNumber(v: unknown): number | null {
-  return v ? Number(v) : null;
-}
 
 type PathSegment = { entity_type: string; slug: string };
 
@@ -760,8 +727,6 @@ function queryLeafEntityRow(
       e.metadata,
       e.field_controls,
       e.created_at,
-      NULL as json_template,
-      NULL as json_template_version,
       et.metadata_schema as entity_type_metadata_schema
     FROM entities e
     JOIN entity_types et ON et.id = e.entity_type_id
@@ -936,7 +901,7 @@ function buildDerivedLeaf(
 function emptyResult(
   workspace: ResolvedWorkspace,
   bootstrap: ResolvePathBootstrap | null,
-  counts: WorkspaceCounts = EMPTY_WORKSPACE_COUNTS
+  counts: WorkspaceCounts
 ): ResolvePathResult {
   return {
     workspace,
@@ -957,16 +922,6 @@ async function fetchBootstrap(
   entity: ResolvedEntityDetails | null,
   eventRead: EventReadScope
 ): Promise<ResolvePathBootstrap> {
-  if (workspace.type !== 'organization') {
-    return {
-      entity_types: [],
-      total_content: 0,
-      recent_content: [],
-      recent_feeds: [],
-      connector_definitions: [],
-    };
-  }
-
   const [entityTypes, totalContent, recentContent, recentFeeds] = await Promise.all([
     listEntityTypes(sql, ctx),
     entity
@@ -1036,29 +991,6 @@ async function listEntityTypes(
     color: row.color ? String(row.color) : null,
     ...(row.backing_sql == null ? { entity_count: counts.get(Number(row.id)) ?? 0 } : {}),
   }));
-}
-
-const EMPTY_WORKSPACE_COUNTS: WorkspaceCounts = {
-  connections: 0,
-  automations: 0,
-  agents: 0,
-  devices: 0,
-  clients: 0,
-};
-
-/**
- * A user space has no org-scoped config to count, so it skips the query
- * entirely rather than issuing one guaranteed to return zeros.
- */
-function resolveWorkspaceCounts(
-  sql: DbClient,
-  workspace: ResolvedWorkspace,
-  scope: AuthzScope,
-  role: string | null
-): Promise<WorkspaceCounts> {
-  return workspace.type === 'organization'
-    ? fetchWorkspaceCounts(sql, workspace.id, scope, role)
-    : Promise.resolve(EMPTY_WORKSPACE_COUNTS);
 }
 
 /**

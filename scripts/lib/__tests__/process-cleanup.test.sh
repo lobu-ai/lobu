@@ -59,10 +59,6 @@ if kill -0 "$listener_pid" 2>/dev/null; then
 fi
 listener_pid=""
 
-grep -Fq '&& exec "$LOBU_BIN" run --port "$GW_PORT"' \
-  "$ROOT/scripts/published-artifact-smoke.sh" || \
-  fail "published smoke does not track the actual lobu run process"
-
 saw_force_kill=false
 kill() {
   [[ "${1:-}" = "-9" ]] && saw_force_kill=true

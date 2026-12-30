@@ -128,8 +128,8 @@ describe("multi-tenant gateway/connections — Slack routing isolation", () => {
     // No orgContext.run() — mirrors the public /slack/events webhook, which
     // has no ALS org id. The store therefore returns BOTH orgs' connections;
     // findConnectionByTeamId must still pick the right tenant by team_id.
-    const resolvedForA = await manager.findSlackConnectionByTeamId("TAAAA");
-    const resolvedForB = await manager.findSlackConnectionByTeamId("TBBBB");
+    const resolvedForA = await (manager as any).slackCoordinator.findConnectionByTeamId("TAAAA");
+    const resolvedForB = await (manager as any).slackCoordinator.findConnectionByTeamId("TBBBB");
 
     expect(resolvedForA).not.toBeNull();
     expect(resolvedForA!.id).toBe("conn-A");
@@ -159,11 +159,11 @@ describe("multi-tenant gateway/connections — Slack routing isolation", () => {
     });
 
     // Unknown team → no team match.
-    const unknownTeam = await manager.findSlackConnectionByTeamId("TZZZZ");
+    const unknownTeam = await (manager as any).slackCoordinator.findConnectionByTeamId("TZZZZ");
     expect(unknownTeam).toBeNull();
 
     // The fallback used by handleAppWebhook must refuse the team-scoped row.
-    const fallback = await manager.getDefaultSlackConnection();
+    const fallback = await (manager as any).slackCoordinator.getDefaultConnection();
     expect(fallback).toBeNull();
   });
 
@@ -197,7 +197,7 @@ describe("multi-tenant gateway/connections — Slack routing isolation", () => {
       botToken: "xoxb-org-A-token",
     });
 
-    const fallback = await manager.getDefaultSlackConnection();
+    const fallback = await (manager as any).slackCoordinator.getDefaultConnection();
     expect(fallback).not.toBeNull();
     expect(fallback!.id).toBe("conn-preview");
   });
@@ -230,7 +230,7 @@ describe("multi-tenant gateway/connections — Slack routing isolation", () => {
       });
     });
 
-    const fallback = await manager.getDefaultSlackConnection();
+    const fallback = await (manager as any).slackCoordinator.getDefaultConnection();
     expect(fallback).toBeNull();
   });
 });

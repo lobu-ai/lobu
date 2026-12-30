@@ -32,7 +32,6 @@ beforeAll(async () => {
   vi.doMock("../../db/client", async (original) => ({
     ...(await original<Record<string, unknown>>()),
     getDb: () => sql,
-    createDbClientFromEnv: () => sql,
   }));
   vi.doMock("../../authz/entity-policy", async (original) => ({
     ...(await original<Record<string, unknown>>()),
@@ -119,14 +118,6 @@ describe("record read admission", () => {
         expect.objectContaining({ automationId: 42 })
       );
     }
-  });
-
-  it("passes connector, connection and feed filters to the source read", async () => {
-    const filters = { platforms: ["test_source"], connection_ids: [7], feed_ids: [11] };
-    await getContent({ record, ...filters }, {} as Env, ctx);
-    expect(readActivity).toHaveBeenCalledWith(
-      expect.anything(), record, expect.objectContaining(filters)
-    );
   });
 
   it.each([

@@ -1,13 +1,6 @@
-import { beforeAll, expect, mock, test } from "bun:test";
-import { connectorSdkMock } from "./connector-sdk.mock";
+import { expect, test } from "bun:test";
+import WebsiteConnector from "../website.connector";
 import { runSync } from "./sync-harness";
-
-mock.module("@lobu/connector-sdk", connectorSdkMock);
-
-let WebsiteConnector: any;
-beforeAll(async () => {
-  WebsiteConnector = (await import("../website.connector")).default;
-});
 
 const url = "https://site.example/product";
 const business =
@@ -22,7 +15,7 @@ const document = (body: string) =>
   `<!doctype html><html><head><title>Analytics platform</title></head><body>${body}</body></html>`;
 
 async function sync(html: string, parseSections = false, checkpoint: any = {}) {
-  const connector = new WebsiteConnector();
+  const connector: any = new WebsiteConnector();
   connector.fetchPage = async () => ({ html, finalUrl: url });
   return runSync(connector, {
     feedKey: "pages",
@@ -278,13 +271,53 @@ function stripTime({ occurred_at: _occurredAt, ...event }: any) {
   return event;
 }
 
+test("an edit emits only the changed section after quiet, empty and failed syncs", async () => {
+  const other = "https://site.example/other";
+  const page = (a: string) =>
+    `<main><h1>Alpha</h1><p>${a}</p><h2>Beta</h2><p>Second section.</p></main>`;
+  let html: () => string = () => page("First text.");
+  const connector: any = new WebsiteConnector();
+  connector.PAGE_DELAY_MS = 0;
+  connector.fetchPage = async (requested: string) => ({
+    html: requested === url ? html() : page("Other page."),
+    finalUrl: requested,
+  });
+  const run = (checkpoint: any, urls = [url, other]) =>
+    runSync(connector, { feedKey: "pages", config: { urls }, checkpoint });
+
+  let last = await run(null);
+  expect(last.events).toHaveLength(4);
+  const down = () => {
+    throw new Error("HTTP 503");
+  };
+  for (const [body, failed] of [
+    [html, 0],
+    [() => "", 0],
+    [down, 1],
+  ] as const) {
+    html = body;
+    last = await run(last.checkpoint);
+    expect(last.events).toEqual([]);
+    expect(last.metadata).toMatchObject({
+      pages_scraped: 2 - failed,
+      pages_failed: failed,
+    });
+  }
+  // With no page read at all the sync fails and leaves the checkpoint alone.
+  await expect(run(last.checkpoint, [url])).rejects.toThrow("HTTP 503");
+
+  html = () => page("Edited text.");
+  last = await run(last.checkpoint);
+  expect(last.events.map((event) => event.title)).toEqual(["Alpha"]);
+});
+
 async function read(
   html: string,
   config: any,
   query: unknown = url,
   page: any = {}
 ) {
-  const connector = new WebsiteConnector();
+  const connector: any = new WebsiteConnector();
   const fetched: string[] = [];
   connector.fetchPage = async (requested: string) => {
     fetched.push(requested);
@@ -345,7 +378,7 @@ test("a source read rejects anything but one http(s) URL before fetching", async
     "ftp://site.example/file",
     "javascript:alert(1)",
   ]) {
-    const connector = new WebsiteConnector();
+    const connector: any = new WebsiteConnector();
     let fetched = false;
     connector.fetchPage = async () => {
       fetched = true;
@@ -376,7 +409,7 @@ test("page fetch failures carry the upstream status for typed read errors", asyn
       ],
     ] as const) {
       globalThis.fetch = (async () => response) as unknown as typeof fetch;
-      const error = await new WebsiteConnector()
+      const error = await (new WebsiteConnector() as any)
         .read({ feedKey: "pages", query: url, config: {} })
         .then(
           () => null,

@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { app, type Env } from '../../../index';
 import { createSyncRun } from '../../../runs/queue-service';
 import { materializeDueFeeds } from '../../../scheduled/check-due-feeds';
+import { search } from '../../../tools/search';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { createTestConnection, createTestConnectorDefinition, seedOwnerContext } from '../../setup/test-fixtures';
@@ -201,4 +202,96 @@ describe('connector continuation through worker HTTP and Postgres', () => {
       .toEqual([{ status: 'completed' }, { status: 'completed' }]);
   }, 60000);
 
+});
+
+describe('Drive PDF text through worker HTTP and Postgres', () => {
+  /** One page per content stream; `locked` asks for a password nobody gives. */
+  const pdf = (pages: string[], locked = false) => {
+    const objects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      `<< /Type /Pages /Count ${pages.length} /Kids [${pages.map((_, i) => `${4 + i * 2} 0 R`).join(' ')}] >>`,
+      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+      ...pages.flatMap((content, i) => [
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + i * 2} 0 R >>`,
+        `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+      ]),
+    ];
+    let body = '%PDF-1.4\n';
+    const offsets = objects.map((object, i) => {
+      const offset = body.length;
+      body += `${i + 1} 0 obj\n${object}\nendobj\n`;
+      return offset;
+    });
+    const xref = body.length;
+    const key = `<${'ab'.repeat(32)}>`;
+    const encrypt = locked ? ` /Encrypt << /Filter /Standard /V 1 /R 2 /O ${key} /U ${key} /P -4 >> /ID [${key} ${key}]` : '';
+    body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map(o => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+    body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R${encrypt} >>\nstartxref\n${xref}\n%%EOF\n`;
+    return Buffer.from(body, 'latin1');
+  };
+  const page = (text: string) => `BT /F1 12 Tf 72 720 Td (${text}) Tj ET`;
+
+  it('stores the text of a PDF, says why the others have none, and leaves an unchanged one alone', async () => {
+    const bytes: Record<string, Buffer> = {
+      contract: pdf([page('Scope of work'), page('Payment terms'), page('Termination needs zephyrine notice')]),
+      scan: pdf(['72 72 100 100 re f']),
+      locked: pdf([page('Secret')], true),
+    };
+    const file = (id: string, size: number) => ({ id, name: `${id}.pdf`, mimeType: 'application/pdf',
+      size: String(size), createdTime: old, modifiedTime: old });
+    const files = [...Object.entries(bytes).map(([id, data]) => file(id, data.length)), file('huge', 11 * 1024 * 1024)];
+
+    const sql = getTestDb();
+    const owner = await seedOwnerContext();
+    await createTestConnectorDefinition({ key: 'google.drive', name: 'Synthetic Drive fixture',
+      organization_id: owner.org.id, feeds_schema: { files: {} } });
+    const source = fileURLToPath(new URL('../../../../../connectors/src/google_drive.ts', import.meta.url));
+    const code = await createIsolateConnectorCompiler().compileConnectorForIsolateFromFile(source);
+    await sql`UPDATE connector_versions SET compiled_code = ${code} WHERE connector_key = 'google.drive'`;
+    const connection = await createTestConnection({ organization_id: owner.org.id, connector_key: 'google.drive',
+      config: {}, created_by: owner.user.id, createDefaultFeed: false });
+    const [feed] = await sql`INSERT INTO feeds (organization_id, connection_id, feed_key, status, schedule)
+      VALUES (${owner.org.id}, ${connection.id}, 'files', 'active', '0 0 * * *') RETURNING id`;
+    const downloads: string[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.origin === baseUrl) return originalFetch(input, init);
+      if (url.hostname !== 'www.googleapis.com') throw new Error(`Unexpected test egress: ${url.origin}`);
+      if (url.pathname.endsWith('/changes/startPageToken')) return Response.json({ startPageToken: 'START' });
+      // Somebody opened the contract: Drive reports it again, unchanged.
+      if (url.pathname.endsWith('/changes')) return Response.json({ newStartPageToken: 'NEXT',
+        changes: [{ fileId: 'contract', time: old, file: files[0] }] });
+      if (url.pathname.endsWith('/files')) return Response.json({ files });
+      const id = url.pathname.split('/').at(-1)!;
+      downloads.push(id);
+      return new Response(new Uint8Array(bytes[id]!), { headers: { 'content-type': 'application/pdf' } });
+    }) as typeof fetch;
+    const sync = async (workerId: string) => {
+      expect((await createSyncRun(Number(feed.id), env)).ok).toBe(true);
+      const client = new WorkerClient({ apiUrl: baseUrl, workerId, authToken: TOKEN, capabilities: {} });
+      const claimed = await client.poll(1);
+      const run = await executeRun(client, { ...claimed, credentials: { provider: 'synthetic', accessToken: 'synthetic-provider-token' } }, {},
+        { generateEmbeddings: false, timeoutMs: 50000 });
+      expect(run.error).toBeUndefined();
+    };
+    const stored = () => sql`SELECT id, origin_id, payload_text, metadata->>'content_error' AS content_error
+      FROM events WHERE connection_id = ${connection.id} ORDER BY origin_id`;
+
+    await sync('synthetic-drive-1');
+    const first = await stored();
+    expect(first).toEqual([
+      expect.objectContaining({ origin_id: 'contract', content_error: null,
+        payload_text: expect.stringContaining('Termination needs zephyrine notice') }),
+      expect.objectContaining({ origin_id: 'huge', payload_text: '', content_error: expect.stringContaining('above the 10485760-byte download limit') }),
+      expect.objectContaining({ origin_id: 'locked', payload_text: '', content_error: expect.stringContaining('damaged or password-protected') }),
+      expect.objectContaining({ origin_id: 'scan', payload_text: '', content_error: expect.stringContaining('no text layer') }),
+    ]);
+    expect(downloads.sort()).toEqual(['contract', 'locked', 'scan']);
+    const found = await search({ query: 'zephyrine' }, env, owner.ctx);
+    expect(found.content?.map(hit => Number(hit.id))).toEqual([Number(first[0].id)]);
+
+    await sync('synthetic-drive-2');
+    expect(downloads.filter(id => id === 'contract')).toHaveLength(2);
+    expect(await stored()).toEqual(first);
+  }, 60000);
 });

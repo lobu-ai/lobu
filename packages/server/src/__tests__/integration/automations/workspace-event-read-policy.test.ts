@@ -11,29 +11,28 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
+  denyAgentRecordRead,
 } from '../../setup/test-fixtures';
 
 const TEST_ENV = {} as Env;
 
-async function denyRead(args: {
-  organizationId: string;
-  agentId: string;
-  entityType: string;
-}): Promise<void> {
-  const sql = getTestDb();
-  const rows = await sql<{ id: number }>`
-    INSERT INTO write_approval_policies
-      (organization_id, resource_class, principal_kind, principal_id,
-       entity_type_slug)
-    VALUES
-      (${args.organizationId}, 'entity', 'agent', ${args.agentId},
-       ${args.entityType})
-    RETURNING id
-  `;
-  await sql`
-    INSERT INTO write_policy_action_effects (policy_id, action, effect)
-    VALUES (${rows[0].id}, 'read', 'deny')
-  `;
+function agentCtx(organizationId: string, userId: string, agentId: string): AuthContext {
+  return {
+    organizationId,
+    tokenOrganizationId: organizationId,
+    userId,
+    memberRole: 'owner',
+    agentId,
+    requestedAgentId: null,
+    isAuthenticated: true,
+    clientId: null,
+    scopes: ['mcp:read'],
+    tokenType: 'oauth',
+    requestUrl: `http://localhost/api/${organizationId}`,
+    baseUrl: 'http://localhost',
+    scopedToOrg: true,
+    allowCrossOrg: false,
+  };
 }
 
 describe('workspace-event exact-input read policy', () => {
@@ -70,28 +69,9 @@ describe('workspace-event exact-input read policy', () => {
       semantic_type: 'risk_detected',
       content: 'Confidential trigger payload',
     });
-    await denyRead({
-      organizationId: org.id,
-      agentId: agent.agentId,
-      entityType: 'secret',
-    });
+    await denyAgentRecordRead(org.id, agent.agentId, 'secret');
 
-    const ctx: AuthContext = {
-      organizationId: org.id,
-      tokenOrganizationId: org.id,
-      userId: owner.id,
-      memberRole: 'owner',
-      agentId: agent.agentId,
-      requestedAgentId: null,
-      isAuthenticated: true,
-      clientId: null,
-      scopes: ['mcp:read'],
-      tokenType: 'oauth',
-      requestUrl: `http://localhost/api/${org.id}`,
-      baseUrl: 'http://localhost',
-      scopedToOrg: true,
-      allowCrossOrg: false,
-    };
+    const ctx = agentCtx(org.id, owner.id, agent.agentId);
 
     await expect(
       executeTool(
@@ -200,24 +180,9 @@ describe('workspace-event exact-input read policy', () => {
     await sql`UPDATE events SET origin_parent_id = ${blockedParent.origin_id} WHERE id = ${reply.id}`;
     await sql`UPDATE events SET supersedes_event_id = ${blockedHistory.id} WHERE id = ${revision.id}`;
     await sql`UPDATE events SET superseded_by = ${revision.id} WHERE id = ${blockedHistory.id}`;
-    await denyRead({ organizationId: org.id, agentId: agent.agentId, entityType: 'secret' });
+    await denyAgentRecordRead(org.id, agent.agentId, 'secret');
 
-    const ctx: AuthContext = {
-      organizationId: org.id,
-      tokenOrganizationId: org.id,
-      userId: owner.id,
-      memberRole: 'owner',
-      agentId: agent.agentId,
-      requestedAgentId: null,
-      isAuthenticated: true,
-      clientId: null,
-      scopes: ['mcp:read'],
-      tokenType: 'oauth',
-      requestUrl: `http://localhost/api/${org.id}`,
-      baseUrl: 'http://localhost',
-      scopedToOrg: true,
-      allowCrossOrg: false,
-    };
+    const ctx = agentCtx(org.id, owner.id, agent.agentId);
 
     await expect(
       executeTool('read_knowledge', { content_ids: [denied.id], limit: 1 }, TEST_ENV, ctx)
@@ -286,28 +251,9 @@ describe('workspace-event exact-input read policy', () => {
       semantic_type: 'workspace_notice',
       content: 'Workspace-wide trigger payload',
     });
-    await denyRead({
-      organizationId: org.id,
-      agentId: agent.agentId,
-      entityType: '$member',
-    });
+    await denyAgentRecordRead(org.id, agent.agentId, '$member');
 
-    const ctx: AuthContext = {
-      organizationId: org.id,
-      tokenOrganizationId: org.id,
-      userId: owner.id,
-      memberRole: 'owner',
-      agentId: agent.agentId,
-      requestedAgentId: null,
-      isAuthenticated: true,
-      clientId: null,
-      scopes: ['mcp:read'],
-      tokenType: 'oauth',
-      requestUrl: `http://localhost/api/${org.id}`,
-      baseUrl: 'http://localhost',
-      scopedToOrg: true,
-      allowCrossOrg: false,
-    };
+    const ctx = agentCtx(org.id, owner.id, agent.agentId);
 
     await expect(
       executeTool(
@@ -347,28 +293,9 @@ describe('workspace-event exact-input read policy', () => {
       semantic_type: 'risk_detected',
       content: 'Cross-workspace confidential trigger payload',
     });
-    await denyRead({
-      organizationId: consumerOrg.id,
-      agentId: agent.agentId,
-      entityType: 'secret',
-    });
+    await denyAgentRecordRead(consumerOrg.id, agent.agentId, 'secret');
 
-    const ctx: AuthContext = {
-      organizationId: consumerOrg.id,
-      tokenOrganizationId: consumerOrg.id,
-      userId: owner.id,
-      memberRole: 'owner',
-      agentId: agent.agentId,
-      requestedAgentId: null,
-      isAuthenticated: true,
-      clientId: null,
-      scopes: ['mcp:read'],
-      tokenType: 'oauth',
-      requestUrl: `http://localhost/api/${consumerOrg.id}`,
-      baseUrl: 'http://localhost',
-      scopedToOrg: true,
-      allowCrossOrg: false,
-    };
+    const ctx = agentCtx(consumerOrg.id, owner.id, agent.agentId);
 
     await expect(
       executeTool(

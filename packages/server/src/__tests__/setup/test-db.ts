@@ -22,7 +22,7 @@ import { clearMcpSessions } from './mcp-session-cache';
  * historical semantics (vitest invoked from repo root) still works even when
  * no match is found upstream.
  */
-function resolveMigrationsDir(startDir: string): string {
+export function resolveMigrationsDir(startDir: string): string {
   let dir = startDir;
   for (let i = 0; i < 6; i++) {
     const candidate = join(dir, 'db/migrations');
@@ -36,7 +36,6 @@ function resolveMigrationsDir(startDir: string): string {
 
 const TEST_SEED_USER_ID = 'test-seed-user';
 const TEST_SEED_USER_EMAIL = 'test-seed-user@example.com';
-const SKIP_ON_FRESH_SETUP = new Set<string>();
 
 let sql: postgres.Sql | null = null;
 
@@ -73,16 +72,6 @@ export function assertSafeTestDatabaseUrl(url: string): void {
         `database, set LOBU_ALLOW_DESTRUCTIVE_TEST_DB=1 to override.`
     );
   }
-}
-
-function pgBool(value: unknown): boolean {
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    return normalized === 't' || normalized === 'true' || normalized === '1';
-  }
-  if (typeof value === 'number') return value !== 0;
-  return false;
 }
 
 /**
@@ -126,6 +115,34 @@ export async function closeTestDb(): Promise<void> {
   }
 }
 
+/** The database a parallel test worker owns; workers are numbered from 1. */
+export function workerDatabaseUrl(databaseUrl: string, worker: number): string {
+  const url = new URL(databaseUrl);
+  url.pathname += `_w${worker}`;
+  return url.toString();
+}
+
+/**
+ * Copy the migrated database once per worker, so files that truncate it can run
+ * at the same time. The base database must have no open connections.
+ */
+export async function createWorkerDatabases(databaseUrl: string, workers: number): Promise<void> {
+  assertSafeTestDatabaseUrl(databaseUrl);
+  const base = new URL(databaseUrl).pathname.slice(1);
+  const adminUrl = new URL(databaseUrl);
+  adminUrl.pathname = '/postgres';
+  const admin = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+  try {
+    for (let worker = 1; worker <= workers; worker++) {
+      const name = new URL(workerDatabaseUrl(databaseUrl, worker)).pathname.slice(1);
+      await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+      await admin.unsafe(`CREATE DATABASE "${name}" TEMPLATE "${base}" STRATEGY FILE_COPY`);
+    }
+  } finally {
+    await admin.end();
+  }
+}
+
 /**
  * Setup the test database by running all migrations
  * Called once before all tests
@@ -163,15 +180,9 @@ export async function setupTestDatabase(): Promise<void> {
   }
 
   for (const file of migrationFiles) {
-    if (SKIP_ON_FRESH_SETUP.has(file)) {
-      continue;
-    }
-
     // Baseline migration comes from pg_dump and sets search_path to ''.
     // Reset it before each migration so follow-up files can use unqualified names.
     await db`SET search_path TO public`;
-
-    await ensureSeedUserIfPossible(db);
 
     const loaded = loadMigrationUp(migrationsDir, file);
     // When the connection user doesn't own schema `public` (PG15+ fresh
@@ -193,6 +204,15 @@ export async function setupTestDatabase(): Promise<void> {
         console.error(`Migration failed for ${file}:`, err);
         throw err;
       }
+    }
+    // The baseline creates "user"; later backfills pick any user as `created_by`.
+    if (file === migrationFiles[0]) {
+      await db`
+        INSERT INTO public."user" (id, name, email, username, "emailVerified", "createdAt", "updatedAt")
+        VALUES
+          (${TEST_SEED_USER_ID}, 'Test Seed User', ${TEST_SEED_USER_EMAIL}, 'test-seed-user', true, NOW(), NOW()),
+          ('system', 'System', 'system@localhost', 'system', true, NOW(), NOW())
+      `;
     }
   }
 }
@@ -282,82 +302,6 @@ function stripOwnerOnlyComments(sql: string): string {
   return sql.replace(/^\s*COMMENT ON (?:SCHEMA|EXTENSION)\b[^;]*;\s*$/gim, '');
 }
 
-async function ensureSeedUserIfPossible(db: postgres.Sql): Promise<void> {
-  // Some migrations backfill `created_by` by selecting any user. Tests start with
-  // an empty DB, so we seed one deterministic user once the auth table exists.
-  try {
-    const userTableRows = await db.unsafe<{ exists: boolean }[]>(
-      `
-        SELECT EXISTS (
-          SELECT 1
-          FROM information_schema.tables
-          WHERE table_schema = 'public'
-            AND table_name = 'user'
-        ) AS exists
-      `
-    );
-    if (!pgBool(userTableRows[0]?.exists)) return;
-
-    const usernameColRows = await db.unsafe<{ exists: boolean }[]>(
-      `
-        SELECT EXISTS (
-          SELECT 1
-          FROM information_schema.columns
-          WHERE table_schema = 'public'
-            AND table_name = 'user'
-            AND column_name = 'username'
-        ) AS exists
-      `
-    );
-    const hasUsernameColumn = pgBool(usernameColRows[0]?.exists);
-
-    if (hasUsernameColumn) {
-      // Insert both the test seed user and the 'system' user that migrations reference
-      await db.unsafe(
-        `
-          INSERT INTO "user" (
-            "id",
-            "name",
-            "email",
-            "username",
-            "emailVerified",
-            "createdAt",
-            "updatedAt"
-          ) VALUES
-            ($1, $2, $3, $4, true, NOW(), NOW()),
-            ('system', 'System', 'system@localhost', 'system', true, NOW(), NOW())
-          ON CONFLICT (id) DO NOTHING
-        `,
-        [TEST_SEED_USER_ID, 'Test Seed User', TEST_SEED_USER_EMAIL, 'test-seed-user']
-      );
-    } else {
-      await db.unsafe(
-        `
-          INSERT INTO "user" (
-            "id",
-            "name",
-            "email",
-            "emailVerified",
-            "createdAt",
-            "updatedAt"
-          ) VALUES
-            ($1, $2, $3, true, NOW(), NOW()),
-            ('system', 'System', 'system@localhost', true, NOW(), NOW())
-          ON CONFLICT (id) DO NOTHING
-        `,
-        [TEST_SEED_USER_ID, 'Test Seed User', TEST_SEED_USER_EMAIL]
-      );
-    }
-  } catch (error: unknown) {
-    // The auth table may not exist yet when early migrations run.
-    const code = (error as { code?: string } | null)?.code;
-    if (code === '42P01' || code === '42703') {
-      return;
-    }
-    throw error;
-  }
-}
-
 /**
  * Clean up test database by truncating all tables
  * Called between tests to ensure isolation
@@ -381,17 +325,27 @@ export async function cleanupTestDatabase(): Promise<void> {
     AND tablename NOT LIKE 'schema_migrations%'
   `;
 
-  if (tables.length > 0) {
-    const quotedTables = tables.map(({ tablename }) => `"${tablename}"`).join(', ');
+  // Truncating all ~85 tables costs ~100ms and a test usually writes to a few.
+  const populated =
+    tables.length === 0
+      ? []
+      : await db.unsafe<{ tablename: string }[]>(
+          tables
+            .map(
+              ({ tablename }) =>
+                `SELECT '${tablename}' AS tablename WHERE EXISTS (SELECT FROM "${tablename}")`
+            )
+            .join(' UNION ALL ')
+        );
+
+  if (populated.length > 0) {
+    const quotedTables = populated.map(({ tablename }) => `"${tablename}"`).join(', ');
     // Truncate every table, retrying on deadlock. See `truncateAllTables` for
     // why the trigger-disable runs via `SET LOCAL` inside a transaction (#1607)
     // and why a co-running background poller's DML can deadlock the cleanup.
     const canDisableTriggers = await connectionCanDisableTriggers(db);
     await truncateAllTables(db, quotedTables, canDisableTriggers);
   }
-
-  // Fix check constraints that are out-of-date relative to the app code
-  await fixSchemaConstraints(db);
 }
 
 /**
@@ -472,7 +426,8 @@ async function describeNonIdleDbSessions(db: postgres.Sql): Promise<string> {
 export async function truncateAllTables(
   db: postgres.Sql,
   quotedTables: string,
-  canDisableTriggers: boolean
+  canDisableTriggers: boolean,
+  lockTimeoutMs = TRUNCATE_LOCK_TIMEOUT_MS
 ): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -481,7 +436,7 @@ export async function truncateAllTables(
       // connection's session state. TRUNCATE is transactional in Postgres, so
       // wrapping the non-trigger branch changes nothing about its effect.
       await db.begin(async (tx) => {
-        await tx.unsafe(`SET LOCAL lock_timeout = ${TRUNCATE_LOCK_TIMEOUT_MS}`);
+        await tx.unsafe(`SET LOCAL lock_timeout = ${lockTimeoutMs}`);
         if (canDisableTriggers) {
           // Disable triggers for faster truncation, but ONLY via `SET LOCAL`.
           // `SET LOCAL` is scoped to the transaction and reverts on COMMIT, and
@@ -516,7 +471,7 @@ export async function truncateAllTables(
         const activity = await describeNonIdleDbSessions(db);
         throw Object.assign(
           new Error(
-            `cleanup TRUNCATE waited ${TRUNCATE_LOCK_TIMEOUT_MS}ms for a conflicting lock. ` +
+            `cleanup TRUNCATE waited ${lockTimeoutMs}ms for a conflicting lock. ` +
               `Non-idle database sessions:\n  ${activity}`
           ),
           { code, cause: err }
@@ -549,57 +504,18 @@ async function connectionCanDisableTriggers(db: postgres.Sql): Promise<boolean> 
   return cachedCanDisableTriggers;
 }
 
-/**
- * Patch check constraints that the baseline migration defines too narrowly.
- * These ALTER statements are idempotent (drop + re-add).
- */
-async function fixSchemaConstraints(db: postgres.Sql): Promise<void> {
-  try {
-    // runs.run_type needs the connector lanes plus the lobu-queue lanes. Keep
-    // this in sync with the latest constraint definition in
-    // db/migrations/20260905220000_runs_agent_turn_run_type.sql.
-    //
-    // This runs on every cleanupTestDatabase(), so a lane missing here is
-    // re-narrowed away between tests: the migration applies at setup, the first
-    // cleanup silently reverts it, and the INSERT fails with
-    // `runs_run_type_check` long after the migration looked fine.
-    await db.unsafe(`
-      ALTER TABLE IF EXISTS runs DROP CONSTRAINT IF EXISTS runs_run_type_check;
-      ALTER TABLE IF EXISTS runs ADD CONSTRAINT runs_run_type_check
-        CHECK (run_type IN (
-          'sync','action','automation','automation_eval','embed_backfill','auth',
-          'chat_message','agent_turn','schedule','agent_run','internal','task'
-        ));
-    `);
-    // connections.status needs 'pending_auth'
-    await db.unsafe(`
-      ALTER TABLE IF EXISTS connections DROP CONSTRAINT IF EXISTS connections_status_check;
-      ALTER TABLE IF EXISTS connections ADD CONSTRAINT connections_status_check
-        CHECK (status IN ('active','paused','error','revoked','pending_auth'));
-    `);
-    // feeds.pinned_version column for trigger_feed
-    await db.unsafe(`
-      ALTER TABLE IF EXISTS feeds ADD COLUMN IF NOT EXISTS pinned_version text;
-    `);
-    // connect_tokens table for connect flow
-    await db.unsafe(`
-      CREATE TABLE IF NOT EXISTS connect_tokens (
-        id bigserial PRIMARY KEY,
-        token text NOT NULL UNIQUE,
-        connection_id bigint NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
-        organization_id text NOT NULL,
-        connector_key text NOT NULL,
-        auth_type text NOT NULL CHECK (auth_type IN ('oauth', 'env_keys')),
-        auth_config jsonb,
-        status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'expired')),
-        created_by text,
-        expires_at timestamp with time zone NOT NULL DEFAULT (now() + interval '1 hour'),
-        completed_at timestamp with time zone,
-        created_at timestamp with time zone NOT NULL DEFAULT now()
-      );
-      CREATE INDEX IF NOT EXISTS idx_connect_tokens_connection_id ON connect_tokens (connection_id);
-    `);
-  } catch {
-    // Ignore if tables don't exist yet
+/** Wait until a query matching `queryLike` is blocked on a lock; throws if none ever is. */
+export async function waitForLockWait(queryLike: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const blocked = await getTestDb()`
+      SELECT 1 FROM pg_stat_activity
+      WHERE datname = current_database() AND wait_event_type = 'Lock'
+        AND pid <> pg_backend_pid() AND query ILIKE ${queryLike}
+      LIMIT 1
+    `;
+    if (blocked.length > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
+  throw new Error(`no query like ${queryLike} ever waited for a lock, so the race was not reached`);
 }

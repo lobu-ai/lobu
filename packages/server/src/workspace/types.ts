@@ -48,13 +48,6 @@ export interface OrgInfo {
   };
 }
 
-export interface AuthConfigData {
-  social: Record<string, boolean>;
-  magicLink: boolean;
-  phone: boolean;
-  emailPassword: boolean;
-}
-
 export type HonoContext = Context<{ Bindings: Env }>;
 
 export interface ResolvedOwner {
@@ -73,9 +66,6 @@ export interface WorkspaceProvider {
 
   /** List organizations the user is a member of */
   listOrganizations(search?: string, userId?: string | null): Promise<OrgInfo[]>;
-
-  /** Auth config for frontend */
-  getAuthConfig(env: Env): Promise<AuthConfigData>;
 
   /** Resolve org slug from org ID */
   getOrgSlug(orgId: string): Promise<string | null>;

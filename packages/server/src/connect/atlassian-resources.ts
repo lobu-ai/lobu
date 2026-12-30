@@ -149,20 +149,3 @@ export function jiraSiteConfigPatch(site: JiraCloudSite): Record<string, unknown
   if (site.siteName) patch.site_name = site.siteName;
   return patch;
 }
-
-/**
- * Pure merge helper for unit tests / offline callers. Production OAuth path
- * uses {@link jiraSiteConfigPatch} with an atomic SQL JSONB merge instead.
- */
-export function mergeJiraSiteIntoConnectionConfig(
-  existing: Record<string, unknown> | null | undefined,
-  site: JiraCloudSite
-): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...(existing ?? {}) };
-  delete next.cloud_id;
-  delete next.site_cloud_id;
-  delete next.site_url;
-  delete next.site_name;
-  Object.assign(next, jiraSiteConfigPatch(site));
-  return next;
-}

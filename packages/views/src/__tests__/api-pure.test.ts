@@ -5,7 +5,6 @@ import {
   defaultsFor,
   defineView,
   escapeLiteral,
-  mintInteractionId,
   queryResult,
   sql,
   tool,
@@ -78,16 +77,6 @@ describe("tool()", () => {
       args: {},
     });
     expect(() => tool("")).toThrow("requires a tool name");
-  });
-});
-
-describe("mintInteractionId", () => {
-  test("mints a unique non-empty id per click", () => {
-    const a = mintInteractionId();
-    const b = mintInteractionId();
-    expect(a.length).toBeGreaterThan(0);
-    expect(b.length).toBeGreaterThan(0);
-    expect(a).not.toBe(b);
   });
 });
 

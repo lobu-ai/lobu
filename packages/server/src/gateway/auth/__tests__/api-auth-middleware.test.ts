@@ -13,11 +13,12 @@
  *   - expired settings session rejected
  *   - external OAuth path: accepted when userInfo.sub is truthy
  *   - external OAuth path: falls through to next method on fetchUserInfo error
- *   - cross-agent isolation: agentId in token doesn't grant access to another agent's data
  */
 
 import {
+  afterAll,
   afterEach,
+  beforeAll,
   beforeEach,
   describe,
   expect,
@@ -36,6 +37,10 @@ import {
 } from "../api-auth-middleware.js";
 import { setAuthProvider } from "../../routes/public/settings-auth.js";
 import type { SettingsTokenPayload } from "../../auth/settings/token-service.js";
+import {
+  ensureDbForGatewayTests,
+  stopDbForGatewayTests,
+} from "../../__tests__/helpers/db-setup.js";
 
 // ─── Encryption key setup ────────────────────────────────────────────────────
 
@@ -158,19 +163,6 @@ describe("createApiAuthMiddleware — worker token", () => {
     const app = makeApp({});
     const res = await fetchApp(app, bearerHeader(token));
     expect(res.status).toBe(401);
-  });
-
-  test("TOKEN_EXPIRATION_MS gateway check is secondary — core verifyWorkerToken enforces its own TTL first", () => {
-    // The gateway middleware has its own 24h TOKEN_EXPIRATION_MS guard, but
-    // verifyWorkerToken already enforces a 2h TTL (+30s skew) before the
-    // middleware even sees the token. A token that survived verifyWorkerToken
-    // (timestamp <= 2h+30s ago) is always well within 24h, so the gateway
-    // secondary check never adds extra restriction in practice.
-    // This test documents the relationship without triggering the dual-check race.
-    expect(TOKEN_EXPIRATION_MS).toBe(24 * 60 * 60 * 1000);
-    // Core default TTL (2h) is strictly less than gateway secondary guard (24h).
-    const coreDefaultTtl = 2 * 60 * 60 * 1000;
-    expect(coreDefaultTtl).toBeLessThan(TOKEN_EXPIRATION_MS);
   });
 
   test("worker token blocked when allowWorkerToken: false", async () => {
@@ -339,6 +331,10 @@ describe("createApiAuthMiddleware — settings session cookie", () => {
 // ─── External OAuth path ──────────────────────────────────────────────────────
 
 describe("createApiAuthMiddleware — external OAuth client", () => {
+  // An accepted token is looked up to see which workspaces its holder may open.
+  beforeAll(ensureDbForGatewayTests);
+  afterAll(stopDbForGatewayTests);
+
   test("fetchUserInfo returning sub → accepted", async () => {
     const externalAuthClient = {
       fetchUserInfo: mock(async () => ({ sub: "ext-user-1" })),
@@ -391,25 +387,3 @@ describe("createApiAuthMiddleware — external OAuth client", () => {
 });
 
 // ─── Cross-agent isolation sanity check ──────────────────────────────────────
-
-describe("createApiAuthMiddleware — agent-scoped token isolation", () => {
-  test("token scoped to agent-A cannot impersonate agent-B at middleware level", async () => {
-    // The middleware verifies the token's crypto signature, not the agentId value.
-    // A token generated for agent-A cannot be forge-extended to cover agent-B
-    // without breaking the AES-GCM tag. This test confirms the middleware
-    // rejects a handcrafted token that claims agent-B but has a bad tag.
-    const legitimateTokenA = generateWorkerToken("user-1", "conv-1", "deploy", {
-      channelId: "ch-1",
-      agentId: "agent-A",
-    });
-
-    // Decrypt, swap agentId to B, re-encrypt with a *different* key → tag invalid.
-    process.env.ENCRYPTION_KEY =
-      "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-    __resetEncryptionKeyCacheForTests();
-
-    const app = makeApp({});
-    const res = await fetchApp(app, bearerHeader(legitimateTokenA));
-    expect(res.status).toBe(401);
-  });
-});

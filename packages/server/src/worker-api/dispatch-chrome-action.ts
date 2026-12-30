@@ -71,42 +71,6 @@ const CHROME_DEVICE_PIN_UNIQUE = 'idx_connections_org_connector_device_live';
 const PROBE_RELOAD_POLL_MS = 1_000;
 const PROBE_RELOAD_WAIT_MS = 8_000;
 
-/**
- * In-process rebind mutex on globalThis so duplicate module evaluations
- * (bun test / vitest path variants) still share one lock map.
- * DB locks cover multi-replica; this covers same-process concurrent callers.
- */
-const rebindLocks: Map<string, Array<() => void>> = (() => {
-  const g = globalThis as typeof globalThis & {
-    __lobuChromeRebindLocks?: Map<string, Array<() => void>>;
-  };
-  if (!g.__lobuChromeRebindLocks) {
-    g.__lobuChromeRebindLocks = new Map();
-  }
-  return g.__lobuChromeRebindLocks;
-})();
-
-async function withChromeRebindLock<T>(
-  organizationId: string,
-  connectionId: number,
-  fn: () => Promise<T>
-): Promise<T> {
-  const key = `${organizationId}:${Number(connectionId)}`;
-  while (rebindLocks.has(key)) {
-    await new Promise<void>((resolve) => {
-      rebindLocks.get(key)!.push(resolve);
-    });
-  }
-  rebindLocks.set(key, []);
-  try {
-    return await fn();
-  } finally {
-    const waiters = rebindLocks.get(key) ?? [];
-    rebindLocks.delete(key);
-    for (const wake of waiters) wake();
-  }
-}
-
 export interface ChromeActionDispatchResult {
   status: 'completed' | 'failed' | 'timeout';
   output?: Record<string, unknown>;
@@ -116,22 +80,8 @@ export interface ChromeActionDispatchResult {
   interruption?: { reason: BrowserInterruptionReason; message: string };
 }
 
-export type ResolveOnlineChromeOptions = {
-  /**
-   * Prefer this device_workers.id when it is an online debugger-capable
-   * chrome-extension. Used for browser affinity: a data connection may set
-   * device_worker_id to a chrome-extension worker to mean
-   * "scrape with this browser" (the parent connector run stays on the fleet — see
-   * poll.ts browser-affinity claim rules).
-   */
-  preferredDeviceWorkerId?: string | null;
-  /**
-   * When preferredDeviceWorkerId is set but that extension is offline / not
-   * eligible, fail instead of falling back to last_seen (avoids scraping the
-   * wrong profile). Default true when a preference is provided.
-   */
-  failIfPreferredOffline?: boolean;
-};
+/** Rolls back an enqueue whose browser is no longer the one the step was resolved for. */
+class BrowserBindingChangedError extends Error {}
 
 type ChromeConnRow = {
   connection_id: number;
@@ -141,15 +91,15 @@ type ChromeConnRow = {
 };
 
 /**
- * Resolve an online Owletto Chrome extension to run a chrome action against.
+ * Resolve the chrome connection that runs actions on `preferredDeviceWorkerId`,
+ * the browser the data connection is bound to (the parent connector run itself
+ * stays on the fleet — see poll.ts browser-affinity claim rules).
  *
- * Resolution order:
- *   1. preferredDeviceWorkerId if online + chrome-extension + debugger:
- *      - return the chrome connection already pinned to it (no UPDATE)
- *      - else rebind a safe candidate (NULL / offline pin; or the sole chrome
- *        row for single-connection affinity rebind)
- *   2. No preference: sticky online pin on any chrome row (deterministic by id)
- *   3. Freshest unowned online worker + safe rebind candidate (heal NULL/stale)
+ * When that worker is an online debugger-capable chrome-extension:
+ *   - return the chrome connection already pinned to it (no UPDATE)
+ *   - else rebind a safe candidate (NULL / offline pin; or the sole chrome
+ *     row for single-connection affinity rebind)
+ * Otherwise return null: another browser may be a different signed-in account.
  *
  * Never steals a device pin already held by another live chrome connection —
  * that hits idx_connections_org_connector_device_live and used to 500 the
@@ -157,13 +107,9 @@ type ChromeConnRow = {
  */
 export async function resolveOnlineChromeConnection(
   organizationId: string,
-  sql = getDb(),
-  opts: ResolveOnlineChromeOptions = {}
+  sql: ReturnType<typeof getDb>,
+  { preferredDeviceWorkerId: preferredId }: { preferredDeviceWorkerId: string }
 ): Promise<{ connectionId: number; deviceWorkerId: string } | null> {
-  const preferredId = opts.preferredDeviceWorkerId ?? null;
-  const failIfPreferredOffline =
-    opts.failIfPreferredOffline ?? preferredId != null;
-
   const chromeRows = (await sql`
     SELECT
       con.id AS connection_id,
@@ -257,31 +203,10 @@ export async function resolveOnlineChromeConnection(
     }
 
     const connIdNum = Number(connectionId);
-    return withChromeRebindLock(organizationId, connIdNum, async () => {
-    // Re-check owner after acquiring the in-process lock (another concurrent
-    // caller in this process may have rebound the target already).
-    const ownerAfterLock = await findOwnerOf(deviceWorkerId);
-    if (ownerAfterLock != null) {
-      logSelection(
-        `${reason}:existing_owner`,
-        ownerAfterLock,
-        deviceWorkerId,
-        false
-      );
-      return { connectionId: ownerAfterLock, deviceWorkerId };
-    }
-
     // Must run on ONE reserved connection: FOR UPDATE only serializes when
     // every statement shares a backend. sql.begin() holds a pool connection.
     try {
       const result = await sql.begin(async (tx) => {
-        await tx`
-          SELECT pg_advisory_xact_lock(
-            hashtext(${`chrome-rebind:${organizationId}`}),
-            ${connIdNum}::int
-          )
-        `;
-
         const locked = (await tx`
           SELECT id, device_worker_id, status
           FROM connections
@@ -362,33 +287,10 @@ export async function resolveOnlineChromeConnection(
       });
 
       if (result.kind === 'rebound') {
-        // Post-commit verify: even with FOR UPDATE, last-writer-wins can leave
-        // a concurrent caller holding a stale {connectionId, deviceWorkerId}
-        // pair. Only succeed if the committed pin still matches our target.
-        const verify = (await sql`
-          SELECT device_worker_id
-          FROM connections
-          WHERE id = ${connectionId}
-            AND deleted_at IS NULL
-            AND status = 'active'
-          LIMIT 1
-        `) as Array<{ device_worker_id: string | null }>;
-        const committed =
-          verify[0]?.device_worker_id == null
-            ? null
-            : String(verify[0].device_worker_id);
-        if (committed === deviceWorkerId) {
-          logSelection(reason, connectionId, deviceWorkerId, true);
-          return { connectionId, deviceWorkerId };
-        }
-        logSelection(
-          `${reason}:post_commit_mismatch`,
-          connectionId,
-          deviceWorkerId,
-          false
-        );
-        // Fall through: maybe our target is now owned by an active row.
-      } else if (result.kind === 'owner') {
+        logSelection(reason, connectionId, deviceWorkerId, true);
+        return { connectionId, deviceWorkerId };
+      }
+      if (result.kind === 'owner') {
         logSelection(
           `${reason}:existing_owner`,
           result.connectionId,
@@ -401,7 +303,7 @@ export async function resolveOnlineChromeConnection(
         };
       }
 
-      // CAS miss / blocked inactive holder / post-commit mismatch — claim only
+      // CAS miss / blocked inactive holder — claim only
       // if an active owner of *our* target now exists. Never pair this
       // connection with a worker it no longer points at.
       const winner = await findOwnerOf(deviceWorkerId);
@@ -409,9 +311,7 @@ export async function resolveOnlineChromeConnection(
         logSelection(`${reason}:race_winner`, winner, deviceWorkerId, false);
         return { connectionId: winner, deviceWorkerId };
       }
-      if (result.kind !== 'rebound') {
-        logSelection(`${reason}:${result.kind}`, connectionId, deviceWorkerId, false);
-      }
+      logSelection(`${reason}:${result.kind}`, connectionId, deviceWorkerId, false);
       return null;
     } catch (err) {
       if (isUniqueViolation(err, CHROME_DEVICE_PIN_UNIQUE)) {
@@ -424,7 +324,6 @@ export async function resolveOnlineChromeConnection(
       }
       throw err;
     }
-    });
   };
 
   /**
@@ -444,100 +343,34 @@ export async function resolveOnlineChromeConnection(
     return null;
   };
 
-  // --- Preferred browser affinity ---
-  if (preferredId) {
-    if (onlineWorkerIds.has(preferredId)) {
-      const ownerId = await findOwnerOf(preferredId);
-      if (ownerId != null) {
-        logSelection('preferred_existing_owner', ownerId, preferredId, false);
-        return { connectionId: ownerId, deviceWorkerId: preferredId };
-      }
+  if (!onlineWorkerIds.has(preferredId)) return null;
 
-      const candidate = pickRebindCandidate();
-      if (!candidate) {
-        // Multi-chrome: every chrome row is sticky on another online browser
-        // and preferred has no chrome lane. Do not steal.
-        logger.info(
-          {
-            organization_id: organizationId,
-            preferred_device_worker_id: preferredId,
-            chrome_connection_count: chromeRows.length,
-            selection_reason: 'preferred_unowned_no_rebind_candidate',
-          },
-          '[dispatchChromeAction] chrome connection unresolved'
-        );
-        return null;
-      }
-
-      return rebindChromeToWorker(
-        candidate.connection_id,
-        preferredId,
-        'preferred_rebind',
-        candidate.current_pin
-      );
-    }
-
-    if (failIfPreferredOffline) {
-      return null;
-    }
-    // Preferred offline and fallback allowed — continue to sticky / heal.
-  }
-
-  // --- Sticky: any chrome already online (multi-Chrome: do not jump to last_seen) ---
-  // Re-check active status so a concurrently paused row cannot be selected.
-  const sticky = chromeRows.find((r) => r.pin_online_worker_id != null);
-  if (sticky?.pin_online_worker_id) {
-    const stillActiveOwner = await findOwnerOf(sticky.pin_online_worker_id);
-    if (stillActiveOwner != null) {
-      logSelection(
-        'sticky_online_pin',
-        stillActiveOwner,
-        sticky.pin_online_worker_id,
-        false
-      );
-      return {
-        connectionId: stillActiveOwner,
-        deviceWorkerId: sticky.pin_online_worker_id,
-      };
-    }
-    // Snapshot was stale (paused/deleted mid-flight) — fall through to heal.
-  }
-
-  // --- Heal: freshest online worker not owned by an *active* chrome row ---
-  // Live NOT EXISTS (not the start-of-call snapshot) so a concurrently
-  // paused owner does not block healing onto that worker.
-  const unownedOnline = (await sql`
-    SELECT dw.id
-    FROM device_workers dw
-    WHERE ${deviceServesWorkspaceSql(sql, organizationId)}
-      AND dw.platform = 'chrome-extension'
-      AND dw.capabilities::jsonb @> '["browser.debugger"]'::jsonb
-      AND dw.last_seen_at > now() - make_interval(secs => ${DEVICE_ONLINE_WINDOW_SECONDS})
-      AND NOT EXISTS (
-        SELECT 1
-        FROM connections con
-        WHERE con.organization_id = ${organizationId}
-          AND con.connector_key = 'chrome'
-          AND con.device_worker_id = dw.id
-          AND con.deleted_at IS NULL
-          AND con.status = 'active'
-      )
-    ORDER BY dw.last_seen_at DESC
-    LIMIT 1
-  `) as Array<{ id: string }>;
-  if (unownedOnline.length === 0) {
-    return null;
+  const ownerId = await findOwnerOf(preferredId);
+  if (ownerId != null) {
+    logSelection('preferred_existing_owner', ownerId, preferredId, false);
+    return { connectionId: ownerId, deviceWorkerId: preferredId };
   }
 
   const candidate = pickRebindCandidate();
   if (!candidate) {
+    // Multi-chrome: every chrome row is sticky on another online browser
+    // and preferred has no chrome lane. Do not steal.
+    logger.info(
+      {
+        organization_id: organizationId,
+        preferred_device_worker_id: preferredId,
+        chrome_connection_count: chromeRows.length,
+        selection_reason: 'preferred_unowned_no_rebind_candidate',
+      },
+      '[dispatchChromeAction] chrome connection unresolved'
+    );
     return null;
   }
 
   return rebindChromeToWorker(
     candidate.connection_id,
-    unownedOnline[0].id,
-    'heal_unowned_online',
+    preferredId,
+    'preferred_rebind',
     candidate.current_pin
   );
 }
@@ -639,28 +472,6 @@ async function resolveTargetBrowserWorker(
     };
   }
   return { deviceWorkerId: rows[0].id };
-}
-
-/**
- * Look up browser affinity for a parent connector run: if its data connection is pinned
- * to a chrome-extension worker, that pin means "use this browser" (not "run
- * the parent connector on the extension" — see poll.ts).
- */
-export async function preferredBrowserWorkerForConnection(
-  connectionId: number | null | undefined,
-  sql = getDb()
-): Promise<string | null> {
-  if (connectionId == null) return null;
-  const rows = (await sql`
-    SELECT dw.id
-    FROM connections con
-    JOIN device_workers dw ON dw.id = con.device_worker_id
-    WHERE con.id = ${connectionId}
-      AND con.deleted_at IS NULL
-      AND dw.platform = 'chrome-extension'
-    LIMIT 1
-  `) as Array<{ id: string }>;
-  return rows[0]?.id ?? null;
 }
 
 /**
@@ -832,10 +643,7 @@ export async function dispatchChromeActionToExtension(params: {
     preferredDeviceWorkerId = resolved.deviceWorkerId;
     targetedBrowser = true;
   } else {
-    preferredDeviceWorkerId = await preferredBrowserWorkerForConnection(
-      parent.connection_id,
-      sql
-    );
+    preferredDeviceWorkerId = browserResource.deviceWorkerId;
   }
 
   if (preferredDeviceWorkerId !== browserResource.deviceWorkerId) {
@@ -843,7 +651,6 @@ export async function dispatchChromeActionToExtension(params: {
   }
   const chromeConnection = await resolveOnlineChromeConnection(organizationId, sql, {
     preferredDeviceWorkerId,
-    failIfPreferredOffline: true,
   });
   if (!chromeConnection) {
     return dependencyUnavailableFailure(
@@ -1110,6 +917,16 @@ export async function dispatchChromeActionToExtension(params: {
         },
         db: tx,
       });
+      // The step runs on the browser its own row names, frozen from the chrome
+      // connection's pin at insert. That pin, or the data connection's, may have
+      // moved since the browser was resolved.
+      const [pins] = await tx`SELECT step.target_device_worker_id AS target, source.device_worker_id AS bound
+        FROM runs step
+        LEFT JOIN connections source ON source.id = ${parent.connection_id} AND source.deleted_at IS NULL
+        WHERE step.id = ${child.runId}`;
+      if (pins.target !== chromeConnection.deviceWorkerId || pins.bound !== chromeConnection.deviceWorkerId) {
+        throw new BrowserBindingChangedError();
+      }
       if (sourceDeadline) await tx`UPDATE runs SET expires_at = ${sourceDeadline} WHERE id = ${child.runId}`;
       if (child.status === 'pending') {
         await applyRunConnectorPolicyAtClaim({ organizationId, runId: child.runId, sql: tx });
@@ -1143,6 +960,9 @@ export async function dispatchChromeActionToExtension(params: {
     runId = claim.runId;
   } catch (err) {
     if (err instanceof BrowserInterruptionError) return { status: 'failed', interruption: { reason: err.reason, message: err.message }, error_message: err.message };
+    if (err instanceof BrowserBindingChangedError) {
+      return dependencyUnavailableFailure('browser_binding_mismatch', 'The connection browser changed while this step was being queued. Nothing was sent; try again.');
+    }
     const msg = errorMessage(err);
     logger.error(
       { err: msg, parent_run_id: parentRunId, action_key: actionKey },

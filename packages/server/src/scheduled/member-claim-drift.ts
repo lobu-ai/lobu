@@ -9,8 +9,8 @@
  * and swallow identity write failures, so nothing else retries a lost one.
  *
  * Repair goes through the same `provisionMemberAndCoreIdentities` a sign-up
- * uses. It never takes a claim or a `$member` record from another holder: that
- * would let one user act as another, so those rows are reported, not repaired.
+ * uses, which passes over a `$member` record that belongs to another user. It
+ * never takes a claim from another holder: those rows are reported, not repaired.
  *
  * Single-claimant per tick via the runs-queue (registered in
  * scheduled/jobs.ts); a row two runs reach is provisioned idempotently.
@@ -20,14 +20,12 @@ import { provisionMemberAndCoreIdentities } from "../auth/subject-identities";
 import { resolvableMemberClaimExists } from "../authz/member-claim-predicate";
 import { getDb, getLockDb } from "../db/client";
 import { errorMessage } from "../utils/errors";
-import { resolveMemberSchemaFields, updateMemberEntityStatus } from "../utils/member-entity";
+import { updateMemberEntityStatus } from "../utils/member-entity";
 import { organizationLiveSql } from "../workspace/deletion-state";
 
 type UnrepairedReason =
 	/** A live `auth_user_id` claim for this user is on another entity or from another source. */
 	| "claim_blocked"
-	/** The `$member` record with this user's email already belongs to another user. */
-	| "email_held_by_another_member"
 	| "missing_email"
 	/** Provisioning failed; the next run tries again. */
 	| "provisioning_failed";
@@ -44,7 +42,7 @@ interface MemberClaimRepairResult {
 	unrepaired: UnrepairedMember[];
 }
 
-type RepairOutcome = "repaired" | "not_a_member" | "missing_email" | "email_held_by_another_member";
+type RepairOutcome = "repaired" | "not_a_member" | "missing_email";
 
 /** Bounds one run; the rest wait for the next. */
 const REPAIR_LIMIT = 100;
@@ -110,9 +108,6 @@ async function repairMember(
     `;
 		if (!member) return "not_a_member";
 		if (!member.email.trim()) return "missing_email";
-		if (await emailRecordIsClaimed(organizationId, userId, member.email)) {
-			return "email_held_by_another_member";
-		}
 		// Provisioning adopts an existing record, such as the placeholder created for
 		// an invitation, but leaves its status and role alone. A role changed while
 		// the claim was missing never reached that record. This runs first so that a
@@ -127,27 +122,4 @@ async function repairMember(
 		});
 		return "repaired";
 	});
-}
-
-/**
- * Provisioning finds the `$member` record by email. An email can be on another
- * user's record (they changed theirs, or the record was edited), and adopting
- * that record would make both users the same member.
- */
-async function emailRecordIsClaimed(organizationId: string, userId: string, email: string): Promise<boolean> {
-	const { emailField } = await resolveMemberSchemaFields(organizationId);
-	const rows = await getDb()`
-    SELECT 1
-    FROM entities e
-    JOIN entity_types et ON et.id = e.entity_type_id AND et.slug = '$member'
-    JOIN entity_identities ei ON ei.entity_id = e.id AND ei.organization_id = e.organization_id
-    WHERE e.organization_id = ${organizationId}
-      AND e.deleted_at IS NULL
-      AND e.metadata->>${emailField} = ${email}
-      AND ei.namespace = 'auth_user_id'
-      AND ei.identifier <> ${userId}
-      AND ei.deleted_at IS NULL
-    LIMIT 1
-  `;
-	return rows.length > 0;
 }

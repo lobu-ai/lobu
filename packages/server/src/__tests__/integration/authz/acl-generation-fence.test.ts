@@ -13,7 +13,7 @@ import { bumpAclGeneration } from "../../../authz/acl-generation";
 import { markAclFresh } from "../../../authz/access-graph";
 import { markConnectionAclFailed } from "../../../authz/acl-observability";
 import { getDb } from "../../../db/client";
-import { cleanupTestDatabase } from "../../setup/test-db";
+import { cleanupTestDatabase, waitForLockWait } from "../../setup/test-db";
 import { createTestOrganization } from "../../setup/test-fixtures";
 
 describe("ACL generation fence", () => {
@@ -59,24 +59,6 @@ describe("ACL generation fence", () => {
       SELECT clock_timestamp()::text AS now
     `;
 		return rows[0].now;
-	}
-
-	async function waitForBlockedGenerationRead(timeoutMs = 10_000): Promise<void> {
-		const sql = getDb();
-		const deadline = Date.now() + timeoutMs;
-		while (Date.now() < deadline) {
-			const [{ n }] = await sql<{ n: number }>`
-        SELECT count(*)::int AS n
-        FROM pg_stat_activity
-        WHERE datname = current_database()
-          AND wait_event_type = 'Lock'
-          AND query ILIKE '%SELECT acl_generation::text AS acl_generation%'
-          AND query ILIKE '%FOR SHARE%'
-      `;
-			if (n > 0) return;
-			await new Promise((resolve) => setTimeout(resolve, 25));
-		}
-		throw new Error("markAclFresh never blocked on the uncommitted generation bump");
 	}
 
 	it("stamps fresh when nothing invalidated mid-sync", async () => {
@@ -157,7 +139,7 @@ describe("ACL generation fence", () => {
 		const stamping = markAclFresh(orgId, connectionId, { startedAt: cutoff, generation });
 		let blockingError: unknown;
 		try {
-			await waitForBlockedGenerationRead();
+			await waitForLockWait("%SELECT acl_generation::text AS acl_generation%FOR SHARE%");
 		} catch (error) {
 			blockingError = error;
 		} finally {

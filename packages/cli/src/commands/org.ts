@@ -50,15 +50,16 @@ export async function orgSetCommand(
   options?: { context?: string }
 ): Promise<void> {
   const target = await resolveContext(options?.context);
-  const orgs = await listOrganizations({ context: target.name });
-  const current = await getActiveOrg(target.name);
-  if (current !== slug && !orgs.some((org) => org.slug === slug)) {
-    const available = orgs.map((org) => org.slug).join(", ");
-    throw new Error(
-      available
-        ? `Organization "${slug}" is not available for this login. Available: ${available}`
-        : `Organization "${slug}" is not available for this login.`
-    );
+  if ((await getActiveOrg(target.name)) !== slug) {
+    const orgs = await listOrganizations({ context: target.name });
+    if (!orgs.some((org) => org.slug === slug)) {
+      const available = orgs.map((org) => org.slug).join(", ");
+      throw new Error(
+        available
+          ? `Organization "${slug}" is not available for this login. Available: ${available}`
+          : `Organization "${slug}" is not available for this login.`
+      );
+    }
   }
   await setActiveOrg(slug, target.name);
   console.log(

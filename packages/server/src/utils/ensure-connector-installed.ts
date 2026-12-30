@@ -20,6 +20,7 @@ import {
 } from './connector-catalog';
 import {
   compileConnectorSource,
+  type ConnectorMetadata,
   extractConnectorMetadata,
   validateConnectorMetadata,
 } from './connector-compiler';
@@ -259,6 +260,9 @@ async function recompileStoredConnectorVersion(
   return compiledCode;
 }
 
+/** Last extraction per bundled connector. Each extraction forks a child process. */
+const extractedMetadata = new Map<string, { codeHash: string; metadata: ConnectorMetadata }>();
+
 /**
  * Compile the bundled connector for `connectorKey` and upsert its definition for
  * one org from the on-disk registry: the single code→`connector_definitions`
@@ -284,8 +288,12 @@ export async function upsertBundledConnectorForOrg(params: {
 
   // Compile to extract metadata (key, name, feeds, auth schema, etc.).
   const compiledCode = await compileConnectorForIsolateFromFile(filePath);
-  const metadata = await extractConnectorMetadata(compiledCode);
+  const codeHash = computeCodeHash(compiledCode);
+  const cached = extractedMetadata.get(params.connectorKey);
+  const metadata =
+    cached?.codeHash === codeHash ? cached.metadata : await extractConnectorMetadata(compiledCode);
   validateConnectorMetadata(metadata);
+  extractedMetadata.set(params.connectorKey, { codeHash, metadata });
 
   const sourcePath = bundledConnectorSourcePath(filePath);
   const catalogOAuthMethods = getOAuthAuthMethods(normalizeConnectorAuthSchema(metadata.authSchema));
@@ -331,7 +339,7 @@ export async function upsertBundledConnectorForOrg(params: {
     connectorKey: metadata.key,
     name: metadata.name,
     version: metadata.version,
-    codeHash: computeCodeHash(compiledCode),
+    codeHash,
     updated,
     authSchema: metadata.authSchema ?? null,
     mcpConfig: metadata.mcpConfig ?? null,

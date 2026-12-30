@@ -60,7 +60,7 @@ const personalAgent = defineAgent({
   // the org's default provider. No ANTHROPIC_API_KEY needed.
   //
   // The Revolut connector no longer makes worker-side HTTP requests to Revolut:
-  // it reads the rendered DOM through the paired Owletto Chrome extension, which
+  // it reads the rendered DOM through the paired Lobu Chrome extension, which
   // runs inside the user's own browser (its own network context), so the worker
   // egress allowlist no longer needs `app.revolut.com` / `.revolut.com`. We keep
   // the github/npm entries that the CLI uses to compile the connector.
@@ -76,7 +76,7 @@ const personalAgent = defineAgent({
   },
 });
 
-// Revolut auth is implicit: through the paired Owletto Chrome extension, the
+// Revolut auth is implicit: through the paired Lobu Chrome extension, the
 // connector captures request headers from a signed-in tab and pages the retail
 // API in that browser context. No secret or browser-auth profile is stored.
 //
@@ -406,7 +406,7 @@ const midasNetWorth = defineAutomation({
     "Preparation already calculated and persisted the authoritative balance sheet; do not rerun calculations or change its totals. " +
     "Use knowledge.read with content_ids:[snapshot_event_id] from that source when the stored position book is needed. " +
     "Explain weekly portfolio changes, attribution, missing or stale coverage, and questions supported by the saved evidence. " +
-    "Record the concise review in weekly_review; the completion reaction sends the existing private briefing. " +
+    "Record the concise review, at most 800 characters, in weekly_review; the completion reaction sends the existing private briefing. " +
     "Do not open or refresh broker accounts, trade, transfer money, change connections or send a separate notification.",
 });
 

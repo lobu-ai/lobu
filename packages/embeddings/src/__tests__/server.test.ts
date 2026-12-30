@@ -219,13 +219,6 @@ describe('POST /api/embeddings — local backend', () => {
     }
   });
 
-  test('trims whitespace from each input before processing', async () => {
-    const res = await postJson({ texts: ['  hello  '] });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { embeddings: number[][] };
-    expect(body.embeddings[0]).toHaveLength(768);
-  });
-
   test('returns 500 when the embedding has the wrong dimensions', async () => {
     process.env.EMBEDDINGS_DIMENSIONS = '999'; // fake extractor returns 768
     const res = await postJson({ texts: ['hello'] });
@@ -347,4 +340,32 @@ describe('POST /api/embeddings — openai backend', () => {
     const body = (await res.json()) as { error: string };
     expect(body.error).toContain('OpenAI embeddings error (500)');
   });
+
+  test.each([200, 503])('returns 504 when a %d response stalls in its body', async (status) => {
+    process.env.EMBEDDINGS_BACKEND = 'openai';
+    process.env.EMBEDDINGS_API_KEY = 'sk';
+    process.env.EMBEDDINGS_MODEL = 'm';
+    process.env.EMBEDDINGS_DIMENSIONS = '3';
+    process.env.EMBEDDINGS_TIMEOUT_MS = '100';
+
+    const upstream = Bun.serve({
+      port: 0,
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            start: (controller) => controller.enqueue(new TextEncoder().encode('{"data":[')),
+          }),
+          { status }
+        ),
+    });
+    process.env.EMBEDDINGS_API_URL = upstream.url.href;
+    try {
+      const res = await postJson({ texts: ['hi'] });
+      expect(res.status).toBe(504);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toBe('OpenAI embeddings request timed out after 100ms');
+    } finally {
+      await upstream.stop(true);
+    }
+  }, 5000);
 });

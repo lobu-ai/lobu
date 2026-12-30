@@ -29,29 +29,6 @@ set -euo pipefail
 
 GATEWAY_URL="${GATEWAY_URL:-http://localhost:8787/lobu}"
 
-fetch_telegram_bot_peer() {
-    local username
-
-    username=$(
-        curl -sf "$GATEWAY_URL/internal/connections" 2>/dev/null || \
-        curl -sf "$GATEWAY_URL/api/internal/connections" 2>/dev/null || \
-        echo ""
-    )
-
-    username=$(
-        printf '%s' "$username" | jq -r '
-            .connections[]? |
-            select(.platform == "telegram") |
-            select(.status == "active") |
-            .metadata.botUsername // empty
-        ' 2>/dev/null | head -n 1
-    )
-
-    if [ -n "$username" ]; then
-        printf '@%s\n' "${username#@}"
-    fi
-}
-
 resolve_tguser_python() {
     local tguser_bin shebang interpreter exec_python
 
@@ -267,9 +244,7 @@ PY
 # agent (otherwise the default `test-<platform>` placeholder has no provider).
 TEST_TARGETS=""
 if [ "${TEST_PLATFORM:-}" != "slack" ] || [ -z "$QA_SEND_TOKEN" ]; then
-    TEST_TARGETS=$(curl -sf "$GATEWAY_URL/internal/connections/test-targets" 2>/dev/null || \
-        curl -sf "$GATEWAY_URL/api/internal/connections/test-targets" 2>/dev/null || \
-        echo "")
+    TEST_TARGETS=$(curl -sf "$GATEWAY_URL/internal/connections/test-targets" 2>/dev/null || echo "")
 fi
 
 if [ -n "$TEST_TARGETS" ] && [ -z "${TEST_AGENT_ID:-}" ]; then
@@ -286,9 +261,6 @@ if [ -z "${TEST_PLATFORM:-}" ]; then
         TEST_PLATFORM=$(echo "$TEST_TARGETS" | jq -r '.[0].platform // empty' 2>/dev/null || echo "")
         if [ -z "${TEST_CHANNEL:-}" ]; then
             TEST_CHANNEL=$(echo "$TEST_TARGETS" | jq -r '.[0].defaultTarget // empty' 2>/dev/null || echo "")
-        fi
-        if [ "$TEST_PLATFORM" = "telegram" ] && [ -z "${TELEGRAM_TEST_BOT_USERNAME:-}" ]; then
-            TELEGRAM_TEST_BOT_USERNAME="$(fetch_telegram_bot_peer)"
         fi
     fi
 
@@ -370,23 +342,12 @@ case "$TEST_PLATFORM" in
     telegram)
         AUTH_TOKEN="$(resolve_auth_token)"
         CHANNEL="${TEST_CHANNEL:-${TELEGRAM_TEST_CHAT_ID:-}}"
-        ACTIVE_TELEGRAM_BOT_PEER="$(fetch_telegram_bot_peer)"
         TELEGRAM_BOT_PEER="${TELEGRAM_TEST_BOT_USERNAME:-}"
         if [[ -n "$TELEGRAM_BOT_PEER" && "$TELEGRAM_BOT_PEER" != @* ]]; then
             TELEGRAM_BOT_PEER="@${TELEGRAM_BOT_PEER}"
         fi
         if [[ "$CHANNEL" == @* ]]; then
             TELEGRAM_BOT_PEER="$CHANNEL"
-        elif [ -z "$TELEGRAM_BOT_PEER" ]; then
-            TELEGRAM_BOT_PEER="$ACTIVE_TELEGRAM_BOT_PEER"
-        fi
-        if [[ "$TELEGRAM_BOT_PEER" == @* ]] && [[ -n "$ACTIVE_TELEGRAM_BOT_PEER" ]] && [[ "$TELEGRAM_BOT_PEER" != "$ACTIVE_TELEGRAM_BOT_PEER" ]]; then
-            echo "⚠️  Requested Telegram bot peer $TELEGRAM_BOT_PEER does not match active gateway connection $ACTIVE_TELEGRAM_BOT_PEER"
-            echo "   Using active gateway bot peer instead."
-            TELEGRAM_BOT_PEER="$ACTIVE_TELEGRAM_BOT_PEER"
-            if [[ "$CHANNEL" == @* ]]; then
-                CHANNEL="$ACTIVE_TELEGRAM_BOT_PEER"
-            fi
         fi
         if [ -z "$CHANNEL" ] && [ -z "$TELEGRAM_BOT_PEER" ]; then
             echo "❌ Telegram testing requires TEST_CHANNEL/TELEGRAM_TEST_CHAT_ID or TELEGRAM_TEST_BOT_USERNAME"
@@ -554,11 +515,8 @@ for i in "${!MESSAGES[@]}"; do
     # Add platform-specific routing info
     case "$TEST_PLATFORM" in
         slack)
-            if [ -n "$LAST_THREAD_ID" ]; then
-                BODY=$(echo "$BODY" | jq --arg channel "$CHANNEL" --arg thread "$LAST_THREAD_ID" '. + {slack: {channel: $channel, thread: $thread}}')
-            else
-                BODY=$(echo "$BODY" | jq --arg channel "$CHANNEL" '. + {slack: {channel: $channel}}')
-            fi
+            # The API returns no Slack ts, so later messages cannot thread.
+            BODY=$(echo "$BODY" | jq --arg channel "$CHANNEL" '. + {slack: {channel: $channel}}')
             ;;
         whatsapp)
             BODY=$(echo "$BODY" | jq --arg chat "$CHANNEL" '. + {whatsapp: {chat: $chat}}')
@@ -582,64 +540,16 @@ for i in "${!MESSAGES[@]}"; do
     fi
 
     MESSAGE_ID=$(echo "$RESPONSE" | jq -r '.messageId')
-    QUEUED=$(echo "$RESPONSE" | jq -r '.queued')
 
-    echo "   ✅ Sent: messageId=$MESSAGE_ID, queued=$QUEUED"
-
-    # Save thread for subsequent messages
-    if [ -z "$LAST_THREAD_ID" ]; then
-        LAST_THREAD_ID="$MESSAGE_ID"
-    fi
+    echo "   ✅ Sent: messageId=$MESSAGE_ID"
 
     # Platform-specific response handling
     case "$TEST_PLATFORM" in
         slack)
-            # For Slack, we can optionally poll for responses when a bot token is available.
-            if [ "$QUEUED" = "true" ]; then
-                echo "   📋 Queued directly - checking logs..."
-                sleep 2
-            elif [ -z "${SLACK_BOT_TOKEN:-}" ]; then
-                echo "   📋 Sent via configured Slack connection"
-                echo "   ℹ️  Set SLACK_BOT_TOKEN to enable automatic reply polling"
-            else
-                echo "   ⏳ Waiting for bot response..."
-                START_TIME=$(date +%s)
-
-                while true; do
-                    CURRENT_TIME=$(date +%s)
-                    ELAPSED=$((CURRENT_TIME - START_TIME))
-
-                    if [ $ELAPSED -ge $TIMEOUT ]; then
-                        echo "   ❌ Timeout: No bot response within ${TIMEOUT}s"
-                        exit 1
-                    fi
-
-                    # Check for replies in thread
-                    REPLIES=$(curl -s -X POST https://slack.com/api/conversations.replies \
-                        -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
-                        -H "Content-Type: application/x-www-form-urlencoded" \
-                        -d "channel=$CHANNEL&ts=$LAST_THREAD_ID&limit=20")
-
-                    # Check if we got bot messages after our message
-                    BOT_RESPONSE=$(echo "$REPLIES" | jq -r '.messages[]? | select(.bot_id != null) | select(.ts > "'"$MESSAGE_ID"'") | .text' | head -1)
-
-                    if [ -n "$BOT_RESPONSE" ]; then
-                        echo "   ✅ Bot responded:"
-                        echo "      $(echo "$BOT_RESPONSE" | head -c 200)..."
-                        break
-                    fi
-
-                    sleep 2
-                done
-            fi
+            echo "   📋 Queued - no Slack reply is checked without a QA token"
             ;;
         whatsapp)
-            # For WhatsApp, we can't poll for responses - just wait and check logs
             echo "   📋 Message sent to WhatsApp - check your phone for response"
-            if [ "$QUEUED" = "true" ]; then
-                echo "   ⏳ Waiting for processing..."
-                sleep 5
-            fi
             ;;
         telegram)
             echo "   📋 Message sent to Telegram via configured connection"

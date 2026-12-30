@@ -29,15 +29,17 @@ async function insertThreadResponse(
 	org: string,
 	payload: Record<string, unknown>,
 	status: "completed" | "failed",
-): Promise<void> {
+): Promise<number> {
 	const sql = getTestDb();
-	await sql`
+	const [row] = await sql`
     INSERT INTO public.runs (organization_id, run_type, queue_name, status, action_input, created_at)
     VALUES (
       ${org}, 'chat_message', 'thread_response', ${status},
       ${sql.json(payload)}, now()
     )
+    RETURNING id
   `;
+	return Number(row?.id);
 }
 
 describe("conversations-store read helpers", () => {
@@ -137,7 +139,7 @@ describe("conversations-store read helpers", () => {
 	it("readConversationReply returns the finalText on a completed turn (matched via processedMessageIds)", async () => {
 		const conversationId = "conv-complete";
 		const messageId = "msg-complete";
-		await insertThreadResponse(
+		const replyRunId = await insertThreadResponse(
 			org,
 			{
 				conversationId,
@@ -152,6 +154,12 @@ describe("conversations-store read helpers", () => {
 			messageId,
 		});
 		expect(reply).toEqual({ status: "complete", text: "here is your summary" });
+
+		// The bound is the message's own run, which always precedes its reply.
+		const bounded = (afterRunId: number) =>
+			readConversationReply({ organizationId: org, conversationId, messageId, afterRunId });
+		expect(await bounded(replyRunId - 1)).toEqual(reply);
+		expect(await bounded(replyRunId)).toBeNull();
 	});
 
 	it("readConversationReply matches on the top-level messageId too", async () => {
@@ -162,7 +170,7 @@ describe("conversations-store read helpers", () => {
 			{
 				conversationId,
 				messageId,
-				processedMessageIds: [messageId],
+				processedMessageIds: [],
 				finalText: "done",
 			},
 			"completed",

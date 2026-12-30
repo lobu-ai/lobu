@@ -5,11 +5,13 @@
  * Implements RFC 7591 Dynamic Client Registration.
  */
 
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 import type { DbClient } from '../../db/client';
 import { pgTextArray, parsePgTextArray } from '../../db/client';
 import { recordLifecycleEvent } from '../../utils/insert-event';
 import { deriveAppPrincipalId } from '../app-principal';
+import { assertMayGrantWorkspaces } from '../sso/access';
 import { canonicalizeOAuthScopeGrant, DEFAULT_SCOPES } from './scopes';
 import type { OAuthClient, OAuthClientMetadata, StoredOAuthClient } from './types';
 import { generateClientId, generateClientSecret, parseScopes } from './utils';
@@ -91,27 +93,31 @@ function raiseMcpScope(scope: string | null | undefined, level: OAuthMcpLevel | 
   return canonicalizeOAuthScopeGrant(`${effective} mcp:${level}`);
 }
 
+// Unauthenticated callers reach these checks; the synchronous form would hold
+// the event loop for each one.
+const scrypt = promisify<string, Buffer, number, Buffer>(scryptCallback);
+
 /**
  * Hash a client secret using scrypt (similar security to bcrypt)
  * Format: salt:hash (both hex encoded)
  */
-export function hashClientSecret(secret: string): string {
+export async function hashClientSecret(secret: string): Promise<string> {
   const salt = randomBytes(16);
-  const hash = scryptSync(secret, salt, 64);
+  const hash = await scrypt(secret, salt, 64);
   return `${salt.toString('hex')}:${hash.toString('hex')}`;
 }
 
 /**
  * Verify a client secret against a stored hash
  */
-function verifyClientSecret(secret: string, storedHash: string): boolean {
+async function verifyClientSecret(secret: string, storedHash: string): Promise<boolean> {
   try {
     const [saltHex, hashHex] = storedHash.split(':');
     if (!saltHex || !hashHex) return false;
 
     const salt = Buffer.from(saltHex, 'hex');
     const expectedHash = Buffer.from(hashHex, 'hex');
-    const actualHash = scryptSync(secret, salt, 64);
+    const actualHash = await scrypt(secret, salt, 64);
 
     return timingSafeEqual(expectedHash, actualHash);
   } catch {
@@ -243,7 +249,7 @@ export class OAuthClientsStore {
     const clientSecret = generateClientSecret();
 
     // Hash the client secret for storage
-    const clientSecretHash = hashClientSecret(clientSecret);
+    const clientSecretHash = await hashClientSecret(clientSecret);
 
     // Client secret expires in 1 year
     const clientSecretExpiresAt = new Date(Date.now() + 365 * 24 * 3600 * 1000);
@@ -346,32 +352,6 @@ export class OAuthClientsStore {
 
     // Verify the secret
     return verifyClientSecret(clientSecret, client.client_secret);
-  }
-
-  /**
-   * Delete a client
-   */
-  async deleteClient(clientId: string): Promise<boolean> {
-    const result = await this.sql`
-      DELETE FROM oauth_clients WHERE id = ${clientId}
-      RETURNING id, organization_id, client_name
-    `;
-    if (result.length === 0) return false;
-    const row = result[0] as {
-      id: string;
-      organization_id: string | null;
-      client_name: string | null;
-    };
-    if (row.organization_id) {
-      recordLifecycleEvent({
-        organizationId: row.organization_id,
-        entityType: 'client',
-        op: 'deleted',
-        entityId: clientId,
-        summary: `Connected app "${row.client_name || clientId}" removed`,
-      });
-    }
-    return true;
   }
 
   /**
@@ -672,6 +652,8 @@ export class OAuthClientsStore {
   }): Promise<WidenLoginResult> {
     const { clientId, userId, organizationId, level, maxWorkspaces } = params;
     return this.sql.begin(async (tx) => {
+      // Workspace before client, the order "require company sign-in" locks in.
+      await assertMayGrantWorkspaces(tx, userId, [organizationId]);
       // Same mutex as revoke, refresh, and code exchange.
       const clientLock = await tx`
         SELECT id FROM oauth_clients WHERE id = ${clientId} FOR UPDATE
@@ -808,19 +790,6 @@ export class OAuthClientsStore {
       level,
       grantedOrganizationIds: [...grantedOrganizationIds],
     };
-  }
-
-  /**
-   * List clients for a user
-   */
-  async listClientsByUser(userId: string): Promise<OAuthClient[]> {
-    const result = await this.sql`
-      SELECT * FROM oauth_clients
-      WHERE user_id = ${userId}
-      ORDER BY created_at DESC
-    `;
-
-    return result.map((client) => this.toOAuthClient(client as StoredOAuthClient));
   }
 
   /**

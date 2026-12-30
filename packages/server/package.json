@@ -1,6 +1,6 @@
 {
 	"name": "@lobu/server",
-	"version": "29.1.0",
+	"version": "29.4.0",
 	"private": true,
 	"license": "Apache-2.0",
 	"type": "module",
@@ -24,7 +24,6 @@
 	},
 	"dependencies": {
 		"@aws-sdk/client-bedrock": "^3.1028.0",
-		"@aws-sdk/client-secrets-manager": "^3.1028.0",
 		"@chat-adapter/discord": "4.38.1",
 		"@chat-adapter/gchat": "4.38.1",
 		"@chat-adapter/slack": "4.38.1",
@@ -51,10 +50,11 @@
 		"@vercel/sandbox": "^2.2.1",
 		"ajv": "^8.17.1",
 		"ajv-formats": "^3.0.1",
-		"@better-auth/core": "1.7.7",
-		"@better-auth/kysely-adapter": "1.7.7",
-		"@better-auth/passkey": "1.7.7",
-		"better-auth": "1.7.7",
+		"@better-auth/core": "1.7.16",
+		"@better-auth/kysely-adapter": "1.7.16",
+		"@better-auth/passkey": "1.7.16",
+		"@better-auth/sso": "1.7.16",
+		"better-auth": "1.7.16",
 		"chat": "^4.38.1",
 		"cron-parser": "^5.6.1",
 		"google-auth-library": "10.6.2",
@@ -84,7 +84,8 @@
 		"tsx": "^4.19.2",
 		"typescript": "^5.7.2",
 		"vite": "^6.0.0",
-		"vitest": "4.1.11"
+		"vitest": "4.1.11",
+		"xml-crypto": "^6.4.0"
 	},
 	"optionalDependencies": {
 		"isolated-vm": "7.0.2"

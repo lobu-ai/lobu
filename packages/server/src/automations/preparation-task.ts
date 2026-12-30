@@ -1,5 +1,5 @@
 import type { AutomationScriptContext } from '@lobu/connector-sdk';
-import { getDb, pgBigintArray, type DbClient } from '../db/client';
+import { getDb, type DbClient } from '../db/client';
 import type { Env } from '../index';
 import { notifyWorkerWork } from '../runs/worker-wakeup';
 import { AUTOMATION_PREPARATION_TASK } from '../scheduled/task-definitions';
@@ -9,6 +9,8 @@ import { executeAutomationScript } from './reaction-executor';
 import { reactionErrorIsNonTransient } from './reaction-task';
 import { markAutomationRunFailed } from './run-completion';
 import type { AutomationScriptTaskPayload } from './script-enqueue';
+import { loadScriptEntities } from './script-entities';
+import { automationTriggerSignals } from './workspace-event-contract';
 import { validatePreparationSources, type PreparationSources } from './preparation';
 
 /** Durable queue owns retries; successful preparation never reruns for agent retries. */
@@ -61,13 +63,6 @@ export async function runAutomationPreparationTask(
   if (!script?.has_prepare || typeof script.source !== 'string') {
     throw new Error('Automation preparation snapshot is missing');
   }
-  const ids: number[] = script.entities;
-  const entities = ids.length ? await sql`
-    SELECT e.id, e.name, et.slug AS entity_type, e.metadata
-    FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
-    WHERE e.id = ANY(${pgBigintArray(ids)}::bigint[])
-      AND e.organization_id = ${payload.organizationId}
-  ` : [];
   const context: AutomationScriptContext = {
     window: {
       run_id: payload.sourceRunId,
@@ -75,13 +70,8 @@ export async function runAutomationPreparationTask(
       window_start: input.window_start,
       window_end: input.window_end,
     },
-    trigger_signals: input.trigger_signals ?? (input.trigger_signal ? [input.trigger_signal] : []),
-    entities: entities.map((entity) => ({
-      id: Number(entity.id),
-      name: entity.name,
-      entity_type: entity.entity_type,
-      metadata: entity.metadata ?? {},
-    })),
+    trigger_signals: automationTriggerSignals(input),
+    entities: await loadScriptEntities(sql, payload.organizationId, script.entities),
     automation: {
       id: payload.automationId,
       slug: run.slug,

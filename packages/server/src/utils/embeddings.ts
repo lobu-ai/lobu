@@ -185,47 +185,6 @@ function resolveEmbeddingServiceUrl(env: Env): string {
 }
 
 /**
- * Validate that the embeddings service is reachable and healthy.
- * Call this before attempting to generate embeddings to fail fast with a clear error.
- *
- * @throws Error if service is unavailable or unhealthy
- */
-export async function validateEmbeddingsService(env: Env): Promise<void> {
-  const url = resolveEmbeddingServiceUrl(env);
-
-  try {
-    const response = await fetch(`${url}/health`, {
-      method: 'GET',
-      signal: AbortSignal.timeout(5000),
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => '');
-      throw new Error(
-        `Embeddings service unhealthy (${response.status}): ${errorText.slice(0, 200)}`
-      );
-    }
-
-    const health = (await response.json()) as { ok?: boolean };
-    if (!health.ok) {
-      throw new Error('Embeddings service returned unhealthy status');
-    }
-
-    logger.debug({ url }, '[Embeddings] Service health check passed');
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('unhealthy')) {
-      throw error;
-    }
-    throw new Error(
-      `Embeddings service unavailable at ${url}. ` +
-        'Cannot save automation window without generating embeddings. ' +
-        'Start the embeddings service or provide embeddings in extracted_data. ' +
-        `Original error: ${error instanceof Error ? error.message : 'Unknown'}`
-    );
-  }
-}
-
-/**
  * Most UTF-8 bytes of one text sent to the embeddings service. The service
  * rejects a text over 32 KiB with HTTP 400 (`MAX_TEXT_BYTES` in
  * @lobu/embeddings), which fails the whole request: a long search query then

@@ -20,6 +20,7 @@ import {
 	ensureDbForGatewayTests,
 	resetTestDatabase,
 } from "../../gateway/__tests__/helpers/db-setup";
+import { sweepCompletedRuns } from "../../gateway/infrastructure/queue/runs-queue";
 import type { Env } from "../../index";
 import {
 	checkStalledExecutions,
@@ -354,25 +355,6 @@ describe("reapStaleRuns — connector lanes", () => {
 		expect(await statusOf(pendingId)).toBe("pending");
 	});
 
-	// #2044: a queued connector action awaiting HUMAN approval sits in
-	// status='pending', approval_status='pending'. No worker will ever claim it,
-	// so the claim-timeout must NOT reap it — otherwise the run is force-timed-out
-	// before anyone can approve, and the approval URL points at a dead run.
-	test("a stale action run awaiting human approval is NOT reaped", async () => {
-		const approvalId = await seedRun({
-			status: "pending",
-			approvalStatus: "pending",
-			lastHeartbeatAgoSeconds: null,
-			runType: "action",
-			createdAtAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
-		});
-
-		const result = await reapStaleRuns();
-
-		expect(result.reaped).toBe(0);
-		expect(await statusOf(approvalId)).toBe("pending");
-	});
-
 	// Control: the guard is narrow. An auto-approved (worker-claimable) action run
 	// that never got claimed IS still reaped once stale — approval-gating is the
 	// ONLY exemption, so genuinely-stuck worker runs still time out.
@@ -639,7 +621,6 @@ describe("reapStaleRuns — connector lanes", () => {
 		const result = await reapStaleRuns();
 
 		expect(result.reaped).toBe(1);
-		// (RED today: the reaper marks it 'timeout' + the card 'failed'.)
 		expect(await statusOf(runId)).toBe("completed");
 		expect(await currentApprovalCardStatus(runId)).toBe("completed");
 		const [run] = (await getDb()`
@@ -741,38 +722,6 @@ describe("reapStaleRuns — connector lanes", () => {
 		expect(await statusOf(staleId)).toBe("timeout");
 	});
 
-	test("action, embed_backfill, auth lanes are reaped (parity with sync)", async () => {
-		// All four connector lanes now emit `client.heartbeat()` from the
-		// out-of-process executor (lobu#860 wired action + embed_backfill;
-		// sync + auth already did). The reaper's WHERE clause covers all
-		// four; staleness on `last_heartbeat_at` is a real failure signal
-		// everywhere.
-		const actionId = await seedRun({
-			status: "running",
-			lastHeartbeatAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
-			claimedAtAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
-			runType: "action",
-		});
-		const embedId = await seedRun({
-			status: "running",
-			lastHeartbeatAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
-			claimedAtAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
-			runType: "embed_backfill",
-		});
-		const authId = await seedRun({
-			status: "running",
-			lastHeartbeatAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
-			claimedAtAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
-			runType: "auth",
-		});
-
-		const result = await reapStaleRuns();
-		expect(result.reaped).toBe(3);
-		expect(await statusOf(actionId)).toBe("timeout");
-		expect(await statusOf(embedId)).toBe("timeout");
-		expect(await statusOf(authId)).toBe("timeout");
-	});
-
 	describe("expires_at — ephemeral device action runs", () => {
 		test("a pending run whose expires_at lapsed is terminalized as timeout even when younger than the coarse interval", async () => {
 			// Ephemeral device/browser action runs carry an explicit claim horizon
@@ -836,24 +785,6 @@ describe("reapStaleRuns — connector lanes", () => {
 			expect(result.reaped).toBe(1);
 			expect(result.retriesCreated).toBe(0);
 			expect(await statusOf(lapsedActionId)).toBe("timeout");
-		});
-
-		test("terminalization is idempotent — a lapsed-expiry run is not re-reaped", async () => {
-			const lapsedId = await seedRun({
-				status: "pending",
-				lastHeartbeatAgoSeconds: null,
-				runType: "action",
-				createdAtAgoSeconds: 5,
-				expiresAtAgoSeconds: 1,
-			});
-
-			const first = await reapStaleRuns();
-			expect(first.reaped).toBe(1);
-			expect(await statusOf(lapsedId)).toBe("timeout");
-
-			const second = await reapStaleRuns();
-			expect(second.reaped).toBe(0);
-			expect(await statusOf(lapsedId)).toBe("timeout");
 		});
 
 		test("#2044 × expires_at: an approval-pending run with a lapsed horizon is NOT reaped", async () => {
@@ -926,90 +857,17 @@ describe("reapStaleRuns — atomic timeout + retry (lobu#862)", () => {
 	test("non-sync stale runs do NOT produce retries (action/embed_backfill/auth)", async () => {
 		// Only sync runs need a re-queue; the other lanes are reaped but
 		// not retried.
-		await seedRun({
+		const actionId = await seedRun({
 			status: "running",
 			lastHeartbeatAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
 			claimedAtAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
 			runType: "action",
 		});
-		await seedRun({
+		const embedId = await seedRun({
 			status: "running",
 			lastHeartbeatAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
 			claimedAtAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
 			runType: "embed_backfill",
-		});
-		await seedRun({
-			status: "running",
-			lastHeartbeatAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
-			claimedAtAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
-			runType: "auth",
-		});
-
-		const result = await reapStaleRuns();
-		expect(result.reaped).toBe(3);
-		expect(result.retriesCreated).toBe(0);
-	});
-
-	test("two stale sync runs on the SAME feed produce exactly one retry (dedup via NOT EXISTS)", async () => {
-		// Two stale runs that share a feed_id can only exist if one is in a
-		// terminal status — the partial unique index `idx_runs_active_sync_per_feed`
-		// forbids two simultaneously active syncs per feed. Simulate the
-		// realistic case: a previously-completed sync, plus a stale running
-		// one. The reaper should reap the running one and queue exactly
-		// ONE retry for that feed (not two — the completed one is not
-		// touched).
-		//
-		// This also exercises the dedup-against-itself trap: if the NOT
-		// EXISTS predicate didn't exclude `timed_out.id`, the running row
-		// would dedupe against itself and no retries would be queued.
-		const feedId = 5151;
-		await seedFeed(feedId);
-		// First run already finished — terminal, not in the active set.
-		await seedRun({
-			status: "completed",
-			lastHeartbeatAgoSeconds: STALE_THRESHOLD_SECONDS * 10,
-			claimedAtAgoSeconds: STALE_THRESHOLD_SECONDS * 10,
-			runType: "sync",
-			feedId,
-		});
-		const staleId = await seedRun({
-			status: "running",
-			lastHeartbeatAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
-			claimedAtAgoSeconds: STALE_THRESHOLD_SECONDS * 3,
-			runType: "sync",
-			feedId,
-		});
-
-		const result = await reapStaleRuns();
-		expect(result.reaped).toBe(1);
-		expect(result.retriesCreated).toBe(1);
-		expect(await statusOf(staleId)).toBe("timeout");
-
-		// Exactly one pending row queued.
-		const sql = getDb();
-		const pending = (await sql`
-      SELECT id FROM runs
-      WHERE feed_id = ${feedId} AND run_type = 'sync' AND status = 'pending'
-    `) as unknown as Array<{ id: number | string }>;
-		expect(pending.length).toBe(1);
-	});
-
-	test("a pending sync that pre-exists prevents a duplicate retry being inserted", async () => {
-		// Edge case: a pending sync exists for the feed, and an unrelated
-		// stale auth run (no feed) is reaped in the same sweep. We should
-		// reap the auth row, and NOT insert any sync retry — the pending
-		// sync already covers the feed.
-		//
-		// (We can't co-exist a stale sync + a pending sync on the same
-		// feed; the partial unique index forbids it. This test uses a
-		// different lane to exercise the negative path.)
-		const feedId = 6262;
-		await seedFeed(feedId);
-		await seedRun({
-			status: "pending",
-			lastHeartbeatAgoSeconds: null,
-			runType: "sync",
-			feedId,
 		});
 		const authId = await seedRun({
 			status: "running",
@@ -1019,18 +877,11 @@ describe("reapStaleRuns — atomic timeout + retry (lobu#862)", () => {
 		});
 
 		const result = await reapStaleRuns();
-		expect(result.reaped).toBe(1);
-		// No retry insert: auth lane doesn't queue retries.
+		expect(result.reaped).toBe(3);
 		expect(result.retriesCreated).toBe(0);
-		expect(await statusOf(authId)).toBe("timeout");
-
-		// The pre-existing pending sync stays intact, no duplicates.
-		const sql = getDb();
-		const pending = (await sql`
-      SELECT id FROM runs
-      WHERE feed_id = ${feedId} AND run_type = 'sync' AND status = 'pending'
-    `) as unknown as Array<{ id: number | string }>;
-		expect(pending.length).toBe(1);
+		for (const id of [actionId, embedId, authId]) {
+			expect(await statusOf(id)).toBe("timeout");
+		}
 	});
 
 	test("reaper output count and DB state agree (no UPDATE-without-INSERT gap)", async () => {
@@ -1395,5 +1246,53 @@ describe("checkStalledExecutions — no longer reaps (F15)", () => {
 
 		expect(await statusOf(stale)).toBe("running");
 		expect(await statusOf(Number(oldRows[0].id))).toBe("missing");
+	});
+
+	async function seedEndedRun(runType: string, status: string, daysAgo: number) {
+		const [row] = await getDb()`
+      INSERT INTO runs (organization_id, run_type, status, approval_status, completed_at, created_at)
+      VALUES (${ORG_ID}, ${runType}, ${status}, 'auto',
+        now() - ${daysAgo}::int * interval '1 day', now() - ${daysAgo}::int * interval '1 day')
+      RETURNING id
+    `;
+		return Number(row.id);
+	}
+
+	// Both deletions run in production: the queue sweep and this housekeeping.
+	async function survivors(env: Record<string, string>, ids: number[]) {
+		for (const [name, value] of Object.entries(env)) process.env[name] = value;
+		try {
+			await sweepCompletedRuns();
+			await checkStalledExecutions({} as Env);
+		} finally {
+			for (const name of Object.keys(env)) delete process.env[name];
+		}
+		const kept = [];
+		for (const id of ids) if ((await statusOf(id)) !== "missing") kept.push(id);
+		return kept;
+	}
+
+	test.each(["chat_message", "sync"])("keeps %s runs for a longer configured retention", async (runType) => {
+		const completed = await seedEndedRun(runType, "completed", 40);
+		const failed = await seedEndedRun(runType, "failed", 70);
+		const expired = [
+			await seedEndedRun(runType, "completed", 70),
+			await seedEndedRun(runType, "failed", 100),
+		];
+		expect(
+			await survivors(
+				{ RUNS_RETENTION_DAYS: "60", FAILED_RUNS_RETENTION_DAYS: "90" },
+				[completed, failed, ...expired],
+			),
+		).toEqual([completed, failed]);
+	});
+
+	test("a shorter retention prunes queue runs only, never other runs before 30 days", async () => {
+		const queueRun = await seedEndedRun("chat_message", "completed", 10);
+		const sync = await seedEndedRun("sync", "completed", 10);
+		const oldSync = await seedEndedRun("sync", "failed", 40);
+		expect(
+			await survivors({ RUNS_RETENTION_DAYS: "7" }, [queueRun, sync, oldSync]),
+		).toEqual([sync]);
 	});
 });

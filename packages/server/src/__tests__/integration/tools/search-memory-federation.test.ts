@@ -10,6 +10,7 @@ import { Value } from '@sinclair/typebox/value';
 import { describeError } from '@lobu/core';
 import type { Env } from '../../../index';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
+import { formatToolResult } from '../../../formatting/markdown-formatter';
 import { buildEntitiesNamespace } from '../../../sandbox/namespaces/entities';
 import { getContent } from '../../../tools/get_content';
 import {
@@ -179,6 +180,35 @@ describe('search_memory direct OAuth workspace federation', () => {
     ]);
     expectValidSearchResult(result);
     expect(result).not.toHaveProperty('existing_entities');
+
+    // Clients that read only text need every candidate and the way to choose.
+    const markdown = formatToolResult('search_memory', result);
+    for (const match of result.matches) {
+      expect(markdown).toContain(`**Entity ID**: \`${match.id}\``);
+      expect(markdown).toContain(`**Workspace**: \`${match.workspace_slug}\``);
+    }
+    expect(markdown).toContain(result.suggestion);
+  });
+
+  it('renders guidance and other matches in text when the top match has a parent', async () => {
+    const parent = await createTestEntity({ name: 'Orchard', organization_id: orgA.id, created_by: user.id });
+    const child = await createTestEntity({
+      name: 'Orchard North', organization_id: orgA.id, parent_id: parent.id, created_by: user.id,
+    });
+    const other = await createTestEntity({
+      name: 'Orchard North Annex', organization_id: orgA.id, created_by: user.id,
+    });
+    const result = await search(
+      { query: 'Orchard North', include_content: false, include_public_catalogs: false, limit: 10 },
+      {} as Env,
+      context()
+    );
+    expect(result.entity?.id).toBe(child.id);
+    expect(result.matches.map((match) => match.id)).toContain(other.id);
+
+    const markdown = formatToolResult('search_memory', { ...result, suggestion: 'Synthetic guidance.' });
+    expect(markdown).toContain(`**Entity ID**: \`${other.id}\``);
+    expect(markdown).toContain('Synthetic guidance.');
   });
 
   it('preserves every top exact-name tie when the default exact limit is one', async () => {

@@ -6,37 +6,30 @@
  *
  * Proven two ways: header assertions (deterministic everywhere) and a real
  * Chromium navigation below — the control case (text/html) must execute the
- * marker while the shipped headers must not. The browser case skips only when
- * no Chromium executable exists; any other launch failure fails loudly.
+ * marker while the shipped headers must not.
  */
 import { createServer, type Server } from "node:http";
 import { AddressInfo } from "node:net";
-import { chromium } from "playwright-vanilla";
+import { chromium, type Browser } from "playwright-vanilla";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { Env } from "../../../index";
 import { executeTool, type AuthContext } from "../../../tools/execute";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase } from "../../setup/test-db";
 import {
 	addUserToOrganization,
 	createTestAccessToken,
+	createTestEnv,
 	createTestOAuthClient,
 	createTestOrganization,
 	createTestUser,
+	ownerAuthContext,
 } from "../../setup/test-fixtures";
 import { get } from "../../setup/test-helpers";
 import { viewModule } from "./view-module";
 
 import { useViewValidator } from "../../setup/view-validator";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 useViewValidator(TEST_ENV);
 
 
@@ -50,24 +43,15 @@ const BOARD_SOURCE = `export default function Board() {
 }
 `;
 
-async function launchChromium() {
-	try {
-		return await chromium.launch({ headless: true });
-	} catch (err) {
-		if (String((err as Error)?.message ?? err).includes("Executable doesn't exist")) {
-			return null;
-		}
-		throw err;
-	}
-}
-
 describe("view shell never executes on direct navigation", () => {
+	let browser: Browser;
 	let shellBody = "";
 	let shellHeaders: Record<string, string> = {};
 	let server: Server | null = null;
 	let shellToken = "";
 
 	beforeAll(async () => {
+		browser = await chromium.launch({ headless: true });
 		await cleanupTestDatabase();
 		await initWorkspaceProvider();
 		const org = await createTestOrganization({ name: "Shell Org", slug: "shell-org" });
@@ -80,22 +64,7 @@ describe("view shell never executes on direct navigation", () => {
 			})
 		).token;
 		shellToken = token;
-		const ownerCtx: AuthContext = {
-			organizationId: org.id,
-			tokenOrganizationId: org.id,
-			userId: owner.id,
-			memberRole: "owner",
-			agentId: null,
-			requestedAgentId: null,
-			isAuthenticated: true,
-			clientId: null,
-			scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-			tokenType: "oauth",
-			requestUrl: `http://localhost/api/${org.id}`,
-			baseUrl: "",
-			scopedToOrg: true,
-			allowCrossOrg: false,
-		};
+		const ownerCtx: AuthContext = ownerAuthContext(org.id, owner.id);
 		await executeTool(
 			"manage_views",
 			{
@@ -130,14 +99,13 @@ describe("view shell never executes on direct navigation", () => {
 	afterAll(async () => {
 		server?.close();
 		server = null;
+		await browser?.close();
 		await cleanupTestDatabase();
 	});
 
 	async function visitWithHeaders(
 		headers: Record<string, string>
-	): Promise<{ title: string; html: string } | null> {
-		const browser = await launchChromium();
-		if (!browser) return null;
+	): Promise<{ title: string; html: string }> {
 		try {
 			server = createServer((_req, res) => {
 				for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
@@ -152,7 +120,6 @@ describe("view shell never executes on direct navigation", () => {
 			await page.close();
 			return { title, html };
 		} finally {
-			await browser.close();
 			server?.close();
 			server = null;
 		}
@@ -163,20 +130,12 @@ describe("view shell never executes on direct navigation", () => {
 			"content-type": "text/html; charset=utf-8",
 			"cache-control": "no-store",
 		});
-		if (!seen) {
-			console.warn("shell-no-execute: no Chromium executable, control skipped");
-			return;
-		}
 		expect(seen.title).toBe("VIEW_RAN");
 		expect(seen.html).toContain("VIEW_RAN");
 	});
 
 	it("does not execute the marker with the shipped shell headers", async () => {
 		const seen = await visitWithHeaders(shellHeaders);
-		if (!seen) {
-			console.warn("shell-no-execute: no Chromium executable, regression skipped");
-			return;
-		}
 		expect(seen.title).not.toBe("VIEW_RAN");
 		// text/plain renders the bytes as inert text (a <pre> preview), so the
 		// marker string is visible but never runs as script.
@@ -186,11 +145,6 @@ describe("view shell never executes on direct navigation", () => {
 	});
 
 	it("visibly mounts an ordinary default-export component in a sandbox frame", async () => {
-		const browser = await launchChromium();
-		if (!browser) {
-			console.warn("shell-no-execute: no Chromium executable, mount skipped");
-			return;
-		}
 		try {
 			// Serve the production shell the way an MCP host executes it.
 			const boardRes = await get(`/api/shell-org/views/mounted/shell`, {
@@ -226,7 +180,6 @@ describe("view shell never executes on direct navigation", () => {
 			expect(marker).toBe("REVIEW_VIEW_RENDERED");
 			await page.close();
 		} finally {
-			await browser.close();
 			server?.close();
 			server = null;
 		}

@@ -29,7 +29,7 @@ import {
   createTestSession,
   seedOwnerContext,
 } from '../setup/test-fixtures';
-import { mcpToolsCall, post } from '../setup/test-helpers';
+import { captureOperationFailures, mcpToolsCall, post } from '../setup/test-helpers';
 
 const CONNECTOR = 'demo.file.handoff';
 
@@ -367,25 +367,16 @@ describe('multipart file → operation approval → connector execution', () => 
       cookie, body: { action: 'approve', run_id: queued.run_id, ...(replacement ? { input: { image: replacement } } : {}) },
     });
     expect(await approval.json()).toMatchObject({ approved: true });
-    const write = vi.spyOn(process.stdout, 'write');
-    let logged: string;
-    try {
+    const { recorded } = await captureOperationFailures(async () => {
       const dispatch = await post('/api/workers/poll', { body: { worker_id: 'file-handoff-test-worker', capabilities: {} } });
       expect(await dispatch.json()).toMatchObject({ skipped_run_id: queued.run_id });
-      logged = write.mock.calls.map(([line]) => String(line)).join('');
-    } finally {
-      write.mockRestore();
-    }
+    });
     const [run] = await getTestDb()`SELECT status, error_message FROM runs WHERE id = ${queued.run_id}`;
     expect(run.status).toBe('failed');
     expect(run.error_message).toContain(condition === 'missing' ? 'missing or changed' : 'changed after authorization');
 
     // The waiting caller is given this fingerprint to cite, so it must name a
     // recorded issue.
-    const recorded = logged
-      .split('\n')
-      .filter((line) => line.includes('"operation_failure"'))
-      .map((line) => JSON.parse(line.slice(line.indexOf('{'))));
     const { fingerprint } = describeOperationFailure({ connectorKey: CONNECTOR, operationKey: 'upload', errorMessage: run.error_message });
     expect(recorded).toEqual([expect.objectContaining({ run_id: queued.run_id, error_fingerprint: fingerprint })]);
   });

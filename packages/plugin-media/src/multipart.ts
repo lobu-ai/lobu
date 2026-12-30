@@ -5,15 +5,12 @@ import {
 } from "@lobu/plugin-toolkit";
 
 /**
- * The multipart upload driver, shared by every media tool and BOTH runtimes.
+ * The multipart upload driver, shared by every media tool.
  *
  * PORTABLE ON PURPOSE: nothing here imports `node:`, `form-data`, or the
  * `@lobu/core` root. The body is built with the platform `FormData` and a
- * `Blob` file part, which the Node lane has natively and the isolate lane's
- * guest prelude provides. That is what lets `upload_file`, `generate_image`
- * and `generate_audio` be ONE implementation instead of two: the only thing
- * that differs between lanes is where the BYTES came from, and that is the
- * file port's job (`file-port.ts`), not this module's.
+ * `Blob` file part, which the isolate's guest prelude provides. Where the
+ * BYTES come from is the file port's job (`file-port.ts`), not this module's.
  *
  * What this owns: the part layout the gateway's `/internal/files/upload`
  * route parses (`file` as a named file part, `filename`, optional `comment`),
@@ -59,7 +56,6 @@ export async function uploadMultipart(
     file: MultipartFile;
     fields?: Record<string, string | undefined>;
     extraHeaders?: Record<string, string>;
-    timeoutMs?: number;
   }
 ): Promise<MultipartUploadResult> {
   const form = new FormData();
@@ -86,7 +82,7 @@ export async function uploadMultipart(
         ...options.extraHeaders,
       },
       body: form,
-      signal: AbortSignal.timeout(options.timeoutMs ?? UPLOAD_TIMEOUT_MS),
+      signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
     });
     return { ok: true, response };
   } catch (err) {

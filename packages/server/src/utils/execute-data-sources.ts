@@ -55,6 +55,7 @@ import {
   type SqlCatalogRelation,
 } from './sql-catalog';
 import { getErrorMessage } from "@lobu/core";
+import { identName, visitAstNodes } from './sql-ast';
 
 /** A named SQL data source: { name, query } or keyed as Record<string, { query }> */
 export type DataSourceInput =
@@ -148,18 +149,6 @@ function parseRoot(sql: string): SqlNode | undefined {
   return (Array.isArray(res.ast) ? res.ast[0] : res.ast) as SqlNode | undefined;
 }
 
-/** Pull a bare identifier string out of polyglot's `{ name, quoted }` shapes. */
-function identName(value: unknown): string | null {
-  if (typeof value === 'string') return value;
-  if (value && typeof value === 'object') {
-    const o = value as Record<string, unknown>;
-    if (typeof o.name === 'string') return o.name;
-    if (o.name && typeof o.name === 'object') return identName(o.name);
-    if (o.this) return identName(o.this);
-  }
-  return null;
-}
-
 /**
  * Reject every `FORBIDDEN_QUERY_FUNCTIONS` call anywhere in the tree. For
  * example `set_config` can persist a custom GUC on a pooled connection, which
@@ -167,19 +156,7 @@ function identName(value: unknown): string | null {
  * triggers on a later request.
  */
 function assertNoForbiddenFunctions(root: unknown): void {
-  const seen = new Set<object>();
-  const stack: unknown[] = [root];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node !== 'object') continue;
-    if (seen.has(node as object)) continue;
-    seen.add(node as object);
-    if (Array.isArray(node)) {
-      for (const child of node) stack.push(child);
-      continue;
-    }
-
-    const record = node as Record<string, unknown>;
+  visitAstNodes(root, (record) => {
     const functionNode = record.function as Record<string, unknown> | undefined;
     const methodNode = record.method_call as Record<string, unknown> | undefined;
     const name = identName(functionNode?.name) ?? identName(methodNode?.method);
@@ -194,8 +171,7 @@ function assertNoForbiddenFunctions(root: unknown): void {
     if (name && (quoted || isForbiddenQueryFunction(name))) {
       throw new ToolUserError(`Function '${name}' is not allowed in read-only queries.`, 400, 'VALIDATION');
     }
-    for (const child of Object.values(record)) stack.push(child);
-  }
+  });
 }
 
 /**
@@ -210,29 +186,14 @@ function assertNoForbiddenFunctions(root: unknown): void {
  * node-enumeration check. A raw recursion over the node graph is the only
  * reliable way to see them all. A polyglot table-ref node is shaped
  * `{ name, schema, catalog, ... }`; `schema` is null when unqualified.
- *
- * Iterative (stack) traversal, NOT recursion: a recursion depth-cap would
- * fail OPEN — a deeply-nested `public.oauth_tokens` past the cap would slip
- * past and bypass scoping. The `seen` set bounds the walk on cyclic graphs.
  */
 function collectSchemaQualifiedTables(root: unknown): Array<{ schema: string; name: string; hasCatalog: boolean }> {
-  const seen = new Set<object>();
   const hits: Array<{ schema: string; name: string; hasCatalog: boolean }> = [];
   const nameOf = (identifier: unknown): string => {
     const name = identName(identifier) ?? '?';
     return (identifier as { quoted?: boolean })?.quoted ? name : name.toLowerCase();
   };
-  const stack: unknown[] = [root];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node !== 'object') continue;
-    if (seen.has(node as object)) continue;
-    seen.add(node as object);
-    if (Array.isArray(node)) {
-      for (const child of node) stack.push(child);
-      continue;
-    }
-    const obj = node as Record<string, unknown>;
+  visitAstNodes(root, (obj) => {
     if (obj.schema != null && obj.name != null && Object.hasOwn(obj, 'catalog')) {
       hits.push({
         schema: nameOf(obj.schema),
@@ -240,8 +201,7 @@ function collectSchemaQualifiedTables(root: unknown): Array<{ schema: string; na
         hasCatalog: obj.catalog != null,
       });
     }
-    for (const key of Object.keys(obj)) stack.push(obj[key]);
-  }
+  });
   return hits;
 }
 
@@ -253,25 +213,13 @@ function collectSchemaQualifiedTables(root: unknown): Array<{ schema: string; na
  * reaches them. Includes CTE-reference names (filtered out by the caller).
  */
 function collectAllTableNames(root: unknown): string[] {
-  const seen = new Set<object>();
   const names: string[] = [];
-  const stack: unknown[] = [root];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node !== 'object') continue;
-    if (seen.has(node as object)) continue;
-    seen.add(node as object);
-    if (Array.isArray(node)) {
-      for (const child of node) stack.push(child);
-      continue;
-    }
-    const obj = node as Record<string, unknown>;
+  visitAstNodes(root, (obj) => {
     if (obj.name != null && Object.hasOwn(obj, 'catalog')) {
       const n = identName(obj.name);
       if (n) names.push(n.toLowerCase());
     }
-    for (const key of Object.keys(obj)) stack.push(obj[key]);
-  }
+  });
   return names;
 }
 
@@ -282,27 +230,15 @@ function collectAllTableNames(root: unknown): string[] {
  * admin gate (a `WITH events AS …` would otherwise be treated as the base table).
  */
 function collectCteNames(root: unknown): Set<string> {
-  const seen = new Set<object>();
   const names = new Set<string>();
-  const stack: unknown[] = [root];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node !== 'object') continue;
-    if (seen.has(node as object)) continue;
-    seen.add(node as object);
-    if (Array.isArray(node)) {
-      for (const child of node) stack.push(child);
-      continue;
-    }
-    const obj = node as Record<string, unknown>;
+  visitAstNodes(root, (obj) => {
     if (Array.isArray(obj.ctes)) {
       for (const cte of obj.ctes) {
         const alias = identName((cte as Record<string, unknown>)?.alias);
         if (alias) names.add(alias.toLowerCase());
       }
     }
-    for (const key of Object.keys(obj)) stack.push(obj[key]);
-  }
+  });
   return names;
 }
 
@@ -1316,19 +1252,6 @@ export async function executeDataSources(
           entityReadRestrictions: options?.entityReadRestrictions,
         });
         let { sql: scopedQuery, params } = scoped;
-
-        // Validate param count matches placeholders in scoped query
-        const placeholderMatches = scopedQuery.match(/\$(\d+)/g);
-        if (placeholderMatches) {
-          const maxPlaceholder = Math.max(
-            ...placeholderMatches.map((p: string) => parseInt(p.slice(1), 10))
-          );
-          if (maxPlaceholder > params.length) {
-            throw new Error(
-              `Source '${name}': query references $${maxPlaceholder} but only ${params.length} params provided`
-            );
-          }
-        }
 
         if (options?.wrapQuery) {
           const wrapped = options.wrapQuery(scopedQuery, params, name);

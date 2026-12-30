@@ -872,44 +872,4 @@ describe("McpProxy", () => {
       expect(body.mcpServers.bad).toBeUndefined();
     });
   });
-
-  // ---------- isMcpRequest ----------
-
-  describe("isMcpRequest", () => {
-    test("returns true with x-mcp-id header", async () => {
-      const configSource = createMockConfigSource({});
-      const proxy = new McpProxy(configSource, {      });
-
-      // Use a wrapper Hono app to get a real Context object
-      const { Hono } = await import("hono");
-      const wrapper = new Hono();
-      let result = false;
-      wrapper.all("/*", (c) => {
-        result = proxy.isMcpRequest(c);
-        return c.json({ result });
-      });
-
-      await wrapper.request("/anything", {
-        method: "GET",
-        headers: { "x-mcp-id": "some-mcp" },
-      });
-      expect(result).toBe(true);
-    });
-
-    test("returns false without x-mcp-id header", async () => {
-      const configSource = createMockConfigSource({});
-      const proxy = new McpProxy(configSource, {      });
-
-      const { Hono } = await import("hono");
-      const wrapper = new Hono();
-      let result = true;
-      wrapper.all("/*", (c) => {
-        result = proxy.isMcpRequest(c);
-        return c.json({ result });
-      });
-
-      await wrapper.request("/anything", { method: "GET" });
-      expect(result).toBe(false);
-    });
-  });
 });

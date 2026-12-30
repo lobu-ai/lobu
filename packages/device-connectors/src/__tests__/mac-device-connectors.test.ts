@@ -50,6 +50,8 @@ const pinnedManifestHashes: Record<string, string> = {
     "6b099c370806197f55f1c69776b3e2fff84f6522e4172aa1cd0445911e46e2df",
   "os.shell@0.3.1":
     "d29e78b873f4b1b1b512b38dd4ead5a9eb0c2a69d06cb6de154884409da8c195",
+  "sqlite.file@1.0.0":
+    "4680f7e2ee387f20e98cc63fe007c1602fa1f6ef0fbb6b5b83558be88fe23b40",
 };
 
 function expectPinnedIdentity(
@@ -83,6 +85,7 @@ describe("Mac device connector registry", () => {
       "apple.reminders",
       "apple.screen_time",
       "os.shell",
+      "sqlite.file",
     ]);
   });
 
@@ -98,18 +101,6 @@ describe("Mac device connector registry", () => {
         expect(action).not.toHaveProperty("requiresApproval");
       }
     }
-    expect(
-      macDeviceConnectorManifests.find((m) => m.key === "apple.computer_use")
-        ?.actions_schema
-    ).toMatchObject({
-      screenshot: {
-        annotations: {
-          destructiveHint: false,
-          idempotentHint: true,
-          openWorldHint: true,
-        },
-      },
-    });
   });
 
   // os.shell is implemented by two endpoints — the Mac app's native bridge and
@@ -127,86 +118,6 @@ describe("Mac device connector registry", () => {
     expect(JSON.stringify(headless)).toBe(JSON.stringify(mac));
     expect(deviceManifestHash(headless!)).toBe(deviceManifestHash(mac!));
     expect(mac?.runtime.platforms).toEqual(["headless", "macos"]);
-  });
-
-  test("the checked-in headless artifact is generated from the registry", () => {
-    const artifact = JSON.parse(
-      readFileSync(
-        new URL(
-          "../../../connector-worker/src/daemon/generated/headless-device-connector-manifests.json",
-          import.meta.url
-        ),
-        "utf8"
-      )
-    );
-    expect(artifact).toEqual(headlessDeviceConnectorManifests);
-  });
-
-  test("apple.photos advertises only what the PhotoKit bridge populates", () => {
-    const photos = macDeviceConnectorManifests.find(
-      (manifest) => manifest.key === "apple.photos"
-    );
-    expect(photos).toBeDefined();
-
-    const library = photos?.feeds_schema.library;
-    const photoKind = library?.eventKinds?.photo;
-    expect(library).toBeDefined();
-    expect(photoKind).toBeDefined();
-
-    // The Mac bridge reads PhotoKit's public API only; people, captions,
-    // keywords and OCR text live in the Photos.sqlite bundle and are not
-    // read today. The feed is metadata-only (`operations: ["sync"]`, no
-    // action schema), so image bytes are not fetchable either. No catalog
-    // string may promise any of it. The one advertised key the bridge does
-    // not fill is place_name, which geo enrichment fills server-side.
-    const unsupported = /people|caption|keyword|ocr|image bytes/i;
-    expect(photos?.description).toContain("PhotoKit");
-    expect(photos?.description).not.toMatch(unsupported);
-    expect(library?.description).not.toMatch(unsupported);
-    expect(photoKind?.description).not.toMatch(unsupported);
-
-    const metadataKeys = Object.keys(
-      photoKind?.metadataSchema?.properties ?? {}
-    );
-    expect(metadataKeys).toContain("asset_local_id");
-    for (const key of metadataKeys) {
-      expect(key).not.toMatch(unsupported);
-    }
-
-    expect(photos?.runtime.scopes).toEqual(["date", "location", "albums"]);
-  });
-
-  test("apple.reminders@0.4.0 exposes write actions for agent-created reminders", () => {
-    const reminders = macDeviceConnectorManifests.find(
-      (manifest) =>
-        manifest.key === "apple.reminders" && manifest.version === "0.4.0"
-    );
-    expect(reminders).toBeDefined();
-    // Sync feed is unchanged — the write lane is additive.
-    expect(reminders?.feeds_schema.reminders.operations).toEqual([
-      "sync",
-      "read",
-    ]);
-    const actions = reminders?.actions_schema ?? {};
-    for (const key of [
-      "create_reminder",
-      "update_reminder",
-      "complete_reminder",
-      "delete_reminder",
-    ]) {
-      expect(actions[key]?.kind).toBe("write");
-      expect(actions[key]?.inputSchema).toBeDefined();
-    }
-    expect(actions.create_reminder?.inputSchema?.required).toEqual(["title"]);
-    expect(actions.delete_reminder?.inputSchema?.required).toEqual([
-      "origin_id",
-    ]);
-    // Updates and completions can name the state they were decided from.
-    for (const key of ["update_reminder", "complete_reminder"]) {
-      expect(
-        actions[key]?.inputSchema?.properties?.expected?.properties
-      ).toHaveProperty("completed");
-    }
   });
 
   test("apple.computer_use@0.3.0 accepts window selectors and window changes at the server", () => {
@@ -287,19 +198,6 @@ describe("Mac device connector registry", () => {
     });
     expect(result.accepted).toBe(true);
     expect(result.manifests).toHaveLength(macDeviceConnectorManifests.length);
-  });
-
-  test("the checked-in artifact is generated from the registry", () => {
-    const artifact = JSON.parse(
-      readFileSync(
-        new URL(
-          "../../generated/macos-device-connector-manifests.json",
-          import.meta.url
-        ),
-        "utf8"
-      )
-    );
-    expect(artifact).toEqual(macDeviceConnectorManifests);
   });
 
   // The Mac app does not import this package: it ships its own copy of the

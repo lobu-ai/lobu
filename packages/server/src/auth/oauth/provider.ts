@@ -9,6 +9,7 @@ import { type DbClient, parsePgTextArray, pgTextArray } from '../../db/client';
 import logger from '../../utils/logger';
 import { deriveAppPrincipalId } from '../app-principal';
 import { findExistingPersonalOrg } from '../personal-org-provisioning';
+import { assertMayGrantWorkspaces } from '../sso/access';
 import { PersonalAccessTokenService } from '../tokens';
 import { organizationLiveSql, userLiveSql } from '../../workspace/deletion-state';
 import { OAuthClientsStore } from './clients';
@@ -19,7 +20,7 @@ import {
   stripNonPublicOAuthScopes,
 } from './scopes';
 import {
-  listLiveGrantedMemberWorkspaces,
+  listLiveGrantMemberships,
   normalizeStoredGrantedOrganizationIds,
 } from './workspace-grants';
 import type {
@@ -130,26 +131,29 @@ export class OAuthProvider {
     const code = generateAuthorizationCode();
     const expiresAt = calculateExpiry(AUTHORIZATION_CODE_LIFETIME_SECONDS);
 
-    await this.sql`
-      INSERT INTO oauth_authorization_codes (
-        code, client_id, user_id, organization_id, granted_organization_ids,
-        code_challenge, code_challenge_method,
-        redirect_uri, scope, state, resource, expires_at
-      ) VALUES (
-        ${code},
-        ${params.client_id},
-        ${userId},
-        ${organizationId},
-        ${pgTextArray([...grantedOrganizationIds])}::text[],
-        ${params.code_challenge},
-        ${params.code_challenge_method},
-        ${params.redirect_uri},
-        ${params.scope || null},
-        ${params.state || null},
-        ${params.resource || null},
-        ${expiresAt}
-      )
-    `;
+    await this.sql.begin(async (tx) => {
+      await assertMayGrantWorkspaces(tx, userId, grantedOrganizationIds);
+      await tx`
+        INSERT INTO oauth_authorization_codes (
+          code, client_id, user_id, organization_id, granted_organization_ids,
+          code_challenge, code_challenge_method,
+          redirect_uri, scope, state, resource, expires_at
+        ) VALUES (
+          ${code},
+          ${params.client_id},
+          ${userId},
+          ${organizationId},
+          ${pgTextArray([...grantedOrganizationIds])}::text[],
+          ${params.code_challenge},
+          ${params.code_challenge_method},
+          ${params.redirect_uri},
+          ${params.scope || null},
+          ${params.state || null},
+          ${params.resource || null},
+          ${expiresAt}
+        )
+      `;
+    });
 
     return code;
   }
@@ -703,14 +707,18 @@ export class OAuthProvider {
   /**
    * Build the `/oauth/userinfo` payload for a verified Better Auth bearer
    * session token (e.g. local CLI logins minted by `POST /api/local-init`).
+   * A company sign-in reads only its own workspace.
    */
-  async getUserInfoForSession(userId: string): Promise<UserInfo | 'invalid_token'> {
+  async getUserInfoForSession(
+    userId: string,
+    ssoWorkspace: string | null
+  ): Promise<UserInfo | 'invalid_token'> {
     return this.buildUserInfoForUser({
       userId,
-      organizationId: null,
-      requireLiveBoundOrganization: false,
-      restrictOrganizationInventory: false,
-      grantedOrganizationIds: [],
+      organizationId: ssoWorkspace,
+      requireLiveBoundOrganization: ssoWorkspace !== null,
+      restrictOrganizationInventory: ssoWorkspace !== null,
+      grantedOrganizationIds: ssoWorkspace ? [ssoWorkspace] : [],
     });
   }
 
@@ -752,7 +760,7 @@ export class OAuthProvider {
     // Initial profile-only grants intentionally store an empty snapshot and
     // keep their existing account-inventory semantics.
     const grantedOrgs = restrictOrganizationInventory
-      ? await listLiveGrantedMemberWorkspaces({
+      ? await listLiveGrantMemberships({
           sql: this.sql,
           userId,
           grantedOrganizationIds,
@@ -974,7 +982,7 @@ export class OAuthProvider {
   /**
    * Approve a device code (called after user authenticates and consents).
    *
-   * `scopeOverride` lets the consent layer narrow the granted scope based on
+   * `scope` lets the consent layer narrow the granted scope based on
    * the user's role (e.g. drop `mcp:admin` for non-admin members) before the
    * device code is exchanged for tokens.
    */
@@ -982,7 +990,7 @@ export class OAuthProvider {
     userCode: string,
     userId: string,
     organizationId: string | null,
-    scopeOverride: string | null | undefined,
+    scope: string | null,
     grantedOrganizationIds: readonly string[]
   ): Promise<string | null> {
     // Logs the UPDATE's own result, so a later `authorization_pending` poll for
@@ -1004,32 +1012,21 @@ export class OAuthProvider {
       );
       return approved ? rows[0].user_code : null;
     };
-    if (scopeOverride !== undefined) {
-      const result = await this.sql`
+    const result = await this.sql.begin(async (tx) => {
+      await assertMayGrantWorkspaces(tx, userId, grantedOrganizationIds);
+      return tx`
         UPDATE oauth_device_codes
         SET status = 'approved',
             organization_id = ${organizationId},
             granted_organization_ids = ${pgTextArray([...grantedOrganizationIds])}::text[],
-            scope = ${scopeOverride}
+            scope = ${scope}
         WHERE user_code = ${userCode}
           AND user_id = ${userId}
           AND status = 'pending'
           AND expires_at > NOW()
         RETURNING device_code, user_code
       `;
-      return logApproveResult(result);
-    }
-    const result = await this.sql`
-      UPDATE oauth_device_codes
-      SET status = 'approved',
-          organization_id = ${organizationId},
-          granted_organization_ids = ${pgTextArray([...grantedOrganizationIds])}::text[]
-      WHERE user_code = ${userCode}
-        AND user_id = ${userId}
-        AND status = 'pending'
-        AND expires_at > NOW()
-      RETURNING device_code, user_code
-    `;
+    });
     return logApproveResult(result);
   }
 

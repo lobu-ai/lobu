@@ -55,7 +55,9 @@ describe('OAuth Discovery Endpoints', () => {
       expect(authServer.pathname).toBe('/');
       // RFC 9728 explicitly permits the protected resource and authorization
       // server to use different origins (prod does: lobu.ai vs app.lobu.ai).
-      expect(['http:', 'https:']).toContain(authServer.protocol);
+      // The advertised server must be the one its own metadata names.
+      const metadata = await (await get('/.well-known/oauth-authorization-server')).json();
+      expect(new URL(metadata.issuer).origin).toBe(authServer.origin);
     });
 
     it('keeps the configured MCP resource origin when OAuth is served on a workspace host', async () => {
@@ -110,7 +112,8 @@ describe('OAuth Discovery Endpoints', () => {
       expect(body.revocation_endpoint).toMatch(/\/oauth\/revoke$/);
 
       // Supported features
-      expect(body.response_types_supported).toContain('code');
+      // OAuth 2.1: no implicit flow
+      expect(body.response_types_supported).toEqual(['code']);
       expect(body.grant_types_supported).toContain('authorization_code');
       expect(body.grant_types_supported).toContain('refresh_token');
 
@@ -126,17 +129,6 @@ describe('OAuth Discovery Endpoints', () => {
       expect(body.scopes_supported).not.toContain('device_worker:run');
       expect(body.scopes_supported).not.toContain('connections:token');
     });
-
-    it('should support OAuth 2.1 features', async () => {
-      const response = await get('/.well-known/oauth-authorization-server');
-      const body = await response.json();
-
-      // OAuth 2.1 only supports 'code' response type (no implicit flow)
-      expect(body.response_types_supported).toEqual(['code']);
-
-      // Must support PKCE with S256
-      expect(body.code_challenge_methods_supported).toContain('S256');
-    });
   });
 
   describe('GET /.well-known/openid-configuration', () => {
@@ -149,36 +141,6 @@ describe('OAuth Discovery Endpoints', () => {
 
       // Both endpoints should return the same metadata
       expect(body1).toEqual(body2);
-    });
-  });
-
-  describe('MCP Client Discovery Flow', () => {
-    it('should support the complete MCP discovery flow', async () => {
-      // Step 1: Get protected resource metadata
-      const protectedResource = await get('/.well-known/oauth-protected-resource');
-      const prBody = await protectedResource.json();
-
-      expect(protectedResource.status).toBe(200);
-
-      // Step 2: Extract authorization server URL
-      const authServerUrl = prBody.authorization_servers[0];
-      expect(authServerUrl).toBeDefined();
-
-      // Step 3: Get authorization server metadata
-      const authServer = await get('/.well-known/oauth-authorization-server');
-      const asBody = await authServer.json();
-
-      expect(authServer.status).toBe(200);
-
-      // Step 4: Verify all required endpoints are present
-      expect(asBody.authorization_endpoint).toBeDefined();
-      expect(asBody.token_endpoint).toBeDefined();
-      expect(asBody.registration_endpoint).toBeDefined();
-
-      // Step 5: Verify the issuer matches the authorization server
-      const issuerOrigin = new URL(asBody.issuer).origin;
-      const authServerOrigin = new URL(authServerUrl).origin;
-      expect(issuerOrigin).toBe(authServerOrigin);
     });
   });
 });

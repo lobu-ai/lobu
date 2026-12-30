@@ -1,10 +1,10 @@
 import {
   ConnectorRuntime,
   type ActionContext,
-  type ActionDefinition,
   type ActionResult,
   type RuntimeConnectorDefinition,
 } from '@lobu/connector-sdk';
+import { action, quoteShellArg, shellConnection } from './os-shell.js';
 
 const target = {
   type: 'string',
@@ -30,34 +30,6 @@ const read = {
   },
   lines: { type: 'integer', minimum: 1, maximum: 500, default: 80 },
 };
-function action(
-  key: string,
-  name: string,
-  description: string,
-  kind: 'read' | 'write',
-  properties: Record<string, unknown> = {},
-  required: string[] = [],
-): ActionDefinition {
-  return {
-    key,
-    name,
-    description,
-    kind,
-    inputSchema: { type: 'object', properties, required, additionalProperties: false },
-    annotations: {
-      destructiveHint: kind === 'write',
-      openWorldHint: kind === 'write',
-      idempotentHint: kind === 'read',
-    },
-  };
-}
-
-/** Shell only transports argv; all Herdr protocol and command semantics stay here. */
-function quote(value: unknown): string {
-  if (typeof value !== 'string' || value.includes('\0'))
-    throw new Error('Expected a string without NUL bytes');
-  return "'" + value.replaceAll("'", "'\\''") + "'";
-}
 function text(input: Record<string, unknown>, key: string): string {
   const value = input[key];
   if (typeof value !== 'string' || !value.length || value.includes('\0'))
@@ -338,26 +310,17 @@ export default class HerdrConnector extends ConnectorRuntime {
   };
 
   async execute(ctx: ActionContext): Promise<ActionResult> {
-    if (!ctx.operations)
-      return {
-        success: false,
-        error:
-          'This Lobu host does not support connector operation delegation. Update the Lobu server.',
-      };
-    const connectionId = ctx.config.shell_connection_id;
-    if (typeof connectionId !== 'number' || !Number.isSafeInteger(connectionId) || connectionId < 1)
-      return {
-        success: false,
-        error: 'Configure shell_connection_id with an existing os.shell connection.',
-      };
+    const connection = shellConnection(ctx);
+    if ('success' in connection) return connection;
+    const { connectionId, operations } = connection;
     const command = commandFor(ctx.actionKey, ctx.input);
     const binary = ctx.config.binary ?? 'herdr';
-    const receipt = await ctx.operations.execute({
+    const receipt = await operations.execute({
       connection_id: connectionId,
       operation_key: 'run',
       idempotency_key: 'herdr-command',
       input: {
-        command: [binary, ...command.argv].map(quote).join(' '),
+        command: [binary, ...command.argv].map(quoteShellArg).join(' '),
         timeout_ms: command.budget,
       },
     });

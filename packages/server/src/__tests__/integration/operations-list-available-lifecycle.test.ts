@@ -12,8 +12,7 @@
 
 import { qualifiedOperationKey } from "../../tools/admin/manage_operations/handlers/shared";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { pgTextArray } from "../../db/client";
+import { beforeAll, describe, expect, it } from "vitest";
 import {
 	deviceManifestHash,
 	type DeviceConnectorManifest,
@@ -24,7 +23,7 @@ import { manageOperations } from "../../tools/admin/manage_operations";
 import type { ToolContext } from "../../tools/registry";
 import { createAuthProfile } from "../../utils/auth-profiles";
 import { initWorkspaceProvider } from "../../workspace";
-import { getTestDb } from "../setup/test-db";
+import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
 import {
 	addUserToOrganization,
 	createTestConnection,
@@ -109,21 +108,6 @@ async function seedConnector(
 	await sql`UPDATE connector_definitions SET actions_schema = ${sql.json(ACTIONS_SCHEMA)} WHERE key = ${key} AND organization_id = ${organizationId}`;
 }
 
-async function purge(organizationId: string): Promise<void> {
-	const sql = getTestDb();
-	const keys = [
-		KEY_READY,
-		KEY_DISCONNECTED,
-		KEY_INACTIVE,
-		KEY_DEVICE,
-		KEY_DEVICE_SETUP,
-		KEY_COMPILED_LEGACY,
-	];
-	await sql`DELETE FROM feeds WHERE connection_id IN (SELECT id FROM connections WHERE connector_key = ANY(${pgTextArray(keys)}::text[]) AND organization_id = ${organizationId})`;
-	await sql`DELETE FROM connections WHERE connector_key = ANY(${pgTextArray(keys)}::text[]) AND organization_id = ${organizationId}`;
-	await sql`DELETE FROM connector_definitions WHERE key = ANY(${pgTextArray(keys)}::text[]) AND organization_id = ${organizationId}`;
-}
-
 type AvailOp = Record<string, unknown> & {
 	connector_key: string;
 	operation_key: string;
@@ -174,13 +158,8 @@ function TEST_ENV() {
 
 describe("operations.listAvailable — capability discovery DTO", () => {
 	beforeAll(async () => {
+		await cleanupTestDatabase();
 		await initWorkspaceProvider();
-	});
-
-	afterEach(async () => {
-		const sql = getTestDb();
-		const orgs = await sql`SELECT id FROM "organization"`;
-		for (const org of orgs) await purge(org.id as string);
 	});
 
 	it("returns a PUBLIC DTO: no operation leaks backend_config", async () => {

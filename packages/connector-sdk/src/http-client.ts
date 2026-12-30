@@ -9,8 +9,7 @@
  */
 
 import type { SyncCredentials } from './connector-types.js';
-import { isTransientStatus, withHttpRetry } from './retry.js';
-import { sleep } from './sleep.js';
+import { isTransientStatus, requestRetryAfter, withHttpRetry } from './retry.js';
 
 /** Methods RFC 9110 §9.2.2 defines as idempotent: repeating one has the effect of sending it once. */
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE', 'PUT', 'DELETE']);
@@ -171,9 +170,9 @@ export function createHttpClient(options: CreateHttpClientOptions = {}): HttpCli
 
     if (isTransientStatus(response.status)) {
       const error = await statusError(response, method, url);
-      if (response.status === 429 && retryEnabled) {
+      if (response.status === 429) {
         const retryAfterMs = parseRetryAfterMs(response.headers.get('Retry-After'));
-        if (retryAfterMs) await sleep(Math.min(retryAfterMs, maxRetryAfterMs));
+        if (retryAfterMs) requestRetryAfter(error, Math.min(retryAfterMs, maxRetryAfterMs));
       }
       throw error;
     }

@@ -6120,7 +6120,7 @@ export type ManageAutomationsData = {
      */
     before_id?: number;
     /**
-     * [list/update/upgrade/get_versions/get_version_details/set_reaction_script/trigger] Automation ID (numeric string)
+     * [list/update/get_versions/get_version_details/set_reaction_script/trigger] Automation ID (numeric string)
      */
     automation_id?: string;
     /**
@@ -6381,7 +6381,7 @@ export type ManageAutomationsData = {
      */
     tags?: Array<string>;
     /**
-     * [upgrade/get_version_details] Version number
+     * [get_version_details] Version number
      */
     version?: number;
     /**
@@ -6393,7 +6393,7 @@ export type ManageAutomationsData = {
      */
     change_notes?: string;
     /**
-     * [create_version] Set as current version (default: true)
+     * [create_version] Set as current version (default: true). With false, sources and triggers are refused: they apply only when the version becomes current.
      */
     set_as_current?: boolean;
     /**

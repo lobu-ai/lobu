@@ -620,7 +620,7 @@ export const ManageAutomationsSchema = Type.Object(
     automation_id: Type.Optional(
       Type.String({
         description:
-          "[list/update/upgrade/get_versions/get_version_details/set_reaction_script/trigger] Automation ID (numeric string)",
+          "[list/update/get_versions/get_version_details/set_reaction_script/trigger] Automation ID (numeric string)",
       })
     ),
     automation_ids: Type.Optional(
@@ -792,7 +792,7 @@ export const ManageAutomationsSchema = Type.Object(
     // Version management
     version: Type.Optional(
       Type.Number({
-        description: "[upgrade/get_version_details] Version number",
+        description: "[get_version_details] Version number",
       })
     ),
     target_version: Type.Optional(
@@ -805,7 +805,8 @@ export const ManageAutomationsSchema = Type.Object(
     ),
     set_as_current: Type.Optional(
       Type.Boolean({
-        description: "[create_version] Set as current version (default: true)",
+        description:
+          "[create_version] Set as current version (default: true). With false, sources and triggers are refused: they apply only when the version becomes current.",
       })
     ),
     reactions_guidance: Type.Optional(
@@ -1227,11 +1228,14 @@ export type AutomationTriggerResult = Static<
   typeof AutomationTriggerResultSchema
 >;
 
+export const ListAutomationsResultSchema = Type.Object({
+  action: Type.Literal("list"),
+  automations: Type.Array(Type.Record(Type.String(), Type.Unknown())),
+});
+export type ListAutomationsResult = Static<typeof ListAutomationsResultSchema>;
+
 export const ManageAutomationsResultSchema = Type.Union([
-  Type.Object({
-    action: Type.Literal("list"),
-    automations: Type.Array(Type.Record(Type.String(), Type.Unknown())),
-  }),
+  ListAutomationsResultSchema,
   AutomationListDueResultSchema,
   Type.Object({
     action: Type.Literal("create"),
@@ -1400,9 +1404,3 @@ export const ListAutomationsSchema = Type.Pick(ManageAutomationsSchema, [
 ]);
 
 export type ListAutomationsArgs = Static<typeof ListAutomationsSchema>;
-
-export const ListAutomationsResultSchema = Type.Object({
-  action: Type.Literal("list"),
-  automations: Type.Array(Type.Record(Type.String(), Type.Unknown())),
-});
-export type ListAutomationsResult = Static<typeof ListAutomationsResultSchema>;

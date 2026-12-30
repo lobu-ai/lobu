@@ -95,7 +95,6 @@ const chatPendingInstallCompletions: Record<
 
 interface CreateGatewayAppOptions {
   secretProxy: any;
-  workerGateway: any;
   mcpProxy: any;
   interactionService?: any;
   platformRegistry?: any;
@@ -124,7 +123,6 @@ export function createGatewayApp(
 ): OpenAPIHono {
   const {
     secretProxy,
-    workerGateway,
     mcpProxy,
     interactionService,
     platformRegistry,
@@ -229,18 +227,7 @@ export function createGatewayApp(
     }
   }
 
-  if (workerGateway) {
-    app.route("/worker", workerGateway.getApp());
-    logger.debug("Worker gateway routes enabled at :8080/worker/*");
-  }
-
   if (mcpProxy) {
-    app.all("/", async (c, next) => {
-      if (mcpProxy.isMcpRequest(c)) {
-        return mcpProxy.getApp().fetch(c.req.raw);
-      }
-      return next();
-    });
     app.route("/mcp", mcpProxy.getApp());
     logger.debug("MCP proxy routes enabled at :8080/mcp/*");
   }
@@ -522,7 +509,7 @@ export function createGatewayApp(
     if (agentSettingsStore) {
       const agentConfigRouter = createAgentConfigRoutes({
         agentSettingsStore,
-        agentConfigStore: coreServices.getConfigStore()!,
+        agentConfigStore: coreServices.getConfigStore(),
         userAgentsStore: coreServices.getUserAgentsStore(),
         queue: coreServices.getQueue(),
         providerStores:
@@ -554,7 +541,6 @@ export function createGatewayApp(
       const agentManagementRouter = createAgentRoutes({
         userAgentsStore,
         agentMetadataStore,
-        agentSettingsStore,
       });
       app.route("/api/v1/agents", agentManagementRouter);
       logger.debug("Agent management routes enabled at :8080/api/v1/agents/*");

@@ -42,6 +42,7 @@ import { type ConnectTokenRow, resolveConnectToken } from '../utils/connect-toke
 import { lockLiveOrganization } from '../workspace/deletion-state';
 import { isManagedAuthLenderSlug } from '../workspace/managed-auth-discovery';
 import logger from '../utils/logger';
+import { getWorkspaceRole } from '../utils/organization-access';
 import { connectionAccountStamp, lockOAuthAccountBinding, OAUTH_MISSING_PERMISSIONS_ERROR_PREFIX, syncOAuthConnectionsForAuthProfile } from '../utils/oauth-connection-state';
 import {
   isPersonalCredentialKind,
@@ -120,8 +121,8 @@ function wantsHtml(c: Context<ConnectTokenEnv, string>): boolean {
 
 async function sessionUserId(c: Context<ConnectTokenEnv, string>): Promise<string | null> {
   try {
-    const auth = await createAuth(c.env, c.req.raw);
-    const session = await resolveSession(auth, c.req.raw.headers);
+    const auth = await createAuth(c.env);
+    const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
     return session?.user?.id ?? null;
   } catch {
     return null;
@@ -163,12 +164,8 @@ async function unusableConnectLink(
 
   const userId = await sessionUserId(c);
   if (row && userId) {
-    const member = await sql`
-      SELECT 1 FROM "member"
-      WHERE "userId" = ${userId} AND "organizationId" = ${row.organization_id}
-      LIMIT 1
-    `;
-    const ownerSlug = member.length > 0 ? await getOrganizationSlug(row.organization_id) : null;
+    const role = await getWorkspaceRole(sql, row.organization_id, userId);
+    const ownerSlug = role ? await getOrganizationSlug(row.organization_id) : null;
     if (ownerSlug) {
       const baseUrl = getPublicWebUrl(c.req.url) ?? '';
       return c.redirect(
@@ -305,9 +302,11 @@ connectRoutes.get('/:token', async (c, next) => {
   // Fetch connector info for display
   const sql = getDb();
   const connectorRows = await sql`
-    SELECT name, description, auth_schema
+    SELECT name, description
     FROM connector_definitions
-    WHERE key = ${tokenRow.connector_key} AND status = 'active'
+    WHERE key = ${tokenRow.connector_key}
+      AND status = 'active'
+      AND organization_id = ${tokenRow.organization_id}
     LIMIT 1
   `;
 
@@ -315,7 +314,6 @@ connectRoutes.get('/:token', async (c, next) => {
     | {
         name: string;
         description: string | null;
-        auth_schema: Record<string, unknown> | null;
       }
     | undefined;
 
@@ -641,6 +639,13 @@ connectRoutes.post('/:token/complete', requireConnectToken, async (c) => {
  */
 connectRoutes.post('/:token/cancel', requireConnectToken, async (c) => {
   const tokenRow = c.get('tokenRow');
+
+  if (tokenRow.auth_type !== 'env_keys') {
+    return c.json(
+      { error: 'This endpoint is for env_keys auth only. Use OAuth flow instead.' },
+      400
+    );
+  }
 
   const sql = getDb();
 
@@ -1011,7 +1016,11 @@ async function handleOAuthCallback(
   let displayNameOverride: string | null = null;
   if (userInfo?.name) {
     const [row] = await sql`
-      SELECT name FROM connector_definitions WHERE key = ${tokenRow.connector_key} LIMIT 1
+      SELECT name FROM connector_definitions
+      WHERE key = ${tokenRow.connector_key}
+        AND status = 'active'
+        AND organization_id = ${tokenRow.organization_id}
+      LIMIT 1
     `;
     const connectorName = (row as { name: string } | undefined)?.name ?? tokenRow.connector_key;
     displayNameOverride = `${connectorName} (${userInfo.name})`;
@@ -1225,29 +1234,15 @@ async function handleOAuthCallback(
       // Stamp Jira cloud_id via atomic JSONB merge so a concurrent replica
       // updating webhook state is not clobbered by a full
       // config rewrite. Drop prior site keys then || the patch.
-      if (jiraSite) {
-        const sitePatch = jiraSiteConfigPatch(jiraSite);
-        await tx`
-          UPDATE connections
-          SET account_id = ${connectionAccountStamp(tx, { organizationId: tokenRow.organization_id,
-                connectorKey: tx`connections.connector_key`, connectionId: tokenRow.connection_id, account: resolvedAccountId })},
-              auth_profile_id = COALESCE(${authProfileId ?? null}, auth_profile_id),
-              status = CASE WHEN status = 'paused' THEN status ELSE 'active' END,
-              error_message = CASE WHEN status = 'paused' THEN error_message ELSE NULL END,
-              visibility = CASE WHEN ${forcePrivate} THEN 'private' ELSE visibility END,
-              display_name = COALESCE(display_name, ${displayNameOverride}),
-              config = (
+      const jiraColumns = jiraSite
+        ? tx`config = (
                 (COALESCE(config, '{}'::jsonb)
                   - 'cloud_id' - 'site_cloud_id' - 'site_url' - 'site_name' - 'accessible_sites')
-                || ${tx.json(sitePatch)}::jsonb
+                || ${tx.json(jiraSiteConfigPatch(jiraSite))}::jsonb
               ),
-              external_tenant_id = COALESCE(${jiraSite.cloudId}, external_tenant_id),
-              updated_at = NOW()
-          WHERE id = ${tokenRow.connection_id}
-            AND organization_id = ${tokenRow.organization_id}
-        `;
-      } else {
-        await tx`
+              external_tenant_id = COALESCE(${jiraSite.cloudId}, external_tenant_id),`
+        : tx``;
+      await tx`
           UPDATE connections
           SET account_id = ${connectionAccountStamp(tx, { organizationId: tokenRow.organization_id,
                 connectorKey: tx`connections.connector_key`, connectionId: tokenRow.connection_id, account: resolvedAccountId })},
@@ -1256,12 +1251,11 @@ async function handleOAuthCallback(
               error_message = CASE WHEN status = 'paused' THEN error_message ELSE NULL END,
               visibility = CASE WHEN ${forcePrivate} THEN 'private' ELSE visibility END,
               display_name = COALESCE(display_name, ${displayNameOverride}),
+              ${jiraColumns}
               updated_at = NOW()
           WHERE id = ${tokenRow.connection_id}
             AND organization_id = ${tokenRow.organization_id}
         `;
-      }
-
     }
 
     await tx`

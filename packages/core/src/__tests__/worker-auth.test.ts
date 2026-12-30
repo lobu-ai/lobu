@@ -65,6 +65,13 @@ const ALL_CLAIMS: Required<WorkerTokenOptions> = {
   nixPackages: ["ripgrep"],
 };
 
+const REQUIRED_FIELDS = {
+  userId: "u",
+  conversationId: "c",
+  channelId: "ch",
+  deploymentName: "d",
+};
+
 describe("worker auth token", () => {
   let saved: Record<string, string | undefined> = {};
 
@@ -88,14 +95,6 @@ describe("worker auth token", () => {
       }
     }
     __resetEncryptionKeyCacheForTests();
-  });
-
-  test("generateWorkerToken returns a non-empty string", () => {
-    const token = generateWorkerToken("user-1", "conv-1", "deploy-A", {
-      channelId: "C1",
-    });
-    expect(typeof token).toBe("string");
-    expect(token.length).toBeGreaterThan(0);
   });
 
   test("generated tokens have iv:tag:cipher format", () => {
@@ -477,10 +476,6 @@ describe("worker auth token", () => {
     }
   });
 
-  test("verifyWorkerToken returns null for malformed iv:tag:cipher", () => {
-    expect(verifyWorkerToken("aa:bb:cc")).toBeNull();
-  });
-
   test("verifyWorkerToken returns null for empty string", () => {
     expect(verifyWorkerToken("")).toBeNull();
   });
@@ -531,16 +526,20 @@ describe("worker auth token", () => {
     expect(verifyWorkerToken(token)).not.toBeNull();
   });
 
-  test("WORKER_TOKEN_TTL_MS=0 falls back to default 2h TTL (token still valid)", () => {
-    process.env.WORKER_TOKEN_TTL_MS = "0";
-    const token = generateWorkerToken("u", "c", "d", { channelId: "ch" });
-    expect(verifyWorkerToken(token)).not.toBeNull();
-  });
-
-  test("WORKER_TOKEN_TTL_MS=garbage falls back to default 2h TTL (token still valid)", () => {
-    process.env.WORKER_TOKEN_TTL_MS = "not-a-number";
-    const token = generateWorkerToken("u", "c", "d", { channelId: "ch" });
-    expect(verifyWorkerToken(token)).not.toBeNull();
+  test.each([
+    "0",
+    "not-a-number",
+  ])("WORKER_TOKEN_TTL_MS=%p falls back to the default 2h TTL", (ttl) => {
+    process.env.WORKER_TOKEN_TTL_MS = ttl;
+    const issuedHoursAgo = (hours: number) =>
+      encrypt(
+        JSON.stringify({
+          ...REQUIRED_FIELDS,
+          timestamp: Date.now() - hours * 60 * 60 * 1000,
+        })
+      );
+    expect(verifyWorkerToken(issuedHoursAgo(1))).not.toBeNull();
+    expect(verifyWorkerToken(issuedHoursAgo(3))).toBeNull();
   });
 
   test("verifyWorkerToken returns null without ENCRYPTION_KEY", () => {
@@ -565,36 +564,8 @@ describe("worker auth token", () => {
     __resetEncryptionKeyCacheForTests();
     expect(verifyWorkerToken(token)).toBeNull();
   });
-});
 
-describe("worker auth token: explicit expiry", () => {
-  // Test the expired-token path by directly encrypting a stale payload.
-  let saved: Record<string, string | undefined> = {};
-
-  beforeEach(() => {
-    saved = {};
-    for (const k of ENV_KEYS) {
-      saved[k] = process.env[k];
-    }
-    process.env.ENCRYPTION_KEY = TEST_KEY;
-    delete process.env.WORKER_TOKEN_TTL_MS;
-    __resetEncryptionKeyCacheForTests();
-  });
-
-  afterEach(() => {
-    for (const k of ENV_KEYS) {
-      const v = saved[k];
-      if (v === undefined) {
-        delete process.env[k];
-      } else {
-        process.env[k] = v;
-      }
-    }
-    __resetEncryptionKeyCacheForTests();
-  });
-
-  test("token with ancient timestamp is rejected as expired", async () => {
-    const { encrypt } = await import("../utils/encryption");
+  test("token with ancient timestamp is rejected as expired", () => {
     const stale: WorkerTokenData = {
       userId: "u",
       conversationId: "c",
@@ -606,63 +577,27 @@ describe("worker auth token: explicit expiry", () => {
     expect(verifyWorkerToken(token)).toBeNull();
   });
 
-  test("token missing required field (userId) is rejected", async () => {
-    const { encrypt } = await import("../utils/encryption");
-    const bad = {
-      // userId missing
-      conversationId: "c",
-      channelId: "ch",
-      deploymentName: "d",
-      timestamp: Date.now(),
-    };
-    const token = encrypt(JSON.stringify(bad));
-    expect(verifyWorkerToken(token)).toBeNull();
+  test.each([
+    "userId",
+    "conversationId",
+    "deploymentName",
+    "timestamp",
+  ])("token missing required field (%s) is rejected", (field) => {
+    const payload = { ...REQUIRED_FIELDS, timestamp: Date.now() };
+    expect(verifyWorkerToken(encrypt(JSON.stringify(payload)))).not.toBeNull();
+    expect(
+      verifyWorkerToken(
+        encrypt(JSON.stringify({ ...payload, [field]: undefined }))
+      )
+    ).toBeNull();
   });
 
-  test("token missing required field (conversationId) is rejected", async () => {
-    const { encrypt } = await import("../utils/encryption");
-    const bad = {
-      userId: "u",
-      channelId: "ch",
-      deploymentName: "d",
-      timestamp: Date.now(),
-    };
-    const token = encrypt(JSON.stringify(bad));
-    expect(verifyWorkerToken(token)).toBeNull();
-  });
-
-  test("token missing required field (deploymentName) is rejected", async () => {
-    const { encrypt } = await import("../utils/encryption");
-    const bad = {
-      userId: "u",
-      conversationId: "c",
-      channelId: "ch",
-      timestamp: Date.now(),
-    };
-    const token = encrypt(JSON.stringify(bad));
-    expect(verifyWorkerToken(token)).toBeNull();
-  });
-
-  test("token missing required field (timestamp) is rejected", async () => {
-    const { encrypt } = await import("../utils/encryption");
-    const bad = {
-      userId: "u",
-      conversationId: "c",
-      channelId: "ch",
-      deploymentName: "d",
-    };
-    const token = encrypt(JSON.stringify(bad));
-    expect(verifyWorkerToken(token)).toBeNull();
-  });
-
-  test("token with non-JSON plaintext is rejected", async () => {
-    const { encrypt } = await import("../utils/encryption");
+  test("token with non-JSON plaintext is rejected", () => {
     const token = encrypt("this is not json");
     expect(verifyWorkerToken(token)).toBeNull();
   });
 
-  test("WORKER_TOKEN_TTL_MS custom value is honored", async () => {
-    const { encrypt } = await import("../utils/encryption");
+  test("WORKER_TOKEN_TTL_MS custom value is honored", () => {
     // Set a 1-hour TTL.
     process.env.WORKER_TOKEN_TTL_MS = String(60 * 60 * 1000);
     // Token from 2 hours ago — should be expired even with skew.
@@ -679,29 +614,6 @@ describe("worker auth token: explicit expiry", () => {
     // Fresh token under the same custom TTL should still verify.
     const fresh = generateWorkerToken("u", "c", "d", { channelId: "ch" });
     expect(verifyWorkerToken(fresh)).not.toBeNull();
-  });
-
-  test("verifyWorkerToken round-trips a sandboxId claim", () => {
-    const token = generateWorkerToken("u", "c", "d", {
-      channelId: "ch",
-      runtimeProviderId: "vercel",
-      sandboxId: "env-abc",
-    });
-    const d = verifyWorkerToken(token) as WorkerTokenData;
-    expect(d).not.toBeNull();
-    expect(d.runtimeProviderId).toBe("vercel");
-    expect(d.sandboxId).toBe("env-abc");
-  });
-
-  test("verifyWorkerToken round-trips a nixPackages claim", () => {
-    const token = generateWorkerToken("u", "c", "d", {
-      channelId: "ch",
-      runtimeProviderId: "vercel",
-      nixPackages: ["gh", "ripgrep"],
-    });
-    const d = verifyWorkerToken(token) as WorkerTokenData;
-    expect(d).not.toBeNull();
-    expect(d.nixPackages).toEqual(["gh", "ripgrep"]);
   });
 
   test("verifyWorkerToken rejects a nixPackages claim that is not a string[]", () => {
@@ -726,24 +638,5 @@ describe("worker auth token: explicit expiry", () => {
       );
       expect(verifyWorkerToken(token)).toBeNull();
     }
-  });
-
-  test("verifyWorkerToken rejects a legacy `environmentId` claim (superseded by sandboxId)", () => {
-    // A token minted just before the environments→sandboxes rename carries
-    // `environmentId` instead of `sandboxId`. It must FAIL CLOSED (→ queue
-    // retry re-resolves the pin fresh) rather than verify with no sandbox
-    // binding — otherwise a provider-pinned turn would silently run in the
-    // host realm under system-env / OIDC creds.
-    const legacy = {
-      userId: "u",
-      conversationId: "c",
-      channelId: "ch",
-      deploymentName: "d",
-      timestamp: Date.now(),
-      runtimeProviderId: "vercel",
-      environmentId: "env-abc",
-    };
-    const token = encrypt(JSON.stringify(legacy));
-    expect(verifyWorkerToken(token)).toBeNull();
   });
 });

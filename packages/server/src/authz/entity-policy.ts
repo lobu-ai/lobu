@@ -26,7 +26,7 @@
  * high-volume provenance plumbing, not collaboration edits; gating them would
  * flood approvals. Any new user-facing entity write path MUST call this module.
  */
-import { type DbClient, getDb, pgBigintArray, pgTextArray } from "../db/client";
+import { type DbClient, getDb, pgTextArray } from "../db/client";
 import { loadCallerActionAllowlists } from "./caller-action-allowlist";
 import {
 	type ConditionOutcome,
@@ -52,8 +52,9 @@ import {
 	type PolicyCodeRequest,
 	type PolicyCodeResult,
 } from "./policy-code";
-import { parsePolicyConditions, policyConditionsKey, type StoredPolicyConditions } from "./policy-conditions";
+import { parsePolicyConditions, policyConditionsKey, readsTarget, type StoredPolicyConditions, TARGET_FIELD } from "./policy-conditions";
 import { parsePolicyToolPatterns, type PolicyHook } from "./policy-hooks";
+import { resolveCallTarget } from "../operations/review-target";
 import { resolveEntityCreator } from "../utils/resolve-entity-creator";
 import {
 	WRITE_ACTION_MANIFEST,
@@ -403,23 +404,15 @@ export function defaultEntityApprovalPolicy(
 }
 
 /**
- * Who is performing this mutation, for policy purposes. Precedence is DELIBERATE
- * and security-relevant: a real agent run (trusted `agentId` on the context) is
- * classified as an agent EVEN IF the request also carries a `automation_source`.
- * `automation_source` is a caller-supplied arg (attribution, e.g. for card labels);
- * letting it override the trusted agent identity would let an agent escape its
- * own per-principal policy by tagging its write as an automation's. A genuine automation
- * promotion runs with no agentId, so it still classifies as an automation. A real
- * user session (userId, no agentId) is a human; everything else is an agent.
+ * Who is performing this mutation once any Automation has been ruled out: an
+ * agent run is an agent even with a user in context, a user session is a human,
+ * and everything else is an agent.
  */
 export function classifyMutationPrincipal(args: {
 	userId?: string | null;
 	agentId?: string | null;
-	automationSource?: unknown;
 }): EntityPolicyPrincipalKind {
-	// Trusted agent identity wins over the caller-supplied automation tag.
 	if (args.agentId) return "agent";
-	if (args.automationSource) return "automation";
 	if (args.userId) return "user";
 	return "agent";
 }
@@ -711,14 +704,9 @@ function principalSpecificity(row: EntityApprovalPolicyRow): number {
 	return row.principal_id !== null ? 2 : row.principal_kind !== null ? 1 : 0;
 }
 
-/** Restrictive rank of a single stored mode — higher = more restrictive. */
-function modeRestrictiveness(mode: WriteEffect): number {
-	return writeEffectRank(mode);
-}
-
 /** The more restrictive effect wins within a principal's restrictions. */
 function moreRestrictive(a: WriteEffect, b: WriteEffect): WriteEffect {
-	return modeRestrictiveness(a) >= modeRestrictiveness(b) ? a : b;
+	return writeEffectRank(a) >= writeEffectRank(b) ? a : b;
 }
 
 /**
@@ -740,7 +728,7 @@ function moreRestrictive(a: WriteEffect, b: WriteEffect): WriteEffect {
  * (`row.effects[action]` present). A sparse override that names other actions
  * does NOT pull this action toward its class default — it simply abstains.
  */
-function foldEffectForAction(
+function foldEffectForDecision(
 	candidates: EntityApprovalPolicyRow[],
 	resourceClass: WriteResourceClass,
 	action: WriteAction,
@@ -752,15 +740,6 @@ function foldEffectForAction(
 		folded = folded === null ? stored : moreRestrictive(folded, stored);
 	}
 	return folded ?? defaultEffectFor(resourceClass, action);
-}
-
-/** Effective effect for one action (single envelope for all agent runs). */
-function foldEffectForDecision(
-	candidates: EntityApprovalPolicyRow[],
-	resourceClass: WriteResourceClass,
-	action: WriteAction,
-): WriteEffect {
-	return foldEffectForAction(candidates, resourceClass, action);
 }
 
 /**
@@ -783,7 +762,7 @@ function foldAppEffect(
 /**
  * Order candidate rows most-specific first — used ONLY to choose the delivery
  * target (which Slack channel an approval card lands in), NOT the decision. The
- * decision is a max-restrictive fold ({@link foldEffectForAction}); specificity
+ * decision is a max-restrictive fold ({@link foldEffectForDecision}); specificity
  * would let a narrow `auto` mask a broad `approval`, so it must not drive it.
  * TARGET SCOPE specificity first, then principal specificity, then id for
  * determinism.
@@ -800,51 +779,18 @@ function compareCandidates(
 }
 
 /**
- * All policy rows that could match this write, most specific first. Filters by
- * resource class (default `entity`) and by principal: a row applies when it
- * targets no principal (any), or targets this principal's kind and either no
- * specific id (any of that kind) or exactly this id.
+ * Fail closed on a bad stored value: an effect this build does not recognize or
+ * the manifest declares illegal becomes `deny`. Dropping it would fall back to
+ * the class default, which can be `auto`. An absent action stays absent: a
+ * sparse override inherits the class default.
  */
-type ActionEffectRow = { policy_id: number; action: string; effect: string };
-
-/**
- * Attach each header row's child action→effect rows in one batched query (keyed
- * by policy_id, no N+1).
- *
- * Fail-closed on a bad STORED value: when a child row exists for an action but
- * carries an effect this build can't recognize or the manifest declares illegal
- * for the class (a value a future build introduced mid-rolling-upgrade, or
- * corrupt data from manual SQL), the action is pinned to `deny` — never silently
- * dropped. Dropping would let the resolver fall back to the class default (which
- * for entity create is `auto`), reading a stored-but-unknown value as `allow`.
- * An ABSENT action (no child row at all) is different: that's a sparse override,
- * and it correctly inherits the class default.
- */
-async function attachEffects(
-	sql: DbClient,
-	rows: EntityApprovalPolicyRow[],
-): Promise<EntityApprovalPolicyRow[]> {
-	for (const row of rows) row.effects = {};
-	if (rows.length === 0) return rows;
-	const byId = new Map(rows.map((r) => [Number(r.id), r]));
-	const ids = rows.map((r) => Number(r.id));
-	const effects = await sql<ActionEffectRow>`
-    SELECT policy_id, action, effect
-    FROM write_policy_action_effects
-    WHERE policy_id = ANY(${pgBigintArray(ids)})
-  `;
-	for (const e of effects) {
-		const row = byId.get(Number(e.policy_id));
-		if (!row || !isWriteAction(e.action)) continue;
-		row.effects[e.action] = normalizeStoredEffect(row.resource_class, e.action, e.effect);
-	}
-	return rows;
-}
-
-/** Unknown/illegal stored effects deny; absent actions remain sparse overrides. */
-function normalizeStoredEffect(resourceClass: string, action: WriteAction, effect: unknown): WriteEffect {
-	return isWriteEffect(effect) && isLegalActionEffect(normalizeResourceClass(resourceClass), action, effect)
-		? effect : "deny";
+function normalizeStoredEffects(row: EntityApprovalPolicyRow): EntityApprovalPolicyRow {
+	const resourceClass = normalizeResourceClass(row.resource_class);
+	row.effects = Object.fromEntries(Object.entries(row.effects)
+		.filter(([action]) => isWriteAction(action))
+		.map(([action, effect]) => [action,
+			isWriteEffect(effect) && isLegalActionEffect(resourceClass, action as WriteAction, effect) ? effect : "deny"]));
+	return row;
 }
 
 function isWriteAction(value: unknown): value is WriteAction {
@@ -863,6 +809,12 @@ function isWriteAction(value: unknown): value is WriteAction {
 	);
 }
 
+/**
+ * All policy rows that could match this write, most specific first. Filters by
+ * resource class (default `entity`) and by principal: a row applies when it
+ * targets no principal (any), or targets this principal's kind and either no
+ * specific id (any of that kind) or exactly this id.
+ */
 async function loadCandidatePolicies(args: {
 	organizationId: string;
 	resourceClass?: WriteResourceClass;
@@ -896,8 +848,10 @@ async function loadCandidatePolicies(args: {
        operation_key, connector_key, connection_id, operation_category, target_agent_id, entity_type_slug, field_path, entity_id,
        kind, note, audience, condition, hook, to_jsonb(tool_patterns) AS tool_patterns,
        approval_connection_id, approval_channel_id, approval_team_id,
-       approval_channel_name
-    FROM write_approval_policies
+       approval_channel_name,
+       COALESCE((SELECT jsonb_object_agg(e.action, e.effect)
+         FROM write_policy_action_effects e WHERE e.policy_id = p.id), '{}'::jsonb) AS effects
+    FROM write_approval_policies p
     WHERE organization_id = ${args.organizationId}
       AND resource_class = ${resourceClass} AND hook = 'operation'
       AND (
@@ -918,9 +872,7 @@ async function loadCandidatePolicies(args: {
       AND (${args.allEntityScopes === true} OR entity_type_slug IS NULL OR entity_type_slug = ${args.entityTypeSlug ?? null})
       AND (${args.allEntityScopes === true} OR entity_id IS NULL OR entity_id = ${args.entityId ?? null})
   `;
-	const list = [...rows];
-	await attachEffects(sql, list);
-	return list.sort(compareCandidates);
+	return rows.map(normalizeStoredEffects).sort(compareCandidates);
 }
 
 function pickPolicy(
@@ -1216,12 +1168,7 @@ export async function listEntityApprovalPolicies(
       id ASC
   `;
 	// Read headers and effects in one snapshot: a concurrent replacement cannot mix versions.
-	return rows.map(row => {
-		row.effects = Object.fromEntries(Object.entries(row.effects)
-			.filter(([action]) => isWriteAction(action))
-			.map(([action, effect]) => [action, normalizeStoredEffect(row.resource_class, action as WriteAction, effect)]));
-		return rowToPolicy(row);
-	});
+	return rows.map((row) => rowToPolicy(normalizeStoredEffects(row)));
 }
 
 /**
@@ -1240,7 +1187,7 @@ function actionEffectSetForInput(
 	// Raw effects map wins when provided (the agent Permissions path). Persist ONLY
 	// the actions the caller named — this is a SPARSE override, so an omitted action
 	// must NOT get an explicit row that pins it to the class default. A stored row
-	// stops the action from abstaining (see foldEffectForAction), which would freeze
+	// stops the action from abstaining (see foldEffectForDecision), which would freeze
 	// it against later attended/blanket changes. Only actions THIS CLASS governs.
 	if (input.effects) {
 		const governed = new Set(WRITE_ACTION_MANIFEST[resourceClass].actions);
@@ -1377,7 +1324,7 @@ export async function upsertEntityApprovalPolicy(
 	const scope = policyScope({
 		...input,
 		condition: input.condition == null ? null : parsePolicyConditions(input.condition, "when", {
-			code: input.resourceClass === "connector_action" && (input.hook ?? "operation") === "operation",
+			onAction: input.resourceClass === "connector_action" && (input.hook ?? "operation") === "operation",
 		}),
 	});
 	const { note } = validatePolicyKindAndNote({ ...input, resourceClass: scope.resource_class });
@@ -1505,16 +1452,25 @@ export async function resolveConnectorPolicy(
 		listEntityApprovalPolicies(args.organizationId, "connector_action", args.sql),
 		args.skipCallerAllowlists ? [] : loadCallerActionAllowlists(args.organizationId, args.actor, args.appPrincipalId, args.sql),
 	]);
-	const evaluation = { ...args, policies, allowlists };
+	const usesCode = !!args.code && args.code.mode !== "replay" && policies.some(hasCodeCondition);
+	// Discovery has no input, so there a condition on the target is unknown like any other.
+	const target = args.input && args.connectionId !== null && (usesCode || policies.some((rule) => readsTarget(rule.condition)))
+		? await resolveCallTarget(args.sql ?? getDb(), args.operation.connector_key,
+			{ organizationId: args.organizationId, connectionId: args.connectionId,
+				inputSchema: args.operation.input_schema, input: args.input })
+		: null;
+	// The looked-up target always replaces one a caller wrote into its input.
+	const input = args.input && { ...args.input, [TARGET_FIELD]: target ?? undefined };
+	const evaluation = { ...args, input, policies, allowlists };
 	// Classify and code conditions first: which rules hold decides whether the audience matters.
 	const lookup = args.classify;
 	const code = args.code;
 	// A code condition's facts (its conversation is a query) are read only when
 	// deciding fresh and some rule has one.
-	const facts = code && code.mode !== "replay" && policies.some(hasCodeCondition) ? await code.facts() : null;
+	const facts = code && usesCode ? { ...(await code.facts()), target } : null;
 	const known = code ? knownCodeResult(code, facts) : null;
 	const answer = (): NonNullable<Parameters<typeof evaluateConnectorPolicy>[0]["classified"]> => {
-		const classified = lookup && classifiedFrom(lookup.results, args.input);
+		const classified = lookup && classifiedFrom(lookup.results, input);
 		return (rule, index, condition) =>
 			"code" in condition
 				? codeOutcome(known?.(rule, index, condition))
@@ -1548,7 +1504,7 @@ export async function resolveConnectorPolicy(
 			// A claim holds the run's lock: never run code under it. The caller evaluates outside and claims again.
 			if (wantedCode.length > 0 && code!.mode === "claim") code!.sendBack!();
 			const [classifiedResults, codeResults] = await Promise.all([
-				wanted.length > 0 ? classifyPolicyConditions(args.organizationId, wanted, args.input!) : [],
+				wanted.length > 0 ? classifyPolicyConditions(args.organizationId, wanted, input!) : [],
 				wantedCode.length > 0 ? code!.evaluate!(wantedCode, facts!) : [],
 			]);
 			lookup?.results.push(...classifiedResults);

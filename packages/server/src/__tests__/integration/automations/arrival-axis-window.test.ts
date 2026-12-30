@@ -39,7 +39,7 @@ import { materializeDueAutomationRuns } from '../../../automations/automation';
 import type { DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
 import { insertEvent } from '../../../utils/insert-event';
-import { automationArrivalSettleMs } from '../../../utils/window-utils';
+import { automationArrivalSettleMs, readArrivalHorizon } from '../../../utils/window-utils';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -375,6 +375,40 @@ describe('Automation windows on the arrival axis', () => {
 
 });
 
+it('keeps the arrival horizon past an idle listener while notifications wake it', async () => {
+  const db = getTestDb();
+  const sql = db as unknown as DbClient;
+  const listener = await db.reserve();
+  try {
+    await listener`LISTEN arrival_window_probe`;
+    // Separate the listener's last statement from the lower bound, and the
+    // bound from the first sender, beyond the clock's millisecond rounding.
+    await db`SELECT pg_sleep(0.02)`;
+    const floor = await readArrivalHorizon(sql);
+    await db`SELECT pg_sleep(0.02)`;
+
+    // The listener's internal transaction is visible only during delivery.
+    // Use separate commits so the notifications cannot be folded together.
+    const send = async () => {
+      for (let i = 0; i < 500; i++) {
+        await db`SELECT pg_notify('arrival_window_probe', repeat('x', 3000))`;
+      }
+    };
+    const sample = async () => {
+      let earliest = Infinity;
+      for (let i = 0; i < 500; i++) {
+        earliest = Math.min(earliest, (await readArrivalHorizon(sql)).getTime());
+      }
+      return earliest;
+    };
+    const [, earliest] = await Promise.all([send(), sample()]);
+    expect(earliest).toBeGreaterThanOrEqual(floor.getTime());
+  } finally {
+    await listener`UNLISTEN arrival_window_probe`;
+    listener.release();
+  }
+});
+
 describe('an Automation window and a writer still open across it', () => {
   let orgId: string;
   let entityId: number;
@@ -494,6 +528,32 @@ describe('an Automation window and a writer still open across it', () => {
     const second = await claim();
     expect(second.context.content.map((r) => r.id)).toContain(rowId);
     await complete(second);
+  });
+
+  it('does not end at the last statement of a listener that a notification wakes', async () => {
+    const db = getTestDb();
+    const { unlisten } = await db.listen('arrival_axis_wake', () => {});
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      const readFrom = Date.now();
+      let reading = true;
+      const notifying = (async () => {
+        while (reading) await db.notify('arrival_axis_wake', '');
+      })();
+      let oldest = readFrom;
+      try {
+        // Each read has a few percent chance of seeing the listener mid-wake.
+        for (let read = 0; read < 1_500; read++) {
+          oldest = Math.min(oldest, (await readArrivalHorizon(db as unknown as DbClient)).getTime());
+        }
+      } finally {
+        reading = false;
+        await notifying;
+      }
+      expect(readFrom - oldest).toBeLessThan(1_000);
+    } finally {
+      await unlisten();
+    }
   });
 });
 

@@ -807,14 +807,9 @@ export function buildColumnList(
       if (c.expr) {
         // `$COL$` marks every reference to the source column, so an expression
         // may use it more than once (the redaction CASE reads `config` three
-        // times). Legacy expressions with no marker keep the old semantics:
-        // alias-prefix the leading identifier.
+        // times).
         const ref = alias ? `${alias}."${c.name}"` : `"${c.name}"`;
-        let prefixed = c.expr.includes(COLUMN_REF)
-          ? c.expr.split(COLUMN_REF).join(ref)
-          : alias
-            ? c.expr.replace(/^(\w+)/, `${alias}.$1`)
-            : c.expr;
+        let prefixed = c.expr.split(COLUMN_REF).join(ref);
         // `$ROW$` qualifies SIBLING columns of the same row, so an expression
         // can branch on another column (the events `payload_data` CASE reads
         // `semantic_type`/`origin_type`).
@@ -842,10 +837,6 @@ export function buildColumnList(
     .join(', ');
 }
 
-/**
- * Validate that SQL only references allowed tables and columns.
- * E200 = unknown table, E201 = unknown column.
- */
 /**
  * Output-column aliases of the query's top-level SELECT. `ORDER BY`/`GROUP BY`
  * may reference these (valid SQL), but the schema validator treats them as
@@ -903,6 +894,10 @@ export function formatUnknownTablesError(
   );
 }
 
+/**
+ * Validate that SQL only references allowed tables and columns.
+ * E200 = unknown table, E201 = unknown column.
+ */
 export function validateTableQuery(
   sql: string,
   safeColumns: Map<string, ColumnDef[]> = SAFE_COLUMN_DEFS,

@@ -99,6 +99,22 @@ describe('PostgresConnector.sync (keyset incremental, real DB)', () => {
     }
   });
 
+  it.each(['int4', 'int8', 'numeric'])('does not read an %s cursor as the date of the row', async (type) => {
+    const before = Date.now();
+    const query = `SELECT id::${type} AS id, email FROM pgc_it`;
+    const { events } = await run({ query, cursor_column: 'id' }, null);
+    expect(events).toHaveLength(3);
+    for (const event of events) {
+      expect(event.occurred_at.getTime()).toBeGreaterThanOrEqual(before);
+      expect(event.occurred_at.getTime()).toBeLessThanOrEqual(Date.now());
+    }
+    // A cursor that is a date, and a mapped column, still date the row.
+    const dated = await run({}, null);
+    expect(dated.events[0].occurred_at.toISOString()).toBe('2026-01-01T10:00:00.000Z');
+    const mapped = await run({ cursor_column: 'id', mapping: { occurred_at: 'created_at' } }, null);
+    expect(mapped.events[2].occurred_at.toISOString()).toBe('2026-01-02T10:00:00.000Z');
+  });
+
   it('accepts ISO checkpoints written by the previous connector version', async () => {
     const result = await run({}, { last_cursor: '2026-01-01T10:00:00.000Z', last_pk: '1' });
     expect(result.events.map((event) => event.origin_id)).toEqual(['query:2', 'query:3']);

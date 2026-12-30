@@ -1,0 +1,13 @@
+diff --git a/dist/index.mjs b/dist/index.mjs
+index e2d291817ae6babb9b35b48fb024040c46333f84..d7d0bc3935ecee0401fda3cfaf29ef1db6af0589 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -238,7 +238,7 @@ async function getMssqlSchema(db) {
+ }
+ async function schemaSearchPath(db, dbType) {
+ 	if (dbType === "postgres") return (await sql`
+-			SELECT pg_catalog.current_schemas(true)::text[] AS schemas
++			SELECT pg_catalog.to_json(pg_catalog.current_schemas(true)) AS schemas
+ 		`.execute(db.withoutPlugins())).rows[0]?.schemas ?? [];
+ 	if (dbType === "mssql") return [await getMssqlSchema(db), "dbo"];
+ }

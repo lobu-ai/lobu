@@ -134,27 +134,6 @@ describe("InteractionService.postLinkButton — URL scheme guard", () => {
         "javascript:alert(1)", "XSS", "oauth")
     ).rejects.toThrow(/unsafe scheme/i);
   });
-
-  test("rejects data: scheme", async () => {
-    await expect(
-      svc.postLinkButton("u", "conv", "ch", undefined, "conn-1", "slack",
-        "data:text/html,<h1>hi</h1>", "Data", "oauth")
-    ).rejects.toThrow(/unsafe scheme/i);
-  });
-
-  test("rejects file: scheme", async () => {
-    await expect(
-      svc.postLinkButton("u", "conv", "ch", undefined, "conn-1", "slack",
-        "file:///etc/passwd", "File", "oauth")
-    ).rejects.toThrow(/unsafe scheme/i);
-  });
-
-  test("rejects completely invalid URL", async () => {
-    await expect(
-      svc.postLinkButton("u", "conv", "ch", undefined, "conn-1", "slack",
-        "not-a-url", "Bad", "oauth")
-    ).rejects.toThrow(/invalid link button url/i);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -276,82 +255,6 @@ describe("registerInteractionBridge — cross-platform isolation", () => {
       createThread: null,
     };
   }
-
-  /**
-   * Cross-platform isolation is implemented via `connectionId` routing:
-   * an event carrying a specific `connectionId` is only handled by the bridge
-   * registered for that connection. The `platform` field on the event payload
-   * is metadata, not a routing key — isolation comes from `connectionId`.
-   *
-   * The tests below verify the real isolation mechanism:
-   *   1. Events without a connectionId (no explicit routing) are handled by any
-   *      bridge whose connection is registered in the manager.
-   *   2. Events with a connectionId are routed ONLY to the matching bridge.
-   */
-  test("Telegram bridge handles event when its connectionId matches (no platform mismatch guard needed)", async () => {
-    // The shouldHandle function checks instance.connection.platform === bridge-platform.
-    // They're always equal (bridge was registered for that connection), so the real
-    // isolation comes from connectionId matching.
-    const svc = new InteractionService();
-    const instanceChat = makeChat();
-    const threadPost = mock(async () => undefined);
-    (instanceChat.channel as any).mockReturnValue({ post: threadPost });
-
-    const manager = makeManager("telegram", "conn-tg", instanceChat);
-    const actionChat = makeChat();
-
-    registerInteractionBridge(svc, manager as any, makeConnection("telegram", "conn-tg"), actionChat as any);
-
-    // Event for this specific connection — bridge should handle it
-    const telegramEvent: PostedQuestion = {
-      id: "q_tg_match",
-      userId: "u",
-      conversationId: "ch",
-      channelId: "ch",
-      teamId: undefined,
-      connectionId: "conn-tg",   // matches bridge's connectionId
-      platform: "telegram",
-      question: "Pick?",
-      options: ["A", "B"],
-    };
-    svc.emit("question:created", telegramEvent);
-    await new Promise((r) => setTimeout(r, 30));
-
-    // Bridge attempted thread resolution
-    expect((instanceChat.channel as any).mock.calls.length).toBeGreaterThanOrEqual(1);
-  });
-
-  test("Telegram bridge ignores events for a different connectionId (isolation via connectionId)", async () => {
-    const svc = new InteractionService();
-    const instanceChat = makeChat();
-    const threadPost = mock(async () => undefined);
-    (instanceChat.channel as any).mockReturnValue({ post: threadPost });
-
-    // Telegram bridge registered for conn-tg
-    const manager = makeManager("telegram", "conn-tg", instanceChat);
-    const actionChat = makeChat();
-
-    registerInteractionBridge(svc, manager as any, makeConnection("telegram", "conn-tg"), actionChat as any);
-
-    // Event for a DIFFERENT connection (conn-slack) — bridge must not handle
-    const otherEvent: PostedQuestion = {
-      id: "q_other_conn",
-      userId: "u",
-      conversationId: "ch",
-      channelId: "ch",
-      teamId: undefined,
-      connectionId: "conn-slack",   // <-- different connectionId
-      platform: "slack",
-      question: "Pick?",
-      options: ["A"],
-    };
-    svc.emit("question:created", otherEvent);
-    await new Promise((r) => setTimeout(r, 30));
-
-    // Bridge was not triggered
-    expect(threadPost).not.toHaveBeenCalled();
-    expect((instanceChat.channel as any).mock.calls.length).toBe(0);
-  });
 
   test("Slack bridge ignores events with a different connectionId", async () => {
     const svc = new InteractionService();

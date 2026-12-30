@@ -18,6 +18,7 @@
  * Only `active` automations and non-deleted connections count — an archived
  * automation or deleted connection must not keep an org in scope.
  */
+import { openWorkspaces } from '../auth/sso/access';
 import type { DbClient } from '../db/client';
 
 export async function resolveDeviceClaimableOrgs(
@@ -42,7 +43,10 @@ export async function resolveDeviceClaimableOrgs(
     .map((r) => r.organization_id)
     .filter((id): id is string => typeof id === 'string' && id.length > 0);
 
-  return Array.from(new Set([...params.baseOrgIds, ...pinnedOrgIds]));
+  return openWorkspaces(
+    params.ownerUserId,
+    Array.from(new Set([...params.baseOrgIds, ...pinnedOrgIds]))
+  );
 }
 
 /**

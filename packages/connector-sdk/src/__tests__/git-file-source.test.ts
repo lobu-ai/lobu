@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import nodeFs from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -236,56 +237,7 @@ describe('GitSnapshot immutability', () => {
   });
 });
 
-describe('GitFileSource hides .git from the connector', () => {
-  let cacheRoot: string;
-  let originalWorkspaceDir: string | undefined;
-
-  beforeEach(async () => {
-    cacheRoot = await mkdtemp(join(tmpdir(), 'lobu-git-hide-'));
-    originalWorkspaceDir = process.env.WORKSPACE_DIR;
-    process.env.WORKSPACE_DIR = cacheRoot;
-  });
-
-  afterEach(async () => {
-    if (originalWorkspaceDir === undefined) delete process.env.WORKSPACE_DIR;
-    else process.env.WORKSPACE_DIR = originalWorkspaceDir;
-    await rm(cacheRoot, { recursive: true, force: true });
-  });
-
-  test('walkFiles + readFile do not expose .git internals', async () => {
-    // Build a tiny clone-shaped fixture on disk, then construct the snapshot
-    // directly so we exercise the exclude predicate without a real fetch().
-    const uri = 'git+https://example.invalid/test/exclude.git@main';
-    const { createHash } = await import('node:crypto');
-    const hash = createHash('sha256').update(uri).digest('hex').slice(0, 32);
-    const workdir = join(cacheRoot, '.lobu-cache', 'sources', hash, 'snapshot');
-    await mkdir(workdir, { recursive: true });
-    await git.init({ fs: nodeFs, dir: workdir, defaultBranch: 'main' });
-    await writeFile(join(workdir, 'a.json'), '{"x":1}');
-    await git.add({ fs: nodeFs, dir: workdir, filepath: 'a.json' });
-    await git.commit({
-      fs: nodeFs,
-      dir: workdir,
-      message: 'init',
-      author: { name: 't', email: 't@e.com' },
-    });
-
-    // The snapshot constructed by GitFileSource.fetch() uses
-    // `exclude: isGitInternalPath`. Mirror that here:
-    const snap = new DirectorySnapshot(workdir, 'whatever', {
-      exclude: (rel) => rel === '.git' || rel.startsWith('.git/'),
-    });
-
-    const found: string[] = [];
-    for await (const rel of snap.walkFiles('**')) found.push(rel);
-    expect(found.some((p) => p === '.git' || p.startsWith('.git/'))).toBe(false);
-    expect(found).toContain('a.json');
-
-    await expect(snap.readText('.git/HEAD')).rejects.toThrow(/excluded/i);
-  });
-});
-
-describe('GitFileSource redirect downgrade protection', () => {
+describe('GitFileSource against an https server', () => {
   let cacheRoot: string;
   let originalWorkspaceDir: string | undefined;
   let originalTlsReject: string | undefined;
@@ -307,6 +259,65 @@ describe('GitFileSource redirect downgrade protection', () => {
     if (originalTlsReject === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
     else process.env.NODE_TLS_REJECT_UNAUTHORIZED = originalTlsReject;
     await rm(cacheRoot, { recursive: true, force: true });
+  });
+
+  test('a later fetch() returns the new tip of the branch', async () => {
+    const repo = join(cacheRoot, 'upstream');
+    const upstream = (...args: string[]) =>
+      execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@e.com', ...args]);
+    await mkdir(repo);
+    upstream('init', '-q', '-b', 'main');
+    const publish = async (content: string) => {
+      await writeFile(join(repo, 'a.json'), content);
+      upstream('add', 'a.json');
+      upstream('commit', '-q', '-m', content);
+    };
+    await publish('v1');
+
+    const server = createHttpsServer({ cert: TEST_TLS_CERT, key: TEST_TLS_KEY }, (req, res) => {
+      const [path, query = ''] = (req.url ?? '').split('?');
+      const cgi = spawn('git', ['http-backend'], {
+        env: {
+          ...process.env,
+          GIT_PROJECT_ROOT: cacheRoot,
+          GIT_HTTP_EXPORT_ALL: '1',
+          PATH_INFO: path,
+          QUERY_STRING: query,
+          REQUEST_METHOD: req.method,
+          CONTENT_TYPE: req.headers['content-type'] ?? '',
+          HTTP_CONTENT_ENCODING: req.headers['content-encoding']?.toString() ?? '',
+        },
+      });
+      req.pipe(cgi.stdin);
+      const chunks: Buffer[] = [];
+      cgi.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+      cgi.on('close', () => {
+        const output = Buffer.concat(chunks);
+        const headerEnd = output.indexOf('\r\n\r\n');
+        for (const line of output.subarray(0, headerEnd).toString().split('\r\n')) {
+          const [name, value] = line.split(': ');
+          if (name && value && name !== 'Status') res.setHeader(name, value);
+        }
+        res.end(output.subarray(headerEnd + 4));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const source = new GitFileSource(`git+https://127.0.0.1:${port}/upstream@main`);
+      const first = await source.fetch();
+      expect(await first.readText('a.json')).toBe('v1');
+      await expect(first.readText('.git/HEAD')).rejects.toThrow(/excluded/i);
+
+      for (const content of ['v2', 'v3']) {
+        await publish(content);
+        const next = await source.fetch();
+        expect(await next.readText('a.json')).toBe(content);
+      }
+      expect((await source.diffSinceRef(first.ref)).modified).toEqual(['a.json']);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 
   test('rejects fetch() when an https endpoint 302s to http', async () => {

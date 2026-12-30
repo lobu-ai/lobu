@@ -11,13 +11,14 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { contentHash } from "@lobu/core/contracts/tools/view-content-hash";
-import { computeDiff, type RemoteSnapshot } from "../diff.js";
+import { computeDiff } from "../diff.js";
 import {
   type DesiredState,
   type DesiredView,
   loadDesiredStateFromConfig,
 } from "../desired-state.js";
 import { ApplyClient } from "../client.js";
+import { emptyRemote, emptyState } from "./fixtures.js";
 
 const tempDirs: string[] = [];
 
@@ -76,22 +77,6 @@ function desiredView(key: string, hash: string): DesiredView {
     attach: [],
     params: {},
     actions: {},
-  };
-}
-
-function emptyRemote(): RemoteSnapshot {
-  return {
-    agents: [],
-    agentSettings: new Map(),
-    entityTypes: [],
-    relationshipTypes: [],
-    automations: [],
-    connectorDefinitions: [],
-    authProfiles: [],
-    connections: [],
-    feedsByConnectionId: new Map(),
-    inferenceProviders: [],
-    views: [],
   };
 }
 
@@ -297,16 +282,9 @@ export default function Board() { return LABEL; }
 
 describe("view diff rows", () => {
   function stateWithViews(views: DesiredView[]): DesiredState {
-    return {
-      agents: [],
-      prune: false,
-      memorySchema: { entityTypes: [], relationshipTypes: [] },
-      automations: [],
-      connectors: { definitions: [], authProfiles: [], connections: [] },
+    return emptyState({
       views,
-      providers: [],
-      requiredSecrets: [],
-    };
+    });
   }
 
   test("create / update / noop key on the file hash", () => {

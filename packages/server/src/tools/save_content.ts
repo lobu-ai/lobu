@@ -18,7 +18,7 @@ import {
   UnlinkedEntityNameSchema,
 } from '@lobu/core/contracts/tools/save-memory';
 import { isReservedMetadataKey } from '@lobu/core/reserved';
-import { Type } from '@sinclair/typebox';
+import { type Static, Type } from '@sinclair/typebox';
 import { resolveAutomationAttribution } from '../automations/automation-source';
 import { hasRequiredMcpScope } from '../auth/tool-access';
 import { resolvePersonalMemoryResource } from '../authz/personal-memory';
@@ -78,27 +78,6 @@ export const SAVE_MEMORY_RENDER_PAYLOAD_KEYS = [
   'attachments',
   'source_url',
 ] as const;
-
-/**
- * True when a Postgres error is the unique-violation (23505) on the partial
- * index that guards "at most one event supersedes a given target". The loser
- * of a concurrent-supersede race hits this; postgres.js exposes the SQLSTATE
- * on `code` and the index name on `constraint`/`constraint_name`.
- */
-function isSupersededByUniqueViolation(error: unknown): boolean {
-  const err = error as {
-    code?: unknown;
-    constraint?: unknown;
-    constraint_name?: unknown;
-    message?: unknown;
-  };
-  if (err?.code !== '23505') return false;
-  return (
-    err.constraint === 'idx_events_superseded_by' ||
-    err.constraint_name === 'idx_events_superseded_by' ||
-    (typeof err.message === 'string' && err.message.includes('idx_events_superseded_by'))
-  );
-}
 
 async function findIdempotentEvent(
   sql: DbClient,
@@ -162,14 +141,23 @@ export const SaveContentResultSchema = Type.Object({
   created_at: Type.String(),
   supersedes_event_id: Type.Optional(Type.Integer()),
   view_url: Type.Optional(Type.String()),
+  // When the row was committed. An exact read by id works from this instant,
+  // whatever the state of the semantic index below.
   durable_at: Type.String(),
+  // Probed at save time: 'completed' when a current-model embedding already
+  // exists, 'pending' while the async backfill still has to produce one (semantic
+  // search may miss the content until then), 'not_applicable' when there is no
+  // text to embed or the row is run bookkeeping.
   indexing_status: Type.Union([
     Type.Literal('pending'),
     Type.Literal('completed'),
     Type.Literal('not_applicable'),
   ]),
+  /** Convenience mirror of `indexing_status === 'completed'`. */
   searchable: Type.Boolean(),
+  /** True only for the call that appended the event; false on an idempotent replay. */
   created: Type.Boolean(),
+  /** Metadata on the durable event (the original metadata on an idempotent replay). */
   metadata: Type.Record(Type.String(), Type.Unknown()),
   exact_read: Type.Object({
     method: Type.Literal('client.knowledge.read'),
@@ -182,44 +170,7 @@ export const SaveContentResultSchema = Type.Object({
   ),
 });
 
-interface SaveContentResult {
-  id: number;
-  entity_ids: number[];
-  title: string | null;
-  semantic_type: string;
-  payload_type?: 'text' | 'markdown' | 'json_template' | 'media' | 'empty';
-  payload_text?: string | null;
-  payload_data?: Record<string, unknown>;
-  payload_template?: Record<string, unknown> | null;
-  attachments?: unknown[];
-  source_url?: string | null;
-  created_at: string;
-  supersedes_event_id?: number;
-  view_url?: string;
-  /**
-   * When durable storage completed — the row is committed and readable by exact
-   * id from this instant. Distinct from semantic-index readiness below: durability
-   * is synchronous, indexing is not.
-   */
-  durable_at: string;
-  /**
-   * Semantic-index readiness for THIS content, probed at save time (not a fixed
-   * literal): 'completed' when a current-model embedding already exists (e.g. an
-   * embedding was supplied inline), 'pending' when the async embed backfill still
-   * has to produce one, 'not_applicable' when there is no text to embed or the row
-   * is run bookkeeping, so the backfill never will. While 'pending', semantic search may not yet return this
-   * content — an exact read by id always works.
-   */
-  indexing_status: 'pending' | 'completed' | 'not_applicable';
-  /** Convenience mirror of `indexing_status === 'completed'`. */
-  searchable: boolean;
-  /** True only for the call that appended the event; false on an idempotent replay. */
-  created: boolean;
-  /** Metadata on the durable event (the original metadata on an idempotent replay). */
-  metadata: Record<string, unknown>;
-  exact_read: { method: 'client.knowledge.read'; content_ids: [number] };
-  unlinked: UnlinkedEntityName[];
-}
+type SaveContentResult = Static<typeof SaveContentResultSchema>;
 
 /** Server-owned receipt of the names a save could not link. */
 const UNLINKED_ENTITY_NAMES_KEY = '_lobu_unlinked_entity_names';
@@ -516,11 +467,11 @@ async function saveContentImpl(
   if (parent && !parent.origin_id) {
     throw new ToolUserError(`Cannot reply to event ${args.parent_event_id}: source has no origin id`, 422);
   }
-  const access = inheritEventAccess(finalEntityIds, parent, predecessor);
+  const access = await inheritEventAccess(sql, ctx.organizationId, finalEntityIds, parent, predecessor);
 
   // Guidance is injected workspace-wide without a per-reader gate. A parent,
   // replacement, or explicit link must not turn restricted inputs into it.
-  if (isOrgGuidance && access.connectionId != null) {
+  if (isOrgGuidance && (access.connectionId != null || Object.keys(access.metadata).length)) {
     throw new ToolUserError('Workspace guidance cannot depend on a source connection.', 422, 'VALIDATION');
   }
   if (isOrgGuidance && access.entityIds.length > 0) {
@@ -565,6 +516,7 @@ async function saveContentImpl(
   // connector ingest out of any agent's private scope.
   const eventMetadata: Record<string, unknown> = {
     ...callerMetadata,
+    ...access.metadata,
     // Workspace edits mint a fresh origin_id. Carry the original forward
     // so document readers need no recursive lookup on each revision.
     ...(predecessor?.origin_id && (semanticType === 'content' || semanticType === 'note')
@@ -704,7 +656,7 @@ async function saveContentImpl(
       if (
         args.idempotency_key &&
         (isUniqueViolation(error, 'idx_events_org_idempotency_key') ||
-          (args.supersedes_event_id && isSupersededByUniqueViolation(error)))
+          (args.supersedes_event_id && isUniqueViolation(error, 'idx_events_superseded_by')))
       ) {
         const winner = await findIdempotentEvent(
           sql,
@@ -712,7 +664,7 @@ async function saveContentImpl(
           args.idempotency_key
         );
         if (!winner) {
-          if (args.supersedes_event_id && isSupersededByUniqueViolation(error)) {
+          if (args.supersedes_event_id && isUniqueViolation(error, 'idx_events_superseded_by')) {
             throw new ToolUserError(
               `Cannot supersede event ${args.supersedes_event_id}: already superseded by a concurrent write`,
               409
@@ -736,7 +688,7 @@ async function saveContentImpl(
         row = winner;
         inserted = false;
         persistedMetadata = winner.metadata;
-      } else if (args.supersedes_event_id && isSupersededByUniqueViolation(error)) {
+      } else if (args.supersedes_event_id && isUniqueViolation(error, 'idx_events_superseded_by')) {
         // The "already superseded?" SELECT above is non-atomic: two concurrent
         // supersedes can both pass the read. Surface the index conflict cleanly.
         throw new ToolUserError(

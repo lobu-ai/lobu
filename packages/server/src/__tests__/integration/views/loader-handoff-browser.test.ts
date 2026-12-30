@@ -3,7 +3,7 @@
  * parameter value containing an HTML comment opener plus an opening script
  * token must not break the handoff embedding. The host sends exactly one
  * opening tool-input, never replayed; the guest must mount with the exact
- * string, query with it, and invoke its action. JSON.parse-only assertions
+ * string and query with it. JSON.parse-only assertions
  * cannot catch HTML tokenization failures, so this drives real Chromium.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -15,22 +15,17 @@ import {
 	viewRuntimeScript,
 } from "../../../views/views";
 
-const EVIL_Q = "<!--<script>";
-
-const SOURCE = `import { defineView, useParams, useScope, useQuery, useAction, tool } from "@lobu/views";
+const SOURCE = `import { defineView, useParams, useScope, useQuery, tool } from "@lobu/views";
 export const view = defineView({
 	key: "probe",
 	attach: [{ record: "deal" }],
 	params: { q: { type: "string", default: "DEFAULT" } },
-	actions: { poke: { emits: "proof.poked" } },
 });
 export default function Probe() {
 	const [params] = useParams();
 	const scope = useScope();
 	const res = useQuery(tool("manage_entity", { action: "list", entity_type: scope.type, search: String(params.q) }));
-	const poke = useAction("poke");
 	void res;
-	void poke;
 	return <div data-testid="probe-state">{params.q}|{String(scope.entity ?? "")}</div>;
 }
 `;
@@ -76,7 +71,6 @@ describe("loader handoff in a real browser", () => {
 							inputs: 0,
 							echoQ: null as unknown,
 							mounted: null as unknown,
-							action: null as unknown,
 						};
 						const opening = {
 							key: "probe",
@@ -129,7 +123,6 @@ describe("loader handoff in a real browser", () => {
 									if (p.name === "manage_entity" && a.action === "list") {
 										out.echoQ = a.search;
 									}
-									if (p.name === "invoke_view_action") out.action = true;
 									send({
 										jsonrpc: "2.0",
 										id: d.id,
@@ -185,4 +178,97 @@ describe("loader handoff in a real browser", () => {
 		},
 		120000
 	);
+
+	/**
+	 * A strict host (T3 Code) relays every message through a script it injects
+	 * ahead of the loader, and stops the app once that script's document
+	 * listeners are gone: document.open() clears them, so a view swapped in that
+	 * way is treated as having navigated away. The external script and stylesheet
+	 * stand in for the native assets, which must load before the bundle runs.
+	 */
+	it("keeps the host's document guard alive and loads assets in order", async () => {
+		const guard = `<script>(function () {
+			var host = window.parent, channel = new MessageChannel(), port = channel.port1, confirmed = false;
+			document.addEventListener("host-document-check", function () { confirmed = true; }, true);
+			document.currentScript.remove();
+			port.onmessage = function (event) {
+				confirmed = false;
+				document.dispatchEvent(new Event("host-document-check"));
+				if (!confirmed) { port.postMessage("closed"); port.close(); return; }
+				var relayed = new MessageEvent("message", { data: event.data });
+				Object.defineProperty(relayed, "source", { value: host });
+				window.dispatchEvent(relayed);
+			};
+			host.postMessage("guard-ready", "*", [channel.port2]);
+		})();</script>`;
+		const guardedLoader = loaderHtml.replace("<!doctype html>", () => `<!doctype html>${guard}`);
+		const css = "data:text/css,%23root{outline-width:7px;outline-style:solid}";
+		const external = "data:text/javascript,window.assetOrder=['external']";
+		const probe =
+			"window.assetOrder.push(getComputedStyle(document.getElementById('root')).outlineWidth)";
+		const shellWithAssets = shell
+			.replace("</head>", () => `<link rel="stylesheet" href="${css}"></head>`)
+			.replace(
+				'<div id="root"></div>',
+				() => `<div id="root"></div><script src="${external}"></script><script>${probe}</script>`
+			);
+		const page = await browser.newPage();
+		try {
+			await page.setContent("<html><body></body></html>");
+			const result = await page.evaluate(
+				({ guardedLoader, shellWithAssets }) =>
+					new Promise<{ outcome: string; text?: string | null; order?: unknown; queries: number }>(
+						(resolve) => {
+							const f = document.createElement("iframe");
+							f.setAttribute("sandbox", "allow-scripts allow-same-origin");
+							let port: MessagePort | undefined;
+							let queries = 0;
+							const send = (msg: Record<string, unknown>) =>
+								port?.postMessage({ jsonrpc: "2.0", ...msg });
+							const finish = (outcome: string) =>
+								resolve({
+									outcome,
+									queries,
+									text: f.contentDocument?.querySelector('[data-testid="probe-state"]')?.textContent,
+									order: (f.contentWindow as unknown as { assetOrder?: unknown }).assetOrder,
+								});
+							setTimeout(() => finish("timeout"), 15000);
+							window.addEventListener("message", (e: MessageEvent) => {
+								if (e.source !== f.contentWindow) return;
+								if (e.data === "guard-ready") {
+									port = e.ports[0];
+									port.onmessage = () => finish("stopped by host");
+									return;
+								}
+								const d = e.data as { id?: number; method?: string };
+								if (d.method === "ui/initialize") {
+									send({ id: d.id, result: { hostContext: { theme: "light" } } });
+								} else if (d.method === "ui/notifications/initialized") {
+									send({
+										method: "ui/notifications/tool-input",
+										params: { arguments: { key: "probe", params: { q: "guarded" } } },
+									});
+								} else if (d.method === "resources/read") {
+									send({ id: d.id, result: { contents: [{ text: shellWithAssets }] } });
+								} else if (d.method === "tools/call") {
+									queries++;
+									send({ id: d.id, result: { structuredContent: {}, content: [] } });
+									// The guard answers this reply first, so a stopped app reports before this.
+									setTimeout(() => finish("running"), 250);
+								}
+							});
+							f.srcdoc = guardedLoader;
+							document.body.appendChild(f);
+						}
+					),
+				{ guardedLoader, shellWithAssets }
+			);
+			expect(result.outcome).toBe("running");
+			expect(result.queries).toBe(1);
+			expect(result.text).toBe("guarded|");
+			expect(result.order).toEqual(["external", "7px"]);
+		} finally {
+			await page.close();
+		}
+	}, 60000);
 });

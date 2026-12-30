@@ -6,9 +6,8 @@
  *                    isolated-vm sandbox. Use it for tests that have to
  *                    verify MCP wire automation (auth headers, JSON-RPC error
  *                    framing, sandbox timeouts). Surface mirrors the public
- *                    MCP tools: `searchSdk`, `searchMemory`, `saveMemory`,
- *                    `querySql`, `resolvePath`, `listOrganizations`, `runSdk`,
- *                    `querySdk`, plus a `raw()` escape hatch.
+ *                    MCP tools: `searchSdk`, `runSdk`, `querySdk`, plus a
+ *                    `raw()` escape hatch.
  *
  *   TestApiClient  — direct handler imports. Skips HTTP/sandbox; calls the
  *                    same namespace builders the sandbox exposes. Fast,
@@ -38,7 +37,6 @@ import {
   buildOrganizationsNamespace,
   buildViewsNamespace,
 } from '../../sandbox/namespaces';
-import { initWorkspaceProvider } from '../../workspace';
 import {
   addUserToOrganization,
   createTestOrganization,
@@ -46,21 +44,7 @@ import {
   type TestOrganization,
   type TestUser,
 } from './test-fixtures';
-import { mcpRequest, mcpToolsCall } from './test-helpers';
-
-/**
- * Global init the namespace handlers depend on (URL building, slug lookup).
- * The HTTP test-helpers do this lazily via `ensureWorkspaceProvider`; the
- * direct-handler client has no request lifecycle, so we trigger the init
- * the first time TestApiClient is constructed and cache the promise.
- */
-let workspaceReady: Promise<unknown> | null = null;
-function ensureWorkspaceReady(): Promise<unknown> {
-  if (!workspaceReady) {
-    workspaceReady = initWorkspaceProvider();
-  }
-  return workspaceReady;
-}
+import { ensureWorkspaceProvider, mcpRequest, mcpToolsCall, testEnv } from './test-helpers';
 
 // ── shared types ─────────────────────────────────────────────────────────
 
@@ -89,18 +73,6 @@ export interface TestClientAuth {
   actingRunId?: number;
 }
 
-const DEFAULT_TEST_ENV: Env = {
-  ENVIRONMENT: 'test',
-  DATABASE_URL: process.env.DATABASE_URL,
-  JWT_SECRET: 'test-jwt-secret-for-testing-only',
-  BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
-  MAX_CONSECUTIVE_FAILURES: '3',
-  RATE_LIMIT_ENABLED: 'false',
-  EMBEDDINGS_SERVICE_URL: process.env.EMBEDDINGS_SERVICE_URL,
-  EMBEDDINGS_SERVICE_TOKEN: process.env.EMBEDDINGS_SERVICE_TOKEN,
-  EMBEDDINGS_TIMEOUT_MS: process.env.EMBEDDINGS_TIMEOUT_MS,
-};
-
 // ── HTTP layer (MCP JSON-RPC) ───────────────────────────────────────────
 
 /**
@@ -123,28 +95,8 @@ export class TestMcpClient {
 
   // ── direct MCP tools ─────────────────────────────────────────────────
 
-  async listOrganizations(args: Record<string, unknown> = {}) {
-    return mcpToolsCall('list_organizations', args, this.opts);
-  }
-
-  async resolvePath(path: string) {
-    return mcpToolsCall('resolve_path', { path }, this.opts);
-  }
-
   async searchSdk(args: { query: string; limit?: number }) {
     return mcpToolsCall('search_sdk', args, this.opts);
-  }
-
-  async searchMemory(args: Record<string, unknown>) {
-    return mcpToolsCall('search_memory', args, this.opts);
-  }
-
-  async saveMemory(args: Record<string, unknown>) {
-    return mcpToolsCall('save_memory', args, this.opts);
-  }
-
-  async querySql(sql: string, args: Record<string, unknown> = {}) {
-    return mcpToolsCall('query_sql', { sql, ...args }, this.opts);
   }
 
   /**
@@ -218,7 +170,7 @@ export class TestApiClient {
    * Triggers workspace-provider initialization on first call (lazy, idempotent).
    */
   static async for(auth: TestClientAuth, env: Partial<Env> = {}): Promise<TestApiClient> {
-    await ensureWorkspaceReady();
+    await ensureWorkspaceProvider();
     const tokenType: TokenType = auth.tokenType ?? (auth.userId !== null ? 'oauth' : 'anonymous');
     const scopedToOrg = auth.scopedToOrg ?? true;
     const ctx: ToolContext = {
@@ -237,7 +189,7 @@ export class TestApiClient {
       actingAutomationId: auth.actingAutomationId ?? null,
       actingRunId: auth.actingRunId ?? null,
     };
-    return new TestApiClient({ ...DEFAULT_TEST_ENV, ...env }, ctx);
+    return new TestApiClient({ ...testEnv, ...env }, ctx);
   }
 
   /**
@@ -335,10 +287,6 @@ export class TestWorkspace {
 
   get member(): TestApiClient {
     return this.clients.member;
-  }
-
-  client(role: TestWorkspaceRole): TestApiClient {
-    return this.clients[role];
   }
 
   asAnonymous(): TestApiClient {

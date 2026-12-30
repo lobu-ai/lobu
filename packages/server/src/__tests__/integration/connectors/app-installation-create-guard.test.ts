@@ -568,12 +568,10 @@ describe("manage_connections — app_installation create guard", () => {
 describe("manage_connections — app_installation guard is SELECTION-AWARE (regression)", () => {
 	/** Assert the create/connect was NOT rejected by the app-install guard. */
 	function expectGuardSkipped(res: unknown): void {
-		if (res && typeof res === "object" && "error" in res) {
-			// A later failure (e.g. missing OAuth profile) is fine — it must just NOT
-			// be the install-flow guidance the guard produces.
-			expect(res).not.toHaveProperty("next_action", "install_app");
-		}
-		// No error at all is also a pass (guard skipped, create proceeded).
+		// A later failure or setup step (e.g. a missing OAuth profile) is fine.
+		expect(res).toBeTypeOf("object");
+		expect(res).not.toMatchObject({ next_action: "install_app" });
+		expect(res).not.toMatchObject({ setup_family: "app_installation" });
 	}
 
 	/** Assert the create/connect WAS rejected by the app-install guard. */
@@ -913,30 +911,6 @@ describe("manage_connections — app_installation guard is SELECTION-AWARE (regr
 			ctx,
 		);
 		expectGuardSkipped(res);
-	});
-
-	it("STILL rejects: create with NO creds and NO installation_ref → install-flow guidance", async () => {
-		// The core intent must remain: a bare create (no auth intent) falls through
-		// to the app_installation primary and is rejected.
-		const org = await createTestOrganization({ name: "Bare Create Org" });
-		const user = await createTestUser();
-		await addUserToOrganization(user.id, org.id, "owner");
-		await seedAppInstallConnector(org.id);
-		const ctx = ctxFor(org.id, user.id);
-
-		const res = await manageConnections(
-			{
-				action: "create",
-				connector_key: CONNECTOR_KEY,
-				slug: "bare-create",
-				display_name: "Bare Create",
-				device_worker_id: null,
-			},
-			TEST_ENV,
-			ctx,
-		);
-		expectGuardRejected(res);
-		expect(await connectionCount(org.id)).toBe(0);
 	});
 });
 

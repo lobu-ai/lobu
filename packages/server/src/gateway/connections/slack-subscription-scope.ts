@@ -23,19 +23,14 @@
  */
 
 import { createLogger } from "@lobu/core";
-import { getDb } from "../../db/client.js";
 import type {
   SubscriptionScopeModule,
   SubscriptionScopeResolveParams,
 } from "../channels/subscription-scope-resolver.js";
 import { stripPlatformPrefix } from "../channels/bound-channels.js";
 import { orgContext } from "../../lobu/stores/org-context.js";
-import {
-  resolveSecretValue,
-  type SecretStore,
-  SecretStoreRegistry,
-} from "../secrets/index.js";
-import { PostgresSecretStore } from "../../lobu/stores/postgres-secret-store.js";
+import { resolveSecretValue, type SecretStore } from "../secrets/index.js";
+import { loadBotTokenRef, slackSecretStore } from "./slack-bot-token.js";
 import { createSlackWebApi, type SlackWebApi } from "./slack-web.js";
 
 const logger = createLogger("slack-subscription-scope");
@@ -49,24 +44,6 @@ const logger = createLogger("slack-subscription-scope");
  */
 function isSlackWorkspaceId(id: string | null | undefined): id is string {
   return typeof id === "string" && /^T[A-Z0-9]+$/i.test(id.trim());
-}
-
-/** Load a connection's bot-token `secret://` ref (top-level or chatMetadata). */
-async function loadBotTokenRef(
-  connectionId: number,
-  organizationId: string,
-): Promise<string | null> {
-  const sql = getDb();
-  const [row] = await sql<{ bot_token_ref: string | null }>`
-    SELECT COALESCE(config->>'botToken', config->'chatMetadata'->>'botToken') AS bot_token_ref
-    FROM connections
-    WHERE id = ${connectionId}
-      AND organization_id = ${organizationId}
-      AND connector_key = 'slack'
-      AND deleted_at IS NULL
-    LIMIT 1
-  `;
-  return row?.bot_token_ref ?? null;
 }
 
 /** Injectable seam so tests drive the resolver with a stub Slack API + store. */
@@ -132,13 +109,6 @@ export async function resolveSlackSubscriptionTeam(
     );
   }
   return null;
-}
-
-/** A PG-backed secret store — Slack bot tokens are written under the default
- *  (PG) scheme, so this resolves them exactly as the gateway's store. */
-function slackSecretStore(): SecretStore {
-  const pg = new PostgresSecretStore();
-  return new SecretStoreRegistry(pg, { secret: pg });
 }
 
 /** The Slack subscription-scope module — wired with the real Slack Web API + the

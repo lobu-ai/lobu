@@ -7,12 +7,11 @@
  */
 
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import type { Hono } from "hono";
 import { Hono as HonoApp } from "hono";
 import { createAuth } from "../auth";
 import { authenticatePat, extractPatBearer } from "../auth/pat-auth";
+import { PersonalAccessTokenService } from "../auth/tokens";
 import { getDb } from "../db/client";
 import { routeFailure } from "../diagnostics";
 import { ApiPlatform } from "../gateway/api/platform";
@@ -45,6 +44,7 @@ import {
 	wireProxyEgressStores,
 } from "../gateway/proxy/proxy-manager";
 import { SecretStoreRegistry } from "../gateway/secrets/index";
+import { createTranscriptRoutes } from "../gateway/worker-dispatch/transcript-routes";
 import type { CoreServices } from "../gateway/services/core-services";
 import type { Env } from "../index";
 import { BootConfigError } from "../utils/errors";
@@ -53,6 +53,7 @@ import logger from "../utils/logger";
 import {
 	getMembershipRole,
 	getOrgBySlug,
+	resolveDefaultOrgId,
 } from "../workspace/multi-tenant";
 import { orgContext } from "./stores/org-context";
 import { PostgresSecretStore } from "./stores/postgres-secret-store";
@@ -60,38 +61,8 @@ import {
 	createPostgresAgentConfigStore,
 	createPostgresAgentConnectionStore,
 } from "./stores/postgres-stores";
-import { getErrorMessage } from "@lobu/core";
 import { resolveSession } from '../auth/resolve-session';
-import { organizationIdLiveSql } from '../workspace/deletion-state';
-
-// The caller's default workspace: their oldest live membership. Read from
-// Postgres on every call (one indexed lookup on member."userId"); a
-// per-replica cache would keep serving a workspace after its deletion was
-// requested, or after the member was removed, on every other replica.
-export async function resolveDefaultOrgId(
-	userId: string,
-): Promise<string | null> {
-	try {
-		const sql = getDb();
-		const rows = await sql`
-      SELECT m."organizationId" AS organization_id
-      FROM "member" m
-      WHERE m."userId" = ${userId}
-        AND ${sql.unsafe(organizationIdLiveSql('m."organizationId"'))}
-      ORDER BY m."createdAt" ASC
-      LIMIT 1
-    `;
-		return (rows[0]?.organization_id as string | undefined) ?? null;
-	} catch (err) {
-		// The DB may not be reachable yet at request time (e.g. boot races);
-		// callers decide how to surface it.
-		logger.warn(
-			{ err: getErrorMessage(err) },
-			"[Lobu] resolveDefaultOrgId: lookup failed",
-		);
-		throw err;
-	}
-}
+import { noteTokenHolder, ssoProviderIdOf, ssoWorkspaceOfSession, ssoWorkspaceOfToken } from '../auth/sso/access';
 
 type EmbeddedSettingsSession = {
 	userId: string;
@@ -101,6 +72,7 @@ type EmbeddedSettingsSession = {
 	name?: string;
 	settingsMode?: "admin" | "user";
 	isAdmin?: boolean;
+	ssoWorkspace?: string;
 };
 
 let gateway: any = null;
@@ -109,22 +81,6 @@ let chatInstanceManager: any = null;
 let coreServices: any = null;
 let orchestrator: any = null;
 let filteringProxyStarted = false;
-
-function ensureEmbeddedWorkerLauncher(): void {
-	const shimDir = path.resolve("scripts/runtime-shims");
-	const bunShim = path.join(shimDir, "bun");
-	if (!fs.existsSync(bunShim)) return;
-
-	const currentPath = process.env.PATH || "";
-	const pathSegments = currentPath.split(":").filter(Boolean);
-	if (!pathSegments.includes(shimDir)) {
-		process.env.PATH = [shimDir, ...pathSegments].join(":");
-		logger.info(
-			{ shimDir },
-			"[Lobu] Prepended embedded worker launcher shim to PATH",
-		);
-	}
-}
 
 function ensureEmbeddedGatewaySecrets(): void {
 	if (!process.env.ENCRYPTION_KEY) {
@@ -195,6 +151,8 @@ export function createLobuAuthBridge() {
 			}
 
 			const { user, patInfo, organizationId } = result;
+			noteTokenHolder(patInfo, (tx) => new PersonalAccessTokenService(tx).verify(bearerValue));
+			const ssoWorkspace = await ssoWorkspaceOfToken(patInfo);
 			const expiresAt =
 				patInfo.expiresAt === Number.MAX_SAFE_INTEGER
 					? new Date(Date.now() + 86_400_000)
@@ -211,6 +169,7 @@ export function createLobuAuthBridge() {
 				token: bearerValue,
 				expiresAt,
 				activeOrganizationId: organizationId,
+				...(ssoWorkspace ? { ssoProviderId: ssoProviderIdOf(ssoWorkspace) } : {}),
 			});
 			c.set("organizationId", organizationId);
 
@@ -221,8 +180,8 @@ export function createLobuAuthBridge() {
 		// 2. Better Auth path — cookie or Better-Auth bearer session-token.
 		//    Only runs when the request did NOT present an owl_pat_* bearer.
 		try {
-			const auth = await createAuth(c.env, c.req.raw);
-			const session = await resolveSession(auth, c.req.raw.headers);
+			const auth = await createAuth(c.env);
+			const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
 			if (session?.user && session.session) {
 				c.set("user", session.user);
 				c.set("session", session.session);
@@ -350,7 +309,6 @@ export async function initLobuGateway(options?: {
 		return null;
 	}
 	ensureEmbeddedGatewaySecrets();
-	ensureEmbeddedWorkerLauncher();
 	try {
 		const publicWebUrl =
 			getConfiguredPublicOrigin() ||
@@ -370,7 +328,7 @@ export async function initLobuGateway(options?: {
 		logger.info("[Lobu] Embedded worker egress proxy started");
 
 		logger.info("[Lobu] Starting embedded orchestrator");
-		orchestrator = new Orchestrator(gatewayConfig.orchestration);
+		orchestrator = new Orchestrator();
 		await orchestrator.start();
 		logger.info("[Lobu] Embedded orchestrator started");
 
@@ -399,7 +357,6 @@ export async function initLobuGateway(options?: {
 
 		coreServices = gateway.getCoreServices();
 		await orchestrator.injectCoreServices(
-			coreServices.getSecretStore(),
 			coreServices.getProviderCatalogService(),
 			coreServices.getGrantStore() ?? undefined,
 			coreServices.getAgentSettingsStore() ?? undefined,
@@ -411,41 +368,6 @@ export async function initLobuGateway(options?: {
 
 		wireProxyEgressStores(coreServices);
 		logger.info("[Lobu] Egress grant + policy stores wired into HTTP proxy");
-
-		// Wire the deployment manager's idle clock into the worker gateway so every
-		// worker-driven HTTP response (delta / status_update / ACK / terminal reply)
-		// refreshes the deployment's lastActivity. Without this the idle reaper can
-		// scale a worker running one long turn to 0 mid-turn (its lastActivity stays
-		// frozen at last dispatch). Both objects exist here; they are built
-		// separately so the wiring lives at the composition root.
-		//
-		// Claim-side recycle gate: the job router (dispatch chokepoint) consults
-		// the deployment manager's pod-local lease/fingerprint state before
-		// delivering a claimed turn, and recycles a stale worker in place. Wired
-		// here for the same reason as the tracker above — the gateway and the
-		// orchestrator are built separately.
-		//
-		// All three integrations are announced, and their absence is announced louder.
-		// Each only takes effect when a worker gateway exists, and all features are
-		// invisible when they silently do not: a missing tracker shows up as a
-		// worker killed mid-turn, and a missing recycle gate shows up as 401s an
-		// hour into a warm conversation. Neither symptom points back here, and
-		// there is no other way to answer "is the gate live on this pod?" — so
-		// the skip is logged rather than swallowed by the optional chain.
-		const workerGatewayToWire = coreServices.getWorkerGateway();
-		if (workerGatewayToWire) {
-			const deploymentManager = orchestrator.getDeploymentManager();
-			workerGatewayToWire.setDeploymentActivityTracker(
-				deploymentManager,
-			);
-			logger.info(
-				"[Lobu] Worker idle-clock tracker wired; readiness watchdog awaiting HTTP listener startup",
-			);
-		} else {
-			logger.warn(
-				"[Lobu] No worker gateway on this pod — the readiness watchdog and idle-clock tracker are inactive; workers can be reported ready before connecting",
-			);
-		}
 
 		// Initialize Chat SDK connection manager for platform connections
 		chatInstanceManager = new ChatInstanceManager();
@@ -502,7 +424,9 @@ export async function initLobuGateway(options?: {
 				.split(",")
 				.map((s) => s.trim())
 				.filter(Boolean);
-			const platformAdmin = adminIds.includes(user.id);
+			// Company sign-in speaks for one workspace, never for the deployment.
+			const ssoWorkspace = ssoWorkspaceOfSession(session);
+			const platformAdmin = !ssoWorkspace && adminIds.includes(user.id);
 
 			return {
 				userId: user.id,
@@ -515,14 +439,9 @@ export async function initLobuGateway(options?: {
 				name: user.name,
 				settingsMode: platformAdmin ? "admin" : "user",
 				isAdmin: platformAdmin,
+				...(ssoWorkspace ? { ssoWorkspace } : {}),
 			};
 		};
-
-		const workerGateway = coreServices.getWorkerGateway();
-		logger.info(
-			{ hasWorkerGateway: !!workerGateway, hasGetApp: !!workerGateway?.getApp },
-			"[Lobu] Worker gateway check",
-		);
 
 		// Prime the bundled app-installation methods so the org-less gateway wiring
 		// (app-webhook provider registration in createGatewayApp) can read each
@@ -545,7 +464,6 @@ export async function initLobuGateway(options?: {
 
 		const rawLobuApp = createGatewayApp({
 			secretProxy: coreServices.getSecretProxy(),
-			workerGateway,
 			mcpProxy: coreServices.getMcpProxy(),
 			interactionService: coreServices.getInteractionService(),
 			platformRegistry: gateway.getPlatformRegistry(),
@@ -554,9 +472,6 @@ export async function initLobuGateway(options?: {
 			authProvider,
 			bundledIntegrationConnectors,
 		});
-
-		// Mount worker gateway routes before wrapping in lobuApp (createGatewayApp
-		// doesn't include these — they're only mounted in the standalone CLI gateway)
 
 		// Embedded Lobu auth routes need the Lobu Better Auth session, but they are mounted
 		// outside the main app's auth middleware. Hydrate the shared user/session context here.
@@ -568,11 +483,8 @@ export async function initLobuGateway(options?: {
 		// createLobuOrgContextMiddleware for the precedence + membership invariant.
 		lobuApp.use("*", createLobuOrgContextMiddleware());
 
-		// Worker gateway routes must be mounted first (before rawLobuApp's catch-all)
-		if (workerGateway?.getApp) {
-			lobuApp.route("/worker", workerGateway.getApp());
-			logger.info("[Lobu] Worker gateway routes mounted at /lobu/worker/*");
-		}
+		// Before rawLobuApp, which carries its own app-wide middleware.
+		lobuApp.route("/worker/transcript", createTranscriptRoutes());
 		lobuApp.route("/", rawLobuApp);
 
 		logger.info("[Lobu] Embedded gateway initialized");

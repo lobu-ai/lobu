@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { decrypt, encrypt } from "../utils/encryption";
+import {
+  __resetEncryptionKeyCacheForTests,
+  decrypt,
+  encrypt,
+} from "../utils/encryption";
 
 // Regression coverage for ENCRYPTION_KEY parsing: `Buffer.from(x, "base64")`
 // silently drops invalid characters, so a typo'd key could yield a short or
@@ -9,6 +13,7 @@ describe("ENCRYPTION_KEY validation", () => {
 
   beforeEach(() => {
     originalKey = process.env.ENCRYPTION_KEY;
+    __resetEncryptionKeyCacheForTests();
   });
 
   afterEach(() => {
@@ -17,6 +22,7 @@ describe("ENCRYPTION_KEY validation", () => {
     } else {
       delete process.env.ENCRYPTION_KEY;
     }
+    __resetEncryptionKeyCacheForTests();
   });
 
   test("non-base64, non-hex junk key throws", () => {

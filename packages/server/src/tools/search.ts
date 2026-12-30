@@ -19,15 +19,16 @@ import {
   type ToolAccessLevel,
 } from '../auth/tool-access';
 import {
-  type GrantedMemberWorkspace,
+  type LiveGrantMembership,
   findUngrantedMemberWorkspace,
   formatUngrantedMemberMessage,
-  listLiveGrantedMemberWorkspaces,
+  listLiveGrantMemberships,
   resolveGrantedWorkspaceTarget,
 } from '../auth/oauth/workspace-grants';
 import { canReadWorkspaceIdentity, isInProcessSystemCall, isPublicReader, memberReadRole } from './access-control';
 import { AUDIT_SEMANTIC_TYPE, MEMBER_ENTITY_TYPE_SLUG } from './constants';
 import { canSeeMemberEmail, canSeeMemberList, redactMemberEmail, resolveMemberSchemaFieldsFromSchema } from '../utils/member-entity-type';
+import { type EventReadScope, eventReadScopeFromToolContext, eventReadSql, eventReadSqlLiteral } from '../authz/event-read-scope';
 import { type AuthzScope, authzScopeFromToolContext } from '../authz/scope';
 import { compileConnectionRowVisibility } from '../authz/connection-visibility';
 import { hasNoVisibleConnections } from '../utils/connections';
@@ -44,6 +45,7 @@ import {
   connectionLinkedToBusinessEntitySql,
 } from '../authz/channel-about';
 import { entityLinkMatchSql, searchContentByText } from '../utils/content-search';
+import { wordSpellings } from '../utils/content-search/fts';
 import {
   INTERNAL_OPS_EXCLUSION_SQL,
   operationalTrailExclusionSql,
@@ -412,7 +414,8 @@ const QUERY_EMBEDDING_UNAVAILABLE_SUGGESTION =
   'Search returned partial results ranked on text only: the query embedding was unavailable, so semantic matches may be missing. Retry the search.';
 
 const PARTIAL_RECALL_SUGGESTION =
-  'Search returned partial results. Some memory or entity matches may be missing. Retry the search.';
+  'Search returned partial results. Some memory or entity matches may be missing. Retry the search. ' +
+  'If it stays partial, older text was not fully searched: read a shorter period with `client.knowledge.read({ query, since, until })`.';
 
 // Deliberately generic: every tenant-specific value (workspace, type slug)
 // reaches the client only through the structured coverage entries, never
@@ -553,7 +556,7 @@ async function resolveSingleWorkspace(
 async function resolveFederatedTargets(
   args: SearchArgs,
   ctx: AccountToolContext
-): Promise<GrantedMemberWorkspace[]> {
+): Promise<LiveGrantMembership[]> {
   if (!ctx.userId) return [];
   const grantedOrganizationIds = ctx.grantedOrganizationIds ?? [];
   if (args.workspace?.trim()) {
@@ -581,7 +584,7 @@ async function resolveFederatedTargets(
     }
     return [target];
   }
-  return listLiveGrantedMemberWorkspaces({
+  return listLiveGrantMemberships({
     userId: ctx.userId,
     grantedOrganizationIds,
   });
@@ -673,7 +676,7 @@ function mergeContentProvenance(values: readonly ContentSnippet[]): ContentSnipp
 }
 
 function asWorkspaceCoverage(
-  workspace: GrantedMemberWorkspace,
+  workspace: LiveGrantMembership,
   result: UnifiedSearchResult
 ): WorkspaceCoverage {
   const coverage = result.coverage;
@@ -698,7 +701,7 @@ function asWorkspaceCoverage(
 }
 
 function unavailableWorkspaceCoverage(
-  workspace: GrantedMemberWorkspace,
+  workspace: LiveGrantMembership,
   sourceEntityDiscoveryRan: boolean
 ): WorkspaceCoverage {
   return {
@@ -777,7 +780,7 @@ function guidanceAccessTier(
  * admin, `entitySchema.createType` is reachable in at least one place.
  */
 export function highestGrantedRole(
-  targets: readonly GrantedMemberWorkspace[]
+  targets: readonly LiveGrantMembership[]
 ): string | null {
   let best: string | null = null;
   for (const target of targets) {
@@ -1038,7 +1041,7 @@ function normalizedNumberMatchSql(
 async function findSameKeyRecords(
   top: ResolutionRecord | undefined,
   topInput: ResolutionInput | undefined,
-  targets: readonly Pick<GrantedMemberWorkspace, 'id' | 'slug' | 'role'>[],
+  targets: readonly Pick<LiveGrantMembership, 'id' | 'slug' | 'role'>[],
   ctx: AccountToolContext,
   peers?: RelationshipPeers,
 ): Promise<ResolutionRecord[]> {
@@ -1277,7 +1280,7 @@ function crossWorkspaceTieSuggestion(
 
 export function mergeFederatedSearchResults(
   args: SearchArgs,
-  targets: readonly GrantedMemberWorkspace[],
+  targets: readonly LiveGrantMembership[],
   settled: readonly PromiseSettledResult<UnifiedSearchResult>[],
   callerMax?: ToolAccessLevel,
   /** Resolution inputs for the top match, its name tie, and sameKeyRecords. */
@@ -1554,31 +1557,18 @@ async function recallExactContentId(
 
 async function fetchContentSnippets(
   gate: AuthzScope,
-  workspaceSlug: string,
-  query: string | null,
-  contentLimit: number,
-  readRestrictions: EntityReadRestrictions,
-  env?: Env,
-  queryEmbedding?: number[],
-  agentId?: string,
-  minSimilarity?: number,
-  excludeWorkspaceAudit?: boolean,
-  excludeOperationalTrail?: boolean,
-  entityId?: number,
-  signal?: AbortSignal,
-  federatedPhrase?: FederatedPhrase,
-  deadlineAt?: number
+  ctx: RecallContext
 ): Promise<{ snippets: ContentSnippet[]; queryEmbeddingUnavailable: boolean; partialRecall: boolean }> {
   const result = await searchContentByText(
-    query,
+    ctx.query,
     {
       organization_id: gate.organizationId,
-      signal,
-      deadline_at: deadlineAt,
-      federatedPhrase,
-      ...(entityId != null && { entity_id: entityId }),
-      ...(excludeWorkspaceAudit && { exclude_workspace_audit: true }),
-      ...(excludeOperationalTrail && { exclude_operational_trail: true }),
+      signal: ctx.signal,
+      deadline_at: ctx.deadlineAt,
+      federatedPhrase: ctx.federatedPhrase,
+      ...(ctx.entityId != null && { entity_id: ctx.entityId }),
+      ...(ctx.excludeWorkspaceAudit && { exclude_workspace_audit: true }),
+      ...(ctx.excludeOperationalTrail && { exclude_operational_trail: true }),
       // Recall is a memory surface, not an ops console: internal tool-invocation
       // audit rows and config/lifecycle state-change rows only title-match into
       // noise here (duplicate Automation titles, "query_sql completed" for an
@@ -1601,8 +1591,8 @@ async function fetchContentSnippets(
       },
       // An agent's or Automation's record read blocks withhold linked events
       // from the candidate set, so a blocked event cannot take a recall slot.
-      read_restrictions: readRestrictions,
-      limit: contentLimit,
+      read_restrictions: ctx.readRestrictions,
+      limit: ctx.contentLimit,
       // The caller's `min_similarity` is the advertised recall floor (schema:
       // 0.0-1.0, default 0.3). It used to be hardcoded to 0.4 here, so the knob
       // was completely inert: sweeping 0 → 1.0 never changed the result set, and
@@ -1610,9 +1600,9 @@ async function fetchContentSnippets(
       // rather than defaulting here — `search-path.ts` already applies the SAME
       // documented 0.3 (and clamps it to [0,1]); a second copy of the constant
       // could silently drift from the one that actually reaches the SQL.
-      min_similarity: minSimilarity,
-      query_embedding: queryEmbedding,
-      agent_id: agentId,
+      min_similarity: ctx.minSimilarity,
+      query_embedding: ctx.queryEmbedding,
+      agent_id: ctx.contentAgentId,
       // Recall wants the most *relevant* matching content, not the most recent.
       // This also opts into the bounded recall-only candidate path (the implicit
       // default is a chronological date feed).
@@ -1623,7 +1613,7 @@ async function fetchContentSnippets(
       // title + text) would otherwise fill every recall slot.
       collapse_identical_content: true,
     },
-    env
+    ctx.env
   );
 
   const snippets = result.content.map((c) => {
@@ -1657,8 +1647,8 @@ async function fetchContentSnippets(
       // `combined_score` is the SQL ranking key; Postgres numeric arrives as a string.
       match_score: Number(c.combined_score ?? 0),
       entity_ids: Array.isArray(c.entity_ids) ? c.entity_ids.map(Number) : [],
-      workspace_slug: workspaceSlug,
-      workspace_slugs: [workspaceSlug],
+      workspace_slug: ctx.workspaceSlug,
+      workspace_slugs: [ctx.workspaceSlug],
     };
   });
   return {
@@ -1788,8 +1778,8 @@ async function readConversationSnippets(
   // "revenue?") survives as an unmatchable term that both defeats the stopword
   // filter and makes the ILIKE miss. Tokens are alphanumeric, so no LIKE
   // metacharacter (`%` `_` `\`) can appear and no escaping is needed.
-  const terms = (query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
-    .filter((t) => t.length > 2 && !RECALL_STOPWORDS.has(t))
+  const terms = (query.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [])
+    .filter((t) => t.length > 2 && !RECALL_STOPWORDS.has(t.toLowerCase()))
     .slice(0, 8);
 
   // (connection_id, channel_id) pairs the agent can see. A binding's channel_id
@@ -1804,7 +1794,8 @@ async function readConversationSnippets(
   // No distinctive term → recency fallback (all channels), else AND of ILIKEs.
   let termFilter = sql`TRUE`;
   terms.forEach((t, i) => {
-    const clause = sql`cm.text ILIKE ${`%${t}%`}`;
+    const patterns = pgTextArray(wordSpellings(t).map((spelling) => `%${spelling}%`));
+    const clause = sql`cm.text ILIKE ANY(${patterns}::text[])`;
     termFilter = i === 0 ? clause : sql`${termFilter} AND ${clause}`;
   });
 
@@ -2211,23 +2202,7 @@ export async function gatherLocalRecall(
   // The bounded reads stop themselves. This also releases an arm that is held
   // up by one of its small unbounded lookups.
   const { signal } = searchReadBounds(lifetime);
-  const contentPromise = fetchContentSnippets(
-    gate,
-    ctx.workspaceSlug,
-    ctx.query,
-    ctx.contentLimit,
-    ctx.readRestrictions,
-    ctx.env,
-    ctx.queryEmbedding,
-    ctx.contentAgentId,
-    ctx.minSimilarity,
-    ctx.excludeWorkspaceAudit,
-    ctx.excludeOperationalTrail,
-    ctx.entityId,
-    ctx.signal,
-    ctx.federatedPhrase,
-    deadlineAt
-  );
+  const contentPromise = fetchContentSnippets(gate, { ...ctx, deadlineAt });
   const conversationPromise = shouldSearchConversation
     ? fetchConversationSnippets(gate, ctx.workspaceSlug, ctx.query as string, ctx.contentLimit, lifetime)
     : Promise.resolve(null);
@@ -2545,7 +2520,7 @@ async function searchBeforeDeadline(
 async function loadSameRecordEvidence(
   top: Entity | undefined,
   tie: readonly Entity[],
-  targets: readonly GrantedMemberWorkspace[],
+  targets: readonly LiveGrantMembership[],
   ctx: AccountToolContext
 ): Promise<{ resolutionInputs: Map<number, ResolutionInput>; sameKeyRecords: ResolutionRecord[] }> {
   const resolutionInputs = await loadResolutionInputs(
@@ -2635,6 +2610,7 @@ async function searchWorkspaceImpl(
   }
 
   const connectionScope: AuthzScope = authzScopeFromToolContext(ctx);
+  const eventRead: EventReadScope = { ...(await eventReadScopeFromToolContext(getDb(), ctx)), restrictions: readRestrictions };
 
   // Preserve compatibility with reviewer prompts and user language such as
   // "open memory 1234". The public schema already accepts a query string,
@@ -2763,8 +2739,8 @@ async function searchWorkspaceImpl(
       }
       const lookupEntity = async (): Promise<EntityLookup> =>
         formatEntityResult(
-          await fetchEntityById(entity, connectionScope, readRestrictions, ctx),
-          args, ctx, connectionScope, readRestrictions
+          await fetchEntityById(entity, eventRead, ctx),
+          args, ctx, eventRead
         );
       const { entities, recall } = await settleEntityLookup(
         ctx, connectionScope, workspaceSlug, lookupEntity(), recallFor(args.entity_id)
@@ -2828,11 +2804,11 @@ async function searchWorkspaceImpl(
           args.metadata_filter ? await loadMemberMetadataSchema(ctx.organizationId) : null
         ).emailField;
     const rows = await queryEntities(
-      query, args, env, connectionScope, readRestrictions, hiddenMemberEmailField, ctx
+      query, args, env, eventRead, hiddenMemberEmailField, ctx
     );
     const readable = await filterEntitiesByReadPolicy(ctx, [...rows], readRestrictions);
     return readable.length > 0
-      ? formatEntityResult(readable, args, ctx, connectionScope, readRestrictions)
+      ? formatEntityResult(readable, args, ctx, eventRead)
       : { result: null, partial: false };
   };
 
@@ -2889,56 +2865,45 @@ async function searchWorkspaceImpl(
 // tenants' activity volumes through aggregate counts. Each count is
 // gated on `e.organization_id = $callerOrg` so we return zeros for
 // cross-org rows. Connection counts additionally apply per-user visibility.
-function entitySelectColumns(callerOrgParamIdx: number, scope: AuthzScope, visibilitySql: string, childReadPredicate = 'TRUE'): string {
+function entitySelectColumns(callerOrgParamIdx: number, readableSql: string, childReadPredicate = 'TRUE'): string {
   const ownOrg = `e.organization_id = $${callerOrgParamIdx}`;
-  const connectionVisibility = compileConnectionRowVisibility(scope, 'cn');
   return `
   e.id, e.organization_id, e.name, et.slug AS entity_type, e.slug, e.metadata, pe.id AS parent_id,
   pe.name as parent_name, pe.slug as parent_slug, pet.slug as parent_entity_type,
   CASE WHEN ${ownOrg} THEN
-    COALESCE((
+    (
       SELECT COUNT(*) FROM (
         SELECT 1 FROM current_event_records ev
         WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')}
-          AND ev.organization_id = e.organization_id ${visibilitySql}
+          AND ev.organization_id = e.organization_id ${readableSql}
         LIMIT ${CONTENT_COUNT_PROBE_LIMIT}
       ) content_probe
-    ), 0)
+    )
   ELSE 0 END as content_count,
+  COALESCE(connection_counts.total, 0) as connection_count,
+  COALESCE(connection_counts.active, 0) as active_connection_count,
   CASE WHEN ${ownOrg} THEN
-    COALESCE((
-      SELECT COUNT(DISTINCT cn.connector_key)
-      FROM feeds f
-      JOIN connections cn ON cn.id = f.connection_id
-      WHERE e.id = ANY(f.entity_ids)
-        AND f.organization_id = e.organization_id
-        AND cn.organization_id = e.organization_id
-        AND f.deleted_at IS NULL
-        AND cn.deleted_at IS NULL
-        ${connectionVisibility}
-    ), 0)
-  ELSE 0 END as connection_count,
-  CASE WHEN ${ownOrg} THEN
-    COALESCE((
-      SELECT COUNT(DISTINCT cn.connector_key)
-      FROM feeds f
-      JOIN connections cn ON cn.id = f.connection_id
-      WHERE e.id = ANY(f.entity_ids)
-        AND f.organization_id = e.organization_id
-        AND cn.organization_id = e.organization_id
-        AND f.deleted_at IS NULL
-        AND cn.deleted_at IS NULL
-        ${connectionVisibility}
-        AND cn.status = 'active'
-    ), 0)
-  ELSE 0 END as active_connection_count,
-  CASE WHEN ${ownOrg} THEN
-    COALESCE((SELECT COUNT(*) FROM entities c WHERE c.parent_id = e.id AND c.organization_id = e.organization_id AND ${childReadPredicate}), 0)
+    (SELECT COUNT(*) FROM entities c WHERE c.parent_id = e.id AND c.organization_id = e.organization_id AND c.deleted_at IS NULL AND ${childReadPredicate})
   ELSE 0 END as children_count,
   CASE WHEN ${ownOrg} THEN
-    COALESCE((SELECT COUNT(*) FROM automations i WHERE e.id = ANY(i.entity_ids) AND i.organization_id = e.organization_id), 0)
+    (SELECT COUNT(*) FROM automations i WHERE e.id = ANY(i.entity_ids) AND i.organization_id = e.organization_id)
   ELSE 0 END as automation_count`;
 }
+
+/** Connector counts for {@link entitySelectColumns}. Join it only where the page is already bounded. */
+const connectionCountsJoinSql = (callerOrgParamIdx: number, scope: AuthzScope) => `
+  LEFT JOIN LATERAL (
+    SELECT COUNT(DISTINCT cn.connector_key) AS total,
+      COUNT(DISTINCT cn.connector_key) FILTER (WHERE cn.status = 'active') AS active
+    FROM feeds f
+    JOIN connections cn ON cn.id = f.connection_id
+    WHERE e.id = ANY(f.entity_ids)
+      AND f.organization_id = e.organization_id
+      AND cn.organization_id = e.organization_id
+      AND f.deleted_at IS NULL
+      AND cn.deleted_at IS NULL
+      ${compileConnectionRowVisibility(scope, 'cn')}
+  ) connection_counts ON e.organization_id = $${callerOrgParamIdx}`;
 
 const entityJoinsSql = (parentReadPredicate = 'TRUE') => `
   FROM entities e
@@ -2947,22 +2912,31 @@ const entityJoinsSql = (parentReadPredicate = 'TRUE') => `
   LEFT JOIN entity_types pet ON pet.id = pe.entity_type_id`;
 
 /**
+ * Case-folded text for comparing names. The cluster's C locale folds ASCII only,
+ * so `LOWER` alone leaves `Çağrı` and `ДОГОВОР` as typed. Turkish writes the
+ * capital of `ı` as `I`, which folds to `i`.
+ */
+function foldedSql(text: string): string {
+  return `TRANSLATE(LOWER(${text} COLLATE pg_c_utf8), 'ı', 'i')`;
+}
+
+/**
  * Query entities by name with optional filters
  * - entity_type: filter by specific type
  * - parent_id: filter by specific parent
  * - query_embedding: vector similarity search
  * - metadata_filter: key-value metadata conditions
- * - scope: organization and connection-visibility principal
+ * - eventRead: the caller's read scope, for the records and their event totals
  */
 async function queryEntities(
   query: string | null,
   args: SearchArgs,
   _env: Env,
-  scope: AuthzScope,
-  readRestrictions: EntityReadRestrictions,
+  eventRead: EventReadScope,
   hiddenMemberEmailField: string | null,
   lifetime: SearchLifetime,
 ) {
+  const { scope, restrictions: readRestrictions } = eventRead;
   const fuzzyEnabled = args.fuzzy ?? true;
   const embedding = args.query_embedding;
   const hasEmbedding = !!embedding?.length;
@@ -2984,7 +2958,22 @@ async function queryEntities(
     : { terms: [], namePhrases: [] };
   const variantsIdx = terms.length > 1 ? addParam(pgTextArray(terms)) : null;
   const querySql = variantsIdx ? 'variant.term' : query ? `$${addParam(query)}` : null;
-  const lowerQuery = variantsIdx ? 'parsed.folded' : `LOWER(${querySql})`;
+  // Stored identifiers are matched through their `lower(identifier)` index.
+  const lowerQuery = variantsIdx ? 'parsed.lowered' : `LOWER(${querySql})`;
+  const foldedQuery = variantsIdx ? 'parsed.folded' : foldedSql(`${querySql}`);
+  const foldedName = foldedSql('e.name');
+  // An accented letter can be one character or a letter and a mark, in the query
+  // and in a stored name. Compare names with the query as typed and in each form.
+  const foldedForms = [foldedQuery];
+  for (const form of ['NFC', 'NFD']) {
+    if (!query || query === query.normalize(form)) continue;
+    foldedForms.push(variantsIdx
+      ? `parsed.folded_${form.toLowerCase()}`
+      : foldedSql(`NORMALIZE(${querySql}::text, ${form})`));
+  }
+  const anyForm = (condition: (form: string) => string) =>
+    `(${foldedForms.map(condition).join(' OR ')})`;
+  const nameEquals = anyForm((form) => `${foldedName} = ${form}`);
 
   // Embedding param — only push when we have an embedding (avoids null::vector type error)
   const embeddingParamIdx = embedding?.length ? addParam(toVectorLiteral(embedding)) : null;
@@ -3024,12 +3013,11 @@ async function queryEntities(
       // content-search/search-path.ts: `packages/server` runs `fetch_types:
       // false`, so an uncast placeholder leaves postgres.js without a type to
       // infer. `similarity()` returns `real`; `real > numeric` resolves fine.
-      // No index is lost by parameterizing: the only trigram index in the
-      // schema is `idx_events_raw_content_trgm` on `events.payload_text`, and
+      // No index is lost by parameterizing: the only trigram indexes in the
+      // schema are on `events.payload_text`, and
       // the sole index on this column, `idx_entities_name`, is a BTREE over
       // `lower(name)` — a btree can never serve `similarity()` at any
-      // threshold, literal or bound. It still serves the `LOWER(e.name) =
-      // LOWER($n)` arm of this same OR, which is untouched.
+      // threshold, literal or bound, nor any other arm of this OR.
       const rawMinSimilarity = Number(args.min_similarity ?? 0.3);
       const nameSimFloor = Number.isFinite(rawMinSimilarity)
         ? Math.max(0, Math.min(1, rawMinSimilarity))
@@ -3047,13 +3035,13 @@ async function queryEntities(
       // floor, so typos still match. Exact, substring, full-text and
       // identifier arms are explicit evidence and stay ungated.
       const wordsCoveredSql = (words: string, text: string) =>
-        `NOT EXISTS (SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple', ${words}))) AS term(word) WHERE word_similarity(term.word, LOWER(${text})) < $${minSimParamIdx}::numeric)`;
-      const coversQuery = wordsCoveredSql(querySql, 'e.name');
-      const namedByQuerySql = `(${wordsCoveredSql('e.name', querySql)} OR ${coversQuery})`;
+        `NOT EXISTS (SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple', ${words}))) AS term(word) WHERE word_similarity(term.word, ${text}) < $${minSimParamIdx}::numeric)`;
+      const coversQuery = wordsCoveredSql(foldedQuery, foldedName);
+      const namedByQuerySql = `(${wordsCoveredSql(foldedName, foldedQuery)} OR ${coversQuery})`;
       const tsQuery = variantsIdx ? 'parsed.tsquery' : `websearch_to_tsquery('english', ${querySql})`;
-      const substring = `strpos(LOWER(e.name), ${lowerQuery}) > 0`;
-      const similar = `similarity(LOWER(e.name), ${lowerQuery}) > $${minSimParamIdx}::numeric`;
-      const fullMatch = `(${substring} OR e.content_tsv @@ ${tsQuery}
+      const contains = (form: string) => `strpos(${foldedName}, ${form}) > 0`;
+      const similar = `similarity(${foldedName}, ${foldedQuery}) > $${minSimParamIdx}::numeric`;
+      const fullMatch = `(${anyForm(contains)} OR e.content_tsv @@ ${tsQuery}
         OR (${similar} AND ${namedByQuerySql}))`;
       // Only the original query can match free text or a name fragment.
       // An extracted phrase can contain typos, but every word must match
@@ -3062,18 +3050,18 @@ async function queryEntities(
       const match = variantsIdx
         ? `CASE WHEN variant.position = 1 THEN ${fullMatch}
              WHEN variant.term = ANY($${addParam(pgTextArray(namePhrases))}::text[]) THEN
-               (${substring} AND strict_word_similarity(${lowerQuery}, LOWER(e.name)) = 1)
+               ${anyForm((form) => `(${contains(form)} AND strict_word_similarity(${form}, ${foldedName}) = 1)`)}
                OR (${similar} AND ${coversQuery} AND (cardinality(parsed.words) = 1
-                 OR parsed.words && tsvector_to_array(to_tsvector('simple', e.name))))
+                 OR parsed.words && tsvector_to_array(to_tsvector('simple', ${foldedName}))))
              ELSE FALSE END`
         : fullMatch;
-      const textCondition = `(LOWER(e.name) = ${lowerQuery} OR ${match} OR ${identifierExactSql})`;
+      const textCondition = `(${nameEquals} OR ${match} OR ${identifierExactSql})`;
       conditions.push(
         hasEmbedding ? `(${textCondition} OR e.embedding IS NOT NULL)` : textCondition
       );
     } else {
       conditions.push(
-        `(LOWER(e.name) = ${lowerQuery} OR ${identifierExactSql})`
+        `(${nameEquals} OR ${identifierExactSql})`
       );
     }
   } else if (hasEmbedding) {
@@ -3084,7 +3072,7 @@ async function queryEntities(
   // flag is on (default), so an agent looking up "Apple" finds tenant-local
   // and canonical hits in one call. The result row carries the org_id so the
   // agent can tell which is which. The same param index is reused by the
-  // count subqueries in entitySelectColumns(orgParamIdx, scope), which gate
+  // counts in entitySelectColumns and connectionCountsJoinSql, which gate
   // operational counts (events, connections, automations) on caller-org rows
   // so cross-org public results don't leak other tenants' activity.
   const includePublic = args.include_public_catalogs ?? true;
@@ -3134,12 +3122,12 @@ async function queryEntities(
         ? `COALESCE(ts_rank_cd(e.content_tsv, websearch_to_tsquery('english', ${querySql}), 32), 0)`
         : '0';
     const nameSimExpr =
-      querySql !== null ? `similarity(LOWER(e.name), ${lowerQuery})` : '0';
+      querySql !== null ? `similarity(${foldedName}, ${foldedQuery})` : '0';
     scoreExpr = `CASE WHEN ${identifierExactSql} THEN 1.0 ELSE (${vectorSimExpr}) * 0.6 + (${textRankExpr}) * 0.3 + (${nameSimExpr}) * 0.1 END`;
     matchReason = 'vector_blend';
   } else if (fuzzyEnabled && querySql !== null) {
     vectorSimExpr = 'NULL';
-    scoreExpr = `CASE WHEN LOWER(e.name) = ${lowerQuery} OR ${identifierExactSql} THEN 1.0 ELSE similarity(LOWER(e.name), ${lowerQuery}) END`;
+    scoreExpr = `CASE WHEN ${nameEquals} OR ${identifierExactSql} THEN 1.0 ELSE similarity(${foldedName}, ${foldedQuery}) END`;
     matchReason = 'fuzzy_match';
   } else {
     vectorSimExpr = 'NULL';
@@ -3147,10 +3135,7 @@ async function queryEntities(
     matchReason = 'exact_name';
   }
 
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: scope.organizationId, userId: scope.principal, personalMemoryPrincipal: scope.personalMemoryPrincipal, baseParamIndex: params.length + 1,
-  }, 'ev');
-  params.push(...visibility.params);
+  const readable = eventReadSql(eventRead, 'ev', params);
   const parentReadPredicate = entityReadPolicySql(readRestrictions, 'pe', params);
   const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
   // Rank actual matching records within their group before paging. The selected
@@ -3176,8 +3161,9 @@ async function queryEntities(
          SELECT hits.*
          FROM unnest($${variantsIdx}::text[]) WITH ORDINALITY AS variant(term, position)
          CROSS JOIN LATERAL (
-           SELECT lower(variant.term) AS folded,
-             tsvector_to_array(to_tsvector('simple', variant.term)) AS words,
+           SELECT lower(variant.term) AS lowered, ${foldedSql('variant.term')} AS folded,
+             ${foldedSql('NORMALIZE(variant.term, NFC)')} AS folded_nfc, ${foldedSql('NORMALIZE(variant.term, NFD)')} AS folded_nfd,
+             tsvector_to_array(to_tsvector('simple', ${foldedSql('variant.term')})) AS words,
              CASE WHEN variant.position = 1 THEN websearch_to_tsquery('english', variant.term) END AS tsquery
            OFFSET 0
          ) parsed
@@ -3193,9 +3179,10 @@ async function queryEntities(
   const rows = await boundedQuery<EntityQueryRow>(
     getDb(),
     `WITH page AS (${page})
-    SELECT ${entitySelectColumns(orgParamIdx, scope, visibility.sql, childReadPredicate)}, page.match_score,
+    SELECT ${entitySelectColumns(orgParamIdx, readable, childReadPredicate)}, page.match_score,
       '${matchReason}' AS match_reason, page.vector_similarity
     ${entityJoinsSql(parentReadPredicate)} JOIN page ON page.id = e.id
+    ${connectionCountsJoinSql(orgParamIdx, scope)}
     ORDER BY (e.organization_id = $${orgParamIdx}) DESC, page.match_score DESC, e.id ASC`,
     params,
     searchReadBounds(lifetime)
@@ -3248,22 +3235,21 @@ async function resolveEntityById(
  */
 async function fetchEntityById(
   entity: ResolvedEntity,
-  scope: AuthzScope,
-  readRestrictions: EntityReadRestrictions,
+  eventRead: EventReadScope,
   lifetime: SearchLifetime,
 ): Promise<EntityQueryRow[]> {
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: scope.organizationId, userId: scope.principal, personalMemoryPrincipal: scope.personalMemoryPrincipal, baseParamIndex: 4,
-  }, 'ev');
+  const { scope, restrictions: readRestrictions } = eventRead;
   const isPublic = entity.organization_id !== scope.organizationId;
-  const params: unknown[] = [entity.id, scope.organizationId, isPublic, ...visibility.params];
+  const params: unknown[] = [entity.id, scope.organizationId, isPublic];
+  const readable = eventReadSql(eventRead, 'ev', params);
   const readPredicate = entityReadPolicySql(readRestrictions, 'e', params);
   const parentReadPredicate = entityReadPolicySql(readRestrictions, 'pe', params);
   const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
   const rows = await boundedQuery<EntityQueryRow>(
     getDb(),
-    `SELECT ${entitySelectColumns(2, scope, visibility.sql, childReadPredicate)}
+    `SELECT ${entitySelectColumns(2, readable, childReadPredicate)}
     ${entityJoinsSql(parentReadPredicate)}
+    ${connectionCountsJoinSql(2, scope)}
     ${readableEntityByIdSql(readPredicate)}`,
     params,
     searchReadBounds(lifetime)
@@ -3293,9 +3279,9 @@ async function formatEntityResult(
   entityRows: EntityQueryRow[],
   args: SearchArgs,
   ctx: ToolContext,
-  connectionScope: AuthzScope,
-  readRestrictions: EntityReadRestrictions,
+  eventRead: EventReadScope,
 ): Promise<EntityLookup> {
+  const { scope: connectionScope, restrictions: readRestrictions } = eventRead;
   const title = args.title?.trim() || undefined;
   // $member read policy mirrors manage_entity list/get: callers who are not
   // members of the row's workspace never see member entities (this closed an
@@ -3377,7 +3363,7 @@ async function formatEntityResult(
       ? fetchConnectionsForEntity(
           primaryEntity.id,
           primaryEntity.workspace_slug ?? primaryEntity.organization_slug ?? '',
-          connectionScope,
+          eventRead,
           detailsLifetime
         )
       : undefined;
@@ -3389,10 +3375,8 @@ async function formatEntityResult(
   // primaries to match the same invariant the parent's stats follow.
   const loadChildren = async (): Promise<UnifiedSearchResult['children']> => {
     if (!isRootEntity) return undefined;
-    const childVisibility = buildConnectionVisibilityClause({
-      organizationId: connectionScope.organizationId, userId: connectionScope.principal, personalMemoryPrincipal: connectionScope.personalMemoryPrincipal, baseParamIndex: 4,
-    }, 'ev');
-    const childParams: unknown[] = [primaryIsCallerOrg, primaryEntity.id, primaryRow.organization_id, ...childVisibility.params];
+    const childParams: unknown[] = [primaryIsCallerOrg, primaryEntity.id, primaryRow.organization_id];
+    const readable = eventReadSql(eventRead, 'ev', childParams);
     const childReadPredicate = entityReadPolicySql(readRestrictions, 'e', childParams);
     const childRows = await boundedQuery<ChildEntityRow>(getDb(), `
       SELECT
@@ -3404,7 +3388,7 @@ async function formatEntityResult(
             (SELECT COUNT(*) FROM (
               SELECT 1 FROM current_event_records ev
               WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')}
-                AND ev.organization_id = e.organization_id ${childVisibility.sql}
+                AND ev.organization_id = e.organization_id ${readable}
               LIMIT ${CONTENT_COUNT_PROBE_LIMIT}
             ) child_content_probe),
             0
@@ -3413,7 +3397,7 @@ async function formatEntityResult(
       FROM entities e
       JOIN entity_types et ON et.id = e.entity_type_id
       WHERE e.parent_id = $2
-        AND e.organization_id = $3 AND ${childReadPredicate}
+        AND e.organization_id = $3 AND e.deleted_at IS NULL AND ${childReadPredicate}
       ORDER BY e.created_at DESC
       LIMIT ${MAX_CHILDREN}
     `, childParams, searchReadBounds(detailsLifetime));
@@ -3514,9 +3498,10 @@ async function formatEntityResult(
 async function fetchConnectionsForEntity(
   entityId: number,
   workspaceSlug: string,
-  scope: AuthzScope,
+  eventRead: EventReadScope,
   lifetime: SearchLifetime
 ): Promise<ConnectionInfo[]> {
+  const { scope } = eventRead;
   const bounds = searchReadBounds(lifetime);
   const result = await boundedRead(getDb(), bounds, (sql) => cancellable(sql`
     SELECT
@@ -3533,14 +3518,18 @@ async function fetchConnectionsForEntity(
       ) as entity_names,
       c.created_at,
       c.updated_at,
-      COALESCE(COUNT(f.id), 0) as content_count
+      (
+        SELECT COUNT(*) FROM (
+          SELECT 1 FROM current_event_records f
+          WHERE f.connection_id = c.id ${sql.unsafe(eventReadSqlLiteral(eventRead, 'f'))}
+          LIMIT ${CONTENT_COUNT_PROBE_LIMIT}
+        ) content_probe
+      ) as content_count
     FROM connections c
-    LEFT JOIN current_event_records f ON f.connection_id = c.id
     WHERE ${sql.unsafe(connectionLinkedToBusinessEntitySql(String(entityId), 'c', 'c.organization_id'))}
       AND c.organization_id = ${scope.organizationId}
       AND c.deleted_at IS NULL
       ${sql.unsafe(compileConnectionRowVisibility(scope, 'c'))}
-    GROUP BY c.id, c.connector_key, c.display_name, c.status, c.config, c.created_at, c.updated_at
     ORDER BY
       CASE c.status
         WHEN 'active' THEN 1

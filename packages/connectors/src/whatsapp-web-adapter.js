@@ -393,18 +393,9 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     "WAWebSendReactionMsg",
     "WAWebReactionAction",
   ];
-  const REVOKE_MODULES = [
-    "WAWebChatSendMessages",
-    "WAWebRevokeMsgAction",
-    "WAWebDeleteChatAction",
-    "WAWebRevokeMessage",
-  ];
+  const REVOKE_MODULES = ["WAWebChatSendMessages"];
   const EDIT_MODULES = ["WAWebSendMessageEditAction", "WAWebEditMessage"];
-  const DRAFT_MODULES = [
-    "WAWebChatDraftUtils",
-    "WAWebSetDraft",
-    "WAWebComposeBoxActions",
-  ];
+  const DRAFT_MODULES = ["WAWebUpdateDraftMessageChatAction"];
 
   function modelData(model) {
     return model?.attributes ?? model?._data ?? model ?? {};
@@ -687,7 +678,6 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
 
   async function normalizeMessage(
     model,
-    eventType = "snapshot",
     collectionsOverride = null,
     names = null
   ) {
@@ -724,9 +714,6 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     }
     const senderRaw = fromMe ? fromRaw : (authorRaw ?? fromRaw);
     const sender = await canonicalJid(senderRaw);
-    const participant = await canonicalJid(
-      key?.participant ?? row.participant ?? (fromMe ? toRaw : null)
-    );
     const timestamp = unixSeconds(row);
     const body = typeof row.body === "string" ? row.body : "";
     const caption = typeof row.caption === "string" ? row.caption : "";
@@ -738,15 +725,12 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     return {
       id,
       chat_jid: chat.jid,
-      chat_lid: chat.lid,
       chat_name: chatName(nameLookup, widString(chatRaw)),
       sender_jid: sender.jid,
-      sender_lid: sender.lid,
       push_name:
         contactName(nameLookup, widString(senderRaw)) ??
         row.notifyName ??
         null,
-      participant: participant.jid,
       from_me: fromMe,
       is_group: chat.jid.endsWith("@g.us"),
       timestamp,
@@ -762,22 +746,11 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
             ? type
             : null,
       media_type: typeof row.mimetype === "string" ? row.mimetype : null,
-      media_size: Number.isFinite(Number(row.size ?? row.fileSize))
-        ? Number(row.size ?? row.fileSize)
-        : null,
-      media_filename: row.filename ?? row.fileName ?? row.title ?? null,
       quoted_id: quotedId,
       mentions_me: await mentionsOwnAccount(row),
       own_mention_jids: await ownMentionJids(row),
-      is_forwarded: Boolean(row.isForwarded || Number(row.forwardingScore) > 0),
-      is_starred: Boolean(row.star ?? row.isStarred),
       is_system_event: SYSTEM_TYPES.has(type),
-      edited: Boolean(row.isEdited || row.editVersion || row.latestEditMsgKey),
-      edit_timestamp:
-        Number(row.editTimestamp ?? row.lastEditTimestamp) || null,
       revoked: Boolean(row.isRevoked || row.revoked || type === "revoked"),
-      reactions: normalizeReactions(row),
-      event_type: eventType,
     };
   }
 
@@ -788,6 +761,10 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
         state: "hydrating",
         reason: "whatsapp_runtime_unavailable",
       };
+    }
+    // A signed-out visitor is sent to /login/, which never loads the stores.
+    if (location.pathname.startsWith("/login")) {
+      return { ready: false, state: "logged_out", reason: "login_page" };
     }
     const collections = requireFirst(["WAWebCollections"]);
     if (!collections?.Msg || !collections?.Chat) {
@@ -806,6 +783,12 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     if (!me && qrVisible) {
       return { ready: false, state: "logged_out", reason: "qr_code_visible" };
     }
+    // A phone sees "Continue to WhatsApp Web" before any QR code, so read
+    // WhatsApp's own verdict: a page that is still starting says UNLAUNCHED.
+    const socket = requireFirst(["WAWebSocketModel"])?.Socket;
+    if (!me && socket?.state === "UNPAIRED") {
+      return { ready: false, state: "logged_out", reason: "device_unpaired" };
+    }
     if (!me) {
       return {
         ready: false,
@@ -818,7 +801,6 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     // Current WhatsApp exposes account and transport state separately. An
     // authenticated account can retain hydrated stores while its stream is
     // disconnected; those cached messages are not a successful live read.
-    const socket = requireFirst(["WAWebSocketModel"])?.Socket;
     const connection =
       socket ??
       requireFirst(["WAWebSocketState", "WAWebConn", "WAWebConnectionState"]);
@@ -942,11 +924,7 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
       search_messages:
         hasFunction(search, ["searchMessages", "searchMsgs", "search"]) ||
         Boolean(requireFirst(["WAWebCollections"])?.Msg),
-      draft_message: hasFunction(draft, [
-        "setDraft",
-        "setChatDraft",
-        "saveDraft",
-      ]),
+      draft_message: hasFunction(draft, ["updateDraftMessageChat"]),
       // `addAndSendTextMsg` is the two-step API's delivery half; a build that
       // offers only that pair can still send, so probing for the one-shot
       // names alone would report the capability unavailable while it works.
@@ -960,7 +938,7 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
         "sendReactionToMsg",
         "sendReaction",
       ]),
-      revoke_message: hasFunction(revoke, ["sendRevokeMsgs", "revokeMessage"]),
+      revoke_message: hasFunction(revoke, ["sendRevokeMsgs"]),
     };
   }
 
@@ -1169,7 +1147,7 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
       for (const row of selected) {
         const model = byKey.get(row.id);
         if (!model) throw new Error("Source message could not be loaded; retry the read");
-        const message = await normalizeMessage(model, "snapshot", collections, names);
+        const message = await normalizeMessage(model, collections, names);
         // The relay boundary drops placeholder rows without a stable timestamp.
         // Skip them like search does; throwing would pin every later read to
         // the same cursor.
@@ -1189,48 +1167,15 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     const collections = requireFirst(["WAWebCollections"]);
     const query = String(input?.query ?? "").trim();
     if (!query) throw new RequestError("invalid_request", "query is required");
-    const offset = Math.max(0, Number(input?.offset) || 0);
-    const requestedLimit = Math.max(
-      1,
-      Math.min(Number(input?.limit) || 50, 100)
-    );
-    if (offset >= 100) {
-      throw new RequestError(
-        "invalid_request",
-        "WhatsApp source search supports only the first 100 matches"
-      );
-    }
-    // A caller keeps the same page size while following cursors. Let the last
-    // page shrink to the remaining source window instead of advertising a
-    // cursor whose next request would be rejected (for example 60 + 60).
-    const limit = Math.min(requestedLimit, 100 - offset);
-    // WhatsApp's private FTS API has no offset. Fetch its complete bounded
-    // source window before discarding placeholder/system rows; otherwise an
-    // invalid raw hit can make a valid page look short or terminal.
+    const limit = Math.max(1, Math.min(Number(input?.limit) || 50, 100));
+    // Fetch WhatsApp's complete bounded source window before discarding
+    // placeholder/system rows; otherwise an invalid raw hit can make a valid
+    // page look short or terminal.
     const searchSourceLimit = 100;
-    const chatFilter = ["all", "individual", "group"].includes(
-      input?.chat_filter
-    )
-      ? input.chat_filter
-      : "all";
     const chat =
       input?.chat_jid || input?.chat_name || input?.self_chat === true
         ? await resolveChat(collections, input)
         : null;
-    let scopedChats = chat ? [chat] : undefined;
-    if (!chat && chatFilter !== "all") {
-      scopedChats = [];
-      for (const candidate of models(collections.Chat)) {
-        const jid = (
-          await canonicalJid(modelData(candidate).id ?? candidate?.id)
-        ).jid;
-        if (!jid || isBroadcastOnlyJid(jid)) continue;
-        const isGroup = jid.endsWith("@g.us");
-        if (chatFilter === "group" ? isGroup : !isGroup) {
-          scopedChats.push(candidate);
-        }
-      }
-    }
     const search = requireFirst([
       "WAWebChatMessageSearch",
       "WAWebMessageSearch",
@@ -1244,7 +1189,7 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     ]) {
       if (typeof fn !== "function") continue;
       try {
-        found = await fn.call(search, query, scopedChats, searchSourceLimit);
+        found = await fn.call(search, query, chat ? [chat] : undefined, searchSourceLimit);
         break;
       } catch {
         /* WhatsApp's private module graph throws freely; a miss is not fatal. */
@@ -1272,27 +1217,18 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     const names = nameIndex(collections);
     for (const candidate of candidates) {
       const model = candidate?.msg ?? candidate?.message ?? candidate;
-      const message = await normalizeMessage(
-        model,
-        "search",
-        collections,
-        names
-      );
+      const message = await normalizeMessage(model, collections, names);
       // The relay boundary rejects placeholder rows without a stable
       // timestamp. Exclude them before slicing/counting so a page cannot
-      // collapse to zero rows after transport and replay the same cursor.
+      // collapse to zero rows after transport.
       if (!message || Number(message.timestamp) <= 0) continue;
-      if (chatFilter === "group" && !message.is_group) continue;
-      if (chatFilter === "individual" && message.is_group) continue;
       normalized.push(message);
       if (normalized.length >= searchSourceLimit) break;
     }
     return {
       source,
-      results: normalized.slice(offset, offset + limit),
-      // WhatsApp's private search API is deliberately fenced to the first
-      // 100 matches. Never advertise a cursor beyond that hard cap.
-      hasMore: offset + limit < normalized.length,
+      results: normalized.slice(0, limit),
+      hasMore: limit < normalized.length,
     };
   }
 
@@ -1301,49 +1237,11 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     const chat = await resolveChat(collections, input);
     const text = String(input?.text ?? "");
     if (!text.trim()) throw new RequestError("invalid_request", "text is required");
-    const draft = {
-      body: text,
-      timestamp: Math.floor(Date.now() / 1_000),
-      type: "chat",
-      mentionedJidList: [],
-      quotedMsg: null,
-    };
-    const module = requireFirst(DRAFT_MODULES);
-    let applied = false;
-    for (const fn of [
-      module?.setDraft,
-      module?.setChatDraft,
-      module?.saveDraft,
-    ]) {
-      if (typeof fn !== "function") continue;
-      try {
-        assertAccount(account);
-        await fn.call(module, chat, draft);
-        applied = true;
-        break;
-      } catch {
-        try {
-          assertAccount(account);
-          await fn.call(module, draft, chat);
-          applied = true;
-          break;
-        } catch {
-          /* WhatsApp's private module graph throws freely; a miss is not fatal. */
-        }
-      }
-    }
-    if (!applied && typeof chat?.setDraft === "function") {
-      assertAccount(account);
-      await chat.setDraft(draft);
-      applied = true;
-    }
-    if (!applied)
-      throw new Error(
-        "WhatsApp draft capability is unavailable in this web build"
-      );
-    const stored = modelData(chat).draft ?? chat.get?.("draft") ?? null;
-    if (!stored || typeof stored !== "object" || stored.body !== text) {
-      throw new Error("WhatsApp rejected the persistent draft shape");
+    const draft = { text, timestamp: Math.floor(Date.now() / 1_000) };
+    assertAccount(account);
+    await requireFirst(DRAFT_MODULES).updateDraftMessageChat(chat.id, draft);
+    if (chat.draftMessage?.text !== text) {
+      throw new Error("WhatsApp did not keep the draft");
     }
     return {
       drafted: true,
@@ -1583,20 +1481,15 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
         "WhatsApp did not affirm that this message is currently revokable"
       );
     const module = requireFirst(REVOKE_MODULES);
-    const fn =
-      module?.sendRevokeMsgs ??
-      module?.sendRevoke ??
-      module?.revokeMessage ??
-      message?.sendRevoke ??
-      message?.revoke;
-    if (typeof fn !== "function")
+    const chat = requireFirst(["WAWebFrontendMsgGetters"])?.getChat?.(message);
+    if (typeof module?.sendRevokeMsgs !== "function" || !chat)
       throw new Error(
         "WhatsApp revoke capability is unavailable in this web build"
       );
     assertAccount(account);
-    if (fn === message?.sendRevoke || fn === message?.revoke)
-      await fn.call(message);
-    else await fn.call(module, [message], modelData(message).id?.remote);
+    // `sendRevokeMsgs(chat, messages, clearMedia)` keeps its in-flight promise
+    // on the chat, so anything but the chat model throws.
+    await module.sendRevokeMsgs(chat, { type: "message", list: [message] }, true);
     await waitForPostState(() => {
       const row = modelData(message);
       return Boolean(row.isRevoked || row.revoked || row.type === "revoked");

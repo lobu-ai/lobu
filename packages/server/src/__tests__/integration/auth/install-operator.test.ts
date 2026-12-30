@@ -13,6 +13,9 @@ import {
   INSTALL_OPERATOR_KIND,
   ensureInstallOperator,
 } from '../../../auth/install-operator';
+import { clearAuthCacheForTests, createAuth } from '../../../auth/index';
+import { getEnvFromProcess } from '../../../utils/env';
+import { Browser } from '../../setup/auth-browser';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 
 describe('ensureInstallOperator', () => {
@@ -103,6 +106,21 @@ describe('ensureInstallOperator', () => {
     expect(users).toHaveLength(0);
 
     process.env.ENCRYPTION_KEY = VALID_KEY;
+  });
+
+  it('refuses a magic link for the operator however the address is capitalized', async () => {
+    const { userId } = await ensureInstallOperator();
+    // A bare test hostname is not a valid email domain; a deployed one usually is.
+    const operatorEmail = 'install@operator.example.test';
+    await getTestDb()`UPDATE "user" SET email = ${operatorEmail} WHERE id = ${userId}`;
+    clearAuthCacheForTests();
+    const browser = new Browser(await createAuth(getEnvFromProcess()));
+    for (const email of [operatorEmail, 'INSTALL@operator.example.test']) {
+      const { response, body } = await browser.request('/sign-in/magic-link', { email });
+      expect([email, response.status, body?.code]).toEqual([
+        email, 403, 'MAGIC_LINK_NOT_ALLOWED_FOR_INSTALL_OPERATOR',
+      ]);
+    }
   });
 
   it('provisions a personal organization for the operator', async () => {

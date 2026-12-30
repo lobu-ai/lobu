@@ -94,7 +94,7 @@ const configSchema = {
     cursor_column: {
       type: 'string',
       description:
-        'A monotonically non-decreasing, NOT NULL result column (e.g. created_at, id) used as the incremental watermark.',
+        'A monotonically non-decreasing, NOT NULL result column (e.g. created_at, id) used as the incremental watermark. It also dates each row when it is a date; with an id cursor, map occurred_at to a date column.',
     },
     mapping: {
       type: 'object',
@@ -545,6 +545,29 @@ export default class PostgresConnector extends ConnectorRuntime {
     }
   }
 
+  /** Outer ORDER BY/LIMIT/OFFSET for a governed read: 1000 rows by default, 5000 at most. */
+  private pageClause(ctx: Pick<QueryContext, 'limit' | 'offset' | 'sort'>): string {
+    const limit =
+      ctx.limit !== undefined ? Math.min(Math.max(Math.trunc(ctx.limit), 1), 5000) : 1000;
+    const offset = ctx.offset !== undefined ? Math.max(Math.trunc(ctx.offset), 0) : 0;
+    let orderBy = '';
+    if (ctx.sort?.column) {
+      const col = assertIdentifier(ctx.sort.column, 'sort.column');
+      orderBy = `ORDER BY q."${col}" ${ctx.sort.order === 'desc' ? 'DESC' : 'ASC'}`;
+    }
+    return `${orderBy}\nLIMIT ${limit} OFFSET ${offset}`;
+  }
+
+  private uniqueColumnNames(columns: Array<{ name: string }>): string[] {
+    const names = columns.map((c) => c.name);
+    if (new Set(names).size !== names.length) {
+      throw new Error(
+        'query has duplicate output column names — alias each selected column to a distinct name (the row object would otherwise drop a value).',
+      );
+    }
+    return names;
+  }
+
   /**
    * Connection-level governed SQL read. The query is wrapped and paginated on the
    * outside, so its own ORDER BY/LIMIT/OFFSET — top-level or inner — defines the
@@ -558,14 +581,7 @@ export default class PostgresConnector extends ConnectorRuntime {
       throw new Error('DATABASE_URL is required');
     }
     const baseSql = validateReadOnlySelect(ctx.query, { allowTopLevelLimit: true });
-    const limit =
-      ctx.limit !== undefined ? Math.min(Math.max(Math.trunc(ctx.limit), 1), 5000) : 1000;
-    const offset = ctx.offset !== undefined ? Math.max(Math.trunc(ctx.offset), 0) : 0;
-    let orderBy = '';
-    if (ctx.sort?.column) {
-      const col = assertIdentifier(ctx.sort.column, 'sort.column');
-      orderBy = `ORDER BY q."${col}" ${ctx.sort.order === 'desc' ? 'DESC' : 'ASC'}`;
-    }
+    const page = this.pageClause(ctx);
     // Real total over the whole (un-paginated) result, so the aggregator reports
     // an accurate total_count / has_more — parity with the internal query_sql
     // path. A LIMIT in baseSql caps this count along with the rows.
@@ -671,7 +687,7 @@ export default class PostgresConnector extends ConnectorRuntime {
           }
           if (predicates.length) where += `${where ? ' AND' : 'WHERE'} ${predicates.join(' AND ')}`;
         }
-        const wrapped = `SELECT * FROM (\n${baseSql}\n) q\n${where}\n${orderBy}\nLIMIT ${limit} OFFSET ${offset}`;
+        const wrapped = `SELECT * FROM (\n${baseSql}\n) q\n${where}\n${page}`;
         const rows = await tx.unsafe(wrapped, params);
         // Record lookup needs only its bounded result, never a full-source count.
         if (ctx.exactMatch) return { data: rows, total: undefined };
@@ -683,12 +699,7 @@ export default class PostgresConnector extends ConnectorRuntime {
       };
       const rows = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
       const cols = data.columns ?? [];
-      const names = cols.map((c) => c.name);
-      if (new Set(names).size !== names.length) {
-        throw new Error(
-          'query has duplicate output column names — alias each selected column to a distinct name (the row object would otherwise drop a value).',
-        );
-      }
+      this.uniqueColumnNames(cols);
       const columns = cols.map((c) => ({ name: c.name, type: PG_OID[c.type]?.display ?? 'unknown' }));
       return { rows, columns, total };
     } finally {
@@ -700,10 +711,10 @@ export default class PostgresConnector extends ConnectorRuntime {
    * Configured feed read with the caller's optional query pushed DOWN
    * as an `ILIKE` predicate over the validated subquery, inside the SAME
    * read-only transaction + egress guard as query(). The output columns are
-   * probed (LIMIT 0) so each term is matched against EVERY column cast to text;
-   * a row matches when every term hits at least one column. Terms are bound
-   * parameters (never interpolated) and wildcard-escaped, so a term like `50%`
-   * matches literally. Empty `terms` ⇒ behaves like query() (no predicate).
+   * probed (LIMIT 0) so the query is matched, as one string, against EVERY
+   * column cast to text; a row matches when at least one column contains it. It
+   * is a bound parameter (never interpolated) and wildcard-escaped, so `50%`
+   * matches literally. A blank query ⇒ behaves like query() (no predicate).
    */
   private async readFeed(ctx: FeedReadContext): Promise<FeedReadResult> {
     const connectionString = (ctx.config as Record<string, unknown>).DATABASE_URL as
@@ -713,15 +724,8 @@ export default class PostgresConnector extends ConnectorRuntime {
       throw new Error('DATABASE_URL is required');
     }
     const baseSql = validateReadOnlySelect(String(ctx.config.query ?? ''));
-    const terms = ctx.query?.trim() ? [ctx.query.trim()] : [];
-    const limit =
-      ctx.limit !== undefined ? Math.min(Math.max(Math.trunc(ctx.limit), 1), 5000) : 1000;
-    const offset = ctx.offset !== undefined ? Math.max(Math.trunc(ctx.offset), 0) : 0;
-    let orderBy = '';
-    if (ctx.sort?.column) {
-      const col = assertIdentifier(ctx.sort.column, 'sort.column');
-      orderBy = `ORDER BY q."${col}" ${ctx.sort.order === 'desc' ? 'DESC' : 'ASC'}`;
-    }
+    const search = ctx.query?.trim();
+    const page = this.pageClause(ctx);
 
     const sql = openGuardedPool(connectionString, ctx.config as Record<string, unknown>);
     try {
@@ -731,32 +735,21 @@ export default class PostgresConnector extends ConnectorRuntime {
         const probe = await tx.unsafe(`SELECT * FROM (\n${baseSql}\n) q LIMIT 0`);
         const cols =
           (probe as unknown as { columns?: Array<{ name: string; type: number }> }).columns ?? [];
-        const names = cols.map((c) => c.name);
-        if (new Set(names).size !== names.length) {
-          throw new Error(
-            'query has duplicate output column names — alias each selected column to a distinct name (the row object would otherwise drop a value).',
-          );
-        }
+        const names = this.uniqueColumnNames(cols);
 
-        // Each term → an OR across all columns; terms AND together. Terms are
-        // bound params ($1..$n); column identifiers come from the live result
-        // set and are quote-escaped. No columns or no terms ⇒ no predicate.
-        const params: unknown[] = [];
+        // The search is one bound param; column identifiers come from the live
+        // result set and are quote-escaped.
+        const params: string[] = [];
         let whereClause = '';
-        if (terms.length > 0 && names.length > 0) {
-          const perTerm = terms.map((term) => {
-            params.push(`%${escapeLike(term)}%`);
-            const idx = params.length;
-            const ors = names.map((n) => `q.${quoteIdent(n)}::text ILIKE $${idx}`).join(' OR ');
-            return `(${ors})`;
-          });
-          whereClause = `WHERE ${perTerm.join(' AND ')}`;
+        if (search && names.length > 0) {
+          params.push(`%${escapeLike(search)}%`);
+          whereClause = `WHERE (${names.map((n) => `q.${quoteIdent(n)}::text ILIKE $1`).join(' OR ')})`;
         }
 
-        const wrapped = `SELECT * FROM (\n${baseSql}\n) q\n${whereClause}\n${orderBy}\nLIMIT ${limit} OFFSET ${offset}`;
+        const wrapped = `SELECT * FROM (\n${baseSql}\n) q\n${whereClause}\n${page}`;
         const countSql = `SELECT count(*)::int AS n FROM (\n${baseSql}\n) q\n${whereClause}`;
-        const rows = await tx.unsafe(wrapped, params as never[]);
-        const counted = (await tx.unsafe(countSql, params as never[])) as unknown as Array<{
+        const rows = await tx.unsafe(wrapped, params);
+        const counted = (await tx.unsafe(countSql, params)) as unknown as Array<{
           n: number;
         }>;
         return { data: rows, columns: cols, total: counted[0]?.n };
@@ -787,7 +780,11 @@ export default class PostgresConnector extends ConnectorRuntime {
     const pick = (key: string | undefined, fallbackCol: string): unknown =>
       key ? row[key] : row[fallbackCol];
 
-    const occurredRaw = m.occurred_at ? row[m.occurred_at] : (row.occurred_at ?? row[cursorCol]);
+    // A cursor can be a row id, which parses as a date in 1970 or the year 5000.
+    // bigint and numeric ids arrive as strings of digits.
+    const cursor = row[cursorCol];
+    const cursorDate = cursor instanceof Date || Number.isNaN(Number(cursor)) ? cursor : undefined;
+    const occurredRaw = m.occurred_at ? row[m.occurred_at] : (row.occurred_at ?? cursorDate);
     const titleRaw = pick(m.title, 'title');
     const authorRaw = pick(m.author_name, 'author_name');
     const sourceRaw = pick(m.source_url, 'source_url');

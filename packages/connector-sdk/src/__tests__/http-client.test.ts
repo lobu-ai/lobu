@@ -4,7 +4,10 @@ import { createHttpClient, HttpStatusError } from '../http-client.js';
 // All tests stub global fetch — no network access.
 
 const originalFetch = globalThis.fetch;
+const originalSetTimeout = globalThis.setTimeout;
 const originalLogLevel = process.env.LOG_LEVEL;
+// Retry waits are recorded and fire at once.
+let delays: number[];
 
 function jsonResponse(body: unknown, init?: ResponseInit): Response {
   return new Response(JSON.stringify(body), {
@@ -19,10 +22,16 @@ function stubFetch(fn: (url: string, init?: RequestInit) => Promise<Response>): 
 
 beforeEach(() => {
   process.env.LOG_LEVEL = 'silent';
+  delays = [];
+  globalThis.setTimeout = ((handler: () => void, delay?: number) => {
+    delays.push(delay ?? 0);
+    return originalSetTimeout(handler, 0);
+  }) as typeof setTimeout;
 });
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  globalThis.setTimeout = originalSetTimeout;
   if (originalLogLevel === undefined) delete process.env.LOG_LEVEL;
   else process.env.LOG_LEVEL = originalLogLevel;
 });
@@ -116,28 +125,46 @@ describe('createHttpClient', () => {
     const result = await client.get<{ ok: boolean }>('https://api.example.com/x');
     expect(result).toEqual({ ok: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-  }, 30000);
+  });
 
   test('honors 429 Retry-After bounded by maxRetryAfterMs, then retries', async () => {
     let attempt = 0;
     const fetchMock = mock(async () => {
       attempt++;
       if (attempt < 2) {
-        // Retry-After of 1000s must be clamped by maxRetryAfterMs (10ms).
+        // Retry-After of 1000s must be clamped by maxRetryAfterMs (20s).
         return new Response('slow down', { status: 429, headers: { 'Retry-After': '1000' } });
       }
       return jsonResponse({ ok: true });
     });
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const client = createHttpClient({ maxRetryAfterMs: 10 });
-    const started = Date.now();
+    const client = createHttpClient({ maxRetryAfterMs: 20_000 });
     const result = await client.get<{ ok: boolean }>('https://api.example.com/x');
     expect(result).toEqual({ ok: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    // Clamped wait: well under the 1000s the header asked for.
-    expect(Date.now() - started).toBeLessThan(20000);
-  }, 30000);
+    expect(delays).toHaveLength(1);
+    expect(delays[0]).toBeGreaterThanOrEqual(20_000);
+    expect(delays[0]).toBeLessThan(21_000);
+  });
+
+  test('waits once per retry on a lasting 429, and not after the last attempt', async () => {
+    const fetchMock = mock(
+      async () => new Response('slow down', { status: 429, headers: { 'Retry-After': '5' } })
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    await expect(createHttpClient().get('https://api.example.com/x')).rejects.toThrow(/429/);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(delays).toHaveLength(5);
+    // The server's 5s wins until the backoff (8s, then 16s, with jitter) is longer.
+    for (const delay of delays.slice(0, 2)) {
+      expect(delay).toBeGreaterThanOrEqual(5_000);
+      expect(delay).toBeLessThan(6_000);
+    }
+    expect(delays[3]).toBeGreaterThanOrEqual(8_000);
+    expect(delays[4]).toBeGreaterThanOrEqual(16_000);
+  });
 
   test('retry: false disables retrying (503 thrown after a single call)', async () => {
     const fetchMock = mock(async () => new Response('unavailable', { status: 503 }));
@@ -170,7 +197,7 @@ describe('createHttpClient', () => {
     const result = await createHttpClient().get<{ ok: boolean }>('https://api.example.com/x');
     expect(result).toEqual({ ok: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-  }, 30000);
+  });
 
   test('does not retry a POST on a 5xx: it may already have been applied', async () => {
     const fetchMock = mock(async () => new Response('unavailable', { status: 503 }));
@@ -199,7 +226,7 @@ describe('createHttpClient', () => {
     const result = await createHttpClient().post<{ ok: boolean }>('https://api.example.com/send', {});
     expect(result).toEqual({ ok: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-  }, 30000);
+  });
 
   test('retries a POST the caller marks idempotent (a GraphQL query), and never sends the hint', async () => {
     let attempt = 0;
@@ -220,5 +247,5 @@ describe('createHttpClient', () => {
     expect(result).toEqual({ data: { ok: true } });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(seen.every((init) => !('idempotent' in init))).toBe(true);
-  }, 30000);
+  });
 });

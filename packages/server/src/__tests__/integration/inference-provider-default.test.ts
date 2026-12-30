@@ -169,15 +169,6 @@ describe('inference provider org default', () => {
     }
   });
 
-  it('(a) the first runnable provider an org creates becomes its default', async () => {
-    const org = await newOrg();
-    await create(org.id, 'openai', 'gpt-4o-mini');
-
-    expect(await defaultSlug(org.id)).toBe('openai');
-    // The whole point: a model now resolves org-wide.
-    expect(await getOrgDefaultModel(org.id)).toBe('openai/gpt-4o-mini');
-  });
-
   it('(a2) create REPORTS the auto-promotion in its return value', async () => {
     const org = await newOrg();
 
@@ -250,18 +241,6 @@ describe('inference provider org default', () => {
     expect(await defaultSlug(org.id)).toBe('z-ai');
   });
 
-  it('(g) an explicit set-default still wins over the auto-assignment', async () => {
-    const org = await newOrg();
-    await create(org.id, 'openai', 'gpt-4o-mini');
-    await create(org.id, 'z-ai', 'glm-4.6');
-
-    expect(await setInferenceProviderDefault(org.id, 'z-ai')).toBe('ok');
-    expect(await defaultSlug(org.id)).toBe('z-ai');
-    // Exactly one default survives the switch (partial unique index).
-    const providers = await listInferenceProviders(org.id);
-    expect(providers.filter((p) => p.isDefault)).toHaveLength(1);
-  });
-
   /**
    * set-default must not report success for a choice the next read undoes.
    *
@@ -293,6 +272,9 @@ describe('inference provider org default', () => {
     // The round trip is the point: resolution must NOT repair this away.
     expect(await getOrgDefaultModel(org.id)).toBe('z-ai/glm-4.6');
     expect(await defaultSlug(org.id)).toBe('z-ai');
+    // Exactly one default survives the switch (partial unique index).
+    const providers = await listInferenceProviders(org.id);
+    expect(providers.filter((p) => p.isDefault)).toHaveLength(1);
   });
 
   it('(h) two orgs each keep their own default', async () => {
@@ -373,10 +355,15 @@ describe('inference provider org default', () => {
     const org = await newOrg();
     await create(org.id, 'openai', 'gpt-4o-mini');
     await signInWithModel(org.id, 'claude');
-    // Simulate a row written before the oauth rule existed.
+    // Simulate a row written before the oauth rule existed. Two statements: the
+    // unique index allows one default at every step, not only at the end.
     await getDb()`
-      UPDATE inference_providers SET is_default = (slug = 'claude')
+      UPDATE inference_providers SET is_default = false
       WHERE organization_id = ${org.id}
+    `;
+    await getDb()`
+      UPDATE inference_providers SET is_default = true
+      WHERE organization_id = ${org.id} AND slug = 'claude'
     `;
     expect(await defaultSlug(org.id)).toBe('claude');
 
@@ -491,8 +478,7 @@ describe('inference provider org default', () => {
    * vendor with a model ID that vendor does not know — surfacing as a baffling
    * "400 <model> is not a valid model ID" rather than "this provider isn't
    * wired up". Returning null (feature skipped) is the correct failure: a
-   * missing chip beats a wrong-vendor call. Mirrors `buildDynamicOpenAIModel`
-   * in agent-worker/src/runtime/model-resolver.ts.
+   * missing chip beats a wrong-vendor call.
    */
   describe('misrouting invariant', () => {
     it('(m) an unregistered provider with no row base_url does NOT resolve', async () => {
@@ -549,12 +535,6 @@ describe('inference provider org default', () => {
     });
 
     /**
-     * The POSITIVE half of the invariant. (m)/(n) prove an unregistered
-     * provider resolves nothing; without this, a resolver that returned null
-     * for EVERYTHING would still pass them. Provider rows need not define a
-     * `base_url`, so registered providers must inherit their catalog upstream.
-     */
-    /**
      * A guardrail's `model` was historically a RAW model id posted to one
      * operator-configured base URL. Reinterpreting every override as
      * `<slug>/<model>` silently disabled chips for every existing value, so
@@ -598,6 +578,12 @@ describe('inference provider org default', () => {
       expect(target?.apiKey).toBe('sk-openai');
     });
 
+    /**
+     * The POSITIVE half of the invariant. (m)/(n) prove an unregistered
+     * provider resolves nothing; without this, a resolver that returned null
+     * for EVERYTHING would still pass them. Provider rows need not define a
+     * `base_url`, so registered providers must inherit their catalog upstream.
+     */
     it('(q) a REGISTERED provider with no row base_url inherits its registry upstream', async () => {
       const org = await newOrg();
       await create(org.id, 'groq', 'llama-3.3-70b-versatile');

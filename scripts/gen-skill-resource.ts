@@ -13,7 +13,6 @@
  */
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { YAML } from "bun";
 import {
   assertSkillsFitLibraryCap,
   generateSkillsManifest,
@@ -32,37 +31,10 @@ const BANNER = `// GENERATED FILE — do not edit by hand.
 // A sync test (skills/__tests__/lobu-skill-resource.test.ts) guards this against drift.
 `;
 
-/**
- * The SKILL.md frontmatter as JSON. The MCP Skills extension (SEP-2640)
- * publishes it verbatim, so the bundled skill may declare only the two string
- * fields its `skills/list` entry carries.
- */
-function readFrontmatter(md: string): { name: string; description: string } {
-  const lines = md.split("\n");
-  const end = lines.indexOf("---", 1);
-  if (lines[0] !== "---" || end < 0) {
-    throw new Error(`${SKILL_MD} must start with a --- frontmatter block`);
-  }
-  const parsed = YAML.parse(lines.slice(1, end).join("\n"));
-  const keys =
-    parsed && typeof parsed === "object" ? Object.keys(parsed).sort() : [];
-  const { name, description } = (parsed ?? {}) as Record<string, unknown>;
-  if (
-    keys.join(",") !== "description,name" ||
-    typeof name !== "string" ||
-    typeof description !== "string"
-  ) {
-    throw new Error(
-      `${SKILL_MD} frontmatter must hold exactly a string name and description`
-    );
-  }
-  return { name, description };
-}
-
 async function main(): Promise<void> {
   assertSkillsFitLibraryCap(await generateSkillsManifest());
   const md = await readFile(SKILL_MD, "utf8");
-  const body = `export const LOBU_SKILL_MARKDOWN = ${JSON.stringify(md)};\n\nexport const LOBU_SKILL_FRONTMATTER = ${JSON.stringify(readFrontmatter(md))};\n`;
+  const body = `export const LOBU_SKILL_MARKDOWN = ${JSON.stringify(md)};\n`;
   await writeFile(OUT, `${BANNER}\n${body}`);
   process.stdout.write(`wrote ${OUT} (${md.length} chars)\n`);
 }

@@ -118,12 +118,6 @@ export const intervals = {
     return parseEnvInt('EMBEDDED_WORKER_POLL_INTERVAL_MS', 5_000);
   },
 
-  /** Grace window (ms) an embedded worker subprocess gets after SIGTERM
-   *  before the orchestrator escalates to SIGKILL. */
-  get workerKillTimeoutMs(): number {
-    return parseEnvInt('WORKER_KILL_TIMEOUT_MS', 5_000);
-  },
-
   /** Cadence of the isolate lane's run heartbeat, mirroring
    *  `DEFAULT_CONFIG.heartbeatIntervalMs` in the worker's `daemon/executor.ts`.
    *  Declared here because `turnDefaultDeadlineMs` is a multiple of it and
@@ -193,6 +187,20 @@ export const intervals = {
    *  channel cuts the sleep short). */
   get runsPollIntervalMs(): number {
     return parseEnvInt('RUNS_POLL_INTERVAL_MS', 200);
+  },
+
+  /** Days an ended run is kept. The queue sweep (`sweepCompletedRuns`) and the
+   *  all-lane housekeeping (`checkStalledExecutions`) both read this, so
+   *  neither deletes what the other keeps. */
+  get runsRetentionDays(): number {
+    return Math.max(1, parseEnvInt('RUNS_RETENTION_DAYS', 30));
+  },
+
+  /** Days a FAILED run is kept: the dead-letter record an operator inspects or
+   *  replays. Never shorter than `runsRetentionDays`, which is the default. */
+  get failedRunsRetentionDays(): number {
+    const completed = intervals.runsRetentionDays;
+    return Math.max(completed, parseEnvInt('FAILED_RUNS_RETENTION_DAYS', completed));
   },
 
   /** Recheck cadence inside a HELD worker claim, deliberately coarser than

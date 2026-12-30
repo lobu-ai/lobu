@@ -43,13 +43,11 @@ describe("classifyRunOutcome", () => {
 		).toBe("infra_error");
 	});
 
-	// The retired wording must NOT keep working. Accepting both is how the
-	// classifier would go on passing while the producer emitted something else.
-	it("does not classify the retired superseded wording", () => {
+	it("does not classify a run cancelled for any other reason", () => {
 		expect(
 			classifyRunOutcome({
 				status: "cancelled",
-				errorMessage: "Superseded by the oldest recoverable Automation window",
+				errorMessage: "cancelled by user",
 			}),
 		).toBeNull();
 	});

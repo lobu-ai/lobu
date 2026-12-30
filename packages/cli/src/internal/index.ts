@@ -1,5 +1,6 @@
 export {
   addContext,
+  apiUrlToGatewayOrigin,
   findContextByMemoryUrl,
   getActiveOrg,
   getCurrentContextName,
@@ -9,7 +10,6 @@ export {
   resolveContext,
   setActiveOrg,
   setCurrentContext,
-  setMemoryUrl,
 } from "./context.js";
 export {
   type Credentials,
@@ -23,7 +23,6 @@ export {
 } from "./credentials.js";
 export { parseEnvContent } from "./env-file.js";
 export {
-  apiBaseFromContextUrl,
   type ContextWorkspaceAccess,
   listOrganizations,
   readContextWorkspaceAccess,

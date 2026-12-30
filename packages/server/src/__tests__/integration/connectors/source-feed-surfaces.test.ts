@@ -12,7 +12,6 @@ import type { AuthzScope } from '../../../authz/scope';
 import { formatToolResult } from '../../../formatting/markdown-formatter';
 import type { Env } from '../../../index';
 import { manageFeeds } from '../../../tools/admin/manage_feeds';
-import { QuerySqlSchema } from '../../../tools/admin/query_sql';
 import type { ToolContext } from '../../../tools/registry';
 import { manageEntity } from '../../../tools/admin/manage_entity';
 import {
@@ -179,11 +178,6 @@ describe('explicit feed source reads', () => {
     expect(result).not.toHaveProperty('kind');
     expect(result).toHaveProperty('recent_runs');
     expect(result).not.toHaveProperty('rows');
-  });
-
-  it('query_sql no longer accepts a feed argument', () => {
-    expect(QuerySqlSchema.properties).not.toHaveProperty('feed');
-    expect(QuerySqlSchema.required).toContain('sql');
   });
 
   it('readMany returns partial failures and structured error metadata', async () => {
@@ -559,7 +553,7 @@ describe('explicit feed source reads', () => {
       expect(result.content?.map((item) => item.id)).toContain(localNoteId);
       expect(result.suggestion?.split('Live source-backed records were not searched')).toHaveLength(2);
       expect(result.suggestion).not.toMatch(/retry the search/i);
-      expect(formatToolResult('search_memory', result, { includeRawJson: false })).toContain('client.entitySchema.listTypes()');
+      expect(formatToolResult('search_memory', result)).toContain('client.entitySchema.listTypes()');
     }, 60_000);
   });
 

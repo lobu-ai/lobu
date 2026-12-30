@@ -80,21 +80,7 @@ describe('Linear feed source read', () => {
     expect(cap.queries[0]).toContain('filter: { and:');
     expect(cap.queries[0]).toContain('ENG');
     expect(cap.queries[0]).toContain('updatedAt: { gte:');
-    expect(cap.queries[0]).toContain('auth');
-  });
-
-  test('pushes the source-native query into the filter', async () => {
-    const cap: Capture = { queries: [] };
-    const c = connectorWith(cap, []);
-    await readIssues(c, {
-      credentials: { accessToken: 'tok' },
-      config: {},
-      sessionState: null,
-      query: 'billing',
-      limit: 5,
-    });
-    expect(cap.queries[0]).toContain('billing');
-    expect(cap.queries[0]).toContain('containsIgnoreCase');
+    expect(cap.queries[0]).toContain('containsIgnoreCase: "auth"');
   });
 
   test('returns a provider cursor instead of re-walking beyond one Linear page', async () => {
@@ -179,12 +165,5 @@ describe('Linear feed source read', () => {
         sort: { column: 'created_at', order: 'asc' },
       }),
     ).rejects.toThrow(/does not support caller-defined sort/);
-  });
-
-  test('issues supports both sync and source read on one feed', () => {
-    const c = new LinearConnector();
-    expect(typeof c.definition.feeds?.issues?.sync).toBe('function');
-    expect(typeof c.definition.feeds?.issues?.read).toBe('function');
-    expect(c.definition.version).toBe('1.2.0');
   });
 });

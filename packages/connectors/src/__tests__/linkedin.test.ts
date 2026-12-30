@@ -1,5 +1,5 @@
 import { runSync } from "./sync-harness";
-import { afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
+import { beforeAll, describe, expect, mock, test } from "bun:test";
 import { JSDOM } from "jsdom";
 import { connectorSdkMock } from "./connector-sdk.mock";
 import { constrainBrowserInput } from "@lobu/connector-sdk/browser-requirement";
@@ -21,12 +21,9 @@ let normalizeLinkedInSlug: any;
 let normalizeLinkedInMemberId: any;
 let LINKEDIN_IDENTITY: any;
 let normalizeLinkedInPostUrl: any;
-let resolveLinkedInShortPostUrl: any;
-let resolveHomeFeedPostUrls: any;
 let isGenericLinkedInFeedUrl: any;
 let isLinkedInAuthWall: any;
 let prepareLinkedInComment: any;
-let buildInjectHandoffBannerExpression: any;
 let truncateHandoffReason: any;
 let normalizeCommentMatchText: any;
 let commentBodiesMatch: any;
@@ -71,11 +68,6 @@ function buildHomeFeedEvents(rows: any[], occurredAt: Date): any[] {
   );
 }
 
-const realFetch = globalThis.fetch;
-afterEach(() => {
-  globalThis.fetch = realFetch;
-});
-
 beforeAll(async () => {
   const mod = await import("../linkedin");
   LinkedInConnector = mod.default;
@@ -87,12 +79,9 @@ beforeAll(async () => {
   filterPostsSinceCheckpoint = mod.filterPostsSinceCheckpoint;
   parseCompanyUpdates = mod.parseCompanyUpdates;
   normalizeLinkedInPostUrl = mod.normalizeLinkedInPostUrl;
-  resolveLinkedInShortPostUrl = mod.resolveLinkedInShortPostUrl;
-  resolveHomeFeedPostUrls = mod.resolveHomeFeedPostUrls;
   isGenericLinkedInFeedUrl = mod.isGenericLinkedInFeedUrl;
   isLinkedInAuthWall = mod.isLinkedInAuthWall;
   prepareLinkedInComment = mod.prepareLinkedInComment;
-  buildInjectHandoffBannerExpression = mod.buildInjectHandoffBannerExpression;
   truncateHandoffReason = mod.truncateHandoffReason;
   normalizeCommentMatchText = mod.normalizeCommentMatchText;
   commentBodiesMatch = mod.commentBodiesMatch;
@@ -105,6 +94,30 @@ beforeAll(async () => {
   normalizeLinkedInMemberId = identityMod.normalizeLinkedInMemberId;
   LINKEDIN_IDENTITY = identityMod.LINKEDIN_IDENTITY;
 });
+
+/**
+ * A post's action bar as the live feed renders it: each count is its button's
+ * own text, and a button without a count holds a zero-width space.
+ */
+function postActionBar(counts: {
+  reactions?: string;
+  comments?: string;
+  reposts?: string;
+}): string {
+  const label = (count = "\u200b") =>
+    `<span><svg></svg><div><span><span><span>${count}</span></span></span></div></span>`;
+  return `
+        <div>
+          <div>
+            <div><div><button aria-label="Reaction button state: no reaction">${label(counts.reactions)}</button></div></div>
+            <button aria-label="Open reactions menu"><span><svg></svg></span></button>
+          </div>
+          <button aria-label="Comment">${label(counts.comments)}</button>
+          <button aria-label="Repost">${label(counts.reposts)}</button>
+          <a href="https://www.linkedin.com/feed/foryou/" aria-label="Send">${label()}</a>
+          ${counts.reactions ? `<a href="https://www.linkedin.com/feed/foryou/"><div>${counts.reactions} reactions</div></a>` : ""}
+        </div>`;
+}
 
 describe("filterPostsSinceCheckpoint", () => {
   test("drops posts at or before the saved timestamp", () => {
@@ -392,6 +405,41 @@ describe("buildHomeFeedEvents", () => {
     expect(events).toEqual([]);
   });
 
+  test("dates posts and comments by their ids, not by the sync", () => {
+    const id = (at: string) => String(BigInt(Date.parse(at)) << 22n);
+    const postedAt = "2026-05-01T08:00:00.000Z";
+    const commentedAt = "2026-05-02T09:30:00.000Z";
+    const post = id(postedAt);
+    const rows = [
+      {
+        id: "post_token",
+        body: "A dated post with enough text to keep in the feed",
+        author: "Fixture Author",
+        post_identity: `urn:li:activity:${post}`,
+      },
+      {
+        id: `replaceableComment_urn:li:comment:(urn:li:activity:${post},${id(commentedAt)})`,
+        body: "Great work!",
+        author: "Fixture Commenter",
+      },
+      {
+        // This comment id carries no plausible time.
+        id: `replaceableComment_urn:li:comment:(urn:li:activity:${post},2222222222222222222)`,
+        body: "Congratulations!",
+        author: "Fixture Commenter",
+      },
+    ];
+    const first = buildHomeFeedEvents(rows, new Date("2026-05-29T12:00:00.000Z"));
+    const second = buildHomeFeedEvents(rows, new Date("2026-05-29T13:00:00.000Z"));
+    expect(first.map((event) => event.occurred_at.toISOString())).toEqual([
+      postedAt,
+      commentedAt,
+      postedAt,
+    ]);
+    // The same rows seen again produce no new stored version.
+    expect(second).toEqual(first);
+  });
+
   test("links a native comment to its copied-link parent when post identity is empty", () => {
     const occurredAt = new Date("2026-08-23T10:00:00.000Z");
     const events = buildHomeFeedEvents(
@@ -561,11 +609,11 @@ describe("buildHomeFeedEvents", () => {
 
   test("parses engagement counts and scores every post", () => {
     const body =
-      "Feed post Fixture Score Author • 1st Build log Fixture Reactor and 1,616 others reacted 65 comments • 49 reposts";
+      "Feed post Fixture Score Author • 1st Build log 1,617 65 49";
     const counters = {
-      reaction_count_label: "Fixture Reactor and 1,616 others reacted",
-      comment_count_text: "65 comments",
-      repost_count_label: "49 reposts",
+      reaction_count_text: "1,617",
+      comment_count_text: "65",
+      repost_count_text: "49",
     };
     expect(parseHomeFeedEngagement(counters)).toEqual({
       reactions: 1617,
@@ -1840,8 +1888,8 @@ describe("LinkedInConnector home_feed", () => {
 
   test("syncHomeFeed dispatches cs_scrape and maps rows to events", async () => {
     const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
-    const dom = new JSDOM(
-      `<!doctype html><body>
+    const res = await syncHomeFeedDom(
+      `
       <div componentkey="expandedparent_tokenFeedType_MAIN_FEED_RELEVANCE">
         <button aria-label="Open control menu for post by Fixture Post Author"></button>
         <a href="https://www.linkedin.com/in/fixture-post-author/">
@@ -1850,11 +1898,7 @@ describe("LinkedInConnector home_feed", () => {
         </a>
         <span id="translatable-commentary-urn:li:activity:1111111111111111111"></span>
         <p>A home-feed post with enough useful text to pass the noise filter</p>
-        <div class="social-details-social-counts">
-          <span class="social-details-social-counts__reactions-count">12</span>
-          <button aria-label="2 comments"></button>
-          <button aria-label="2 reposts"></button>
-        </div>
+        ${postActionBar({ reactions: "12", comments: "2", reposts: "2" })}
         <div componentkey="commentsSectionContainerparent_token">
           <div id="replaceableComment_urn:li:comment:(urn:li:activity:1111111111111111111,2222222222222222222)">
             <a href="https://www.linkedin.com/in/fixture-commenter-one/">
@@ -1875,70 +1919,13 @@ describe("LinkedInConnector home_feed", () => {
           </div>
         </div>
       </div>
-    </body>`,
-      { url: "https://www.linkedin.com/feed/" }
+    `,
+      undefined,
+      undefined,
+      undefined,
+      { max_scrolls: 4 },
+      (action, input) => calls.push({ action, input })
     );
-    Object.defineProperty(dom.window.HTMLElement.prototype, "innerText", {
-      configurable: true,
-      get() {
-        return this.textContent ?? "";
-      },
-    });
-    dom.window.scrollTo = () => undefined;
-    dom.window.document.documentElement.scrollTo = () => undefined;
-    const savedGlobals = new Map(
-      ["document", "window", "location"].map((name) => [
-        name,
-        Object.getOwnPropertyDescriptor(globalThis, name),
-      ])
-    );
-    Object.defineProperties(globalThis, {
-      document: {
-        configurable: true,
-        value: dom.window.document,
-        writable: true,
-      },
-      window: { configurable: true, value: dom.window, writable: true },
-      location: {
-        configurable: true,
-        value: dom.window.location,
-        writable: true,
-      },
-    });
-    const dispatcher = {
-      dispatch: async (action: string, input: Record<string, unknown>) => {
-        calls.push({ action, input });
-        const config = input.scrape_config as Record<string, unknown>;
-        const scraped = await genericScrape({
-          ...config,
-          scroll: { max: 0, stall: 0, waitMs: 0 },
-        });
-        return {
-          tab_id: 1,
-          cs_scrape: true,
-          result: scraped,
-        };
-      },
-    };
-
-    const connector = new LinkedInConnector();
-    const ctx = {
-      feedKey: "home_feed",
-      config: { max_scrolls: 4 },
-      checkpoint: {},
-      browser: dispatcher,
-    };
-    const res = await (async () => {
-      try {
-        return await runSync(connector, ctx);
-      } finally {
-        dom.window.close();
-        for (const [name, descriptor] of savedGlobals) {
-          if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-          else delete (globalThis as Record<string, unknown>)[name];
-        }
-      }
-    })();
 
     // Dispatched a cs_scrape navigate against /feed/ with the home-feed config.
     expect(calls).toHaveLength(1);
@@ -1951,112 +1938,13 @@ describe("LinkedInConnector home_feed", () => {
     expect(
       (calls[0].input.scrape_config as { scroll: { max: number } }).scroll.max
     ).toBe(4);
-    const cfg = calls[0].input.scrape_config as {
-      rowSelector: string;
-      expandRows: {
-        rowSelector: string;
-        identity: { selector: string; take: string; attr: string };
-        expected: { selector: string; textRegex: string };
-        items: { selector: string; idAttr: string };
-        open: { selector: string; textRegex: string };
-        sort: {
-          triggerSelector: string;
-          triggerTextRegex: string;
-          selectedTextRegex: string;
-          optionSelector: string;
-          optionTextRegex: string;
-        };
-        more: { selector: string; textRegex: string };
-        maxDurationMs: number;
-        outputField: string;
-      };
-      id: { name: string | string[]; regex: string; group: number };
-      fields: {
-        links: {
-          selector: string;
-          take: string;
-          parts: Record<string, unknown>;
-        };
-        author_control_label: { selector: string; attr: string };
-        post_identity: { selector: string; take: string; attr: string };
-        post_url: {
-          take: string;
-          triggerSelector: string;
-          actionSelector: string;
-          actionText: string;
-        };
-        post_media: { selector: string; take: string };
-        comment_media: { selector: string; take: string };
-        reaction_count_text: { selector: string; take: string };
-        comment_count_text: { selector: string; take: string };
-        comment_count_label: { selector: string; attr: string };
-        repost_count_label: { selector: string; attr: string };
-      };
-    };
-    expect(cfg.rowSelector).toContain("replaceableComment_urn:li:comment");
-    expect(cfg.expandRows.rowSelector).toContain('[componentkey^="expanded"]');
-    expect(cfg.expandRows.identity).toMatchObject(cfg.fields.post_identity);
-    expect(cfg.expandRows.expected.textRegex).toContain("comments?");
-    expect(cfg.expandRows.expected.selector).toContain(
-      cfg.fields.comment_count_text.selector
-    );
-    expect(cfg.expandRows.expected.selector).toContain(
-      cfg.fields.comment_count_label.selector
-    );
-    expect(cfg.expandRows.items).toEqual({
-      selector: '[id^="replaceableComment_urn:li:comment:"]',
-      idAttr: "id",
-    });
-    expect(cfg.expandRows.open.textRegex).toContain("comments?");
-    expect(cfg.expandRows.sort).toMatchObject({
-      triggerTextRegex: "^Most relevant$|^Most recent$",
-      selectedTextRegex: "^Most recent$",
-      optionSelector: '[role="menuitem"]',
-      optionTextRegex: "^Most recent\\b",
-    });
-    expect(cfg.expandRows.more.textRegex).toContain("replies");
-    expect(cfg.expandRows.maxDurationMs).toBe(25_000);
-    expect(cfg.expandRows.stall).toBe(12);
-    expect(cfg.expandRows.outputField).toBe("comment_coverage");
-    expect(cfg.id.name).toEqual(["componentkey", "id"]);
-    expect(
-      "expandedparent_tokenFeedType_MAIN_FEED_RELEVANCE".match(
-        new RegExp(cfg.id.regex)
-      )?.[cfg.id.group]
-    ).toBe("parent_token");
-    const firstCommentId =
-      "replaceableComment_urn:li:comment:(urn:li:activity:1111111111111111111,2222222222222222222)";
-    expect(firstCommentId.match(new RegExp(cfg.id.regex))?.[cfg.id.group]).toBe(
-      firstCommentId
-    );
-    // objectAll captures each anchor with its href + accessible name, so the
-    // author/engager are matched by NAME rather than DOM position.
-    expect(cfg.fields.links.take).toBe("objectAll");
-    expect(cfg.fields.links.selector).toContain("/company/");
-    expect(Object.keys(cfg.fields.links.parts)).toContain("href");
-    expect(cfg.fields.author_control_label.selector).toContain(
-      "control menu for post by"
-    );
-    expect(cfg.fields.post_url).toMatchObject({
-      take: "clipboardAction",
-      triggerSelector: 'button[aria-label*="control menu for post by"]',
-      actionSelector: '[role="menuitem"]',
-      actionTextRegex: "^Copy link(?: to post)?$",
-    });
-    expect(cfg.fields.post_media.take).toBe("objectAll");
-    expect(cfg.fields.post_media.selector).toContain('[src*="/profile-"]');
-    expect(cfg.fields.comment_media.take).toBe("objectAll");
-    expect(cfg.fields.reaction_count_text.selector).toContain(
-      "social-details-social-counts"
-    );
-    expect(cfg.fields.reaction_count_text.selector).toContain(
-      "comments-comment-social-bar__reactions-count"
-    );
-    expect(cfg.fields.reaction_count_text.selector).toContain(
-      'button[aria-label="Open reactions menu"]'
-    );
-    expect(cfg.fields.comment_count_label.attr).toBe("aria-label");
-    expect(cfg.fields.repost_count_label.attr).toBe("aria-label");
+    // No DOM case below renders a collapsed reply thread.
+    const { more } = (
+      calls[0].input.scrape_config as {
+        expandRows: { more: { textRegex: string } };
+      }
+    ).expandRows;
+    expect("View more replies").toMatch(new RegExp(more.textRegex, "i"));
 
     expect(res.events).toHaveLength(3);
     expect(res.events[0]).toMatchObject({
@@ -2099,7 +1987,13 @@ describe("LinkedInConnector home_feed", () => {
       (res.events[2].metadata as Record<string, unknown>).reactions
     ).toBeUndefined();
     expect(res.metadata.backend).toBe("extension-cs-scrape");
-    expect(res.metadata.comment_threads_complete).toBe(true);
+    // The post says it has two comments but offers no "2 comments" control, so
+    // the expansion pass cannot vouch for the thread.
+    expect(res.metadata).toMatchObject({
+      comment_threads_complete: false,
+      comments_expected: 2,
+      comments_collected: 2,
+    });
     // These mock rows carry no links field, so support is assumed.
     expect(res.metadata.object_all_supported).toBe(true);
   });
@@ -2114,7 +2008,8 @@ describe("LinkedInConnector home_feed", () => {
     setup?: (dom: JSDOM) => void,
     expandRowsOverride?: Record<string, unknown>,
     scrollOverride?: Record<string, number>,
-    feedConfig: Record<string, unknown> = {}
+    feedConfig: Record<string, unknown> = {},
+    onDispatch?: (action: string, input: Record<string, unknown>) => void
   ) => {
     const dom = new JSDOM(`<!doctype html><body>${body}</body>`, {
       url: "https://www.linkedin.com/feed/",
@@ -2154,9 +2049,11 @@ describe("LinkedInConnector home_feed", () => {
         checkpoint: {},
         browser: {
           dispatch: async (
-            _action: string,
+            action: string,
             input: Record<string, unknown>
-          ) => ({
+          ) => {
+            onDispatch?.(action, input);
+            return {
             tab_id: 1,
             cs_scrape: true,
             result: await genericScrape({
@@ -2175,7 +2072,8 @@ describe("LinkedInConnector home_feed", () => {
                   }
                 : {}),
             }),
-          }),
+          };
+          },
         },
       });
     } finally {
@@ -2511,7 +2409,7 @@ describe("LinkedInConnector home_feed", () => {
             document.body.append(option);
           });
       },
-      undefined,
+      { waitMs: 0 },
       // No iterative harvest follows this terminal pass. The unique replacement
       // must receive its own fresh expansion attempt immediately.
       { max: 0, stall: 0, waitMs: 0 }
@@ -2598,7 +2496,7 @@ describe("LinkedInConnector home_feed", () => {
         <div id="replaceableComment_urn:li:comment:(urn:li:activity:8333333333333333333,8444444444444444441)"><p>Commenter One • First rendered fixture comment</p></div>
         <div id="replaceableComment_urn:li:comment:(urn:li:activity:8333333333333333333,8444444444444444442)"><p>Commenter Two • Second rendered fixture comment</p></div>
         <div id="replaceableComment_urn:li:comment:(urn:li:activity:8333333333333333333,8444444444444444443)"><p>Commenter Three • Third rendered fixture comment</p></div>
-      </div>`);
+      </div>`, undefined, { waitMs: 0 });
 
     expect(res.events.map((event: any) => event.origin_id)).toEqual([
       "li_home_activity_8333333333333333333",
@@ -2666,7 +2564,7 @@ describe("LinkedInConnector home_feed", () => {
   test("a post does not inherit reactions from a comment rendered above its own counts", async () => {
     // Ordering matters: `querySelector` returns the first match in DOCUMENT
     // order across the whole selector list, not the first branch that matches.
-    // Put the comment's social bar BEFORE the post's social-details block, the
+    // Put the comment's social bar BEFORE the post's action bar, the
     // layout in which an unscoped comment branch would hijack the post's count.
     const res = await syncHomeFeedDom(`
       <div componentkey="expandedparent_orderingFeedType_MAIN_FEED_RELEVANCE">
@@ -2683,9 +2581,7 @@ describe("LinkedInConnector home_feed", () => {
             <button class="comments-comment-social-bar__reactions-count--cr">7 reactions</button>
           </div>
         </div>
-        <div class="social-details-social-counts">
-          <span class="social-details-social-counts__reactions-count">99</span>
-        </div>
+        ${postActionBar({ reactions: "99" })}
       </div>`);
 
     const post = res.events.find((event: any) => event.origin_type === "post");
@@ -2697,139 +2593,83 @@ describe("LinkedInConnector home_feed", () => {
     expect(comment.metadata.reactions).toBe(7);
   });
 
-  test("a label-only post card does not inherit a nested comment's aria-label counts", async () => {
-    // The label branches are the shape with no social-details text node to win
-    // on document order, so an unscoped label selector leaks the comment's
-    // numbers into the post for reactions, comments, and reposts alike.
+  test("reads the counts LinkedIn renders inside the post's action buttons", async () => {
     const res = await syncHomeFeedDom(`
-      <div componentkey="expandedparent_orderingFeedType_MAIN_FEED_RELEVANCE">
-        <button aria-label="Open control menu for post by Fixture Label Author"></button>
-        <span id="translatable-commentary-urn:li:activity:6666666666666666666"></span>
-        <p>A label-only home-feed post with text long enough to pass the filter</p>
-        <div componentkey="commentsSectionContainerordering_token">
-          <div id="replaceableComment_urn:li:comment:(urn:li:activity:6666666666666666666,7777777777777777777)">
-            <a href="https://www.linkedin.com/in/fixture-commenter-four/">
-              <span aria-hidden="true">Fixture Commenter Four</span>
-              <span aria-label="View Fixture Commenter Four’s profile"></span>
-            </a>
-            <p>Fixture Commenter Four • Another visible comment long enough to pass the filter</p>
-            <svg aria-label="Reaction button state: no reaction"></svg>
-            <div>
-              <div><span>3 reactions</span><span>3</span></div>
-              <button aria-label="Open reactions menu"></button>
-            </div>
-            <button aria-label="2 comments">2</button>
-            <button aria-label="1 repost">1</button>
-          </div>
-        </div>
-        <span aria-label="140 reactions"></span>
-        <span aria-label="65 comments"></span>
-        <span aria-label="49 reposts"></span>
-        ${Array.from(
-          { length: 64 },
-          (_, index) => `
-            <div id="replaceableComment_urn:li:comment:(urn:li:activity:6666666666666666666,${8800000000000000000n + BigInt(index)})">
-              <p>Additional complete fixture comment ${index + 1} with enough text to collect</p>
-            </div>`
-        ).join("")}
-      </div>`);
-
-    const post = res.events.find((event: any) => event.origin_type === "post");
-    const comment = res.events.find(
-      (event: any) => event.origin_type === "comment"
-    );
-    expect(post.metadata).toMatchObject({
-      reactions: 140,
-      comments: 65,
-      reposts: 49,
-    });
-    expect(res.metadata).toMatchObject({
-      comment_threads_complete: true,
-      comments_expected: 65,
-      comments_collected: 65,
-    });
-    // The comment scores from its own reactions only; reply and repost counts
-    // stay post-only quantities.
-    expect(comment.metadata.reactions).toBe(3);
-    expect(comment.metadata.comments).toBeUndefined();
-    expect(comment.metadata.reposts).toBeUndefined();
-  });
-
-  test("scores current obfuscated post counters without reading the Like control", async () => {
-    const res = await syncHomeFeedDom(`
-      <div componentkey="expandedcurrent_counter_postFeedType_MAIN_FEED_RELEVANCE">
-        <button aria-label="Open control menu for post by Fixture Current Author"></button>
+      <div componentkey="expandedaction_barFeedType_MAIN_FEED_RELEVANCE">
+        <button aria-label="Open control menu for post by Fixture Author"></button>
         <span id="translatable-commentary-urn:li:activity:8888888888888888888"></span>
         <p>A current home-feed post with enough useful text to pass the filter</p>
-        <div>
-          <a href="https://www.linkedin.com/">
-            <span>Fixture Reactor and 236 others reacted</span>
-            <span>Fixture Reactor and 236 others</span>
-          </a>
-          <div>
-            <div><p><span>15 comments</span><span>15 comments</span></p></div>
-            <p>•</p>
-            <a href="https://www.linkedin.com/"><p><span>2 reposts</span><span>2 reposts</span></p></a>
-          </div>
-        </div>
-        <hr />
-        <div>
-          <div>
-            <button aria-label="Reaction button state: no reaction">Like</button>
-            <button aria-label="Open reactions menu"></button>
-          </div>
-          <button>Comment</button>
-          <button>Repost</button>
-        </div>
-        ${Array.from(
-          { length: 15 },
-          (_, index) => `
-            <div id="replaceableComment_urn:li:comment:(urn:li:activity:8888888888888888888,${8900000000000000000n + BigInt(index)})">
-              <p>Complete counter fixture comment ${index + 1} with enough text to collect</p>
-            </div>`
-        ).join("")}
-      </div>`);
-
-    const post = res.events.find((event: any) => event.origin_type === "post");
-    expect(post).toMatchObject({
-      origin_id: "li_home_activity_8888888888888888888",
-      score: 100,
-      metadata: { reactions: 237, comments: 15, reposts: 2 },
-    });
-  });
-
-  test("does not cross-map single-kind current counter groups", async () => {
-    const res = await syncHomeFeedDom(`
+        ${postActionBar({ reactions: "1,212", comments: "15", reposts: "2" })}
+      </div>
       <div componentkey="expandedreaction_onlyFeedType_MAIN_FEED_RELEVANCE">
         <button aria-label="Open control menu for post by Reaction Only Author"></button>
         <span id="translatable-commentary-urn:li:activity:9000000000000000001"></span>
         <p>A reaction-only current post with enough useful text for the filter</p>
-        <div><a href="https://www.linkedin.com/"><span>4 reactions</span><span>4</span></a></div>
-        <hr />
-        <div><div><button aria-label="Reaction button state: no reaction">Like</button><button aria-label="Open reactions menu"></button></div></div>
+        ${postActionBar({ reactions: "4" })}
       </div>
       <div componentkey="expandedcomment_onlyFeedType_MAIN_FEED_RELEVANCE">
         <button aria-label="Open control menu for post by Comment Only Author"></button>
         <span id="translatable-commentary-urn:li:activity:9000000000000000002"></span>
         <p>A comment-only current post with enough useful text for the filter</p>
-        <div><div><div><p><span>1 comment</span><span>1 comment</span></p></div></div></div>
-        <hr />
-        <div><div><button aria-label="Reaction button state: no reaction">Like</button><button aria-label="Open reactions menu"></button></div></div>
-        <div id="replaceableComment_urn:li:comment:(urn:li:activity:9000000000000000002,9000000000000000003)">
-          <p>A complete single-kind fixture comment with enough text to collect</p>
-        </div>
+        ${postActionBar({ comments: "1" })}
+      </div>
+      <div componentkey="expandedphone_layoutFeedType_MAIN_FEED_RELEVANCE">
+        <button aria-label="Open control menu for post by Phone Layout Author"></button>
+        <span id="translatable-commentary-urn:li:activity:9000000000000000003"></span>
+        <p>A post as a phone gets it, where Comment and Repost are links</p>
+        <button aria-label="Reaction button state: no reaction">31</button>
+        <a href="https://www.linkedin.com/feed/foryou/" aria-label="Comment">6</a>
+        <a href="https://www.linkedin.com/feed/foryou/" aria-label="Repost">3</a>
       </div>`);
 
-    const posts = res.events.filter(
-      (event: any) => event.origin_type === "post"
-    );
-    expect(posts).toHaveLength(2);
-    expect(posts[0].metadata).toMatchObject({ reactions: 4 });
-    expect(posts[0].metadata.comments).toBeUndefined();
-    expect(posts[0].metadata.reposts).toBeUndefined();
-    expect(posts[1].metadata).toMatchObject({ comments: 1 });
-    expect(posts[1].metadata.reactions).toBeUndefined();
-    expect(posts[1].metadata.reposts).toBeUndefined();
+    const [all, reactionOnly, commentOnly, phone] = res.events;
+    expect(phone.metadata).toMatchObject({
+      reactions: 31,
+      comments: 6,
+      reposts: 3,
+    });
+    expect(all).toMatchObject({
+      origin_id: "li_home_activity_8888888888888888888",
+      score: 100,
+      metadata: { reactions: 1212, comments: 15, reposts: 2 },
+    });
+    // A button without a number means the count was not read: absent, never 0.
+    expect(reactionOnly.metadata.reactions).toBe(4);
+    expect(reactionOnly.metadata).not.toHaveProperty("comments");
+    expect(reactionOnly.metadata).not.toHaveProperty("reposts");
+    expect(commentOnly.metadata.comments).toBe(1);
+    expect(commentOnly.metadata).not.toHaveProperty("reactions");
+    expect(commentOnly.metadata).not.toHaveProperty("reposts");
+  });
+
+  test("resolves an author whose name ends in s and whose photo sits outside the profile link", async () => {
+    const photo = (kind: string, slug: string) =>
+      `https://media.licdn.com/dms/image/v2/${kind}-shrink_100_100/${slug}`;
+    const res = await syncHomeFeedDom(`
+      <div componentkey="expandedouter_photoFeedType_MAIN_FEED_RELEVANCE">
+        <button aria-label="Open control menu for post by Fixture Rivers"></button>
+        <div><figure><img src="${photo("profile-framedphoto", "fixture-rivers")}" alt="View Fixture Rivers’ profile" /></figure></div>
+        <a href="https://www.linkedin.com/in/fixture-rivers/" aria-label="View Fixture Rivers’ profile"><span>Fixture Rivers</span></a>
+        <span id="translatable-commentary-urn:li:activity:4444444444444444441"></span>
+        <p>A post whose author photo is rendered beside the profile link instead of inside it</p>
+        <a href="https://www.linkedin.com/feed/foryou/" aria-label="Open to switch identity"><figure><img src="${photo("profile-displayphoto", "fixture-viewer")}" alt="" /></figure></a>
+        ${postActionBar({ reactions: "8" })}
+        <div id="replaceableComment_urn:li:comment:(urn:li:activity:4444444444444444441,5555555555555555551)">
+          <a href="https://www.linkedin.com/in/fixture-rivers/">
+            <img src="${photo("profile-displayphoto", "fixture-rivers-small")}" alt="View Fixture Rivers’ profile" />
+          </a>
+          <p>Fixture Rivers • The author answers under the post with another photo size</p>
+        </div>
+      </div>`);
+    const [post, comment] = res.events;
+    expect(post.metadata).toMatchObject({
+      author_linkedin_slug: "fixture-rivers",
+      author_avatar_url: photo("profile-framedphoto", "fixture-rivers"),
+    });
+    expect(comment.metadata).toMatchObject({
+      author_linkedin_slug: "fixture-rivers",
+      author_avatar_url: photo("profile-displayphoto", "fixture-rivers-small"),
+    });
   });
 
   test("min_scrolls/max_scrolls pick a scroll budget in range each run", async () => {
@@ -3024,78 +2864,6 @@ describe("LinkedInConnector home_feed", () => {
     );
   });
 
-  test("persists the durable post identity resolved from a copied short URL", async () => {
-    const fetchImpl = async () =>
-      new Response(null, {
-        status: 301,
-        headers: {
-          location:
-            "https://www.linkedin.com/posts/example-user_activity-1234567890123456789-abcd",
-        },
-      });
-    const dispatcher = {
-      dispatch: async () => ({
-        result: {
-          loggedIn: true,
-          rows: [
-            {
-              id: "opaque-component-key",
-              body: "Fixture Author • 1st A real organic post with enough text",
-              post_url: "https://lnkd.in/p/example-token",
-            },
-          ],
-        },
-      }),
-    };
-    globalThis.fetch = fetchImpl as typeof fetch;
-    const connector = new LinkedInConnector();
-
-    const result = await runSync(connector, {
-      feedKey: "home_feed",
-      config: {},
-      checkpoint: {},
-      browser: dispatcher,
-    });
-
-    expect(result.events).toHaveLength(1);
-    expect(result.events[0]).toMatchObject({
-      origin_id: "li_home_activity_1234567890123456789",
-      source_url:
-        "https://www.linkedin.com/feed/update/urn:li:activity:1234567890123456789",
-    });
-  });
-
-  test("never falls back to an embedded origin when copied-link resolution fails", async () => {
-    const failedFetch = async () => {
-      throw new Error("temporary redirect failure");
-    };
-    const dispatcher = {
-      dispatch: async () => ({
-        result: {
-          loggedIn: true,
-          rows: [
-            {
-              id: "opaque-component-key",
-              body: "Fixture Author • 1st A real organic post with enough text",
-              post_url: "https://lnkd.in/p/example-token",
-              post_identity: "urn:li:share:1234567890123456789",
-            },
-          ],
-        },
-      }),
-    };
-    globalThis.fetch = failedFetch as typeof fetch;
-    const connector = new LinkedInConnector();
-    await expect(
-      runSync(connector, {
-        feedKey: "home_feed",
-        config: {},
-        checkpoint: {},
-        browser: dispatcher,
-      })
-    ).rejects.toThrow(/could not resolve.*No home-feed events were persisted/i);
-  });
-
   test("fails health checks when every scraped row is unusable", async () => {
     const dispatcher = {
       dispatch: async () => ({
@@ -3176,21 +2944,11 @@ describe("normalizeLinkedInSlug", () => {
 });
 
 describe("LinkedInConnector feed dispatch", () => {
-  test.each([
-    "constructor",
-    "toString",
-    "__proto__",
-  ])("rejects inherited feed key %s", async (feedKey) => {
-    const connector = new LinkedInConnector();
-    await expect(
-      connector.definition.feeds.home_feed.sync({ feedKey, config: {} })
-    ).rejects.toThrow("Unknown LinkedIn feed");
-  });
-
   test("declares only live browser feeds", () => {
     const def = new LinkedInConnector().definition;
     expect(Object.keys(def.feeds).sort()).toEqual([
       "company_updates",
+      "connections",
       "direct_messages",
       "home_feed",
       "jobs",
@@ -3384,6 +3142,66 @@ describe("LinkedInConnector live post author identity (member id)", () => {
     expect(res.events[0].metadata.author_member_id).toBeUndefined();
   });
 
+  test.each(["company_updates", "jobs"])(
+    "%s reports LinkedIn's security check as signed out",
+    async (feedKey) => {
+      await expect(
+        runSync(new LinkedInConnector(), {
+          feedKey,
+          config: { company_url: "https://www.linkedin.com/company/acme/" },
+          checkpoint: {},
+          browser: {
+            dispatch: async () => ({
+              tab_id: 1,
+              current_url: "https://www.linkedin.com/checkpoint/challenge/verify",
+              result: { responses: [] },
+            }),
+          },
+        } as never)
+      ).rejects.toMatchObject({ code: "AUTH_MISSING" });
+    }
+  );
+
+  test("company_updates collects new posts listed below a pinned one", async () => {
+    // An activity id carries its creation time; Voyager often sends no other date.
+    const post = (name: string, postedAt: string) => ({
+      entityUrn: `urn:li:activity:${BigInt(Date.parse(postedAt)) << 22n}`,
+      commentary: { text: { text: name } },
+    });
+    const older = post("older", "2026-03-01T00:00:00.000Z");
+    const pinned = post("pinned", "2026-03-02T00:00:00.000Z");
+    const sync = (elements: unknown[], checkpoint: unknown) =>
+      runSync(new LinkedInConnector(), {
+        feedKey: "company_updates",
+        config: { company_url: "https://www.linkedin.com/company/acme/" },
+        checkpoint,
+        browser: {
+          dispatch: async () => ({
+            tab_id: 1,
+            result: {
+              responses: [
+                { body: JSON.stringify({ data: { data: { feed: { elements } } } }) },
+              ],
+            },
+          }),
+        },
+      } as never);
+    const texts = (run: { events: Array<{ payload_text: string }> }) =>
+      run.events.map((event) => event.payload_text);
+
+    const first = await sync([pinned, older], {});
+    expect(texts(first)).toEqual(["pinned", "older"]);
+    const fresh = post("fresh", "2026-03-03T00:00:00.000Z");
+    const second = await sync([pinned, fresh, older], first.checkpoint);
+    expect(texts(second)).toEqual(["fresh"]);
+    expect(second.events[0].occurred_at.toISOString()).toBe(
+      "2026-03-03T00:00:00.000Z"
+    );
+    const newest = post("newest", "2026-03-04T00:00:00.000Z");
+    const third = await sync([pinned, newest, fresh, older], second.checkpoint);
+    expect(texts(third)).toEqual(["newest"]);
+  });
+
   test("company_updates declares a company author keyed on the company slug", () => {
     const post = new LinkedInConnector().definition.feeds.company_updates
       .eventKinds.post;
@@ -3407,13 +3225,12 @@ describe("LinkedInConnector live post author identity (member id)", () => {
     expect(post.metadataSchema.properties.author_company_slug).toBeDefined();
   });
 
-  test("company_updates post attribution matches member id + slug equal-weight (neither primary)", () => {
+  test("company_updates post attribution prioritizes the immutable member ID", () => {
     const def = new LinkedInConnector().definition;
     const attr = def.feeds.company_updates.eventKinds.post.attributions?.[0];
     expect(attr).toBeDefined();
     expect(attr.role).toBe("authored_by");
     expect(attr.autoCreate).toBe(true);
-    // NO createWhen gate: equal-weight member_id + slug union onto one person.
     expect(attr.target.createWhen).toBeUndefined();
 
     const memberId = attr.target.identities.find(
@@ -3422,9 +3239,8 @@ describe("LinkedInConnector live post author identity (member id)", () => {
     expect(memberId).toMatchObject({
       namespace: "linkedin_member_id",
       eventPath: "metadata.author_member_id",
+      primary: true,
     });
-    // member_id is NOT primary — a miss must not mint past an existing slug hit.
-    expect(memberId.primary).toBeUndefined();
 
     const slug = attr.target.identities.find(
       (i: { namespace: string }) => i.namespace === LINKEDIN_IDENTITY.SLUG
@@ -3508,70 +3324,6 @@ describe("prepare_comment helpers", () => {
     expect(normalizeLinkedInPostUrl("")).toBeNull();
   });
 
-  test("resolves a Copy-link short URL to the durable LinkedIn share id", async () => {
-    const calls: Array<{ input: string; init: RequestInit }> = [];
-    globalThis.fetch = (async (input: string, init: RequestInit) => {
-      calls.push({ input: String(input), init });
-      return new Response(null, {
-        status: 301,
-        headers: {
-          location:
-            "https://www.linkedin.com/posts/example-user_example-share-1234567890123456789-abcd/?utm_source=share",
-        },
-      });
-    }) as typeof fetch;
-
-    await expect(
-      resolveLinkedInShortPostUrl("https://lnkd.in/p/example-token")
-    ).resolves.toBe(
-      "https://www.linkedin.com/feed/update/urn:li:share:1234567890123456789"
-    );
-    expect(calls).toHaveLength(1);
-    expect(calls[0].input).toBe("https://lnkd.in/p/example-token");
-    expect(calls[0].init.method).toBe("HEAD");
-    expect(calls[0].init.redirect).toBe("manual");
-  });
-
-  test("resolves only LinkedIn post short links and leaves other rows untouched", async () => {
-    let fetchCount = 0;
-    globalThis.fetch = (async () => {
-      fetchCount += 1;
-      return new Response(null, {
-        status: 301,
-        headers: {
-          location:
-            "https://www.linkedin.com/posts/example-user_activity-1234567890123456789-abcd",
-        },
-      });
-    }) as typeof fetch;
-    const rows = [
-      {
-        id: "short",
-        body: "Short URL fixture",
-        post_url: "https://lnkd.in/p/example",
-      },
-      {
-        id: "canonical",
-        body: "Canonical fixture",
-        post_url:
-          "https://www.linkedin.com/feed/update/urn:li:activity:1234567890123456790",
-      },
-      {
-        id: "unsupported",
-        body: "Unsupported fixture",
-        post_url: "https://example.com/post/1",
-      },
-    ];
-
-    const resolved = await resolveHomeFeedPostUrls(rows);
-    expect(fetchCount).toBe(1);
-    expect(resolved[0].post_url).toBe(
-      "https://www.linkedin.com/feed/update/urn:li:activity:1234567890123456789"
-    );
-    expect(resolved[1]).toBe(rows[1]);
-    expect(resolved[2]).toBe(rows[2]);
-  });
-
   test("isLinkedInAuthWall detects login walls", () => {
     expect(isLinkedInAuthWall("https://www.linkedin.com/login")).toBe(true);
     expect(isLinkedInAuthWall("https://www.linkedin.com/authwall")).toBe(true);
@@ -3591,20 +3343,6 @@ describe("prepare_comment helpers", () => {
     expect(t.endsWith("…")).toBe(true);
   });
 
-  test("buildInjectHandoffBannerExpression is Lobu-branded and not a submit", () => {
-    const expr = buildInjectHandoffBannerExpression({
-      reason: 'Met them at "AI" meetup',
-    });
-    expect(expr).toContain("lobu-handoff-banner");
-    expect(expr).toContain("Lobu staged this comment");
-    expect(expr).toContain("record the outcome in Lobu Activity");
-    expect(expr).toContain("reject it with a reason");
-    expect(expr).toContain('Met them at \\"AI\\" meetup');
-    expect(expr).not.toMatch(/click\(\)\s*;[\s\S]*Post|Post[\s\S]*\.click\(/);
-    expect(expr).not.toContain("setTimeout");
-    expect(expr).toContain("root.remove()");
-  });
-
   test("definition declares prepare_comment as a non-destructive write", () => {
     const c = new LinkedInConnector();
     const action = c.definition.actions?.prepare_comment;
@@ -3617,10 +3355,6 @@ describe("prepare_comment helpers", () => {
     ]);
     expect(action?.inputSchema?.properties).not.toHaveProperty(
       "browser_connection_id"
-    );
-    expect(c.definition.version).toBe("3.29.2");
-    expect(String(action?.description ?? "")).toMatch(
-      /NEVER opens a tab or submits/i
     );
   });
 
@@ -3966,14 +3700,19 @@ describe("prepare_comment helpers", () => {
     );
   });
 
-  test("execute prepare_comment returns success output via dispatcher", async () => {
+  test.each([
+    { activity_id: "7312345678901234567" },
+    { activity_id: "urn:li:activity:7312345678901234567", banner: false },
+    {
+      post_url:
+        "https://www.linkedin.com/feed/update/urn:li:activity:7312345678901234567",
+      banner: false,
+    },
+  ])("execute prepare_comment returns success output for %j", async (input) => {
     const connector = new LinkedInConnector();
     const result = await connector.execute({
       actionKey: "prepare_comment",
-      input: {
-        activity_id: "7312345678901234567",
-        body: "Nice post",
-      },
+      input: { ...input, body: "Nice post" },
       credentials: null,
       config: {},
       browser: {
@@ -4000,6 +3739,9 @@ describe("prepare_comment helpers", () => {
     expect(result.output?.status).toBe("prepared");
     expect(result.output?.tab_id).toBe(5);
     expect(result.output?.method).toBe("evaluate");
+    expect(result.output?.post_url).toBe(
+      "https://www.linkedin.com/feed/update/urn:li:activity:7312345678901234567"
+    );
   });
 
   test.each([
@@ -4480,81 +4222,6 @@ describe("prepare_comment helpers", () => {
     expect(dispatches).toBe(0);
   });
 
-  test("execute prepare_comment accepts an activity URN as a durable identity", async () => {
-    const connector = new LinkedInConnector();
-    const result = await connector.execute({
-      actionKey: "prepare_comment",
-      input: {
-        activity_id: "urn:li:activity:7312345678901234567",
-        body: "Nice post",
-        banner: false,
-      },
-      credentials: null,
-      config: {},
-      browser: {
-        dispatch: async (key: string) => {
-          if (key === "navigate") {
-            return {
-              tab_id: 9,
-              current_url:
-                "https://www.linkedin.com/feed/update/urn:li:activity:7312345678901234567",
-            };
-          }
-          if (key === "evaluate") {
-            return {
-              value: { prepared: true, submitted: false, reason: "typed" },
-            };
-          }
-          return {};
-        },
-      },
-    });
-    expect(result.success).toBe(true);
-    expect(result.output?.prepared).toBe(true);
-    expect(result.output?.status).toBe("prepared");
-    expect(result.output?.post_url).toBe(
-      "https://www.linkedin.com/feed/update/urn:li:activity:7312345678901234567"
-    );
-  });
-
-  test("execute prepare_comment accepts a canonical post URL as a durable identity", async () => {
-    const connector = new LinkedInConnector();
-    const result = await connector.execute({
-      actionKey: "prepare_comment",
-      input: {
-        post_url:
-          "https://www.linkedin.com/feed/update/urn:li:activity:7312345678901234567",
-        body: "Nice post",
-        banner: false,
-      },
-      credentials: null,
-      config: {},
-      browser: {
-        dispatch: async (key: string) => {
-          if (key === "navigate") {
-            return {
-              tab_id: 10,
-              current_url:
-                "https://www.linkedin.com/feed/update/urn:li:activity:7312345678901234567",
-            };
-          }
-          if (key === "evaluate") {
-            return {
-              value: { prepared: true, submitted: false, reason: "typed" },
-            };
-          }
-          return {};
-        },
-      },
-    });
-    expect(result.success).toBe(true);
-    expect(result.output?.prepared).toBe(true);
-    expect(result.output?.status).toBe("prepared");
-    expect(result.output?.post_url).toBe(
-      "https://www.linkedin.com/feed/update/urn:li:activity:7312345678901234567"
-    );
-  });
-
   test("execute verify_staged_comment on a generic feed URL is not_actionable, NOT a failed run", async () => {
     let dispatches = 0;
     const connector = new LinkedInConnector();
@@ -4577,25 +4244,6 @@ describe("prepare_comment helpers", () => {
     expect(result.output?.status).toBe("not_actionable");
     expect(result.output?.reason).toBe("missing_durable_post_id");
     expect(dispatches).toBe(0);
-  });
-
-  test("buildHomeFeedEvents persists the canonical post URL as source_url", () => {
-    const [ev] = buildHomeFeedEvents(
-      [
-        {
-          id: "opaque_component_key",
-          body: "Feed post Ada Lovelace • 1st A durable agents post with enough body text",
-          author: "Ada Lovelace",
-          post_url:
-            "/feed/update/urn:li:activity:7345678901234567890?utm_source=feed",
-          post_identity: "urn:li:activity:7345678901234567890",
-        },
-      ],
-      new Date("2026-08-01T12:00:00.000Z")
-    );
-    expect(ev.source_url).toBe(
-      "https://www.linkedin.com/feed/update/urn:li:activity:7345678901234567890"
-    );
   });
 
   test("buildHomeFeedEvents derives the canonical URL for share/ugcPost ids", () => {

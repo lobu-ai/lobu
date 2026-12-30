@@ -18,7 +18,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { Env } from "../../../index";
 import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
 import { compileEntityRule } from "../../../authz/entity-rule-executor";
 import { reconcileConnectorRelationshipClaims } from "../../../utils/relationship-claims";
@@ -37,25 +36,20 @@ import { viewModule } from "./view-module";
 import {
 	addUserToOrganization,
 	createTestAgent,
+	createTestEnv,
 	createTestOrganization,
 	createTestEntity,
 	createTestConnection,
 	createTestEvent,
 	createTestSession,
 	createTestUser,
+	ownerAuthContext,
 } from "../../setup/test-fixtures";
 import { post } from "../../setup/test-helpers";
 
 import { useViewValidator } from "../../setup/view-validator";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 useViewValidator(TEST_ENV);
 
 
@@ -73,22 +67,8 @@ describe("view actions", () => {
 	let memberCtx: AuthContext;
 	let readOnlyMemberCtx: AuthContext;
 
-	const baseCtx = (userId: string): AuthContext => ({
-		organizationId: orgId,
-		tokenOrganizationId: orgId,
-		userId,
-		memberRole: "owner",
-		agentId: null,
-		requestedAgentId: null,
-		isAuthenticated: true,
-		clientId: null,
-		scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-		tokenType: "oauth",
-		requestUrl: `http://localhost/api/${orgId}`,
-		baseUrl: "",
-		scopedToOrg: true,
-		allowCrossOrg: false,
-	});
+	const baseCtx = (userId: string): AuthContext =>
+		ownerAuthContext(orgId, userId);
 
 	async function setView(
 		key: string,
@@ -602,36 +582,6 @@ describe("view actions", () => {
 		).catch((e) => e);
 		expect(err).toBeInstanceOf(Error);
 		expect((err as Error).message).toMatch(/read-only/i);
-	});
-
-	it("rejects undeclared and removed actions for a write-scoped member (F13)", async () => {
-		await setView("poke-view", VIEW_SOURCE, { retry: { emits: "test.poked" } });
-		// Missing action: never declared on the CURRENT view row.
-		const missing = await executeTool(
-			"invoke_view_action",
-			{ view: "poke-view", action: "launch", interaction_id: "member-missing-1" },
-			TEST_ENV,
-			memberCtx
-		).catch((e) => e);
-		expect(missing).toBeInstanceOf(ToolUserError);
-		expect((missing as ToolUserError).httpStatus).toBe(403);
-		expect((missing as ToolUserError).message).toMatch(/does not declare/);
-
-		// Removed action: declared, then resaved without it.
-		const resaved = await setView(
-			"poke-view",
-			`${VIEW_SOURCE}\n// action removed\n`,
-			{}
-		);
-		expect(resaved.written).toBe(true);
-		const removed = await executeTool(
-			"invoke_view_action",
-			{ view: "poke-view", action: "retry", interaction_id: "member-removed-1" },
-			TEST_ENV,
-			memberCtx
-		).catch((e) => e);
-		expect(removed).toBeInstanceOf(ToolUserError);
-		expect((removed as ToolUserError).httpStatus).toBe(403);
 	});
 
 	it("patches relationship fields through a declared view with stale-write protection and Undo", async () => {

@@ -45,12 +45,11 @@ export function buildOperationsNamespace(
 
 	return {
 		manage,
-		listAvailable: method("list_available", { publicMethod: "listAvailable" }),
+		listAvailable: method("list_available"),
 		execute: method("execute"),
-		listRuns: method("list_runs", { publicMethod: "listRuns" }),
-		listActivity: method("list_activity", { publicMethod: "listActivity" }),
+		listRuns: method("list_runs"),
+		listActivity: method("list_activity"),
 		getRun: method("get_run", {
-			publicMethod: "getRun",
 			mapArgs: (run_id) => ({
 				run_id: idArg("operations.getRun", "run_id", run_id, "number"),
 			}),

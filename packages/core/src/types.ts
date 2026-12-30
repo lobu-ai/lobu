@@ -60,7 +60,7 @@ export function hasCredentialSource(profile: AuthProfile): boolean {
 
 /**
  * Declared provider credential — a credential that ships with the agent's
- * declared configuration (`lobu.config.ts` or SDK `GatewayConfig.agents`).
+ * declared configuration.
  *
  * Declared credentials are read-only at runtime. They are merged into the
  * effective auth profile list when no user-scoped profile exists for the
@@ -315,7 +315,7 @@ export interface ThreadResponsePayload {
 /**
  * Suggested prompts live in their own PURE module so the isolate guest can
  * reach them through `@lobu/core/agent-tooling` without dragging the rest of
- * core (and winston) in. Re-exported here so every existing importer of
+ * core in. Re-exported here so every existing importer of
  * `@lobu/core` keeps resolving the same one implementation.
  */
 export {

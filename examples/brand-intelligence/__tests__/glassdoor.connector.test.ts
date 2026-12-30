@@ -1,13 +1,6 @@
-import { beforeAll, expect, mock, test } from "bun:test";
-import { connectorSdkMock } from "./connector-sdk.mock";
+import { expect, test } from "bun:test";
+import GlassdoorConnector from "../glassdoor.connector";
 import { runSync } from "./sync-harness";
-
-mock.module("@lobu/connector-sdk", connectorSdkMock);
-
-let GlassdoorConnector: any;
-beforeAll(async () => {
-  GlassdoorConnector = (await import("../glassdoor.connector")).default;
-});
 
 const reviewsUrl = "https://www.glassdoor.com/Reviews/Acme-Reviews-E1234.htm";
 const row = {

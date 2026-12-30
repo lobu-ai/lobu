@@ -3,7 +3,6 @@ import {
   verifyGatewayMcpToken,
   verifyWorkerToken,
 } from '@lobu/core';
-import { getAuthConfig as getAuthConfigFromEnv } from '../auth/config';
 import { createAuth } from '../auth/index';
 import { OAuthProvider } from '../auth/oauth/provider';
 import { formatUngrantedMemberMessage } from '../auth/oauth/workspace-grants';
@@ -26,13 +25,11 @@ import {
   chatTurnReachesSenderWorkspaces,
 } from '../gateway/orchestration/chat-turn-actor';
 import { resolveRestToolGetRoute } from '../http/rest-tool-routes';
-import type { Env } from '../index';
 import { agentTurnIdentityFromClaims } from '../tools/turn-write-idempotency';
 import { checkApplyPause } from '../utils/deployment-pause';
 import logger from '../utils/logger';
 import { getConfiguredPublicOrigin } from '../utils/public-origin';
 import type {
-  AuthConfigData,
   HonoContext,
   OrgInfo,
   ResolveAuthNext,
@@ -44,9 +41,10 @@ import {
   listedPublicOrganizationsParam,
 } from './discoverable-workspaces';
 import { listManagedAuthConnectorOffers } from './managed-auth-discovery';
-import { organizationIdLiveSql, organizationLiveSql } from './deletion-state';
+import { organizationLiveSql } from './deletion-state';
 import { getLiveOrganizationSlug } from './organization-slug';
 import { resolveSession, sessionCookieCandidates } from '../auth/resolve-session';
+import { confinedWorkspaceOf, needsCompanySignIn, noteTokenHolder, roleForRequest } from '../auth/sso/access';
 
 /**
  * Path namespaces that don't carry an org context. Authenticated requests to
@@ -65,7 +63,9 @@ const UNSCOPED_PATH_PREFIXES = ['/mcp/', '/api/me/', '/api/workers/'];
  * Authorization decisions must be fresh across replicas. A process-local role
  * cache lets a member removed on pod A keep their prior authority on pod B
  * until the TTL expires, so every authorization boundary reads Postgres.
- * A workspace with a pending deletion grants no role to anyone.
+ * A workspace with a pending deletion grants no role to anyone. When `userId`
+ * is the person behind this request, how they signed in can withhold the role
+ * (`auth/sso/access.ts`).
  */
 export async function getMembershipRole(
   organizationId: string,
@@ -74,12 +74,38 @@ export async function getMembershipRole(
   if (!userId) return null;
   const sql = getDb();
   const rows = await sql`
-      SELECT m.role FROM "member" m
+      SELECT m.role, o."ssoRequiredAt" FROM "member" m
+      JOIN organization o ON o.id = m."organizationId"
       WHERE m."organizationId" = ${organizationId} AND m."userId" = ${userId}
-        AND ${sql.unsafe(organizationIdLiveSql('m."organizationId"'))}
+        AND ${sql.unsafe(organizationLiveSql('o'))}
       LIMIT 1
     `;
-  return rows.length > 0 ? (rows[0].role as string) : null;
+  if (rows.length === 0) return null;
+  return roleForRequest({
+    organizationId,
+    userId,
+    role: rows[0].role as string,
+    ssoRequired: rows[0].ssoRequiredAt !== null,
+  });
+}
+
+/**
+ * The caller's default workspace: their oldest live membership that this
+ * sign-in opens. Read from Postgres on every call; a per-replica cache would
+ * keep serving a workspace after its deletion was requested, or after the
+ * member was removed, on every other replica.
+ */
+export async function resolveDefaultOrgId(userId: string): Promise<string | null> {
+  const rows = await getDb()<{ organization_id: string }>`
+    SELECT m."organizationId" AS organization_id
+    FROM "member" m
+    WHERE m."userId" = ${userId}
+    ORDER BY m."createdAt" ASC
+  `;
+  for (const { organization_id } of rows) {
+    if (await getMembershipRole(organization_id, userId)) return organization_id;
+  }
+  return null;
 }
 
 /**
@@ -101,10 +127,6 @@ export async function getOrgBySlug(
     visibility: (rows[0].visibility as string) ?? "private",
   };
 }
-
-/// Bootstrap identity constants — must match the constants in
-/// `packages/server/src/embedded-runtime.ts` (BOOTSTRAP_USER_ID + BOOTSTRAP_ORG_ID).
-
 
 export class MultiTenantProvider implements WorkspaceProvider {
   async init(): Promise<void> {
@@ -135,6 +157,21 @@ export class MultiTenantProvider implements WorkspaceProvider {
     const isUnscopedRoute =
       UNSCOPED_PATH_PREFIXES.some((prefix) => requestPath.startsWith(prefix)) ||
       requestPath === '/mcp';
+    // Account-wide data, which company sign-in may not read. The device and
+    // activity routes stay open: their handlers limit themselves to one workspace.
+    const isAccountRoute =
+      requestPath.startsWith('/api/me/') &&
+      requestPath !== '/api/me/clients/activity-scopes' &&
+      requestPath !== '/api/me/devices' &&
+      !requestPath.startsWith('/api/me/devices/');
+    const accountRouteRefused = () =>
+      c.json(
+        {
+          error: 'forbidden',
+          error_description: 'Company sign-in opens only its own workspace. Sign in to your Lobu account to use this.',
+        },
+        403
+      );
     const requestedOrgSlug = c.req.param('orgSlug') || c.get('subdomainOrg') || null;
     const requestedToolName = c.req.param('toolName') || null;
     const organizationNotFound = () =>
@@ -168,18 +205,10 @@ export class MultiTenantProvider implements WorkspaceProvider {
     let requestedOrgVisibility: string | null = null;
     let requestedOrgMissing = false;
     if (requestedOrgSlug) {
-      const orgResult = await sql`
-        SELECT o.id, o.visibility FROM "organization" o
-        WHERE o.slug = ${requestedOrgSlug}
-          AND ${sql.unsafe(organizationLiveSql('o'))}
-        LIMIT 1
-      `;
-      if (orgResult.length === 0) {
-        requestedOrgMissing = true;
-      } else {
-        requestedOrgId = orgResult[0].id as string;
-        requestedOrgVisibility = (orgResult[0].visibility as string) ?? 'private';
-      }
+      const org = await getOrgBySlug(requestedOrgSlug);
+      requestedOrgId = org?.id ?? null;
+      requestedOrgVisibility = org?.visibility ?? null;
+      requestedOrgMissing = !org;
     }
 
     // Preserve the existing named 404 for anonymous, session, PAT, and worker
@@ -564,6 +593,11 @@ export class MultiTenantProvider implements WorkspaceProvider {
         );
       }
 
+      noteTokenHolder(authInfo, (tx) => new OAuthProvider(tx, baseUrl).verifyAccessToken(token));
+      if (isAccountRoute && (await confinedWorkspaceOf(authInfo.userId))) {
+        return accountRouteRefused();
+      }
+
       // Deleting a workspace detaches its PATs via ON DELETE SET NULL. A
       // detached PAT must not acquire another workspace from the request or
       // an existing MCP session. Legacy device grants still use the unscoped
@@ -762,11 +796,14 @@ export class MultiTenantProvider implements WorkspaceProvider {
     // Postgres-backed store so a logout/revocation on another replica takes
     // effect on the next request here too.
     const auth = await createAuth(c.env);
-    const session = await resolveSession(auth, c.req.raw.headers);
+    const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
 
     if (session?.user && session.session) {
       if (!requestedOrgId) {
         if (isUnscopedRoute) {
+          if (isAccountRoute && (await confinedWorkspaceOf(session.session.userId))) {
+            return accountRouteRefused();
+          }
           return setContextAndContinue({
             mcpIsAuthenticated: true,
             organizationId: null,
@@ -796,6 +833,15 @@ export class MultiTenantProvider implements WorkspaceProvider {
 
       // Non-member: only allow through for public-readable endpoints
       if (!allowOrgLevelPublicRead && !allowAnonymousPublicOrgMcp) {
+        if (await needsCompanySignIn(requestedOrgId, session.session.userId)) {
+          return c.json(
+            {
+              error: 'sso_required',
+              error_description: 'This workspace requires company sign-in.',
+            },
+            403
+          );
+        }
         return c.json(
           {
             error: 'forbidden',
@@ -901,6 +947,11 @@ export class MultiTenantProvider implements WorkspaceProvider {
       )) as unknown as OrgInfo[];
     }
 
+    const confinedTo = userId ? await confinedWorkspaceOf(userId) : null;
+    if (confinedTo) {
+      organizations = organizations.filter((organization) => organization.id === confinedTo);
+    }
+
     const offers = await listManagedAuthConnectorOffers(
       organizations.map((organization) => organization.id)
     );
@@ -925,10 +976,6 @@ export class MultiTenantProvider implements WorkspaceProvider {
     });
   }
 
-  async getAuthConfig(env: Env): Promise<AuthConfigData> {
-    return getAuthConfigFromEnv(env);
-  }
-
   async getOrgSlug(orgId: string): Promise<string | null> {
     return getLiveOrganizationSlug(orgId);
   }
@@ -951,52 +998,10 @@ export class MultiTenantProvider implements WorkspaceProvider {
 
   async resolveOwner(slug: string, type: 'organization'): Promise<ResolvedOwner | null> {
     const sql = getDb();
-    const rows = await sql`
-      SELECT
-        n.slug,
-        n.type,
-        n.ref_id,
-        o.name as org_name
-      FROM namespace n
-      JOIN organization o ON n.type = 'organization' AND n.ref_id = o.id AND ${sql.unsafe(organizationLiveSql('o'))}
-      WHERE n.slug = ${slug}
-        AND n.type = ${type}
+    const [org] = await sql<{ id: string; name: string | null; slug: string }>`
+      SELECT id, name, slug FROM organization
+      WHERE slug = ${slug} AND ${sql.unsafe(organizationLiveSql('organization'))}
     `;
-    if (rows.length === 0) {
-      // Fallback: namespace entry may be missing, query organization table directly
-      const orgRows = await sql`
-        SELECT id, name, slug FROM organization o WHERE o.slug = ${slug} AND ${sql.unsafe(organizationLiveSql('o'))} LIMIT 1
-      `;
-      if (orgRows.length > 0) {
-        const org = orgRows[0] as { id: string; name: string; slug: string };
-        // Self-heal: backfill the missing namespace entry
-        await sql`
-          INSERT INTO namespace (slug, type, ref_id)
-          VALUES (${slug}, 'organization', ${org.id})
-          ON CONFLICT (slug) DO NOTHING
-        `;
-        const result: ResolvedOwner = {
-          slug: org.slug,
-          type: 'organization',
-          id: org.id,
-          name: org.name,
-        };
-        return result;
-      }
-      return null;
-    }
-    const row = rows[0] as {
-      slug: string;
-      type: 'organization';
-      ref_id: string;
-      org_name: string | null;
-    };
-    const result: ResolvedOwner = {
-      slug: row.slug,
-      type: row.type,
-      id: row.ref_id,
-      name: row.org_name,
-    };
-    return result;
+    return org ? { slug: org.slug, type, id: org.id, name: org.name } : null;
   }
 }

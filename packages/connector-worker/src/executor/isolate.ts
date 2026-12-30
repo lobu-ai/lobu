@@ -24,7 +24,7 @@
  * `IsolateLaneIneligibleError`.
  */
 
-import { BROWSER_VERIFY_OPERATION, constrainBrowserInput } from '@lobu/connector-sdk';
+import { BROWSER_VERIFY_OPERATION, constrainBrowserInput, MAX_CONNECTOR_DOWNLOAD_BYTES } from '@lobu/connector-sdk';
 import net from 'node:net';
 import tls from 'node:tls';
 import type { EventEnvelope } from '@lobu/connector-sdk';
@@ -48,6 +48,7 @@ import { IsolateHost, IsolateHostError, type IsolateTerminalState } from '../iso
 import { assertIsolateEligible } from '../isolate/eligibility.js';
 import type { IsolatedVm } from '../isolate/ivm-types.js';
 import { isolatedVmUnavailableReason, loadIsolatedVm } from '../isolate/load.js';
+import { PDF_READ_TIMEOUT_MS, readPdfText } from '../agent-turn/pdf-reader.js';
 import type { AgentTurnEvent, AgentTurnInput } from '../agent-turn/types.js';
 import { buildConnectorConfig } from './connector-config.js';
 import type {
@@ -107,6 +108,9 @@ export interface IsolateExecutorOptions {
 }
 
 const MIB = 1024 * 1024;
+
+/** Bytes a socket may hold for a guest that is not reading before the host stops receiving. */
+const SOCKET_QUEUE_BYTES = MIB;
 
 const DEFAULT_OPTIONS: IsolateExecutorOptions = {
   timeoutMs: 600_000,
@@ -382,6 +386,7 @@ const GUEST_RUNNER = String.raw`
       };
     }
 
+    var extractTail = Promise.resolve();
     var syncResult = await instance.sync({
       feedKey: job.feedKey,
       feedId: job.feedId,
@@ -391,7 +396,14 @@ const GUEST_RUNNER = String.raw`
       entityIds: job.entityIds,
       browser: job.browser ? chromeDispatcher() : undefined,
       sessionState: Object.assign({}, job.sessionState || {}),
-      commit: commit
+      commit: commit,
+      extractText: function (data, options) {
+        // Calls wait here, not in the host: a call copies its file across, and
+        // this heap has a limit while the worker process is shared.
+        var read = extractTail.then(function () { return H.async('extractText', data, options && options.mimeType, options && options.maxBytes); });
+        extractTail = read.catch(function () {});
+        return read;
+      }
     });
     // A commit the connector fired without awaiting still belongs to this pass.
     await commitTail;
@@ -457,6 +469,9 @@ const GUEST_RUNNER = String.raw`
   }
 })()
 `;
+
+/** Most text one `ctx.extractText` returns: all of it is stored on an event and embedded. */
+const SYNC_TEXT_BYTES = 256 * 1024;
 
 function jsonLiteral(value: unknown): string {
   // A JSON string literal is a valid JS string literal once U+2028/U+2029 are escaped.
@@ -725,8 +740,10 @@ export class IsolateExecutor implements SyncExecutor {
     interface ActiveSocket {
       id: number;
       sock: net.Socket;
-      chunks: string[];
-      pendingReads: Array<(res: { data: string | null; done: boolean; error?: string }) => void>;
+      /** Received and not yet read by the guest; `sock` is paused while they exceed `SOCKET_QUEUE_BYTES`. */
+      chunks: Uint8Array[];
+      queuedBytes: number;
+      pendingReads: Array<(res: { data: Uint8Array | null; done: boolean; error?: string }) => void>;
       closed: boolean;
       closeError: string | null;
     }
@@ -750,13 +767,16 @@ export class IsolateExecutor implements SyncExecutor {
 
     const attachSocketListeners = (sock: net.Socket, active: ActiveSocket) => {
       sock.on('data', (buf: Buffer) => {
-        const b64 = buf.toString('base64');
-        if (active.pendingReads.length > 0) {
-          const r = active.pendingReads.shift()!;
-          r({ data: b64, done: false });
-        } else {
-          active.chunks.push(b64);
+        // A copy of just these bytes: `buf` may be a view on a larger pool.
+        const bytes = new Uint8Array(buf);
+        const read = active.pendingReads.shift();
+        if (read) {
+          read({ data: bytes, done: false });
+          return;
         }
+        active.chunks.push(bytes);
+        active.queuedBytes += bytes.byteLength;
+        if (active.queuedBytes > SOCKET_QUEUE_BYTES) sock.pause();
       });
       sock.on('end', () => {
         active.closed = true;
@@ -930,6 +950,34 @@ export class IsolateExecutor implements SyncExecutor {
       return { data: chunk.value, done: false };
     };
 
+    // One read at a time: each holds a parser heap of its own beside the run's.
+    // The guest queues its calls, so an overlapping one bypassed that queue.
+    let extracting = false;
+    const extractText = async (data: unknown, mimeType: unknown, maxBytes: unknown) => {
+      if (job.mode !== 'sync') throw new Error('ctx.extractText is available to a sync only');
+      if (!(data instanceof Uint8Array)) throw new TypeError('ctx.extractText(data, options): data must be a Uint8Array');
+      if (mimeType !== 'application/pdf') throw new TypeError(`ctx.extractText cannot read ${mimeType ? String(mimeType) : 'a file without a mimeType'}`);
+      if (data.byteLength > MAX_CONNECTOR_DOWNLOAD_BYTES) {
+        throw new RangeError(`the file is over the ${MAX_CONNECTOR_DOWNLOAD_BYTES}-byte limit`);
+      }
+      if (extracting) throw new Error('another file is still being read');
+      runAbort.signal.throwIfAborted();
+      extracting = true;
+      try {
+        const pdf = await readPdfText(Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64'), {
+          maxBytes:
+            typeof maxBytes === 'number' && maxBytes > 0
+              ? Math.min(Math.floor(maxBytes), SYNC_TEXT_BYTES)
+              : SYNC_TEXT_BYTES,
+          deadline: Date.now() + PDF_READ_TIMEOUT_MS,
+          signal: runAbort.signal,
+        });
+        return { text: pdf.text, truncated: pdf.pagesRead < pdf.pages };
+      } finally {
+        extracting = false;
+      }
+    };
+
     const mergedConfig = job.mode === 'authenticate' ? job.config : buildConnectorConfig(job);
 
     const createHost = () => IsolateHost.create({
@@ -1055,6 +1103,7 @@ export class IsolateExecutor implements SyncExecutor {
         },
         fetchOpen,
         fetchRead,
+        extractText,
         socketOpen: async (hostParam: unknown, portParam: unknown, optionsJson: unknown) => {
           if (job.mode === 'agent_turn') throw refuse(log, 'native agent turns use authenticated gateway HTTP, not raw sockets');
           const rawHost = String(hostParam);
@@ -1169,6 +1218,7 @@ export class IsolateExecutor implements SyncExecutor {
             id,
             sock,
             chunks: [],
+            queuedBytes: 0,
             pendingReads: [],
             closed: false,
             closeError: null,
@@ -1180,22 +1230,34 @@ export class IsolateExecutor implements SyncExecutor {
         socketRead: async (idParam: unknown) => {
           const active = activeSockets.get(Number(idParam));
           if (!active) return { data: null, done: true };
-          if (active.chunks.length > 0) {
-            return { data: active.chunks.shift()!, done: false };
+          const queued = active.chunks.shift();
+          if (queued) {
+            active.queuedBytes -= queued.byteLength;
+            if (active.queuedBytes <= SOCKET_QUEUE_BYTES && active.sock.isPaused()) {
+              // `resume()` defers to nextTick, which Node does not drain after a call from the
+              // isolate: made here, it would wait for the next unrelated timer or I/O.
+              setImmediate(() => active.sock.resume());
+            }
+            return { data: queued, done: false };
           }
           if (active.closed) {
             return { data: null, done: true, error: active.closeError ?? undefined };
           }
-          return await new Promise<{ data: string | null; done: boolean; error?: string }>((resolve) => {
+          return await new Promise<{ data: Uint8Array | null; done: boolean; error?: string }>((resolve) => {
             active.pendingReads.push(resolve);
           });
         },
-        socketWrite: async (idParam: unknown, base64Data: unknown) => {
+        socketWrite: async (idParam: unknown, data: unknown) => {
           const active = activeSockets.get(Number(idParam));
           if (!active || active.closed) throw new Error('Socket is closed');
-          const buf = Buffer.from(String(base64Data), 'base64');
+          if (!(data instanceof Uint8Array)) throw new TypeError('socketWrite: expected a Uint8Array');
+          if (data.byteLength > this.options.messageBytes) {
+            // The bridge caps strings only; this is the same limit for bytes.
+            terminate({ name: 'OutputSizeExceeded', message: `a single bridge message exceeded ${this.options.messageBytes} bytes` });
+            return false;
+          }
           await new Promise<void>((resolve, reject) => {
-            active.sock.write(buf, (err) => (err ? reject(err) : resolve()));
+            active.sock.write(data, (err) => (err ? reject(err) : resolve()));
           });
           return true;
         },

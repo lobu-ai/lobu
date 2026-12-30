@@ -518,7 +518,7 @@ export async function insertAgentTurnResponse(sql: DbClient, run: NativeTurnRun,
     const messageIds = result.processedMessageIds?.length
       ? result.processedMessageIds
       : [reply.message_id];
-    await dischargeTurnMarkers(sql, deployment, messageIds, run.organization_id);
+    await dischargeTurnMarkers(sql, deployment, messageIds);
   }
   return true;
 }

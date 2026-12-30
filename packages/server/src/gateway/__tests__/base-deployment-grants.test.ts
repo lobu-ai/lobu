@@ -1,52 +1,12 @@
 import { beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { MessagePayload } from "@lobu/core";
-import {
-  type DeploymentInfo,
-  DeploymentManager,
-  type OrchestratorConfig,
-} from "../orchestration/deployment-manager.js";
+import { DeploymentManager } from "../orchestration/deployment-manager.js";
 import { GrantStore } from "../permissions/grant-store.js";
 import {
   ensureDbForGatewayTests,
   resetTestDatabase,
   seedAgentRow,
 } from "./helpers/db-setup.js";
-
-/** Minimal concrete subclass — only exists so we can test grant syncing. */
-class TestDeploymentManager extends DeploymentManager {
-  async listDeployments(): Promise<DeploymentInfo[]> {
-    return [];
-  }
-  async scaleDeployment(): Promise<void> {
-    /* noop */
-  }
-  async deleteDeployment(): Promise<void> {
-    /* noop */
-  }
-  async updateDeploymentActivity(): Promise<void> {
-    /* noop */
-  }
-  async validateWorkerImage(): Promise<void> {
-    /* noop */
-  }
-  protected getDispatcherHost(): string {
-    return "localhost";
-  }
-}
-
-const TEST_CONFIG: OrchestratorConfig = {
-  queues: {
-    connectionString: "postgres://localhost:5432/lobu",
-    retryLimit: 3,
-    retryDelay: 5,
-    expireInSeconds: 300,
-  },
-  worker: {
-    idleCleanupMinutes: 30,
-    maxDeployments: 10,
-  },
-  cleanup: { initialDelayMs: 5000, intervalMs: 60000, veryOldDays: 7 },
-};
 
 function buildPayload(overrides: Partial<MessagePayload>): MessagePayload {
   return {
@@ -68,7 +28,7 @@ function buildPayload(overrides: Partial<MessagePayload>): MessagePayload {
 
 describe("DeploymentManager.syncNetworkConfigGrants", () => {
   let grantStore: GrantStore;
-  let manager: TestDeploymentManager;
+  let manager: DeploymentManager;
 
   // Grant reads are org-scoped, so every lookup needs the payload org.
   const hasGrant = (pattern: string, organizationId = "test-org") =>
@@ -85,7 +45,7 @@ describe("DeploymentManager.syncNetworkConfigGrants", () => {
     // grants.agent_id has an FK on agents(id); seed the row used below.
     await seedAgentRow("agent-1");
     grantStore = new GrantStore();
-    manager = new TestDeploymentManager(TEST_CONFIG);
+    manager = new DeploymentManager();
     manager.setGrantStore(grantStore);
   });
 
@@ -180,7 +140,7 @@ describe("DeploymentManager.syncNetworkConfigGrants", () => {
 
     // Fresh manager = cold cache (pod restart / other replica). The domain
     // was removed from config; revocation must not depend on pod-local state.
-    const freshManager = new TestDeploymentManager(TEST_CONFIG);
+    const freshManager = new DeploymentManager();
     freshManager.setGrantStore(grantStore);
     await freshManager.syncNetworkConfigGrants(
       buildPayload({ networkConfig: { allowedDomains: [] } })
@@ -195,7 +155,7 @@ describe("DeploymentManager.syncNetworkConfigGrants", () => {
     );
     expect(await hasGrant("cache.nixos.org")).toBe(true);
 
-    const freshManager = new TestDeploymentManager(TEST_CONFIG);
+    const freshManager = new DeploymentManager();
     freshManager.setGrantStore(grantStore);
     await freshManager.syncNetworkConfigGrants(buildPayload({}));
 
@@ -234,7 +194,7 @@ describe("DeploymentManager.syncNetworkConfigGrants", () => {
       "test-org"
     );
 
-    const freshManager = new TestDeploymentManager(TEST_CONFIG);
+    const freshManager = new DeploymentManager();
     freshManager.setGrantStore(grantStore);
     await freshManager.syncNetworkConfigGrants(
       buildPayload({ networkConfig: { allowedDomains: ["x.example.com"] } })
@@ -255,7 +215,7 @@ describe("DeploymentManager.syncNetworkConfigGrants", () => {
 
     // Removing the deny from config drops the row even though the domain is
     // in the infra exempt set — a denied row is never exempt.
-    const freshManager = new TestDeploymentManager(TEST_CONFIG);
+    const freshManager = new DeploymentManager();
     freshManager.setGrantStore(grantStore);
     await freshManager.syncNetworkConfigGrants(buildPayload({}));
     expect(await isDenied("registry.npmjs.org")).toBe(false);
@@ -263,7 +223,7 @@ describe("DeploymentManager.syncNetworkConfigGrants", () => {
 
   test("two-replica X→Y→X: a warm stale cache must not skip reconciliation", async () => {
     const replicaA = manager;
-    const replicaB = new TestDeploymentManager(TEST_CONFIG);
+    const replicaB = new DeploymentManager();
     replicaB.setGrantStore(grantStore);
 
     const configX = { networkConfig: { allowedDomains: ["x.example.com"] } };
@@ -281,16 +241,6 @@ describe("DeploymentManager.syncNetworkConfigGrants", () => {
     await replicaA.syncNetworkConfigGrants(buildPayload(configX));
     expect(await hasGrant("y.example.com")).toBe(false);
     expect(await hasGrant("x.example.com")).toBe(true);
-  });
-
-  test("no-op when grantStore is not set", async () => {
-    const barebones = new TestDeploymentManager(TEST_CONFIG);
-    // Does not throw, nothing to assert against.
-    await barebones.syncNetworkConfigGrants(
-      buildPayload({
-        networkConfig: { allowedDomains: ["api.example.com"] },
-      })
-    );
   });
 
   test("revokes patterns removed from the agent's config", async () => {

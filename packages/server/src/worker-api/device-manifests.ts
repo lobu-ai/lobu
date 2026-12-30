@@ -377,20 +377,21 @@ export async function attestDeviceManifestArtifacts(params: {
   organizationId: string;
   authorizations: DeviceManifestClaimAuthorization[];
 }): Promise<void> {
-  for (const authorization of params.authorizations) {
-    await params.sql`
-      UPDATE connector_versions
-      SET compiled_code_hash = ${authorization.manifestHash}
-      WHERE organization_id = ${params.organizationId}
-        AND connector_key = ${authorization.connectorKey}
-        AND version = ${authorization.connectorVersion}
-        AND compiled_code_hash IS NULL
-        AND compiled_code IS NULL
-        AND compile_config_hash IS NULL
-        AND source_code IS NULL
-        AND source_path = ${authorization.sourcePath}
-    `;
-  }
+  if (params.authorizations.length === 0) return;
+  await params.sql`
+    UPDATE connector_versions cv
+    SET compiled_code_hash = a."manifestHash"
+    FROM jsonb_to_recordset(${params.sql.json(params.authorizations)}::jsonb)
+      AS a("connectorKey" text, "connectorVersion" text, "manifestHash" text, "sourcePath" text)
+    WHERE cv.organization_id = ${params.organizationId}
+      AND cv.connector_key = a."connectorKey"
+      AND cv.version = a."connectorVersion"
+      AND cv.compiled_code_hash IS NULL
+      AND cv.compiled_code IS NULL
+      AND cv.compile_config_hash IS NULL
+      AND cv.source_code IS NULL
+      AND cv.source_path = a."sourcePath"
+  `;
 }
 
 export function storedManifestMap(valid: StoredDeviceManifest[]): Record<string, StoredDeviceManifest> {

@@ -11,7 +11,6 @@ const originalEncryptionKey = process.env.ENCRYPTION_KEY;
 mock.module('../../db/client', () => ({ ...realDb, getDb: () => sql }));
 const { markAgentTurnToolStarted, StaleAgentTurnAttemptError } = await import('../../runs/agent-turn-inputs');
 const { agentTurnTokenScope } = await import('../../gateway/orchestration/deployment-identity');
-const { WorkerGateway } = await import('../../gateway/worker-dispatch/worker-gateway');
 afterAll(() => {
   mock.module('../../db/client', () => realDb);
   if (originalEncryptionKey === undefined) delete process.env.ENCRYPTION_KEY;
@@ -53,18 +52,4 @@ describe('agent turn tool attempt fence', () => {
     await expect(markAgentTurnToolStarted(verifyWorkerToken(credential)!)).resolves.toBeUndefined();
   });
 
-  test('allows a refreshed token for the current attempt', async () => {
-    const credential = token();
-    rows = [{ status: 'running', credential }];
-    const gateway = new WorkerGateway({} as never);
-    const response = await gateway.getApp().request('/token/refresh', {
-      method: 'POST', headers: { authorization: `Bearer ${credential}` },
-    });
-    expect(response.status).toBe(200);
-    const refreshed = (await response.json()) as { token: string };
-    expect(refreshed.token).not.toBe(credential);
-    await expect(markAgentTurnToolStarted(verifyWorkerToken(refreshed.token)!)).resolves.toBeUndefined();
-    rows = [{ status: 'running', credential: token() }];
-    await expect(markAgentTurnToolStarted(verifyWorkerToken(refreshed.token)!)).rejects.toBeInstanceOf(StaleAgentTurnAttemptError);
-  });
 });

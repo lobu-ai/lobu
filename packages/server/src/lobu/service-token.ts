@@ -5,8 +5,15 @@ import logger from '../utils/logger';
 /**
  * Generate a short-lived OAuth access token from Lobu's own auth system.
  * Embedded Lobu accepts this via the external auth bridge.
+ *
+ * The token acts as one owner/admin of the workspace. The agent API only admits
+ * a caller who owns the agent (`verifyOwnedAgentAccess`), so an admin who does
+ * is preferred. With none, the token still names an admin and that API refuses it.
  */
-export async function getLobuServiceToken(organizationId?: string): Promise<string | null> {
+export async function getLobuServiceToken(
+  organizationId: string | undefined,
+  agentId: string
+): Promise<string | null> {
   const sql = getDb();
 
   // Fail closed without an org — picking "any owner/admin from any org" would
@@ -22,6 +29,17 @@ export async function getLobuServiceToken(organizationId?: string): Promise<stri
       FROM member m
       WHERE m.role IN ('owner', 'admin')
         AND m."organizationId" = ${organizationId}
+      ORDER BY
+        EXISTS (
+          SELECT 1 FROM agents a
+          WHERE a.organization_id = m."organizationId" AND a.id = ${agentId}
+            AND a.owner_user_id = m."userId"
+          UNION ALL
+          SELECT 1 FROM agent_users au
+          WHERE au.organization_id = m."organizationId" AND au.agent_id = ${agentId}
+            AND au.platform = 'external' AND au.user_id = m."userId"
+        ) DESC,
+        m."createdAt", m."userId"
       LIMIT 1
     `;
 

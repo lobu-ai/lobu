@@ -97,12 +97,13 @@ export async function handleCallTool(
 	}
 	const auth = await authenticateRequest(c);
 	if (!auth) return c.json({ error: "Invalid authentication token" }, 401);
-	if (!auth.tokenData.organizationId) {
+	const { organizationId } = auth.tokenData;
+	if (!organizationId) {
 		return c.json({ error: "Worker token missing organizationId" }, 401);
 	}
 
 	return runWithWorkerOrgContext(auth.tokenData, () =>
-		handleCallToolAuthenticated(proxy, c, auth, mcpId, toolName),
+		handleCallToolAuthenticated(proxy, c, auth, organizationId, mcpId, toolName),
 	);
 }
 
@@ -110,6 +111,7 @@ async function handleCallToolAuthenticated(
 	proxy: McpProxy,
 	c: Context,
 	auth: NonNullable<Awaited<ReturnType<typeof authenticateRequest>>>,
+	organizationId: string,
 	mcpId: string,
 	toolName: string,
 ): Promise<Response> {
@@ -147,7 +149,7 @@ async function handleCallToolAuthenticated(
 	if (
 		await proxy.runPreToolGuardrails(
 			agentId,
-			auth.tokenData,
+			{ ...auth.tokenData, organizationId },
 			toolName,
 			toolArguments,
 			mcpId,

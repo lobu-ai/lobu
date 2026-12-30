@@ -108,12 +108,6 @@ function uptimeBucket(seconds: number): string {
   return '30d+';
 }
 
-async function ensureInstallId(sql: DbClient): Promise<string> {
-  await sql`INSERT INTO instance_identity DEFAULT VALUES ON CONFLICT (singleton) DO NOTHING`;
-  const [row] = await sql<{ install_id: string }>`SELECT install_id FROM instance_identity`;
-  return row.install_id;
-}
-
 /**
  * Atomically claims today's ping. One caller per UTC day gets the install id;
  * every other caller gets null and sends nothing. The UPDATE takes the single
@@ -131,12 +125,11 @@ async function claimInstallPingForToday(sql: DbClient): Promise<string | null> {
   return row?.install_id ?? null;
 }
 
-export async function buildInstallPing(
-  sql: DbClient = getDb(),
-  env: Env = process.env,
-  claimedInstallId?: string,
+async function buildInstallPing(
+  sql: DbClient,
+  env: Env,
+  installId: string,
 ): Promise<InstallPing> {
-  const installId = claimedInstallId ?? (await ensureInstallId(sql));
   // Each count reads at most COUNT_CAP rows: the bucket is all that is sent.
   const [counts] = await sql<
     {

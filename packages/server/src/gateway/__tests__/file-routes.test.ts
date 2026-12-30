@@ -137,6 +137,21 @@ describe("file routes", () => {
     expect(await downloadResponse.text()).toBe(contents);
   });
 
+  test("signed downloads preserve Unicode filenames in the UTF-8 parameter", async () => {
+    const app = buildApp();
+    const filename = "yazı (東京) 📎.txt";
+    const upload = await uploadProof(app, filename, "file contents");
+    expect(upload.status).toBe(200);
+    const { permalink } = (await upload.json()) as { permalink: string };
+    const url = new URL(permalink);
+    const download = await app.request(url.pathname + url.search);
+    expect(download.status).toBe(200);
+    const header = download.headers.get("content-disposition") ?? "";
+    expect(header).toMatch(/^attachment; filename="[ -~]+\.txt"; filename\*=UTF-8''/);
+    expect(decodeURIComponent(header.split("UTF-8''")[1])).toBe(filename);
+    expect(await download.text()).toBe("file contents");
+  });
+
   // SECURITY regression: the upload route read the destination channel from the
   // X-Channel-Id / X-Conversation-Id request headers, never comparing them to
   // the verified worker token. A worker could override them to deliver
@@ -189,13 +204,7 @@ describe("file routes", () => {
     expect(seen?.threadTs).not.toBe("victim-conv");
   });
 
-  test.each([
-    { path: "/internal/files/upload", field: "file" },
-    { path: "/internal/files/upload-batch", field: "files" },
-  ])("rejects an oversized $path request before parsing multipart data", async ({
-    path,
-    field,
-  }) => {
+  test("rejects an oversized upload request before parsing multipart data", async () => {
     const app = buildApp();
     const token = generateWorkerToken("user-1", "conv-1", "worker-1", {
       channelId: "channel-1",
@@ -204,9 +213,9 @@ describe("file routes", () => {
       actorUserId: "user-1",
     });
     const form = new FormData();
-    form.set(field, new File(["small"], "oversized.bin"));
+    form.set("file", new File(["small"], "oversized.bin"));
 
-    const response = await app.request(path, {
+    const response = await app.request("/internal/files/upload", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -287,31 +296,6 @@ describe("file routes", () => {
     });
 
     expect(response.status).toBe(413);
-  });
-
-  test("rejects a batch whose aggregate decoded size exceeds the limit", async () => {
-    const app = buildApp();
-    const token = generateWorkerToken("user-1", "conv-1", "worker-1", {
-      channelId: "channel-1",
-      platform: "telegram",
-      chatAccess: "member",
-      actorUserId: "user-1",
-    });
-    const form = new FormData();
-    const halfLimit = Math.floor(MAX_ARTIFACT_BYTES / 2);
-    form.append("files", new File([new Uint8Array(halfLimit + 1)], "a.bin"));
-    form.append("files", new File([new Uint8Array(halfLimit + 1)], "b.bin"));
-
-    const response = await app.request("/internal/files/upload-batch", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-      body: form,
-    });
-
-    expect(response.status).toBe(413);
-    expect(await response.json()).toEqual({
-      error: "Batch exceeds the artifact storage limit",
-    });
   });
 
   test("refuses a bound download URL pointed at another resource's artifact", async () => {

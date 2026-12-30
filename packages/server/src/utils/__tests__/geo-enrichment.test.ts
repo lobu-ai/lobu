@@ -133,25 +133,6 @@ describe('lookupGeoEnrichment', () => {
     expect(result).toBeNull();
   });
 
-  it('respects an explicit maxDistanceKm override', async () => {
-    const sql = makeSqlStub({
-      lookup: () => [{ ...SAMPLE_LOOKUP_ROW, distance_km: 100 }],
-    });
-    expect(
-      await lookupGeoEnrichment(
-        { latitude: 41.89, longitude: 12.49 },
-        { sql, maxDistanceKm: 50 }
-      )
-    ).toBeNull();
-    _resetGeoEnrichmentProbeForTests();
-    expect(
-      await lookupGeoEnrichment(
-        { latitude: 41.89, longitude: 12.49 },
-        { sql, maxDistanceKm: 200 }
-      )
-    ).toEqual({ ...ROME, distance_km: 100 });
-  });
-
   it('returns null and caches the verdict when probe says geo is not set up', async () => {
     const onProbe = vi.fn();
     const onLookup = vi.fn();

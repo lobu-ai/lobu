@@ -29,7 +29,7 @@ export async function handleProxyRequest(
 	proxy: McpProxy,
 	c: Context,
 ): Promise<Response> {
-	const mcpId = c.req.param("mcpId") || c.req.header("x-mcp-id");
+	const mcpId = c.req.param("mcpId");
 	const sessionToken = extractSessionToken(c);
 
 	logger.info("Handling MCP proxy request", {
@@ -51,12 +51,13 @@ export async function handleProxyRequest(
 	if (!tokenData) {
 		return sendJsonRpcError(c, -32600, "Invalid authentication token");
 	}
-	if (!tokenData.organizationId) {
+	const { organizationId } = tokenData;
+	if (!organizationId) {
 		return sendJsonRpcError(c, -32600, "Worker token missing organizationId");
 	}
 
 	return runWithWorkerOrgContext(tokenData, () =>
-		handleProxyRequestAuthenticated(proxy, c, mcpId, sessionToken, tokenData),
+		handleProxyRequestAuthenticated(proxy, c, mcpId, sessionToken, { ...tokenData, organizationId }),
 	);
 }
 
@@ -65,7 +66,7 @@ async function handleProxyRequestAuthenticated(
 	c: Context,
 	mcpId: string,
 	sessionToken: string,
-	tokenData: NonNullable<ReturnType<typeof verifyWorkerToken>>,
+	tokenData: NonNullable<ReturnType<typeof verifyWorkerToken>> & { organizationId: string },
 ): Promise<Response> {
 	const agentId = tokenData.agentId || tokenData.userId;
 	const httpServer = await proxy.configService.getHttpServer(mcpId, agentId, tokenData.organizationId);

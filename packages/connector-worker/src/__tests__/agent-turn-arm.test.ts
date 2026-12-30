@@ -7,6 +7,7 @@
  * completed turn into a failure or replace a failure's execution evidence.
  */
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as tracing from "@lobu/core";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node";
 import {
@@ -313,10 +314,10 @@ describe("executeAgentTurnRun", () => {
     const turn = (job.payload as { turn: Record<string, unknown> }).turn;
     turn.message_images = [{ mime_type: "image/png", data: "aGVsbG8=" }];
     turn.message_files = [{
-      name: "report.pdf",
-      mime_type: "application/pdf",
+      name: "report.zip",
+      mime_type: "application/zip",
       size: 2048,
-      data: "JVBERg==",
+      data: "UEsDBA==",
     }];
     turn.skills = [{ name: "triage", content: "# Triage" }];
     (turn.provider as Record<string, unknown>).input = ["text", "image"];
@@ -326,14 +327,26 @@ describe("executeAgentTurnRun", () => {
     if (seen?.mode !== "agent_turn") throw new Error("expected an agent_turn job");
     expect(seen.turn.images).toEqual([{ mimeType: "image/png", data: "aGVsbG8=" }]);
     expect(seen.turn.files).toEqual([{
-      name: "report.pdf",
-      mimeType: "application/pdf",
+      name: "report.zip",
+      mimeType: "application/zip",
       size: 2048,
-      data: "JVBERg==",
+      data: "UEsDBA==",
     }]);
     expect(seen.turn.skills).toEqual([{ name: "triage", content: "# Triage" }]);
     expect(seen.turn.provider.input).toEqual(["text", "image"]);
   });
+
+  // isolated-vm loads under Node only, so this one runs there.
+  test("gives the agent the text of its PDF attachments", async () => {
+    const fixture = fileURLToPath(new URL("./fixtures/agent-pdf-isolate.fixture.ts", import.meta.url));
+    const child = Bun.spawn(["node", "--import", "tsx", "--test", fixture], {
+      env: { PATH: process.env.PATH, TSX_TSCONFIG_PATH: fileURLToPath(new URL("../../tsconfig.json", import.meta.url)) },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    expect({ exitCode, stdout: exitCode ? stdout : "" }).toEqual({ exitCode: 0, stdout: "" });
+    expect(stdout).toContain("pass 4");
+  }, 30_000);
 
   /**
    * The media tools and the memory hooks cross the same wire the gateway tools
@@ -356,14 +369,6 @@ describe("executeAgentTurnRun", () => {
     };
     const job = turnJob();
     const turn = (job.payload as { turn: Record<string, unknown> }).turn;
-    turn.message_images = [{ mime_type: "image/png", data: "aGVsbG8=" }];
-    turn.message_files = [{
-      name: "report.pdf",
-      mime_type: "application/pdf",
-      size: 2048,
-      data: "JVBERg==",
-    }];
-    (turn.provider as Record<string, unknown>).input = ["text", "image"];
     turn.tools = {
       gateway_url: "https://gateway.test.invalid/lobu",
       definitions: [],
@@ -376,14 +381,6 @@ describe("executeAgentTurnRun", () => {
     await executeAgentTurnRun(fakeClient(reported) as never, job, {}, cfgWith(executor));
 
     if (seen?.mode !== "agent_turn") throw new Error("expected an agent_turn job");
-    expect(seen.turn.images).toEqual([{ mimeType: "image/png", data: "aGVsbG8=" }]);
-    expect(seen.turn.files).toEqual([{
-      name: "report.pdf",
-      mimeType: "application/pdf",
-      size: 2048,
-      data: "JVBERg==",
-    }]);
-    expect(seen.turn.provider.input).toEqual(["text", "image"]);
     expect(seen.turn.tools).toEqual({
       gatewayUrl: "https://gateway.test.invalid/lobu",
       definitions: [],
@@ -1164,6 +1161,8 @@ describe("executeAgentTurnRun streaming", () => {
    */
   test("fails honestly when tool traces exceed the retained receipt capacity instead of dropping them", async () => {
     const reported: Reported = { calls: [] };
+    const beats: HeartbeatCall[] = [];
+    let beatsDuringTurn = 0;
     const executor: SyncExecutor = {
       execute: async (_code, _job, hooks) => {
         for (let i = 0; i < TURN_TOOL_EVENT_QUEUE_MAX + 5; i += 1) {
@@ -1181,6 +1180,7 @@ describe("executeAgentTurnRun streaming", () => {
             output: `out-${i}`,
           });
         }
+        beatsDuringTurn = beats.length;
         return {
           mode: "agent_turn",
           turn: { text: "done", stopReason: "stop", usage: null, consumedInputs: [], sessionJsonl: SESSION_JSONL },
@@ -1190,12 +1190,15 @@ describe("executeAgentTurnRun streaming", () => {
 
     // Silent beats, so nothing drains: the queue itself must hold the line.
     const outcome = await executeAgentTurnRun(
-      fakeClient(reported, undefined, "silent") as never,
+      fakeClient(reported, beats, "silent") as never,
       turnJob(),
       {},
       cfgWith(executor)
     );
 
+    // One drain beat that retires nothing is enough: each more would hold the
+    // completion for up to another heartbeat timeout.
+    expect(beats.length - beatsDuringTurn).toBe(1);
     expect(outcome.error).toMatch(/retained tool receipt capacity/);
     expect(reported.calls).toHaveLength(1);
     const completion = reported.calls[0]!;
@@ -1223,7 +1226,6 @@ describe("executeAgentTurnRun streaming", () => {
    */
   test("delivers a trace still in flight when the turn completes", async () => {
     const reported: Reported = { calls: [] };
-    const beats: HeartbeatCall[] = [];
     let releaseBeat: (() => void) | null = null;
     const beatReached = new Promise<void>((resolve) => {
       releaseBeat = resolve;
@@ -1236,10 +1238,9 @@ describe("executeAgentTurnRun streaming", () => {
         _runId: number,
         _progress?: unknown,
         _agentSession?: unknown,
-        turnDelta?: { text: string; sequence: number },
+        _turnDelta?: unknown,
         toolEvents?: Array<{ tool_call_id: string; name: string; is_error: boolean; output: string }>
       ) => {
-        beats.push({ turnDelta, toolEvents });
         // EVERY beat carrying a trace fails, so a beat can never be the
         // carrier. The trace reaches the gateway only if the failed beat
         // returns it to the queue and the completion then takes it — which is
@@ -1290,12 +1291,10 @@ describe("executeAgentTurnRun streaming", () => {
     // delivers it is not the contract — a later beat may, or the completion —
     // but it must reach the gateway, and before this it reached neither: the
     // failed beat had already emptied the queue.
-    const onBeats = beats.flatMap((beat) => beat.toolEvents ?? []);
     const onCompletion = reported.calls.flatMap((call) => call.turn_tool_events ?? []);
     expect(held).toBe(true);
     // No beat can have carried it: every trace-bearing beat threw.
     expect(onCompletion.map((t) => t.tool_call_id)).toContain("call-held");
-    void onBeats;
     // The turn still reports success; a trace is a view of it, never its answer.
     expect(reported.calls.at(-1)).toMatchObject({ status: "completed" });
   });
@@ -1360,6 +1359,17 @@ describe("executeAgentTurnRun streaming", () => {
  * discards a finished answer, and 409s if the first attempt had landed.
  */
 describe("executeAgentTurnRun completion delivery", () => {
+  let timer: { mockRestore: () => void };
+
+  // The 1s, 2s and 4s pauses between delivery attempts fire at once.
+  beforeEach(() => {
+    const realSetTimeout = globalThis.setTimeout;
+    timer = spyOn(globalThis, "setTimeout").mockImplementation(((handler, delay, ...args) =>
+      realSetTimeout(handler, [1000, 2000, 4000].includes(delay ?? 0) ? 0 : delay, ...args)) as typeof setTimeout);
+  });
+
+  afterEach(() => timer.mockRestore());
+
   const finished = () =>
     executorReturning({
       mode: "agent_turn",
@@ -1450,7 +1460,7 @@ describe("executeAgentTurnRun completion delivery", () => {
     expect(outcome.error).toBeDefined();
     expect(reported.calls.map((call) => call.status)).toEqual(Array(4).fill(status));
     for (const call of reported.calls) expect(call).toEqual(reported.calls[0]);
-  }, 15_000);
+  });
 });
 
 describe("agent turn tracing outcomes", () => {

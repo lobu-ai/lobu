@@ -1,15 +1,12 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { entityTypePayload } from "../../_lib/apply/client.js";
 import type {
   DesiredEntityType,
   DesiredRelationshipType,
 } from "../../_lib/apply/desired-state.js";
 import { loadDesiredStateFromConfig } from "../../_lib/apply/desired-state.js";
-import {
-  ENTITY_TYPE_DISPLAY_FIELDS,
-  LEGACY_DISPLAY_FIELDS,
-} from "../../_lib/apply/shared.js";
 import { isPlatformOwnedRelationshipSlug } from "../../_lib/platform-owned-types.js";
 import {
   ApiError,
@@ -215,30 +212,12 @@ async function seedEntity(
     printText(`  [dry-run] would create entity_type: ${slug}`);
     return;
   }
-  // Same payload `lobu apply` sends to manage_entity_schema (upsertEntityType).
-  // The server stores per-type fields as a single `metadata_schema` JSON Schema
-  // and ignores top-level `properties`/`required`, so fold them in here too.
-  const payload: Record<string, unknown> = {
-    schema_type: "entity_type",
-    action: "create",
-    slug: entity.slug,
-  };
-  for (const field of ENTITY_TYPE_DISPLAY_FIELDS) {
-    const value = entity[field];
-    if (LEGACY_DISPLAY_FIELDS.has(field) ? value : value !== undefined)
-      payload[field] = value;
-  }
-  if (entity.properties !== undefined || entity.required !== undefined) {
-    payload.metadata_schema = {
-      type: "object",
-      properties: entity.properties ?? {},
-      ...(entity.required && entity.required.length > 0
-        ? { required: entity.required }
-        : {}),
-    };
-  }
   try {
-    await callTool(ctx, "manage_entity_schema", payload);
+    await callTool(ctx, "manage_entity_schema", {
+      schema_type: "entity_type",
+      action: "create",
+      ...entityTypePayload(entity),
+    });
     printText(`  + entity_type: ${slug}`);
   } catch (e) {
     if (e instanceof Error && e.message?.includes("already exists")) {
@@ -274,6 +253,7 @@ async function seedRelationshipType(
   try {
     await callTool(ctx, "manage_entity_schema", {
       ...createPayload,
+      ...(rel.purpose ? { purpose: rel.purpose } : {}),
       action: "create",
     });
     printText(`  + relationship_type: ${slug}`);
@@ -547,9 +527,11 @@ export async function seedMemoryWorkspace(
       ...dataEntities.map((entry) => entry.data.entity_type),
     ])
   );
-  const entityMap = dryRun
-    ? new Map<string, number>()
-    : await loadEntityMap(ctx, entityTypesForLookup);
+  // Only data records refer to entities; a schema-only seed needs none.
+  const entityMap =
+    dryRun || dataRecords.length === 0
+      ? new Map<string, number>()
+      : await loadEntityMap(ctx, entityTypesForLookup);
 
   if (dataEntities.length > 0) {
     printText(`\nData entities (${dataEntities.length}):`);

@@ -6,10 +6,8 @@
  * durable task inside the same transaction (see automations/reaction-enqueue).
  */
 
-import Ajv from 'ajv';
 import { summarizeSourceWindowPages } from '../../../automations/source-window-pages';
 import { normalizeAutomationSources } from '../../../automations/source-refs';
-import addFormats from 'ajv-formats';
 import {
   enqueueWorkspaceEventActivations,
   findSubscribedWorkspaceEventTypes,
@@ -19,15 +17,16 @@ import {
   deriveWorkspaceEventCausality,
   type WorkspaceEventActivationTaskPayload,
 } from '../../../automations/workspace-event-contract';
-import { createDbClientFromEnv, getDb, parsePgNumberArray, pgBigintArray } from '../../../db/client';
+import { getDb, parsePgNumberArray, pgBigintArray } from '../../../db/client';
 import type { Env } from '../../../index';
+import { createSchemaCompiler } from '../../../utils/ajv-singleton';
 import { ToolUserError } from '../../../utils/errors';
 import { verifyWindowToken } from '../../../utils/jwt';
 import logger from '../../../utils/logger';
 import { promoteAutomationEntityOutput } from '../../../utils/promote-keyed-entities';
 import type { DeferredMutation } from '../../../authz/entity-mutation-gate';
 import { insertEvent } from '../../../utils/insert-event';
-import { isUniqueViolation } from '../../../utils/pg-errors';
+import { inheritEventAccess, loadRunSourceAccess } from '../../../authz/event-inheritance';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { validateStableKeyComponents } from '../../../utils/stable-keys';
 import { deriveAutomationExtractionSchema } from '../../../utils/automation-extraction-schema';
@@ -46,6 +45,7 @@ import type { ToolContext } from '../../registry';
 import type { ManageAutomationsArgs } from '../manage_automations';
 import { normalizeExtractedData, parseJson, requireAutomationAccess } from './shared';
 import { getErrorMessage } from '@lobu/core';
+import { createAjv } from '@lobu/core/ajv';
 import { classifyRunOutcome } from "../../../runs/run-outcome";
 import { claimPendingAutomationRun } from '../../../runs/queue-service';
 import { encodeExternalAutomationClaimOwner } from './claim-next-window';
@@ -60,8 +60,9 @@ const CAPTURE_PREVIEW_CONTENT_CAP = 200;
 // Initialize AJV for JSON Schema validation
 // removeAdditional: true strips fields like 'embedding' that workers add but aren't in the schema
 // This allows workers to add internal fields while still validating the core schema
-const ajv = new Ajv({ allErrors: true, strict: false, removeAdditional: true });
-addFormats(ajv);
+const compileExtractionSchema = createSchemaCompiler(() =>
+  createAjv({ allErrors: true, strict: false, removeAdditional: true })
+);
 
 function validateEntityOutputKeys(
   extractedData: Record<string, unknown>,
@@ -121,7 +122,10 @@ export async function handleCompleteWindow(
   captured?: true;
 }> {
   const sql = getDb();
-  const provenanceClientId = args.client_id ?? ctx.clientId ?? null;
+  // Provenance comes from the authenticated caller when there is one; a
+  // caller-supplied label is only a fallback for callers with no clientId and
+  // run_metadata.client_id must never smuggle an unverified client identity.
+  const provenanceClientId = ctx.clientId ?? args.client_id ?? null;
   const explicitProvenanceModel =
     typeof args.model === 'string' && args.model.trim() ? args.model : null;
   const provenanceMetadata: Record<string, unknown> =
@@ -135,6 +139,7 @@ export async function handleCompleteWindow(
   delete provenanceMetadata.preparation_sources;
   delete provenanceMetadata.preparation_task_run_id;
   delete provenanceMetadata.preparation_started_at;
+  delete provenanceMetadata.client_id;
   if (provenanceClientId) provenanceMetadata.client_id = provenanceClientId;
   // The run row is the identity; never duplicate its id inside run_metadata.
   delete provenanceMetadata.automation_run_id;
@@ -215,7 +220,7 @@ export async function handleCompleteWindow(
     }
   }
 
-  const pgSql = createDbClientFromEnv(env);
+  const pgSql = getDb();
   await requireAutomationAccess(pgSql, [String(automationId)], ctx, 'write');
 
   // The lane this caller belongs to. A live session and an eval replay must
@@ -399,7 +404,7 @@ export async function handleCompleteWindow(
     }
   );
   if (extractionSchema) {
-    const validate = ajv.compile(extractionSchema);
+    const validate = compileExtractionSchema(extractionSchema);
     // Validate a deep copy since removeAdditional:true mutates the data
     // This allows workers to include internal fields like 'embedding' that aren't in the schema
     const dataCopy = structuredClone(extractedData);
@@ -675,6 +680,10 @@ export async function handleCompleteWindow(
     // The content this window_token actually granted. Promotion (8.5) validates
     // agent-supplied content references against it.
     const validContentIds = new Set(batchContentIds);
+    // All declared event rows and the change set quote the same window.
+    const sourceAccess = Object.keys(outputs ?? {}).length
+      ? await loadRunSourceAccess(tx, automationOrgId, [...validContentIds], requiredSources.map(source => source.feed_id))
+      : undefined;
 
     // ============================================
     // STEP 8.5: Persist declared entity and event outputs atomically with the run.
@@ -730,6 +739,7 @@ export async function handleCompleteWindow(
           runId,
           boundEntityIds,
           validContentIds,
+          sourceAccess,
           occurredAt: producedAt,
           createdBy: automationCreatedBy,
         });
@@ -770,77 +780,47 @@ export async function handleCompleteWindow(
       const updatedCount = entityChanges.filter((c) => c.kind === 'updated').length;
       const deniedCount = entityChanges.filter((c) => c.kind === 'denied').length;
       const deniedSuffix = deniedCount > 0 ? ` + ${deniedCount} denied` : '';
-      const changeSetIdempotencyKey = automationChangeSetIdempotencyKey(
-        Number(automationId),
-        runId
+      // The digest quotes this event. Protect its stored copy as well. A denial
+      // can carry no entity (a refused CREATE never got an id), so the timeline
+      // links only the rows that exist.
+      const access = await inheritEventAccess(
+        tx, automationOrgId, entityChanges.map((c) => c.entityId).filter((id) => id > 0),
+        undefined, undefined, sourceAccess,
       );
-      const findChangeSet = () => tx<{ id: number }>`
-        SELECT id FROM events
-        WHERE organization_id = ${automationOrgId}
-          AND metadata ? '_lobu_idempotency_key'
-          AND metadata->>'_lobu_idempotency_key' = ${changeSetIdempotencyKey}
-        LIMIT 1
-      `;
-      const existingChangeSet = await findChangeSet();
-      if (existingChangeSet.length === 0) {
-        try {
-          const changeSet = await tx.savepoint((sp) =>
-            insertEvent(
-              {
-                // A denial can carry no entity (a refused CREATE never got an
-                // id), so the timeline links only the rows that exist.
-                entityIds: entityChanges.map((c) => c.entityId).filter((id) => id > 0),
-                organizationId: automationOrgId,
-                originId: `run_${runId}_changeset`,
-                title: `Automation applied ${createdCount} new + ${updatedCount} updated${deniedSuffix}`,
-                content: `This run created ${createdCount} and updated ${updatedCount} entities${
-                  deniedCount > 0 ? `; ${deniedCount} denied` : ''
-                }.`,
-                semanticType: 'change_set',
-                runId,
-                automationId: Number(automationId),
-                automationVersionId: resolvedVersionId,
-                metadata: {
-                  _lobu_idempotency_key: changeSetIdempotencyKey,
-                  kind: 'automation_change_set',
-                  automation_id: Number(automationId),
-                  created_count: createdCount,
-                  updated_count: updatedCount,
-                  denied_count: deniedCount,
-                  changes: entityChanges,
-                },
-                createdBy: automationCreatedBy,
-              },
-              { sql: sp }
-            )
-          );
-          eventsPersisted.push({
-            id: Number(changeSet.id),
-            semantic_type: 'change_set',
-            change: changeSet.change,
-          });
-        } catch (error) {
-          if (!isUniqueViolation(error, 'idx_events_org_idempotency_key')) throw error;
-          // The failed INSERT was savepoint-isolated, so the outer completion
-          // transaction is still usable. Confirm the concurrent winner before
-          // treating this replay as complete.
-          const [winner] = await findChangeSet();
-          if (!winner) throw error;
-          eventsPersisted.push({
-            id: Number(winner.id),
-            semantic_type: 'change_set',
-            change: 'unchanged',
-          });
-        }
-      } else {
-        // Idempotent replay: adopt the existing head so the result still names
-        // what this window stands behind.
-        eventsPersisted.push({
-          id: Number(existingChangeSet[0].id),
-          semantic_type: 'change_set',
-          change: 'unchanged',
-        });
-      }
+      // The run row is locked and this insert commits with its completion, so no
+      // earlier attempt can have written this run's change set.
+      const changeSet = await insertEvent(
+        {
+          ...access,
+          organizationId: automationOrgId,
+          originId: `run_${runId}_changeset`,
+          title: `Automation applied ${createdCount} new + ${updatedCount} updated${deniedSuffix}`,
+          content: `This run created ${createdCount} and updated ${updatedCount} entities${
+            deniedCount > 0 ? `; ${deniedCount} denied` : ''
+          }.`,
+          semanticType: 'change_set',
+          runId,
+          automationId: Number(automationId),
+          automationVersionId: resolvedVersionId,
+          metadata: {
+            ...access.metadata,
+            _lobu_idempotency_key: automationChangeSetIdempotencyKey(Number(automationId), runId),
+            kind: 'automation_change_set',
+            automation_id: Number(automationId),
+            created_count: createdCount,
+            updated_count: updatedCount,
+            denied_count: deniedCount,
+            changes: entityChanges,
+          },
+          createdBy: automationCreatedBy,
+        },
+        { sql: tx }
+      );
+      eventsPersisted.push({
+        id: Number(changeSet.id),
+        semantic_type: 'change_set',
+        change: changeSet.change,
+      });
     }
 
     // With no model named, the executor comes from how the run was dispatched:

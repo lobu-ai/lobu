@@ -48,7 +48,7 @@ export function buildViewsNamespace(
 		set: method("set"),
 		list: method("list"),
 		remove: method("remove"),
-		getNavigation: method("get_navigation", { publicMethod: "getNavigation" }),
-		setNavigation: method("set_navigation", { publicMethod: "setNavigation" }),
+		getNavigation: method("get_navigation"),
+		setNavigation: method("set_navigation"),
 	};
 }

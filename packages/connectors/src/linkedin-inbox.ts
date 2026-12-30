@@ -20,10 +20,12 @@ import { ActionRefusal } from "./action-refusal.js";
 import { linkedInInboxProgram } from "./linkedin-inbox-adapter.js";
 import { inertScriptArgument } from "./inert-script-argument.js";
 import { LINKEDIN_HOME_URL } from "./linkedin-browser-script.js";
+import type { LinkedInConnectionsCheckpoint } from "./linkedin-connections.js";
 
 export interface LinkedInInboxCheckpoint {
   linkedin_inbox?: Record<string, unknown>;
   linkedin_direct_messages?: LinkedInDirectMessagesCheckpoint;
+  linkedin_connections?: LinkedInConnectionsCheckpoint;
 }
 
 /**
@@ -51,7 +53,7 @@ function inboxOf(feedKey: string, config: unknown): unknown {
     : undefined;
 }
 
-function savedAccount(ctx: { sessionState?: Record<string, unknown> | null }): string {
+export function savedLinkedInAccount(ctx: { sessionState?: Record<string, unknown> | null }): string {
   const account = ctx.sessionState?.account_id;
   if (typeof account !== "string" || !/^urn:li:fs_miniProfile:.+$/.test(account))
     throw new ActionRefusal(
@@ -61,7 +63,7 @@ function savedAccount(ctx: { sessionState?: Record<string, unknown> | null }): s
   return account;
 }
 
-async function readyTab(browser: ChromeActionDispatcher): Promise<number> {
+export async function linkedInSourceTab(browser: ChromeActionDispatcher): Promise<number> {
   // Opening the inbox itself marks conversations seen. A scrape-owned neutral
   // tab supplies authentication without changing notification/message state.
   // Use LinkedIn's settled route: /feed/ redirects and reloads the warm tab,
@@ -76,10 +78,10 @@ async function readyTab(browser: ChromeActionDispatcher): Promise<number> {
   return tab.tab_id;
 }
 
-async function invoke<T>(
+export async function invokeLinkedInSource<T>(
   browser: ChromeActionDispatcher,
   tabId: number,
-  op: "read" | "listen" | "send" | "lookup" | "history",
+  op: "read" | "listen" | "send" | "lookup" | "history" | "connections",
   input: Record<string, unknown>
 ): Promise<T> {
   // A page throw fails the evaluate step, so dispatch rejects with its message.
@@ -106,11 +108,11 @@ async function invoke<T>(
 export async function sendLinkedInMessage(
   ctx: ActionContext
 ): Promise<ActionResult> {
-  const expectedAccount = savedAccount(ctx);
+  const expectedAccount = savedLinkedInAccount(ctx);
   const browser = requireBrowser(ctx);
-  const output = await invoke<Record<string, unknown>>(
+  const output = await invokeLinkedInSource<Record<string, unknown>>(
     browser,
-    await readyTab(browser),
+    await linkedInSourceTab(browser),
     "send",
     {
       expected_account: expectedAccount,
@@ -131,11 +133,11 @@ export async function sendLinkedInMessage(
 export async function lookupLinkedInConversations(
   ctx: ActionContext
 ): Promise<ActionResult> {
-  const expectedAccount = savedAccount(ctx);
+  const expectedAccount = savedLinkedInAccount(ctx);
   const browser = requireBrowser(ctx);
-  const output = await invoke<Record<string, unknown>>(
+  const output = await invokeLinkedInSource<Record<string, unknown>>(
     browser,
-    await readyTab(browser),
+    await linkedInSourceTab(browser),
     "lookup",
     {
       expected_account: expectedAccount,
@@ -161,9 +163,9 @@ export async function readLinkedInInbox<F>(
   } else {
     assertInboxSourceRead(ctx, "LinkedIn");
   }
-  const expectedAccount = savedAccount(ctx);
+  const expectedAccount = savedLinkedInAccount(ctx);
   const browser = requireBrowser(ctx);
-  return invoke(browser, await readyTab(browser), "read", {
+  return invokeLinkedInSource(browser, await linkedInSourceTab(browser), "read", {
     expected_account: expectedAccount,
     feed: ctx.feedKey,
     inbox: inboxOf(ctx.feedKey, ctx.config),
@@ -177,9 +179,9 @@ export async function observeLinkedInInbox<
   C extends LinkedInInboxCheckpoint,
   F,
 >(ctx: FeedObserveContext<C, F>): Promise<void> {
-  const expectedAccount = savedAccount(ctx);
+  const expectedAccount = savedLinkedInAccount(ctx);
   const browser = requireBrowser(ctx);
-  const tabId = await readyTab(browser);
+  const tabId = await linkedInSourceTab(browser);
   const binding = await browser.dispatch<{
     bridge_id?: string;
     token?: string;
@@ -194,7 +196,7 @@ export async function observeLinkedInInbox<
   ) {
     throw new Error("The paired browser must support source subscriptions");
   }
-  await invoke(browser, tabId, "listen", {
+  await invokeLinkedInSource(browser, tabId, "listen", {
     feed: ctx.feedKey,
     inbox: inboxOf(ctx.feedKey, ctx.config),
     checkpoint: ctx.checkpoint,
@@ -271,12 +273,12 @@ function directMessageEvent(row: DirectMessageRow): EventEnvelope {
 export async function syncLinkedInDirectMessages(
   ctx: SyncContext<LinkedInInboxCheckpoint, unknown>
 ): Promise<SyncResult> {
-  const expectedAccount = savedAccount(ctx);
+  const expectedAccount = savedLinkedInAccount(ctx);
   const browser = requireBrowser(ctx);
   const prior = ctx.checkpoint?.linkedin_direct_messages;
-  const page = await invoke<DirectMessageHistoryPage>(
+  const page = await invokeLinkedInSource<DirectMessageHistoryPage>(
     browser,
-    await readyTab(browser),
+    await linkedInSourceTab(browser),
     "history",
     { expected_account: expectedAccount, page: prior?.page, after: prior?.after }
   );

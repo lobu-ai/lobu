@@ -69,7 +69,7 @@ describe('defineDeviceConnector', () => {
         ...validSpec(),
         feeds: { events: { ...validSpec().feeds.events, sync: async () => ({}) } },
       } as never),
-    ).toThrow('sync handler');
+    ).toThrow('feeds.events.sync');
     expect(() =>
       defineDeviceConnector({
         ...validSpec(),
@@ -82,7 +82,7 @@ describe('defineDeviceConnector', () => {
           },
         },
       } as never),
-    ).toThrow('execute handler');
+    ).toThrow('actions.run.execute');
     expect(() =>
       defineDeviceConnector({
         ...validSpec(),

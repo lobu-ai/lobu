@@ -12,6 +12,7 @@ import type { AuthInfo, PATCreateResponse, PATListItem, StoredPAT } from './oaut
 import { AVAILABLE_SCOPES, HUMAN_MINTED_PAT_SCOPES } from './oauth/scopes';
 import { calculateExpiry, generatePAT, getPATPrefix, hashToken, parseScopes } from './oauth/utils';
 import { recordLifecycleEvent } from '../utils/insert-event';
+import { assertMayGrantWorkspaces } from './sso/access';
 import { userLiveSql } from '../workspace/deletion-state';
 
 /** The PAT columns the audit trail records. Never the token or its hash. */
@@ -45,6 +46,24 @@ export function recordAccessTokenEvent(
   });
 }
 
+type CreatePatInput = [
+  userId: string,
+  organizationId: string | null,
+  name: string,
+  options?: {
+    description?: string;
+    scope?: string;
+    expiresInDays?: number;
+    /**
+     * Bind the PAT to a specific device_workers.worker_id. The
+     * worker-poll handler will reject requests whose body posts a
+     * different worker_id. Used by /api/me/devices/mint-child-token to
+     * pin sibling-device tokens to the worker_id minted for them.
+     */
+    workerId?: string;
+  },
+];
+
 /**
  * Personal Access Token Service
  */
@@ -60,23 +79,17 @@ export class PersonalAccessTokenService {
    * @param options - Optional settings
    * @returns PAT with plaintext token (shown only once)
    */
-  async create(
-    userId: string,
-    organizationId: string | null,
-    name: string,
-    options?: {
-      description?: string;
-      scope?: string;
-      expiresInDays?: number;
-      /**
-       * Bind the PAT to a specific device_workers.worker_id. The
-       * worker-poll handler will reject requests whose body posts a
-       * different worker_id. Used by /api/me/devices/mint-child-token to
-       * pin sibling-device tokens to the worker_id minted for them.
-       */
-      workerId?: string;
-    }
+  async create(...input: CreatePatInput): Promise<PATCreateResponse> {
+    return this.sql.begin((tx) =>
+      new PersonalAccessTokenService(tx).createInTransaction(...input)
+    );
+  }
+
+  /** {@link create}, for a service built on an open transaction. */
+  async createInTransaction(
+    ...[userId, organizationId, name, options]: CreatePatInput
   ): Promise<PATCreateResponse> {
+    await assertMayGrantWorkspaces(this.sql, userId, organizationId ? [organizationId] : []);
     const token = generatePAT();
     const tokenHash = hashToken(token);
     const tokenPrefix = getPATPrefix(token);
@@ -158,7 +171,7 @@ export class PersonalAccessTokenService {
         : Number.MAX_SAFE_INTEGER,
       tokenType: 'pat',
       tokenName: pat.name,
-      workerId: (pat as unknown as { worker_id?: string | null }).worker_id ?? null,
+      workerId: pat.worker_id,
     };
   }
 
@@ -225,50 +238,6 @@ export class PersonalAccessTokenService {
       SET revoked_at = NOW(), updated_at = NOW()
       WHERE id = ${id}
         AND organization_id = ${organizationId}
-        AND revoked_at IS NULL
-      RETURNING id
-    `;
-
-    return result.length > 0;
-  }
-
-  /**
-   * Revoke all PATs for a user
-   */
-  async revokeAll(userId: string): Promise<number> {
-    const result = await this.sql`
-      UPDATE personal_access_tokens
-      SET revoked_at = NOW(), updated_at = NOW()
-      WHERE user_id = ${userId}
-        AND revoked_at IS NULL
-      RETURNING id
-    `;
-
-    return result.length;
-  }
-
-  /**
-   * Update PAT metadata
-   */
-  async update(
-    id: number,
-    userId: string,
-    updates: { name?: string; description?: string }
-  ): Promise<boolean> {
-    // If no updates provided, return false
-    if (updates.name === undefined && updates.description === undefined) {
-      return false;
-    }
-
-    // Use COALESCE to keep existing values if not provided
-    const result = await this.sql`
-      UPDATE personal_access_tokens
-      SET
-        name = COALESCE(${updates.name ?? null}, name),
-        description = COALESCE(${updates.description ?? null}, description),
-        updated_at = NOW()
-      WHERE id = ${id}
-        AND user_id = ${userId}
         AND revoked_at IS NULL
       RETURNING id
     `;

@@ -1,4 +1,5 @@
 import { type DbClient, pgBigintArray } from '../db/client';
+import { ENTITY_CHANGE_ACTION_KEYS } from '../tools/admin/run-decider';
 import type { ToolContext } from '../tools/registry';
 import { identityMemberIdsSql } from '../utils/entity-identity';
 import { type ActingPrincipal, loadEntityReadRestrictions, resolveActingPrincipal } from './entity-policy';
@@ -55,12 +56,79 @@ export function feedbackReadSql(eventAlias: string, authorSql?: string): string 
     authorSql ? ` OR ${eventAlias}.created_by = ${authorSql}` : ''})`;
 }
 
-/** Trusted SQL alias only. {@link linkedEventReadPolicySql} for a stored event. A caller
- * with read blocks gets no feedback either: it may quote a withheld record it does not link.
+/** A bigint id stored as JSON text, or NULL when the text is not one, so that no stored
+ * value can fail the cast. */
+function storedIdSql(textSql: string): string {
+  return `CASE WHEN ${textSql} ~ '^[0-9]{1,18}$' THEN (${textSql})::bigint END`;
+}
+
+/** Trusted SQL only. The one rule for a proposed record change, from the proposal
+ * (`input`) and the result of applying it (`output`): false when it changes a record
+ * withheld under {@link entityReadPolicySql}, or creates one of a withheld type. A record
+ * that is gone, or an id that names none, cannot be checked, so its change is withheld too.
+ */
+function recordChangeReadPolicySql(
+  restrictions: EntityReadRestrictions, { isChange, input, output }: { isChange: string; input: string; output: string }, params: unknown[],
+): string {
+  const readable = entityReadPolicySql(restrictions, 'proposed', params);
+  params.push(JSON.stringify(restrictions));
+  return `CASE WHEN ${isChange} THEN
+    NOT EXISTS (
+      SELECT 1 FROM unnest(ARRAY[
+        ${input}->>'entity_id', ${input}->>'to_entity_id',
+        CASE WHEN ${input}->>'operation' = 'create' THEN ${output}->>'id' END
+      ]) AS subject(id)
+      WHERE subject.id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM public.entities proposed WHERE proposed.id = ${storedIdSql('subject.id')} AND ${readable})
+    ) AND NOT EXISTS (
+      SELECT 1 FROM jsonb_to_recordset($${params.length}::text::jsonb) AS type_denial(entity_type_slug text, entity_id bigint)
+      WHERE type_denial.entity_id IS NULL
+        AND (type_denial.entity_type_slug IS NULL OR type_denial.entity_type_slug = ${input}->'entity_data'->>'entity_type')
+    )
+  ELSE TRUE END`;
+}
+
+const ENTITY_CHANGE_ACTION_KEYS_SQL = ENTITY_CHANGE_ACTION_KEYS.map((key) => `'${key}'`).join(', ');
+
+/** Trusted SQL alias only. Whether the caller may see what a `runs` row holds of a
+ * proposed record change: its input, its output, and an error that can quote them.
+ */
+export function proposedChangeReadPolicySql(restrictions: EntityReadRestrictions, runAlias: string, params: unknown[]): string {
+  if (restrictions.length === 0) return 'TRUE';
+  return recordChangeReadPolicySql(restrictions, {
+    isChange: `${runAlias}.run_type = 'internal' AND ${runAlias}.action_key IN (${ENTITY_CHANGE_ACTION_KEYS_SQL})`,
+    input: `${runAlias}.action_input`,
+    output: `${runAlias}.action_output`,
+  }, params);
+}
+
+/** Trusted SQL alias only. The same for the approval card of such a change, which copies
+ * the run's input and output, and for the notice that names the card. A card to create a
+ * record links none, so its links alone do not withhold it. Reads no `runs` row: member
+ * SQL runs in a role that may not.
+ */
+function approvalReadPolicySql(restrictions: EntityReadRestrictions, eventAlias: string, params: unknown[]): string {
+  const card = (alias: string) => recordChangeReadPolicySql(restrictions, {
+    isChange: `${alias}.interaction_type = 'approval' AND ${alias}.metadata->>'tool' IN (${ENTITY_CHANGE_ACTION_KEYS_SQL})`,
+    input: `${alias}.interaction_input`,
+    output: `${alias}.interaction_output`,
+  }, params);
+  return `${card(eventAlias)}
+    AND (${eventAlias}.metadata->>'notification_type' IS DISTINCT FROM 'action_approval_needed'
+      OR ${eventAlias}.metadata->>'resource_type' IS DISTINCT FROM 'event'
+      OR NOT EXISTS (
+        SELECT 1 FROM public.events card
+        WHERE card.id = ${storedIdSql(`${eventAlias}.metadata->>'resource_id'`)} AND NOT (${card('card')})))`;
+}
+
+/** Trusted SQL alias only. {@link linkedEventReadPolicySql} for a stored event, plus
+ * {@link approvalReadPolicySql}. A caller with read blocks gets no feedback either: it
+ * may quote a withheld record it does not link.
  */
 export function eventReadPolicySql(restrictions: EntityReadRestrictions, eventAlias: string, params: unknown[]): string {
   if (restrictions.length === 0) return 'TRUE';
-  return `(${linkedEventReadPolicySql(restrictions, eventAlias, params)} AND ${feedbackReadSql(eventAlias)})`;
+  return `(${linkedEventReadPolicySql(restrictions, eventAlias, params)} AND ${feedbackReadSql(eventAlias)}
+    AND ${approvalReadPolicySql(restrictions, eventAlias, params)})`;
 }
 
 /** Trusted SQL alias only. An event is readable when every record it links is; an

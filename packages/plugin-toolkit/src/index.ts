@@ -21,41 +21,14 @@ export {
 export type { ToolLogger } from "@lobu/core/agent-tooling";
 
 /**
- * Where this package's tool-failure lines go.
- *
- * Deliberately NOT `createLogger` from the `@lobu/core` root: that barrel
- * reaches winston, and a gateway tool now also runs inside the connector
- * isolate, whose bundle cannot contain a Node builtin. The default is the
- * console every lane has; the agent worker installs core's real logger through
- * `setToolLogger` at startup, so its lines keep the shape and redaction they
- * have always had.
+ * Where tool-failure lines go. Not `createLogger` from the `@lobu/core` root:
+ * that barrel reaches Node builtins, which the isolate bundle cannot contain.
  */
-let logger: ToolLogger = {
+export const toolLogger: ToolLogger = {
   error: (message, ...args) => console.error(message, ...args),
   warn: (message, ...args) => console.warn(message, ...args),
   info: (message, ...args) => console.info(message, ...args),
   debug: (message, ...args) => console.debug(message, ...args),
-};
-
-/** Install the host lane's logger. Called once, at startup, before any tool runs. */
-export function setToolLogger(next: ToolLogger): void {
-  logger = next;
-}
-
-/**
- * The lane's logger, for the plugin packages that log outside a tool wrapper.
- *
- * A live view rather than the value: `setToolLogger` runs at worker startup,
- * which may be after a plugin module was first imported, so a package that
- * captured `logger` at import time would keep the console fallback forever.
- * Every method forwards on each call, so the swap is picked up wherever it
- * happens.
- */
-export const toolLogger: ToolLogger = {
-  error: (message, ...args) => logger.error(message, ...args),
-  warn: (message, ...args) => logger.warn(message, ...args),
-  info: (message, ...args) => logger.info(message, ...args),
-  debug: (message, ...args) => logger.debug(message, ...args),
 };
 
 export interface TextResult {
@@ -118,10 +91,6 @@ export function textResult(text: string): TextResult {
   return { content: [{ type: "text", text }] };
 }
 
-export function jsonResult(payload: Record<string, unknown>): TextResult {
-  return textResult(JSON.stringify(payload));
-}
-
 export function joinTextContent(
   content: Array<{ type: string; text?: string }> | undefined
 ): string {
@@ -139,7 +108,7 @@ export function withErrorHandling<T extends ToolResult = TextResult>(
   fn: () => Promise<T>
 ): Promise<T | TextResult> {
   return fn().catch((error) => {
-    logger.error(`${label} error:`, error);
+    toolLogger.error(`${label} error:`, error);
     return textResult(
       `Error: ${error instanceof Error ? error.message : String(error)}`
     );
@@ -185,7 +154,7 @@ export async function gatewayFetch<T>(
     });
   } catch (error) {
     if (error instanceof Error && error.name === "TimeoutError") {
-      logger.error(`${errorPrefix}: request timed out`);
+      toolLogger.error(`${errorPrefix}: request timed out`);
       return { error: textResult(`Error: ${errorPrefix} (timed out)`) };
     }
     throw error;
@@ -193,7 +162,7 @@ export async function gatewayFetch<T>(
 
   if (!response.ok) {
     const body = await parseErrorBody(response);
-    logger.error(`${errorPrefix}: ${response.status}`, body);
+    toolLogger.error(`${errorPrefix}: ${response.status}`, body);
     return {
       error: textResult(`Error: ${body.error || errorPrefix}`),
       // The gateway's typed refusal code, for callers that answer one
@@ -203,37 +172,6 @@ export async function gatewayFetch<T>(
     };
   }
   return { data: (await response.json()) as T };
-}
-
-export async function postLinkButton(
-  gateway: GatewayParams,
-  args: {
-    url: string;
-    label: string;
-    linkType?: "settings" | "install" | "oauth";
-    body?: string;
-  }
-): Promise<void> {
-  const { error } = await gatewayFetch<{ id: string }>(
-    gateway,
-    "/internal/interactions/create",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        interactionType: "link_button",
-        url: args.url,
-        label: args.label,
-        linkType: args.linkType ?? "oauth",
-        body: args.body,
-      }),
-    },
-    "Failed to post link button"
-  );
-  if (error) {
-    throw new Error(
-      joinTextContent(error.content) || "Failed to post link button"
-    );
-  }
 }
 
 export function toToolResult(

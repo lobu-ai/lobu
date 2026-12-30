@@ -271,9 +271,9 @@ export async function replaceConnectorPolicyCollection(c: Context) {
       const checked = validatePolicyKindAndNote({ ...parsed, kind: hook === "operation" ? kind as ConnectorPolicyKind | undefined : "guardrail", note: (note ?? null) as string | null });
       if (principal.principalKind !== null && checked.kind !== "guardrail") callerGrantProblem(principal, parsed);
       // A classify condition runs on the model that was the workspace default when it was written.
-      // Only a permission rule on connector actions may carry a code condition.
+      // Only a permission rule on connector actions may carry a code condition or read the call's target.
       const condition = when == null ? null : await withClassifyModel(org,
-        parsePolicyConditions(when, `rules[${index}].when`, { code: hook === "operation" }));
+        parsePolicyConditions(when, `rules[${index}].when`, { onAction: hook === "operation" }));
       const policy = { ...parsed, ...principal, kind: checked.kind, note: checked.note ?? null, condition, hook, toolPatterns, configKey };
       const key = policyScopeKey(policy);
       if (scopes.has(key)) throw new Error(configKey === null ? "Duplicate policy scope." : `Duplicate config_key "${configKey}".`);

@@ -158,25 +158,11 @@ describe("connections.update device pin freshness", () => {
 		// able to tell this from "no such device" or "capability not granted".
 		expect(result.error).toBeDefined();
 		expect(String(result.error)).toMatch(/offline|not been seen|last seen|fresh/i);
+		expect(result).not.toHaveProperty("connection.device_worker_id", offline);
 
 		// And nothing may persist: the bug was the echo-then-revert, so a rejected
 		// write must leave the pin exactly as it was.
 		expect(await pinOf(conn)).toBeNull();
-	});
-
-	it("does not echo the offline device back as applied", async () => {
-		// The specific complaint: the response's `connection.device_worker_id` was
-		// the offline device, and an immediate read-back agreed, for seconds.
-		const offline = await seedDevice("Offline Laptop", "20 days");
-		const conn = await seedConnectionOnDevice(null);
-
-		const result = await update(conn, offline);
-		const connection = result.connection as
-			| { device_worker_id?: string | null }
-			| undefined;
-
-		expect(result.error).toBeDefined();
-		expect(connection?.device_worker_id ?? null).not.toBe(offline);
 	});
 
 	it("lets the more specific rejection win over freshness", async () => {

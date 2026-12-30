@@ -62,7 +62,185 @@ function flight(
   ])}\n2:T${new TextEncoder().encode(text).length.toString(16)},${text}3:${JSON.stringify(["$", "div", null, { nextPageRequest: null }])}\n`;
 }
 
+/** Cards LinkedIn streams as a template id plus positional arguments. */
+function templatedFlight(
+  cards: { headline: string | null; age: string; activity: number }[],
+) {
+  const names = (...debugNames: string[]) =>
+    debugNames.map((debugName, index) => ({
+      templateArgRef: { index, debugName },
+    }));
+  const model = (text: string | null) => ({ textModel: { text } });
+  const wrapper = (activity: number, templateId: string, content: unknown) => ({
+    templateId,
+    instanceKey: `synthetic-${templateId}-${activity}`,
+    args: [
+      { keyValue: `ncs_${activity}` },
+      {
+        payload: {
+          groupBy: `urn:li:activity:${activity}`,
+          notificationType: "REACTED_TO_YOUR_UPDATE",
+        },
+      },
+      { componentValue: ["$", "$L9", null, content] },
+    ],
+  });
+  const records = [
+    // The wrapper template keeps its argument names in a record of its own.
+    `a:${JSON.stringify([
+      ["Original", ["$", "div", null, { children: names("state", "action", "original") }]],
+      ["Deleted", "Deleted noise"],
+    ])}`,
+    `b:${JSON.stringify([
+      ["card", { type: "component", viewDefinition: "$La", metadata: {} }],
+      ["deleted", { type: "component", viewDefinition: names("state", "action", "undo"), metadata: {} }],
+      ["body", { type: "component", viewDefinition: names("header", "timestamp", "headline", "action"), metadata: {} }],
+    ])}`,
+    ...cards.map(({ headline, age, activity }, index) =>
+      `${(index + 16).toString(16)}:${JSON.stringify([
+        "$",
+        "$L8",
+        null,
+        {
+          children: [
+            wrapper(activity, "card", {
+              templateId: "body",
+              args: [
+                model("Unrelated header"),
+                model(age),
+                model(headline),
+                {
+                  actionValue: {
+                    url: `https://www.linkedin.com/feed/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A${activity}`,
+                  },
+                },
+              ],
+            }),
+            // The undo state repeats the identity but has no headline.
+            wrapper(activity, "deleted", { templateId: "body", args: [] }),
+          ],
+        },
+      ])}`
+    ),
+  ];
+  return `${records.join("\n")}\n`;
+}
+
 describe("LinkedIn source adapter", () => {
+  function templatedAdapter(stream: string) {
+    return adapter(async () => ({
+      ok: true,
+      json: async () => ({
+        miniProfile: { entityUrn: "urn:li:fs_miniProfile:synthetic-self" },
+      }),
+      text: async () =>
+        `<script>window.__como_rehydration__ = ${JSON.stringify([stream])};</script>`,
+    }));
+  }
+  const readNotifications = (api: any) =>
+    api.read({
+      expected_account: "urn:li:fs_miniProfile:synthetic-self",
+      feed: "notifications",
+    });
+
+  test("reads notification cards streamed as template arguments", async () => {
+    const { dom, api } = templatedAdapter(
+      templatedFlight([
+        { headline: "Alex reacted to your post", age: "3d", activity: 1000 },
+        { headline: "Sam commented on your post", age: "1w", activity: 1001 },
+      ]),
+    );
+    try {
+      const result = await readNotifications(api);
+      expect(result.rows).toEqual([
+        expect.objectContaining({
+          id: "FeNotificationV2Urn(groupBy=urn:li:activity:1000, notificationType=REACTED_TO_YOUR_UPDATE)",
+          text: "Alex reacted to your post",
+          url: "https://www.linkedin.com/feed/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A1000",
+          notification_type: "REACTED_TO_YOUR_UPDATE",
+          occurred_at: null,
+          source_age: "3d",
+          revision: "Alex reacted to your post",
+        }),
+        expect.objectContaining({
+          text: "Sam commented on your post",
+          source_age: "1w",
+        }),
+      ]);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  // Moves one part of the stream into a record of its own, as LinkedIn does.
+  function byReference(stream: string, part: (record: any) => [any, string]) {
+    const lines = stream.trimEnd().split("\n");
+    for (const [index, line] of lines.entries()) {
+      const at = line.indexOf(":");
+      const record = JSON.parse(line.slice(at + 1));
+      const [holder, name] = part(record) ?? [];
+      if (!holder) continue;
+      lines[index] =
+        `f:${JSON.stringify(holder[name])}\n${line.slice(0, at)}:` +
+        JSON.stringify(Object.assign(holder, { [name]: "$f" }) && record);
+      return `${lines.join("\n")}\n`;
+    }
+    throw new Error("The part is not in the stream");
+  }
+  const cardOf = (record: any) => record[3]?.children?.[0];
+  test.each([
+    ["the card's arguments", (record: any) => [cardOf(record), "args"]],
+    ["the card's action", (record: any) => [cardOf(record)?.args[1], "payload"]],
+    ["the card's content", (record: any) => [cardOf(record)?.args, "2"]],
+    ["the body's arguments", (record: any) => [cardOf(record)?.args[2].componentValue[3], "args"]],
+    ["the template", (record: any) => [record[0]?.[1]?.viewDefinition && record[0], "1"]],
+    ["the template's entry", (record: any) => [record[0]?.[1]?.viewDefinition && record, "0"]],
+  ] as [string, (record: any) => [any, string]][])("reads a templated notification when %s is a reference", async (_name, part) => {
+    const { dom, api } = templatedAdapter(
+      byReference(
+        templatedFlight([
+          { headline: "Alex reacted to your post", age: "3d", activity: 1000 },
+        ]),
+        part,
+      ),
+    );
+    try {
+      const result = await readNotifications(api);
+      expect(result.rows.map((row: any) => row.text)).toEqual([
+        "Alex reacted to your post",
+      ]);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  test("fails closed when a notification's template is unknown", async () => {
+    const stream = templatedFlight([
+      { headline: "Alex reacted to your post", age: "3d", activity: 1000 },
+    ]).replace(`["card",`, `["renamed",`);
+    const { dom, api } = templatedAdapter(stream);
+    try {
+      await expect(readNotifications(api)).rejects.toThrow(
+        "Notification card identity or headline is unavailable",
+      );
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  test("fails closed when a templated notification has no headline", async () => {
+    const { dom, api } = templatedAdapter(
+      templatedFlight([{ headline: null, age: "3d", activity: 1000 }]),
+    );
+    try {
+      await expect(readNotifications(api)).rejects.toThrow(
+        "Notification card identity or headline is unavailable",
+      );
+    } finally {
+      dom.window.close();
+    }
+  });
+
   test.each(["notifications", "live_messages"])("first %s subscription rejects a browser account different from the saved profile", async (feedKey) => {
     let sourceReads = 0;
     const { dom, api } = adapter(async (url) => {
@@ -1462,6 +1640,8 @@ function messenger(options: {
   profiles?: Record<string, string>;
   /** Members the signed-in member is connected to. */
   connections?: string[];
+  /** The connection list, newest first. */
+  connectionList?: any[];
 }) {
   const profile = "urn:li:fsd_profile:synthetic-self";
   const posts: any[] = [];
@@ -1491,6 +1671,13 @@ function messenger(options: {
         ([vanity, member]) => vanity === name.toLowerCase() || member === `urn:li:fsd_profile:${name}`
       );
       data = { elements: found ? [{ entityUrn: found[1], publicIdentifier: found[0] }] : [] };
+    } else if (url.includes("/relationships/dash/connections?")) {
+      const query = new URL(url, "https://www.linkedin.com").searchParams;
+      const start = Number(query.get("start"));
+      data = {
+        elements: (options.connectionList ?? []).slice(start, start + Number(query.get("count"))),
+        paging: { start, count: Number(query.get("count")), links: [] },
+      };
     } else if (url.includes("/relationships/dash/memberRelationships/")) {
       const member = decodeURIComponent(url.slice(url.lastIndexOf("/") + 1)).replace(
         "fsd_memberRelationship",
@@ -1832,6 +2019,10 @@ describe("LinkedIn direct messages", () => {
       messages: { [DM]: [INBOUND] },
       showSent: false,
     });
+    dom.window.setTimeout = ((run: () => void) => {
+      queueMicrotask(run);
+      return 1;
+    }) as any;
     try {
       await expect(
         api.send({ expected_account: "urn:li:fs_miniProfile:synthetic-self", conversation_id: "2-synthetic-dm==", text: "hi", run_id: "k" })
@@ -1840,7 +2031,7 @@ describe("LinkedIn direct messages", () => {
     } finally {
       dom.window.close();
     }
-  }, 15_000);
+  });
 
   test("send_message opens a conversation with a connection from their profile URL, once per run, then reuses it", async () => {
     const conversations: Array<Record<string, unknown>> = [];
@@ -2118,6 +2309,159 @@ describe("LinkedIn direct messages", () => {
     } finally {
       dom.window.close();
     }
+  });
+  describe("connections feed", () => {
+    const connection = (id: string, profile: Record<string, unknown> | null, createdAt = 1700000000000) => ({
+      createdAt,
+      connectedMember: `urn:li:fsd_profile:${id}`,
+      ...(profile ? { connectedMemberResolutionResult: profile } : {}),
+    });
+    const person = (index: number) =>
+      connection(`ACoAASynthetic${index}`, {
+        firstName: "Person",
+        lastName: String(index),
+        headline: `Engineer ${index}`,
+        publicIdentifier: `person-${index}-synthetic`,
+      }, 1700000000000 - index);
+    function harness(connectionList: any[], options: { member?: string } = {}) {
+      const { dom, calls } = messenger({ conversations: [], messages: {}, connectionList, ...options });
+      const browser = {
+        dispatch: async (op: string, input: any) =>
+          op === "navigate" ? { tab_id: 42 } : { value: await dom.window.eval(input.expression) },
+      };
+      const state: { checkpoint: any } = { checkpoint: null };
+      const sync = async () => {
+        const committed: any[] = [];
+        const result = await new LinkedInConnector().sync({
+          feedKey: "connections",
+          browser,
+          sessionState: { account_id: "urn:li:fs_miniProfile:synthetic-self" },
+          checkpoint: state.checkpoint,
+          config: {},
+          credentials: null,
+          entityIds: [],
+          commit: async (events: any[], next: any) => {
+            committed.push(...events);
+            state.checkpoint = next;
+          },
+        } as any);
+        return { result, committed };
+      };
+      const starts = () =>
+        calls
+          .filter((url) => url.includes("/relationships/dash/connections?"))
+          .map((url) => Number(new URL(url, "https://www.linkedin.com").searchParams.get("start")));
+      return { dom, calls, state, sync, starts };
+    }
+
+    test("stores each person's headline, date and encoded profile name, and skips closed accounts", async () => {
+      const { dom, sync, state } = harness([
+        connection("ACoAASyntheticA", { firstName: "Işıl", lastName: "Örnek", headline: " CTO  at Example ", publicIdentifier: "Işıl-örnek" }),
+        connection("ACoAASyntheticB", { firstName: "Sam", lastName: "", headline: "", publicIdentifier: "ACoAASyntheticB" }),
+        connection("ACoAASyntheticC", null),
+      ]);
+      try {
+        const { result, committed } = await sync();
+        expect(result).toEqual({ status: "complete", metadata: { items_found: 2, items_skipped: 1 } });
+        expect(committed).toEqual([
+          {
+            origin_id: "li_connection_ACoAASyntheticA",
+            origin_type: "connection",
+            title: "Işıl Örnek",
+            payload_text: "CTO at Example",
+            source_url: "https://www.linkedin.com/in/I%C5%9F%C4%B1l-%C3%B6rnek",
+            occurred_at: new Date(1700000000000),
+            metadata: {
+              member_id: "ACoAASyntheticA",
+              slug: "i%c5%9f%c4%b1l-%c3%b6rnek",
+              profile_url: "https://www.linkedin.com/in/I%C5%9F%C4%B1l-%C3%B6rnek",
+              headline: "CTO at Example",
+              connected_at: "2023-11-14T22:13:20.000Z",
+            },
+          },
+          {
+            origin_id: "li_connection_ACoAASyntheticB",
+            origin_type: "connection",
+            title: "Sam",
+            payload_text: "Sam",
+            occurred_at: new Date(1700000000000),
+            metadata: { member_id: "ACoAASyntheticB", headline: "", connected_at: "2023-11-14T22:13:20.000Z" },
+          },
+        ]);
+        expect(state.checkpoint).toEqual({ linkedin_connections: { account: SELF } });
+      } finally {
+        dom.window.close();
+      }
+    });
+
+    test("reads the whole list across runs, starts again from the newest next time, and drops a stale unfinished pass", async () => {
+      const { dom, calls, state, sync, starts } = harness(Array.from({ length: 1150 }, (_, index) => person(index)));
+      try {
+        const first = await sync();
+        expect(first.result.status).toBe("more");
+        expect(state.checkpoint.linkedin_connections.start).toBe(1000);
+        const second = await sync();
+        expect(second.result.status).toBe("complete");
+        expect(new Set([...first.committed, ...second.committed].map((event) => event.origin_id)).size).toBe(1150);
+        expect(starts()).toEqual([0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200]);
+
+        calls.length = 0;
+        await sync();
+        expect(starts()[0]).toBe(0);
+        // Two hours old: the people added since would be missed by resuming.
+        state.checkpoint.linkedin_connections.started_at -= 2 * 60 * 60 * 1000;
+        calls.length = 0;
+        await sync();
+        expect(starts()[0]).toBe(0);
+      } finally {
+        dom.window.close();
+      }
+    });
+
+    const closed = (count: number) =>
+      Array.from({ length: count }, (_, index) => connection(`ACoAAClosed${index}`, null));
+
+    test.each([
+      ["last", [...Array.from({ length: 100 }, (_, index) => person(index)), ...closed(1)], 100, 1],
+      ["first", [...closed(100), person(1)], 1, 100],
+      ["only", closed(1), 0, 1],
+    ] as Array<[string, any[], number, number]>)("advances past closed accounts on the %s page", async (_, list, found, skipped) => {
+      const { dom, sync, state } = harness(list);
+      try {
+        const { result } = await sync();
+        expect(result).toEqual({ status: "complete", metadata: { items_found: found, items_skipped: skipped } });
+        expect(state.checkpoint).toEqual({ linkedin_connections: { account: SELF } });
+      } finally {
+        dom.window.close();
+      }
+    });
+
+    test("reports a list without visible profiles, then continues past it on retry", async () => {
+      const { dom, sync } = harness([...closed(1000), person(1)]);
+      try {
+        await expect(sync()).rejects.toThrow("without any visible profile");
+        const { result, committed } = await sync();
+        expect(result.status).toBe("complete");
+        expect(committed.map((event) => event.title)).toEqual(["Person 1"]);
+      } finally {
+        dom.window.close();
+      }
+    });
+
+    test("refuses another signed-in account and a changed list format", async () => {
+      const other = harness([person(1)], { member: "urn:li:fsd_profile:synthetic-other" });
+      const changed = harness([{ createdAt: 1 }]);
+      const unnamed = harness([connection("ACoAASyntheticD", { displayName: "Renamed field" })]);
+      try {
+        await expect(other.sync()).rejects.toThrow("does not match the connection's saved account");
+        expect(other.starts()).toEqual([]);
+        await expect(changed.sync()).rejects.toThrow("identity or date is unavailable");
+        await expect(unnamed.sync()).rejects.toThrow("source format changed");
+        expect(unnamed.state.checkpoint).toBeNull();
+      } finally {
+        for (const { dom } of [other, changed, unnamed]) dom.window.close();
+      }
+    });
   });
 });
 

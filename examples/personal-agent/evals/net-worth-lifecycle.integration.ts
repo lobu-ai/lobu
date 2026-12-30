@@ -1,8 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { upsertEntityApprovalPolicy } from "../../../packages/server/src/authz/entity-policy";
-import { dispatchPendingAutomationRuns } from "../../../packages/server/src/automations/automation";
-import { runAutomationScriptTask } from "../../../packages/server/src/automations/script-task";
 import { runAutomationPreparationTask } from "../../../packages/server/src/automations/preparation-task";
 import { runAutomationReactionTask } from "../../../packages/server/src/automations/reaction-task";
 import type { DbClient } from "../../../packages/server/src/db/client";
@@ -44,7 +42,6 @@ async function setup(
     loseNotificationResponse?: boolean;
     missingFx?: boolean;
     stale?: boolean;
-    native?: boolean;
   } = {}
 ) {
   const sql = getTestDb();
@@ -151,12 +148,12 @@ async function setup(
   }
   const source = options.loseNotificationResponse
     ? script.replace(
-        "export default async function runNetWorthSnapshot",
-        "async function runNetWorthSnapshot"
+        "export default async function sendWeeklyBriefing",
+        "async function sendWeeklyBriefing"
       ) +
       `
       export default async function(ctx, client) {
-        await runNetWorthSnapshot(ctx, {
+        await sendWeeklyBriefing(ctx, {
           query: (...args) => client.query(...args),
           connections: client.connections,
           operations: client.operations,
@@ -178,23 +175,13 @@ async function setup(
       name,
       ...(typeof value === "string" ? { query: value } : value),
     })),
-    ...(options.native
-      ? {
-          prompt: definition.prompt ?? "Review the saved net_worth source.",
-          reaction_script: source,
-        }
-      : {
-          prompt: "Legacy fixture",
-        }),
+    prompt: definition.prompt ?? "Review the saved net_worth source.",
+    reaction_script: source,
   });
   if (!("automation_id" in created)) {
     throw new Error("Synthetic finance Automation creation did not apply.");
   }
   const automationId = Number(created.automation_id);
-  if (!options.native) {
-    await sql`UPDATE automations SET execution_config = ${sql.json({ executor: { kind: "script", source } })} WHERE id = ${automationId}`;
-    await sql`UPDATE automation_versions SET prompt = '' WHERE automation_id = ${automationId}`;
-  }
   await sql`UPDATE automations SET next_window_start = ${START}::timestamptz,
     next_run_at = now() - interval '1 hour' WHERE id = ${automationId}`;
   const run = await createAutomationRun({
@@ -208,21 +195,10 @@ async function setup(
   });
   const [queued] =
     await sql`SELECT approved_input FROM runs WHERE id = ${run.runId}`;
-  expect(queued.approved_input.executor?.kind).toBe(
-    options.native ? undefined : "script"
-  );
   expect(queued.approved_input.window_end).toBe(END);
   expect(queued.approved_input.window_truncated).toBeUndefined();
-  if (!options.native) {
-    expect(
-      await dispatchPendingAutomationRuns({ runIds: [run.runId] })
-    ).toMatchObject({ dispatched: 1, failed: 0 });
-  }
-  const taskKey = options.native
-    ? "automation-preparation"
-    : "automation-script";
   const [task] =
-    await sql`SELECT id FROM runs WHERE parent_run_id = ${run.runId} AND action_key = ${taskKey}`;
+    await sql`SELECT id FROM runs WHERE parent_run_id = ${run.runId} AND action_key = 'automation-preparation'`;
   expect(task).toBeDefined();
   await sql`UPDATE runs SET status = 'claimed', claimed_by = 'synthetic-net-worth-queue',
     claimed_at = now() WHERE id = ${task.id}`;
@@ -232,7 +208,7 @@ async function setup(
     automationId,
     runId: run.runId,
     execute: (attempt = 1) =>
-      (options.native ? runAutomationPreparationTask : runAutomationScriptTask)(
+      runAutomationPreparationTask(
         {
           organizationId: workspace.org.id,
           automationId,
@@ -309,7 +285,7 @@ describe("weekly finances through the native lifecycle", () => {
   afterEach(() => vi.unstubAllEnvs());
 
   it("prepares the immutable snapshot before analysis and sends one briefing after completion", async () => {
-    const h = await setup({ native: true, loseNotificationResponse: true });
+    const h = await setup({ loseNotificationResponse: true });
     await h.execute();
     expect(await h.status()).toMatchObject({
       status: "pending",
@@ -337,7 +313,23 @@ describe("weekly finances through the native lifecycle", () => {
       status: "success",
     });
     expect(await h.snapshots()).toHaveLength(1);
-    expect(await h.notifications()).toHaveLength(1);
+    const notifications = await h.notifications();
+    expect(notifications).toHaveLength(1);
+    // Personal finances reach the Automation's owner only: not the other admins,
+    // and not any chat channel bound to the workspace's agents.
+    const [delivery] =
+      await h.sql`SELECT e.metadata->'delivery_request'->'targets' AS targets,
+      to_jsonb(array_agg(t.user_id)) AS users
+      FROM events e JOIN notification_targets t ON t.event_id = e.id
+      WHERE e.id = ${notifications[0].id} GROUP BY e.id`;
+    expect(delivery).toEqual({
+      targets: [],
+      users: [h.workspace.users.owner.id],
+    });
+    const deliveries =
+      await h.sql`SELECT id FROM runs WHERE organization_id = ${h.workspace.org.id}
+      AND action_key = ${NOTIFICATION_DELIVERY_TASK} AND (action_input->'payload'->>'eventId')::bigint = ${notifications[0].id}`;
+    expect(deliveries).toHaveLength(1);
     expect(await h.status()).toMatchObject({ status: "completed" });
     const quoteRuns =
       await h.sql`SELECT id FROM runs WHERE automation_id = ${h.automationId} AND action_key = 'quote'`;
@@ -345,7 +337,7 @@ describe("weekly finances through the native lifecycle", () => {
   });
 
   it("holds analysis and delivery when preparation lacks a defensible FX rate", async () => {
-    const h = await setup({ native: true, missingFx: true });
+    const h = await setup({ missingFx: true });
     await expect(h.execute()).rejects.toThrow(
       "Missing a defensible USD to GBP FX rate"
     );
@@ -361,97 +353,9 @@ describe("weekly finances through the native lifecycle", () => {
     expect(new Date(cursor.next_window_start).toISOString()).toBe(START);
   });
 
-  it("retries uncertain writes without duplicating quotes, the weekly snapshot or its notification", async () => {
-    const h = await setup({ loseNotificationResponse: true });
-    await expect(h.execute()).rejects.toThrow(
-      "Synthetic response lost after notification commit"
-    );
-    expect(await h.status()).toMatchObject({ status: "running" });
-    await h.execute(2);
-    expect(await h.status()).toMatchObject({
-      status: "completed",
-      model_used: "script",
-      error_message: null,
-    });
-    const snapshots = await h.snapshots();
-    expect(snapshots).toHaveLength(1);
-    expect(snapshots[0].metadata).toMatchObject({
-      week: "2026-W33",
-      calculated_at: END,
-      net_worth_gbp: 200,
-    });
-    const notifications = await h.notifications();
-    expect(notifications).toHaveLength(1);
-    expect(notifications[0].title).toBe("Net worth updated");
-    // Personal finances reach the Automation's owner only: not the other admins,
-    // and not any chat channel bound to the workspace's agents.
-    const [delivery] =
-      await h.sql`SELECT e.metadata->'delivery_request'->'targets' AS targets,
-      to_jsonb(array_agg(t.user_id)) AS users
-      FROM events e JOIN notification_targets t ON t.event_id = e.id
-      WHERE e.id = ${notifications[0].id} GROUP BY e.id`;
-    expect(delivery).toEqual({
-      targets: [],
-      users: [h.workspace.users.owner.id],
-    });
-    const quoteRuns =
-      await h.sql`SELECT status, parent_run_id FROM runs WHERE automation_id = ${h.automationId} AND action_key = 'quote'`;
-    expect(quoteRuns).toHaveLength(1);
-    expect(quoteRuns[0]).toMatchObject({
-      status: "completed",
-      parent_run_id: h.runId,
-    });
-    const deliveries =
-      await h.sql`SELECT id FROM runs WHERE organization_id = ${h.workspace.org.id}
-      AND action_key = ${NOTIFICATION_DELIVERY_TASK} AND (action_input->'payload'->>'eventId')::bigint = ${notifications[0].id}`;
-    expect(deliveries).toHaveLength(1);
-    const [cursor] =
-      await h.sql`SELECT next_window_start, next_run_at > now() AS scheduled,
-      consecutive_scheduled_failures FROM automations WHERE id = ${h.automationId}`;
-    expect(new Date(cursor.next_window_start).toISOString()).toBe(END);
-    expect(cursor).toMatchObject({
-      scheduled: true,
-      consecutive_scheduled_failures: 0,
-    });
-    const children =
-      await h.sql`SELECT action_key FROM runs WHERE parent_run_id = ${h.runId}`;
-    expect(children.map((row) => row.action_key)).not.toContain(
-      "automation-reaction"
-    );
-    await h.execute(3);
-    expect(await h.snapshots()).toHaveLength(1);
-    expect(await h.notifications()).toHaveLength(1);
-  });
-
-  it("fails the run on missing FX, keeps the arrival mark, and sends one needs-attention notice", async () => {
-    const h = await setup({ missingFx: true });
-    await expect(h.execute()).rejects.toThrow(
-      "Missing a defensible USD to GBP FX rate"
-    );
-    await h.execute(3);
-    expect(await h.status()).toMatchObject({
-      status: "failed",
-      error_message: expect.stringContaining(
-        "Missing a defensible USD to GBP FX rate"
-      ),
-    });
-    expect(await h.snapshots()).toHaveLength(0);
-    expect(await h.notifications()).toEqual([
-      expect.objectContaining({ title: "Net worth needs attention" }),
-    ]);
-    const [cursor] =
-      await h.sql`SELECT next_window_start, next_run_at > now() AS scheduled FROM automations WHERE id = ${h.automationId}`;
-    expect(new Date(cursor.next_window_start).toISOString()).toBe(START);
-    expect(cursor.scheduled).toBe(true);
-  });
-
   it("preserves the existing explicit stale-source warning in the snapshot", async () => {
     const h = await setup({ stale: true });
     await h.execute();
-    expect(await h.status()).toMatchObject({
-      status: "completed",
-      model_used: "script",
-    });
     const [snapshot] = await h.snapshots();
     expect(snapshot.metadata.sources).toContainEqual(
       expect.objectContaining({ source: "midas", status: "stale", stale: true })

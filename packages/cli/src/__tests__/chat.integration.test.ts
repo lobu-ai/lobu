@@ -1,4 +1,14 @@
-import { afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
+import * as fs from "node:fs/promises";
 import { join } from "node:path";
 
 let chatCommand: typeof import("../commands/chat").chatCommand;
@@ -11,6 +21,8 @@ const originalToken = process.env.LOBU_API_TOKEN;
 const exampleDir = join(import.meta.dir, "../../../../examples/personal-agent");
 
 let sentMessageId = "synthetic-platform-message";
+/** Stands in for the developer's own ~/.config/lobu/threads.json. */
+let savedThreads: string | undefined;
 
 function createSseResponse(
   events: Array<{ event: string; data: Record<string, unknown> }>
@@ -62,6 +74,20 @@ function captureTerminal(output: { stdout: string[]; stderr: string[] }): void {
 
 beforeAll(async () => {
   ({ chatCommand } = await import("../commands/chat"));
+});
+
+beforeEach(() => {
+  savedThreads = undefined;
+  const readFile = fs.readFile;
+  spyOn(fs, "readFile").mockImplementation((async (path, options) => {
+    if (!String(path).endsWith("threads.json")) return readFile(path, options);
+    if (savedThreads === undefined) throw new Error("ENOENT");
+    return savedThreads;
+  }) as typeof fs.readFile);
+  spyOn(fs, "mkdir").mockResolvedValue(undefined);
+  spyOn(fs, "writeFile").mockImplementation(async (_path, data) => {
+    savedThreads = String(data);
+  });
 });
 
 afterEach(() => {
@@ -169,6 +195,7 @@ describe("chatCommand example integration", () => {
     expect(createBodies).toEqual([
       {
         agentId: "personal-agent",
+        thread: expect.any(String),
         forceNew: true,
       },
     ]);
@@ -185,11 +212,86 @@ describe("chatCommand example integration", () => {
     expect(stderrText).toContain('"event":"suggestion"');
   });
 
+  test.each([
+    ["no platform", { user: "12345" }, "--user must be <platform>:<id>"],
+    ["no id", { user: "telegram:" }, "--user must be <platform>:<id>"],
+    ["empty", { user: "" }, "--user must be <platform>:<id>"],
+    ["--dry-run", { user: "slack:C1", dryRun: true }, "--dry-run does not"],
+    ["--new", { user: "slack:C1", new: true }, "--new does not"],
+  ])("--user sends nothing when it cannot be honored (%s)", async (_label, options, message) => {
+    process.env.LOBU_API_TOKEN = "test-token";
+    const stderr: string[] = [];
+    captureTerminal({ stdout: [], stderr });
+    const requests: string[] = [];
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      requests.push(String(input));
+      return Response.json({ success: true, messageId: "m1" });
+    }) as unknown as typeof fetch;
+    const exit = spyOn(process, "exit").mockImplementation(((code: number) => {
+      throw new Error(`exit ${code}`);
+    }) as never);
+    try {
+      await expect(
+        chatCommand(exampleDir, "hi", {
+          gateway: "http://gateway.test",
+          ...options,
+        })
+      ).rejects.toThrow("exit 1");
+    } finally {
+      exit.mockRestore();
+    }
+    expect(requests).toEqual([]);
+    expect(stderr.join("")).toContain(message);
+  });
+
+  test("--new opens an unused thread each time and --continue returns to the last one", async () => {
+    process.env.LOBU_API_TOKEN = "test-token";
+    captureTerminal({ stdout: [], stderr: [] });
+
+    const threads: unknown[] = [];
+    globalThis.fetch = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/events")) {
+          return createSseResponse([{ event: "complete", data: {} }]);
+        }
+        const body = JSON.parse(String(init?.body));
+        if (url.endsWith("/messages")) {
+          sentMessageId = body.messageId;
+          return Response.json({ success: true });
+        }
+        threads.push(body.thread);
+        // The real endpoint names no thread in its response.
+        return Response.json({ agentId: "session-1", token: "session-token" });
+      }
+    ) as unknown as typeof fetch;
+
+    const chat = (options: { new?: boolean; continue?: boolean }) =>
+      chatCommand(exampleDir, "hi", {
+        gateway: "http://gateway.test",
+        ...options,
+      });
+    await chat({ new: true });
+    await chat({ new: true });
+    await chat({ continue: true });
+    await chat({});
+    await chat({ continue: true });
+
+    const [first, second, resumed, plain, resumedAfterPlain] = threads;
+    expect(first).toBeString();
+    expect(second).toBeString();
+    expect(second).not.toBe(first);
+    expect(resumed).toBe(second);
+    expect(plain).toBeUndefined();
+    expect(resumedAfterPlain).toBeUndefined();
+  });
+
   test("prints structured file-uploaded events in platform mode", async () => {
     process.env.LOBU_API_TOKEN = "test-token";
 
     const stdout: string[] = [];
     const stderr: string[] = [];
+    const messageBodies: unknown[] = [];
 
     captureTerminal({ stdout, stderr });
 
@@ -202,6 +304,7 @@ describe("chatCommand example integration", () => {
             "http://gateway.test/lobu/api/v1/agents/personal-agent/messages" &&
           init?.method === "POST"
         ) {
+          messageBodies.push(JSON.parse(String(init.body)));
           return Response.json({
             success: true,
             messageId: "synthetic-platform-message",
@@ -245,6 +348,13 @@ describe("chatCommand example integration", () => {
       user: "telegram:chat-123",
     });
 
+    expect(messageBodies).toEqual([
+      {
+        platform: "telegram",
+        content: "send me e2e.txt as a file",
+        telegram: { chatId: "chat-123" },
+      },
+    ]);
     expect(stdout.join("")).toContain("Uploaded e2e.txt successfully");
     expect(stderr.join("")).toContain('"event":"file-uploaded"');
     expect(stderr.join("")).toContain('"name":"e2e.txt"');
@@ -298,71 +408,5 @@ describe("chatCommand example integration", () => {
 
     expect(stdout.join("")).toContain("**Hello world**");
     expect(stderr.join("")).not.toContain("file-uploaded");
-  });
-
-  test("streams platform-mode output for image and voice requests from the example agent", async () => {
-    process.env.LOBU_API_TOKEN = "test-token";
-
-    const stdout: string[] = [];
-    const stderr: string[] = [];
-    const messageBodies: Array<Record<string, unknown>> = [];
-
-    captureTerminal({ stdout, stderr });
-
-    globalThis.fetch = mock(
-      async (input: string | URL | Request, init?: RequestInit) => {
-        const url = String(input);
-
-        if (
-          url ===
-            "http://gateway.test/lobu/api/v1/agents/personal-agent/messages" &&
-          init?.method === "POST"
-        ) {
-          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-          messageBodies.push(body);
-          return Response.json({
-            success: true,
-            messageId: "synthetic-platform-message",
-            eventsUrl: "/api/v1/agents/personal-agent/events?platform=telegram",
-          });
-        }
-
-        if (
-          url ===
-            "http://gateway.test/lobu/api/v1/agents/personal-agent/events?platform=telegram" &&
-          !init?.method
-        ) {
-          return createSseResponse([
-            {
-              event: "output",
-              data: {
-                content:
-                  "Image sent successfully (generated with openai).\nVoice message sent successfully (generated with openai).\n",
-              },
-            },
-            { event: "complete", data: {} },
-          ]);
-        }
-
-        throw new Error(`Unexpected fetch: ${url}`);
-      }
-    ) as unknown as typeof fetch;
-
-    await chatCommand(exampleDir, "send an image and a voice reply", {
-      gateway: "http://gateway.test",
-      user: "telegram:chat-123",
-    });
-
-    expect(messageBodies).toEqual([
-      {
-        platform: "telegram",
-        content: "send an image and a voice reply",
-        telegram: { chatId: "chat-123" },
-      },
-    ]);
-
-    expect(stdout.join("")).toContain("Image sent successfully");
-    expect(stdout.join("")).toContain("Voice message sent successfully");
-    expect(stderr.join("")).not.toContain("Failed");
   });
 });

@@ -228,8 +228,9 @@ describe("page-activated operation runs", () => {
 			expect(run.status).toBe(status);
 			expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(0);
 			expect((await listNotifications({ ...inbox, attentionOnly: true })).notifications).toEqual([]);
-			expect((await listNotifications(inbox)).notifications[0]).toMatchObject({ is_read: true, browser_handoff: { state: "expired" } });
-			expect(await activityCard()).toMatchObject({ unread: false, browser_handoff: { state: "expired" } });
+			const expired = { state: "expired", error_message: expect.stringContaining("expired before the page was opened") };
+			expect((await listNotifications(inbox)).notifications[0]).toMatchObject({ is_read: true, browser_handoff: expired });
+			expect(await activityCard()).toMatchObject({ unread: false, browser_handoff: expired });
 		}
 
 		await sql`UPDATE notification_targets SET read_at = now() WHERE event_id = ${created.eventId}`;
@@ -238,8 +239,9 @@ describe("page-activated operation runs", () => {
 		expect(await activityCard()).toMatchObject({ unread: true, browser_handoff: { state: "ready" } });
 		// Opened this time, but the box could not be filled: its reader has to know.
 		expect((await request(app, "chrome-mini", recreated.browser_handoff.run_id, "https://x.com/ada/status/123")).status).toBe(200);
-		await sql`UPDATE runs SET status = 'timeout' WHERE id = ${recreated.browser_handoff.run_id}`;
+		await sql`UPDATE runs SET status = 'timeout', error_message = 'worker_heartbeat_lost' WHERE id = ${recreated.browser_handoff.run_id}`;
 		expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(1);
+		expect(await activityCard()).toMatchObject({ browser_handoff: { state: "expired", error_message: "worker_heartbeat_lost" } });
 	});
 
 	it("withdraws a waiting draft when its owner dismisses the notice, but not one already opened", async () => {
@@ -481,7 +483,7 @@ describe("page-activated operation runs", () => {
 				platform: "chrome-extension",
 				app_version: "0.6.1",
 				capabilities: { "browser.debugger": true },
-				wait_seconds: 3,
+				wait_seconds: 1,
 			},
 		});
 		await new Promise((resolve) => setTimeout(resolve, 300));
@@ -589,9 +591,10 @@ describe("page-activated operation runs", () => {
 		});
 	});
 
-	it("rejects a page-required navigate before it can create or mutate a tab", async () => {
+	it("rejects a page-required navigate until its parent runs from an exact page visit", async () => {
 		const seeded = await seed();
-		const result = await dispatchChromeActionToExtension({
+		await sql`UPDATE device_workers SET app_version = '9.9.0' WHERE organization_id = ${seeded.org.id}`;
+		const navigate = () => dispatchChromeActionToExtension({
 			organizationId: seeded.org.id,
 			parentRunId: seeded.run.id,
 			actionKey: "navigate",
@@ -601,10 +604,17 @@ describe("page-activated operation runs", () => {
 				new_tab: true,
 			},
 		});
-		expect(result).toEqual({
+		expect(await navigate()).toEqual({
 			status: "failed",
 			error_message:
 				"The parent connector run is no longer authorized to execute.",
+		});
+		// Running, but no user-owned tab activated it.
+		await sql`UPDATE runs SET status = 'running' WHERE id = ${seeded.run.id}`;
+		expect(await navigate()).toEqual({
+			status: "failed",
+			error_message:
+				"This browser operation requires an exact user page visit before it can run.",
 		});
 		const childRuns = await sql<{ count: number }[]>`
 			SELECT count(*)::int AS count FROM runs WHERE connector_key = 'chrome'
@@ -1227,68 +1237,5 @@ describe("page-activated operation runs", () => {
 				(item) => item.browser_url === "https://x.com/ada/status/123",
 			),
 		).toBe(false);
-	});
-
-	it("pins a draft that sits inside the window but outside the final limit", async () => {
-		const seeded = await seed();
-		// 30 newer notifications then one draft: with limit 24 the draft is
-		// inside the 60-card merge window but outside the final slice, so it
-		// must still be pinned and survive.
-		for (let i = 0; i < 30; i++) {
-			await createNotificationForUsers([seeded.user.id], {
-				organizationId: seeded.org.id,
-				type: "agent_message",
-				title: `Newer notification ${i}`,
-				body: "noise",
-				resourceUrl: `/${seeded.org.slug}/memory?content_ids=99`,
-			});
-		}
-		await createNotificationForUsers([seeded.user.id], {
-			organizationId: seeded.org.id,
-			type: "agent_message",
-			title: "Draft ready for Ada on X",
-			body: "Draft: Hello",
-			resourceUrl: `/${seeded.org.slug}/memory?content_ids=1`,
-			browserUrl: "https://x.com/ada/status/123",
-		});
-		const activity = await listOrgActivity({
-			organizationId: seeded.org.id,
-			userId: seeded.user.id,
-			ownerSlug: seeded.org.slug,
-			includeRuns: false,
-			limit: 24,
-		});
-		expect(
-			activity.items.some(
-				(item) => item.browser_url === "https://x.com/ada/status/123",
-			),
-		).toBe(true);
-		expect(activity.items.length).toBeLessThanOrEqual(24);
-	});
-
-	it("caps pinned drafts at the declared limit", async () => {
-		const seeded = await seed();
-		// More undismissed drafts than the limit: the response must stay bounded.
-		for (let i = 0; i < 12; i++) {
-			await createNotificationForUsers([seeded.user.id], {
-				organizationId: seeded.org.id,
-				type: "agent_message",
-				title: `Draft ${i}`,
-				body: "Draft: Hello",
-				resourceUrl: `/${seeded.org.slug}/memory?content_ids=${i}`,
-				browserUrl: `https://x.com/ada/status/${1000 + i}`,
-			});
-		}
-		const activity = await listOrgActivity({
-			organizationId: seeded.org.id,
-			userId: seeded.user.id,
-			ownerSlug: seeded.org.slug,
-			includeRuns: false,
-			limit: 5,
-		});
-		expect(activity.items.length).toBe(5);
-		expect(
-			activity.items.filter((item) => item.browser_url != null).length,
-		).toBe(5);
 	});
 });

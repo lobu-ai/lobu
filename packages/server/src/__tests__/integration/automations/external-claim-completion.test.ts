@@ -3,7 +3,7 @@ import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DbClient } from '../../../db/client';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestEntity, createTestEvent, seedOwnerContext } from '../../setup/test-fixtures';
+import { createTestEntity, createTestEvent, seedOwnerContext, settledArrival } from '../../setup/test-fixtures';
 import { TestApiClient } from '../../setup/test-mcp-client';
 import type { Env } from '../../../index';
 import type { ToolContext } from '../../../tools/registry';
@@ -24,16 +24,6 @@ const ENV = { JWT_SECRET: 'test-jwt-secret-for-testing-only' } as Env;
  * itself and therefore agrees with whatever it wrote. Only this shape compares
  * them.
  */
-/**
- * An arrival a few seconds old: after the Automation's mark, and behind any
- * write still in flight. The window stops at the oldest open transaction, so a
- * row stamped at this very instant can land just past the horizon when a
- * claim follows it immediately.
- */
-function arrivedJustNow(): Date {
-  return new Date(Date.now() - 5_000);
-}
-
 describe('external MCP claim then completion', () => {
   let sql: DbClient;
   let orgId: string;
@@ -86,7 +76,7 @@ describe('external MCP claim then completion', () => {
       entity_id: entityId,
       organization_id: orgId,
       content: 'Arrival inside the claimed window',
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     const claimed = (await api.automations.claimNextWindow({
@@ -164,6 +154,7 @@ describe('external MCP claim then completion', () => {
     // ChatGPT opens a new MCP session per tool call, so the session that claims
     // a window is never the session that completes it. An owner encoding that
     // included `mcp_session_id` made the pairing structurally impossible.
+    // The window is empty, and its completion must still advance the arrival mark.
     const claimSession: ToolContext = { ...ownerCtx, mcpSessionId: 'session-claim' };
     const completeSession: ToolContext = { ...ownerCtx, mcpSessionId: 'session-complete' };
 
@@ -186,26 +177,6 @@ describe('external MCP claim then completion', () => {
     )) as { run_id: number; completed_now: boolean };
 
     expect(completed).toMatchObject({ run_id: claimed.run_id, completed_now: true });
-
-    const [after] = await sql<{ next_window_start: string | Date }>`
-      SELECT next_window_start FROM automations WHERE id = ${automationId}
-    `;
-    expect(new Date(after.next_window_start).toISOString()).toBe(claimed.context.window_end);
-  });
-
-  it('completes an empty window so the arrival mark still advances', async () => {
-    const claimed = (await api.automations.claimNextWindow({
-      automation_id: String(automationId),
-    })) as AutomationClaimNextWindowResult;
-
-    const completed = (await api.automations.completeWindow({
-      automation_id: String(automationId),
-      run_id: claimed.run_id,
-      window_token: claimed.context.window_token,
-      extracted_data: { signals: [] },
-    })) as { completed_now: boolean };
-
-    expect(completed.completed_now).toBe(true);
 
     const [after] = await sql<{ next_window_start: string | Date }>`
       SELECT next_window_start FROM automations WHERE id = ${automationId}
@@ -286,7 +257,7 @@ describe('external MCP claim then completion', () => {
   it('keeps a paginated external claim completable until its explicit lease expires', async () => {
     for (const content of ['First arrival', 'Second arrival']) {
       await createTestEvent({
-        entity_id: entityId, organization_id: orgId, content, created_at: arrivedJustNow(),
+        entity_id: entityId, organization_id: orgId, content, created_at: settledArrival(),
       });
     }
     const first = await api.automations.claimNextWindow({

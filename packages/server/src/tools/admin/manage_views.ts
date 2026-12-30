@@ -357,15 +357,12 @@ async function compileRetained(retained: {
 }
 
 /**
- * Validate a CLI-bundled browser bundle: non-empty and under the same cap the
- * server compiler enforces, so the two set paths store comparable artifacts.
+ * Validate a CLI-bundled browser bundle: under the same cap the server
+ * compiler enforces, so the two set paths store comparable artifacts.
  * The bundle is author code shipped over an operator credential — the same
  * trust as `source_code` — so no recompilation, just the size check.
  */
 function checkCompiledCode(compiledCode: string): string {
-  if (compiledCode.length === 0) {
-    throw new ToolUserError('set requires compiled_code to be non-empty', 400);
-  }
   const bytes = Buffer.byteLength(compiledCode, 'utf8');
   if (bytes > VIEW_COMPILED_MAX_BYTES) {
     throw new ToolUserError(
@@ -400,8 +397,7 @@ async function handleList(
     // internal apply id or user id. Members keep it (it is how the web host
     // distinguishes a config-owned row from a chat-authored one); readers
     // outside the workspace get every other field and no author identity.
-    views: views.map((view) => {
-      const row = projectView(view);
+    views: views.map((row) => {
       if (ctx.memberRole) return row;
       const { last_writer: _author, ...publicRow } = row;
       return publicRow as typeof row;

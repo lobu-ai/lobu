@@ -20,7 +20,7 @@ import { resolveGrantedWorkspaceTarget } from "../../../auth/oauth/workspace-gra
 import { PersonalAccessTokenService } from "../../../auth/tokens";
 import { parsePgTextArray, pgTextArray } from "../../../db/client";
 import { app, type Env } from "../../../index";
-import { resolveDefaultOrgId } from "../../../lobu/gateway";
+import { resolveDefaultOrgId } from "../../../workspace/multi-tenant";
 import { createPostgresAgentConnectionStore } from "../../../lobu/stores/postgres-stores";
 import { buildPublicPageModel, buildSitemapEntries } from "../../../public-pages";
 import { buildEntitiesNamespace } from "../../../sandbox/namespaces/entities";
@@ -865,7 +865,7 @@ describe("workspace purge", () => {
 			if ("error" in device) throw new Error(device.error);
 			expect(await provider.claimDeviceCodeForUser(device.user_code, target.userId)).toBeTruthy();
 			expect(
-				await provider.approveDeviceCode(device.user_code, target.userId, grant.primary, undefined, grant.granted),
+				await provider.approveDeviceCode(device.user_code, target.userId, grant.primary, 'mcp:read', grant.granted),
 			).toBe(device.user_code);
 		}
 		await sql`

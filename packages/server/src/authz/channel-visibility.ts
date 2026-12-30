@@ -26,6 +26,7 @@
 import { type DbClient, pgTextArray } from '../db/client.js';
 import { getConnectionEnforcement, rowToChannelKey } from './acl-state.js';
 import { ownedChatConnectionsSelectSql } from './connection-visibility.js';
+import { memberClaimEntityIdSql } from './member-claim-predicate.js';
 import { CHANNEL_READ_IDENTITIES, channelReadIdentityFor } from './sources.js';
 
 /** A bound channel the gate decides on. Mirrors the fields `resolveBoundChannelRows`
@@ -61,25 +62,10 @@ export async function resolveRequesterMemberEntityId(
   userId: string | null,
 ): Promise<number | null> {
   if (!userId) return null;
-  const rows = await sql<{ entity_id: number }>`
-		SELECT e.id AS entity_id
-		FROM entity_identities ei
-		JOIN entities e
-		  ON e.id = ei.entity_id
-		 AND e.organization_id = ei.organization_id
-		 AND e.deleted_at IS NULL
-		JOIN entity_types et
-		  ON et.id = e.entity_type_id
-		 AND et.organization_id = e.organization_id
-		 AND et.slug = '$member'
-		WHERE ei.organization_id = ${organizationId}
-		  AND ei.namespace = 'auth_user_id'
-		  AND ei.identifier = ${userId}
-		  AND ei.scope_key IS NULL
-		  AND ei.deleted_at IS NULL
-		  AND ei.source_connector = 'auth:signup'
-		LIMIT 1
-	`;
+  const rows = await sql.unsafe<{ entity_id: number }>(memberClaimEntityIdSql('$1', '$2'), [
+    organizationId,
+    userId,
+  ]);
   return rows.length > 0 ? Number(rows[0].entity_id) : null;
 }
 
@@ -239,11 +225,11 @@ export async function filterChannelsForRequester<T extends GatedChannelRow>(
   // Only resolve the requester's membership when at least one connection is
   // actively enforcing (full+fresh). Onboarded-but-stale connections fail closed
   // regardless of who is asking, so they need no membership lookup.
-  const anyEnforcing = [...states.values()].some((s) => s.status === "enforced");
+  const anyEnforcing = [...states.values()].some((s) => s === "enforced");
   const seenTenant = new Set<string>();
   const enforcingTenants: EnforcingTenant[] = [];
   for (const r of rows) {
-    if (states.get(r.id)?.status !== "enforced" || !r.team_id) continue;
+    if (states.get(r.id) !== "enforced" || !r.team_id) continue;
     const dedupe = `${r.platform}\u0000${r.team_id}`;
     if (seenTenant.has(dedupe)) continue;
     seenTenant.add(dedupe);
@@ -260,7 +246,7 @@ export async function filterChannelsForRequester<T extends GatedChannelRow>(
   return rows.filter((r) => {
     const state = states.get(r.id);
     if (!state) return ownedConnections.has(r.id);
-    if (state.status !== "enforced") return false; // stale/unsupported → fail closed
+    if (state !== "enforced") return false; // stale/unsupported → fail closed
     const key = rowToChannelKey(r);
     if (key === null) return false; // no team id → can't form the key → fail closed
     return visibleKeys.has(key);

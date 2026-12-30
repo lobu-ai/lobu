@@ -24,7 +24,6 @@ import {
   addUserToOrganization,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const ATTRIBUTE_VALUES = {
@@ -69,7 +68,6 @@ function createSentiment(ctx: ToolContext) {
 describe('classifier slugs are scoped per organization', () => {
   it('lets two tenants each hold an org-level `sentiment`', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const a = await orgWithOwner('Tenant A', 'tenant-a@test.example.com');
     const b = await orgWithOwner('Tenant B', 'tenant-b@test.example.com');
     const sql = getTestDb();
@@ -92,7 +90,6 @@ describe('classifier slugs are scoped per organization', () => {
 
   it('still refuses a duplicate org-level slug inside one tenant', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const a = await orgWithOwner('Tenant Solo', 'solo@test.example.com');
     const sql = getTestDb();
 
@@ -112,7 +109,6 @@ describe('classifier slugs are scoped per organization', () => {
 
   it('keeps entity-scoped slugs independent per tenant too', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const a = await orgWithOwner('Entity Tenant A', 'ent-a@test.example.com');
     const b = await orgWithOwner('Entity Tenant B', 'ent-b@test.example.com');
     const sql = getTestDb();

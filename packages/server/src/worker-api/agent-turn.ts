@@ -21,6 +21,7 @@ import {
 	sanitizeSuggestionPrompts,
 	verifyWorkerToken,
 } from "@lobu/core";
+import { stableStringify } from "@lobu/core/contracts/tools/view-content-hash";
 import {
 	type AgentTurnToolEvent,
 	type CompleteAgentTurnRequest,
@@ -207,8 +208,7 @@ type TurnDeltaOutcome = { published: boolean };
  *
  * Called from the heartbeat the turn already sends. Everything about WHERE the
  * text goes is read from the run's own row, never from the worker's body: a
- * worker may be compromised, and this is the same rule `/worker/response`
- * applies when it rebuilds routing from the signed token.
+ * worker may be compromised.
  *
  * The row is an ordinary non-terminal `thread_response`, so every renderer —
  * web, Slack, Telegram — already knows how to present it, and it inherits that
@@ -755,23 +755,6 @@ export async function publishTurnStatusBestEffort(
 			"Failed to publish an agent turn liveness status"
 		);
 	}
-}
-
-/**
- * Canonical JSON: sorted object keys, recursed, so the same semantic
- * completion always hashes the same no matter how the worker ordered its
- * fields. `undefined` stays undefined (dropped by the stringifier exactly as
- * `tx.json` drops it on the way into the stored row); callers normalise
- * absent-vs-empty themselves with explicit `null`.
- */
-function stableStringify(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`);
-  return `{${entries.join(",")}}`;
 }
 
 /**

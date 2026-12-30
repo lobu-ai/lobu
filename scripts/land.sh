@@ -2,7 +2,7 @@
 # Wait for CI, verify the FULL branch-protection required list, then squash-merge.
 # One blocking call instead of a poll loop plus a merge call.
 #
-# The safety this encodes: `gh pr checks` only lists checks that have STARTED.
+# The safety this encodes: GitHub only reports checks that have STARTED.
 # A required check that has not begun is absent from that output entirely — it
 # does not read as "pending" — so `--admin` merges straight past it. This
 # script diffs the reported set against the branch-protection list and refuses
@@ -22,6 +22,8 @@ TIMEOUT_MIN="${TIMEOUT_MIN:-25}"
 REQUIRED_CHECKS="${REQUIRED_CHECKS:-}"
 SUBMODULE="${SUBMODULE:-}"
 
+# shellcheck source=scripts/lib/review-github.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/review-github.sh"
 cd "$(git rev-parse --show-toplevel 2>/dev/null)" || exit 1
 if [ -n "$SUBMODULE" ]; then
   if ! git config -f .gitmodules --get-regexp '^submodule\..*\.path$' \
@@ -72,7 +74,7 @@ fi
 
 if [ -z "$PR" ]; then
   branch="$(git rev-parse --abbrev-ref HEAD)"
-  if ! PR="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')"; then
+  if ! PR="$(github_branch_pr open | jq -r .number)"; then
     echo "could not query GitHub for an open PR on '$branch'" >&2
     exit 1
   fi
@@ -87,8 +89,8 @@ EXPECTED_HEAD="$(git rev-parse HEAD)" || exit 1
 BASE_REF=""
 verify_pr_head() {
   local pr_state head_sha base_ref local_sha
-  if ! pr_state="$(gh pr view "$PR" --json headRefOid,baseRefName \
-    --jq '[.headRefOid,.baseRefName]|@tsv')"; then
+  if ! pr_state="$(gh api "repos/{owner}/{repo}/pulls/$PR" \
+    --jq '[.head.sha,.base.ref]|@tsv')"; then
     echo "!! could not read PR #$PR head; refusing to merge blind." >&2
     return 1
   fi
@@ -137,10 +139,8 @@ verified_unprotected_private_repo() {
 }
 
 read_required() {
-  local protected_required branch
-  branch="$(jq -rn --arg value "$BASE_REF" '$value|@uri')" || return 1
-  if protected_required="$(gh api "repos/:owner/:repo/branches/$branch/protection/required_status_checks" \
-    --jq '[.contexts[]?,.checks[]?.context]|unique[]')" && [ -n "$protected_required" ]; then
+  local protected_required
+  if protected_required="$(github_required_checks "$BASE_REF")" && [ -n "$protected_required" ]; then
     printf '%s\n%s\n' "$protected_required" "$explicit_required" | sed '/^$/d' | sort -u
   elif [ -n "$explicit_required" ] && verified_unprotected_private_repo; then
     echo "Using explicit checks for a verified unprotected private repository." >&2
@@ -163,16 +163,10 @@ echo
 echo ">> waiting for checks on #$PR (timeout ${TIMEOUT_MIN}m)..."
 deadline=$(($(date +%s) + TIMEOUT_MIN * 60))
 while :; do
-  all_checks="$(gh pr checks "$PR" --json name,bucket,link \
-    --jq '.[] | "\(.name)\t\(.bucket)\t\(.link)"' 2>/dev/null)"
-  # --required is empty for an unprotected private repo. Read the reported
-  # checks, then filter by the complete policy established above.
+  # A failed read leaves this empty, so every required check counts as missing.
+  all_checks="$(github_checks "$EXPECTED_HEAD" 2>/dev/null)" || all_checks=""
   rollup="$(awk -F'\t' 'NR==FNR {required[$0]=1;next} $1 in required' \
-    <(printf '%s\n' "$required") <(printf '%s\n' "$all_checks"))"
-  # Rulesets can require additional checks outside classic branch protection.
-  github_required="$(gh pr checks "$PR" --required --json name,bucket,link \
-    --jq '.[] | "\(.name)\t\(.bucket)\t\(.link)"' 2>/dev/null)"
-  rollup="$(printf '%s\n%s\n' "$rollup" "$github_required" | sed '/^$/d' | sort -u)"
+    <(printf '%s\n' "$required") <(printf '%s\n' "$all_checks") | sort -u)"
   reported="$(printf '%s\n' "$rollup" | cut -f1 | sed '/^$/d' | sort -u)"
   satisfied="$(printf '%s\n' "$rollup" \
     | awk -F'\t' '$2=="pass" || $2=="skipping" {print $1}' | sort -u)"
@@ -241,13 +235,28 @@ if [ "$CHECK_ONLY" = "1" ]; then
   exit 0
 fi
 
-echo ">> squash-merging #$PR"
-gh pr merge "$PR" --squash --match-head-commit "$EXPECTED_HEAD" || exit $?
+# The merge API lets an administrator bypass rules, so refuse a blocked PR here.
+# GitHub computes this state in the background; give it a moment to catch up.
+merge_state=""
+for _ in 1 2 3 4 5; do
+  merge_state="$(gh api "repos/{owner}/{repo}/pulls/$PR" --jq .mergeable_state)"
+  case "$merge_state" in clean | unstable | has_hooks) break ;; esac
+  sleep 3
+done
+case "$merge_state" in
+  clean | unstable | has_hooks) ;;
+  *)
+    echo "!! GitHub reports PR #$PR as '${merge_state:-unreadable}' — not merging." >&2
+    exit 1
+    ;;
+esac
 
-if ! merge_sha="$(gh pr view "$PR" --json mergeCommit --jq '.mergeCommit.oid // empty' 2>/dev/null)" \
+echo ">> squash-merging #$PR"
+if ! merge_sha="$(gh api -X PUT "repos/{owner}/{repo}/pulls/$PR/merge" \
+  -f merge_method=squash -f sha="$EXPECTED_HEAD" --jq 'select(.merged) | .sha')" \
   || [ -z "$merge_sha" ]; then
   echo "!! merge requested, but no merge commit could be confirmed." >&2
-  echo "   Check PR #$PR state (it may be queued) before rollout or cleanup." >&2
+  echo "   Check PR #$PR state before rollout or cleanup." >&2
   exit 1
 fi
 echo "merged. squash commit: $merge_sha"
@@ -261,7 +270,7 @@ echo "merged. squash commit: $merge_sha"
 # inside the very directory it would remove.
 report_cleanup() {
   local head worktree slug
-  head="$(gh pr view "$PR" --json headRefName --jq .headRefName 2>/dev/null)" || return 0
+  head="$(gh api "repos/{owner}/{repo}/pulls/$PR" --jq .head.ref 2>/dev/null)" || return 0
   [ -n "$head" ] || return 0
   worktree="$(git worktree list --porcelain \
     | awk -v want="branch refs/heads/$head" \

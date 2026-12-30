@@ -1,14 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { ApiKeyProviderModule } from "../auth/api-key-provider-module.js";
 import { ChatGPTOAuthModule } from "../auth/chatgpt/chatgpt-oauth-module.js";
-import { detectProviderBaseUrlCollisions } from "../orchestration/deployment-manager.js";
 
 /**
  * Regression: the `chatgpt` (Codex, chatgpt.com/backend-api) provider once
  * declared `baseUrlEnvVarName: "OPENAI_BASE_URL"` — the SAME key the
  * sdkCompat:"openai" provider (api.openai.com) emits for the OpenAI SDK. When
- * both were installed on an agent, the unguarded `Object.assign` merge in
- * deployment-manager let the codex value clobber OPENAI_BASE_URL, so an
+ * both were installed on an agent, an unguarded `Object.assign` merge of the
+ * mappings let the codex value clobber OPENAI_BASE_URL, so an
  * `openai/<model>` request egressed to chatgpt.com/backend-api and 403'd
  * (no ChatGPT session on a fresh install). Each provider MUST own a distinct
  * base-URL env key so the merge can never mis-route.
@@ -89,41 +88,5 @@ describe("provider base-URL env key collision", () => {
       Object.keys(groqMap).includes(k)
     );
     expect(shared).toEqual([]);
-  });
-});
-
-describe("detectProviderBaseUrlCollisions (deploy-time merge guard)", () => {
-  test("flags two providers claiming the same key with different URLs", () => {
-    const collisions = detectProviderBaseUrlCollisions([
-      { providerId: "openai", mappings: { OPENAI_BASE_URL: "http://gw/openai" } },
-      { providerId: "groq", mappings: { OPENAI_BASE_URL: "http://gw/groq" } },
-    ]);
-    expect(collisions).toHaveLength(1);
-    expect(collisions[0]).toMatchObject({
-      key: "OPENAI_BASE_URL",
-      providerId: "groq",
-      existing: "http://gw/openai",
-      incoming: "http://gw/groq",
-    });
-  });
-
-  test("does not flag distinct keys (the fixed state)", () => {
-    const collisions = detectProviderBaseUrlCollisions([
-      { providerId: "openai", mappings: { OPENAI_BASE_URL: "http://gw/openai" } },
-      {
-        providerId: "chatgpt",
-        mappings: { OPENAI_CODEX_BASE_URL: "http://gw/openai-codex" },
-      },
-      { providerId: "groq", mappings: { GROQ_API_BASE_URL: "http://gw/groq" } },
-    ]);
-    expect(collisions).toEqual([]);
-  });
-
-  test("same key with the SAME value is not a collision (idempotent)", () => {
-    const collisions = detectProviderBaseUrlCollisions([
-      { providerId: "a", mappings: { K: "http://gw/x" } },
-      { providerId: "b", mappings: { K: "http://gw/x" } },
-    ]);
-    expect(collisions).toEqual([]);
   });
 });

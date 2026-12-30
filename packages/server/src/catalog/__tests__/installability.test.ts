@@ -53,14 +53,6 @@ describe("connector catalog installability", () => {
 		expect(detail.installability_reason).toBeUndefined();
 	});
 
-	it("marks the bundled PostgreSQL connector installable when self-hosted", () => {
-		expect(
-			connectorDetail(connectorEntry("postgres", "PostgreSQL"))
-		).toMatchObject({
-			installable: true,
-		});
-	});
-
 	it("marks a stale manifest entry non-installable when its bundle was removed", () => {
 		expect(connectorDetail(connectorEntry("spotify", "Spotify"))).toMatchObject(
 			{

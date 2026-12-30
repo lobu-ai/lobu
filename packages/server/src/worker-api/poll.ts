@@ -31,7 +31,7 @@ import { recordAutomationRunFailure } from '../automations/scheduled-failure-pol
 import { buildAutomationRunWorkerAccess } from '../gateway/services/run-worker-access';
 import { readSnapshotJsonl } from '../gateway/services/transcript-snapshot';
 import { resolvePublicOrigin } from '../utils/public-origin';
-import { buildResourcePermalink } from '../utils/url-builder';
+import { buildRequesterUrl } from '../utils/url-builder';
 import { getDb, parsePgTextArray, pgTextArray } from '../db/client';
 import { renewBusyDeviceClaimHorizons } from '../runs/device-claim-horizon';
 import {
@@ -961,8 +961,9 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
           ON http_ap.id = con.auth_profile_id AND http_ap.organization_id = r.organization_id
         -- Pin target platform: chrome-extension pins on non-chrome connectors mean
         -- browser affinity (scrape via that extension), not "run parent sync on
-        -- the extension". See dispatch-chrome-action preferredBrowserWorkerForConnection.
-        LEFT JOIN device_workers pin_dw ON pin_dw.id = con.device_worker_id
+        -- the extension".
+        -- A sign-in names its device only on the run: it has no connection.
+        LEFT JOIN device_workers pin_dw ON pin_dw.id = COALESCE(r.target_device_worker_id, con.device_worker_id)
         LEFT JOIN LATERAL (
           SELECT
             CASE
@@ -1021,6 +1022,16 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
             -- (1) Connector-worker lanes: sync / action / auth.
             (
               r.run_type IN ('sync', 'action', 'auth')
+              -- A sign-in asks the person who started it for a secret, so of
+              -- all devices only a registered one of theirs may take it.
+              AND (
+                ${!isUserScopedWorker}
+                OR r.run_type <> 'auth'
+                OR (
+                  r.created_by_user_id = ${effectiveWorkerUserId}
+                  AND ${deviceWorkerId}::uuid IS NOT NULL
+                )
+              )
               -- Work bound to a tombstoned connection never runs, whichever
               -- deletion path left the row pending; the reaper terminalizes it.
               AND con.deleted_at IS NULL
@@ -2163,7 +2174,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
     feed_context: sourceFeedContext,
     source_attribution: sourceAttribution,
     source_url: sourceAttribution
-      ? buildResourcePermalink(row.organization_slug, { kind: 'run', runId: row.run_id }, resolvePublicOrigin(c.req.url))
+      ? buildRequesterUrl(row.organization_slug, sourceAttribution, row.run_id, resolvePublicOrigin(c.req.url))
       : undefined,
     auth_profile_id: deliverConnectionAuth ? (row.run_auth_profile_id ?? undefined) : undefined,
     previous_credentials: previousCredentials,

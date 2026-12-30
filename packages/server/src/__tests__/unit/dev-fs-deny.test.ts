@@ -72,6 +72,8 @@ describe("devViteFsDeny", () => {
 	});
 
 	afterAll(async () => {
+		// Otherwise close() waits out fetch's kept-alive sockets, past the hook's time limit.
+		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 		await vite.close();
 	});
@@ -163,6 +165,8 @@ describe("devViteFsAllow", () => {
 	});
 
 	afterAll(async () => {
+		// Otherwise close() waits out fetch's kept-alive sockets, past the hook's time limit.
+		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 		await vite.close();
 	});

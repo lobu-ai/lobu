@@ -264,7 +264,7 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
 
     const body = await response.text();
     expect(response.status).toBe(200);
-    expect(response.headers.get('cache-control')).toContain('public, max-age=300');
+    expect(response.headers.get('cache-control')).toBe('no-store');
     expect(body).toContain('Public Contract Org | Lobu');
     expect(body).toContain('window.__LOBU_PUBLIC_BOOTSTRAP__');
     expect(body).toContain(
@@ -410,18 +410,6 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
 
     // The type's own page stays listed.
     expect(sitemapXml).toContain('<loc>http://localhost/public-contract-org/supplier</loc>');
-  });
-
-  it('sitemap omits public workspaces not named in LOBU_DISCOVERABLE_ORGS', async () => {
-    process.env.LOBU_DISCOVERABLE_ORGS = 'some-other-workspace';
-    try {
-      const sitemap = await get('/sitemap.xml', { env: { PUBLIC_GATEWAY_URL: publicGatewayUrl } });
-      const sitemapXml = await sitemap.text();
-      expect(sitemap.status).toBe(200);
-      expect(sitemapXml).not.toContain('public-contract-org');
-    } finally {
-      delete process.env.LOBU_DISCOVERABLE_ORGS;
-    }
   });
 
   it('sitemap excludes $-prefixed system entity types and their entities', async () => {

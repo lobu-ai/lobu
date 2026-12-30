@@ -12,10 +12,9 @@
  *      gateway marks the row 'timeout', returns timeout
  *   4. late-claim: the claim lands just before the queue deadline, so only the
  *      post-claim budget can carry the wait to completion.
- *   5. race: worker posts completion AFTER our timeout decision but
- *      BEFORE we re-read. The atomic UPDATE in completeActionRun
- *      (status='running' AND claimed_by=worker_id guard) must reject
- *      the worker write so the gateway's verdict stands.
+ *   5. race: the worker's real completion request lands AFTER our timeout
+ *      decision. finalizeRun's lease fence must reject it so the gateway's
+ *      verdict stands.
  *   6. abort: an already-aborted signal short-circuits the poll loop.
  *   7. post-claim budget resolution: an action whose declared input schema
  *      bounds `timeout_ms` extends the post-claim wait to the requested value
@@ -49,6 +48,10 @@ import {
   waitForDeviceActionRunWithOptions,
 } from '../../tools/admin/device-action-wait';
 import { insertEvent } from '../../utils/insert-event';
+import {
+  notifyDeviceActionSettled,
+  subscribeDeviceActionSettled,
+} from '../../runs/device-action-wakeup';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import {
   createTestConnection,
@@ -135,9 +138,8 @@ async function insertPendingActionRun(
   return rows[0].id;
 }
 
-// Worker-side completion guarded by the atomic clause we use in
-// production: status='running' AND claimed_by=worker — so a stale
-// claimant or a terminal-state row results in a no-op.
+// Stands in for the device's completion while a waiter is polling: writes the
+// terminal row directly, without the cards and artifacts the endpoint adds.
 async function workerCompleteAction(
   runId: number,
   workerId: string,
@@ -208,6 +210,14 @@ async function waitForBackendBlockedBy(blockerPid: number): Promise<void> {
 
 const FAST_BUDGETS = { queueMs: 400, postClaimMs: 600, pollMs: 30 };
 const WORKER_ID = 'worker-test';
+
+/** The worker's own completion request, arriving after the gateway closed the run. */
+async function postLateCompletion(runId: number): Promise<unknown> {
+  const response = await post('/api/workers/complete-action', {
+    body: { run_id: runId, worker_id: WORKER_ID, status: 'success', action_output: { late: true } },
+  });
+  return response.json();
+}
 
 /**
  * A `sleep` boundary that lets the "worker" act exactly once, on the first
@@ -605,9 +615,8 @@ describe('waitForDeviceActionRun', () => {
     const connId = await insertChromeConnection(org.id);
     const runId = await insertPendingActionRun(org.id, connId, {});
     // Claim immediately but never complete — exhausts post-claim
-    // budget. The waiter writes status='timeout'. Then the "worker"
-    // tries to post completion; the atomic UPDATE should reject it
-    // because status is no longer 'running'.
+    // budget. The waiter writes status='timeout'. Then the worker posts
+    // its completion, which must not reopen the run.
     await claim(runId, WORKER_ID);
 
     const out = await waitForDeviceActionRunWithOptions(runId, org.id, {
@@ -618,10 +627,7 @@ describe('waitForDeviceActionRun', () => {
     expect(out.status).toBe('timeout');
 
     // Worker arrives late.
-    const wrote = await workerCompleteAction(runId, WORKER_ID, 'success', {
-      foo: 'bar',
-    });
-    expect(wrote).toBe(false); // atomic UPDATE rejected
+    expect(await postLateCompletion(runId)).toEqual({ success: false, reason: 'already_finalized' });
 
     const sql = getTestDb();
     const final = (await sql`
@@ -772,7 +778,9 @@ describe('waitForDeviceActionRun', () => {
     expect(cards[0].interaction_error).toBe(out.error_message);
     // An aborted pending operation must not become claimable later.
     if (!claimed) await claim(runId, WORKER_ID);
-    expect(await workerCompleteAction(runId, WORKER_ID, 'success', { late: true })).toBe(false);
+    expect(await postLateCompletion(runId)).toEqual({ success: false, reason: 'already_finalized' });
+    expect(await sql`SELECT status, error_message, action_output FROM runs WHERE id = ${runId}`)
+      .toEqual([{ ...rows[0], action_output: null }]);
   });
 
   it('preserves a worker result that arrives before caller cancellation is observed', async () => {
@@ -1594,4 +1602,184 @@ describe('device action queued behind a busy device', () => {
     expect(out.error_message).not.toContain('is busy');
     expect((await runRow(queuedRunId)).status).toBe('timeout');
   });
+});
+
+async function waitForCallCount(
+  calls: string[],
+  count: number,
+  timeoutMs = 2000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (calls.length < count) {
+    if (Date.now() > deadline) {
+      throw new Error(`Expected ${count} wake hints, saw ${calls.length}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe('device action completion wake hints', () => {
+  const SLOW_FALLBACK_MS = 5000;
+  const WAKE_DEADLINE_MS = 1000;
+
+  beforeAll(async () => {
+    const ready = deferred<void>();
+    const unsubscribe = subscribeDeviceActionSettled(0, () => {}, () => ready.resolve());
+    await ready.promise;
+    unsubscribe();
+  });
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+  });
+
+  it('wakes the waiter from a completion hint instead of the next poll', async () => {
+    const org = await createTestOrganization();
+    await insertChromeConnector(org.id);
+    const connId = await insertChromeConnection(org.id);
+    const runId = await insertPendingActionRun(org.id, connId, {});
+    await claim(runId, WORKER_ID);
+    const claimed = deferred<void>();
+
+    const waiter = waitForDeviceActionRunWithOptions(runId, org.id, {
+      queueMs: 60_000,
+      postClaimMs: 95_000,
+      pollMs: SLOW_FALLBACK_MS,
+      onClaimed: () => claimed.resolve(),
+    });
+    await claimed.promise;
+    expect(await workerCompleteAction(runId, WORKER_ID, 'success', { hint: true })).toBe(true);
+    await notifyDeviceActionSettled(getTestDb(), runId);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const out = await Promise.race([
+      waiter,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('waiter did not wake from the completion hint')),
+          WAKE_DEADLINE_MS
+        );
+      }),
+    ]);
+    clearTimeout(timer);
+
+    expect(out).toEqual({ status: 'completed', output: { hint: true } });
+  }, 10_000);
+
+  it('still observes a terminal row when no completion hint arrives', async () => {
+    const org = await createTestOrganization();
+    await insertChromeConnector(org.id);
+    const connId = await insertChromeConnection(org.id);
+    const runId = await insertPendingActionRun(org.id, connId, {});
+    await claim(runId, WORKER_ID);
+    const claimed = deferred<void>();
+
+    const waiter = waitForDeviceActionRunWithOptions(runId, org.id, {
+      queueMs: 60_000,
+      postClaimMs: 95_000,
+      pollMs: 500,
+      onClaimed: () => claimed.resolve(),
+    });
+    await claimed.promise;
+    expect(await workerCompleteAction(runId, WORKER_ID, 'success', { lost: true })).toBe(true);
+    await expect(waiter).resolves.toEqual({
+      status: 'completed',
+      output: { lost: true },
+    });
+  }, 10_000);
+
+  it('drops a rolled-back completion hint and waits for the durable row', async () => {
+    const org = await createTestOrganization();
+    await insertChromeConnector(org.id);
+    const connId = await insertChromeConnection(org.id);
+    const runId = await insertPendingActionRun(org.id, connId, {});
+    await claim(runId, WORKER_ID);
+    const sql = getTestDb();
+
+    let wakeCount = 0;
+    const ready = deferred<void>();
+    const unsubscribe = subscribeDeviceActionSettled(
+      runId,
+      () => {
+        wakeCount += 1;
+      },
+      () => ready.resolve()
+    );
+    try {
+      await ready.promise;
+      await expect(
+        sql.begin(async (tx) => {
+          await tx`
+            UPDATE runs
+            SET status = 'completed',
+                completed_at = current_timestamp,
+                action_output = ${tx.json({ rolledBack: true })}
+            WHERE id = ${runId} AND status = 'running'
+          `;
+          await notifyDeviceActionSettled(tx, runId);
+          throw new Error('synthetic rollback');
+        })
+      ).rejects.toThrow('synthetic rollback');
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(wakeCount).toBe(0);
+      const [row] = await sql`SELECT status FROM runs WHERE id = ${runId}`;
+      expect(row.status).toBe('running');
+
+      const claimed = deferred<void>();
+      const waiter = waitForDeviceActionRunWithOptions(runId, org.id, {
+        queueMs: 60_000,
+        postClaimMs: 95_000,
+        pollMs: 500,
+        onClaimed: () => claimed.resolve(),
+      });
+      await claimed.promise;
+      expect(await workerCompleteAction(runId, WORKER_ID, 'success', { committed: true })).toBe(true);
+      await notifyDeviceActionSettled(sql, runId);
+      await expect(waiter).resolves.toEqual({
+        status: 'completed',
+        output: { committed: true },
+      });
+      expect(wakeCount).toBe(1);
+    } finally {
+      unsubscribe();
+    }
+  }, 10_000);
+
+  it('scopes hints to one run and removes callbacks on unsubscribe', async () => {
+    const calls: string[] = [];
+    const firstReady = deferred<void>();
+    const secondReady = deferred<void>();
+    const first = subscribeDeviceActionSettled(
+      9001,
+      () => {
+        calls.push('first');
+      },
+      () => firstReady.resolve()
+    );
+    const second = subscribeDeviceActionSettled(
+      9002,
+      () => {
+        calls.push('second');
+      },
+      () => secondReady.resolve()
+    );
+    try {
+      await Promise.all([firstReady.promise, secondReady.promise]);
+      const sql = getTestDb();
+      await notifyDeviceActionSettled(sql, 9001);
+      await waitForCallCount(calls, 1);
+      expect(calls).toEqual(['first']);
+
+      first();
+      first();
+      await notifyDeviceActionSettled(sql, 9001);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(calls).toEqual(['first']);
+
+      await notifyDeviceActionSettled(sql, 9002);
+      await waitForCallCount(calls, 2);
+      expect(calls).toEqual(['first', 'second']);
+    } finally {
+      first();
+      second();
+    }
+  }, 10_000);
 });

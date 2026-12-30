@@ -4,7 +4,7 @@
  * Revolut has no public personal-banking API, so the transactions feed reads
  * the user's history by REPLAYING the retail API the Revolut web app
  * (`app.revolut.com`) already calls — not by scraping the rendered DOM. It runs
- * inside the user's real signed-in Chrome via the paired Owletto extension:
+ * inside the user's real signed-in Chrome via the paired Lobu Chrome extension:
  * reuse the revolut.com sticky anchor the user signs into once, capture the app's own
  * `transactions/last` request headers, then page unread history in-page by
  * walking the `?to=<cursor>` parameter across resumable runs and parsing each
@@ -1291,8 +1291,8 @@ export default class RevolutTransactionsConnector extends ConnectorRuntime {
     key: "revolut",
     name: "Revolut",
     description:
-      "Syncs exact Revolut transactions and current Invest balances through your paired Owletto Chrome session, with no separate connector login.",
-    version: "4.9.1",
+      "Syncs exact Revolut transactions and current Invest balances through your paired Lobu Chrome session, with no separate connector login.",
+    version: "4.9.2",
     faviconDomain: "app.revolut.com",
     browser: {
       origins: [
@@ -1302,7 +1302,7 @@ export default class RevolutTransactionsConnector extends ConnectorRuntime {
       ],
     },
     authSchema: {
-      // Auth is implicit via the paired Owletto extension's signed-in Chrome —
+      // Auth is implicit via the paired Lobu Chrome extension's signed-in Chrome —
       // no CDP attach from our side beyond the Network domain, no cookie
       // capture. When Revolut's session/passcode expires the retail API 401s
       // and returns no transactions; the sync fails with a "needs sign-in"

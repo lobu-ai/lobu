@@ -32,7 +32,6 @@ const stubCoreServices = new Proxy({}, { get: () => () => null });
 function buildGateway() {
 	return createGatewayApp({
 		secretProxy: null,
-		workerGateway: null,
 		mcpProxy: null,
 		coreServices: stubCoreServices,
 	} as unknown as Parameters<typeof createGatewayApp>[0]);

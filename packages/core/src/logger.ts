@@ -1,13 +1,9 @@
-// Use simple console.log-based logger by default (unbuffered, 12-factor compliant)
-// Set USE_WINSTON_LOGGER=true only if you need Winston features (file rotation, multiple transports)
-const USE_WINSTON_LOGGER = process.env.USE_WINSTON_LOGGER === "true";
-// Use JSON format for structured logging (parsed by the production log pipeline)
-const USE_JSON_FORMAT = process.env.LOG_FORMAT === "json";
-
-import winston from "winston";
 import { annotateErrorLogRecord } from "./error-report";
 import { currentTraceLogFields } from "./trace-context";
 import { scrubDiagnosticValue } from "./utils/diagnostic-scrubber";
+
+// Use JSON format for structured logging (parsed by the production log pipeline)
+const USE_JSON_FORMAT = process.env.LOG_FORMAT === "json";
 
 export interface Logger {
   error: (message: any, ...args: any[]) => void;
@@ -16,17 +12,21 @@ export interface Logger {
   debug: (message: any, ...args: any[]) => void;
 }
 
-function safeStringify(value: unknown, space?: number): string {
+function safeStringify(value: unknown): string {
   try {
-    return JSON.stringify(scrubDiagnosticValue(value), null, space);
+    return JSON.stringify(scrubDiagnosticValue(value));
   } catch {
     return "[unserializable]";
   }
 }
 
-// Simple console logger fallback for environments where Winston doesn't work (Bun + Alpine)
-// Supports both formats: logger.info("message", data) AND pino-style logger.info({ data }, "message")
-function createConsoleLogger(serviceName: string): Logger {
+/**
+ * Creates a logger instance for a specific service
+ * Provides consistent logging format across all packages with level and timestamp.
+ * Supports both formats: logger.info("message", data) AND pino-style logger.info({ data }, "message")
+ * @param serviceName The name of the service using the logger
+ */
+export function createLogger(serviceName: string): Logger {
   const level = process.env.LOG_LEVEL || "info";
   const levels: Record<string, number> = {
     error: 0,
@@ -115,67 +115,4 @@ function createConsoleLogger(serviceName: string): Logger {
         console.log(formatMessage("debug", message, ...args));
     },
   };
-}
-
-/**
- * Creates a logger instance for a specific service
- * Provides consistent logging format across all packages with level and timestamp
- * @param serviceName The name of the service using the logger
- * @returns A console logger by default, or Winston logger if USE_WINSTON_LOGGER=true
- */
-export function createLogger(serviceName: string): Logger {
-  // Use simple console.log logger by default (unbuffered, 12-factor compliant)
-  // Set USE_WINSTON_LOGGER=true for Winston features (file rotation, multiple transports)
-  if (!USE_WINSTON_LOGGER) {
-    return createConsoleLogger(serviceName);
-  }
-
-  const isProduction = process.env.NODE_ENV === "production";
-  const level = process.env.LOG_LEVEL || "info";
-
-  // JSON format for structured logging (parsed by the production log pipeline)
-  const jsonFormat = winston.format.combine(
-    winston.format.timestamp({ format: "YYYY-MM-DDTHH:mm:ss.SSSZ" }),
-    winston.format.json()
-  );
-
-  // Human-readable format for development
-  const humanFormat = winston.format.combine(
-    ...(isProduction ? [] : [winston.format.colorize()]),
-    winston.format.printf(({ timestamp, level, message, service, ...meta }) => {
-      let metaStr = "";
-      if (Object.keys(meta).length) {
-        metaStr = ` ${safeStringify(meta, 0)}`;
-      }
-      return `[${timestamp}] [${level}] [${service}] ${message}${metaStr}`;
-    })
-  );
-
-  const transports: winston.transport[] = [
-    new winston.transports.Console({
-      format: USE_JSON_FORMAT ? jsonFormat : humanFormat,
-    }),
-  ];
-
-  const logger = winston.createLogger({
-    level,
-    format: winston.format.combine(
-      winston.format.timestamp({ format: "YYYY-MM-DD HH:mm:ss" }),
-      winston.format.errors({ stack: true }),
-      winston.format.splat(),
-      winston.format((info) => {
-        // Preserve Winston's symbol fields while applying the same boundary
-        // scrubbing as the default console transport.
-        return Object.assign(
-          info,
-          scrubDiagnosticValue(info),
-          currentTraceLogFields()
-        );
-      })()
-    ),
-    defaultMeta: { service: serviceName, release: process.env.APP_GIT_SHA },
-    transports,
-  });
-
-  return logger;
 }

@@ -286,11 +286,7 @@ describe('deep-link token exchange', () => {
     expect(res.headers.get('content-type') ?? '').toMatch(/text\/html/i);
     const html = await res.text();
     expect(html).toContain('/api/extension-session');
-    expect(html).toContain('color-scheme');
-    expect(html).toContain('#0a0a0a');
-    expect(html).toContain('sessionStorage');
     expect(html).toContain('location.hash');
-    expect(html).toContain('replaceState');
     // Browser-handoff deep links (sidepanel → conversation or Memory run).
     expect(html).toContain('h.get("run")');
     expect(html).toContain('/#run=');
@@ -418,15 +414,6 @@ describe('SSE ticket (/api/sse-ticket)', () => {
       await probe.fetch(new Request('http://localhost/probe'))
     ).json()) as { userId: string | null };
     expect(without.userId).toBeNull();
-  });
-
-  it('serves the bootstrap page with retry-on-failure handling (no silent redirect)', async () => {
-    const res = await get('/api/extension-bootstrap');
-    const html = await res.text();
-    // On exchange failure it surfaces an error + Retry instead of redirecting
-    // to a token-less app (which would just hang on a spinner).
-    expect(html).toContain('owl-retry');
-    expect(html).toContain('function fail');
   });
 
   // A read-only pairing can never mint a session, so the page must lead with

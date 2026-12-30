@@ -71,20 +71,6 @@ mkdir -p "$repo"
 )
 
 workflow="$SCRIPT_DIR/../../../.github/workflows/ci.yml"
-sdk_build="$(workflow_job "$workflow" sdk-cli-build)"
-[ -n "$sdk_build" ] || fail "sdk-cli-build job is missing"
-grep -q 'tar -czf "\$RUNNER_TEMP/sdk-cli-distributions.tgz" packages/\*/dist' <<<"$sdk_build" ||
-  fail "sdk-cli-build does not preserve package paths in its distribution artifact"
-if grep -q '^    needs:' <<<"$sdk_build"; then
-  fail "sdk-cli-build still waits for the merge graph"
-fi
-for smoke in sdk-lifecycle-e2e sdk-error-taxonomy-e2e cli-command-smoke; do
-  block="$(workflow_job "$workflow" "$smoke")"
-  [ -n "$block" ] || fail "$smoke job is missing"
-  grep -q '^    needs: sdk-cli-build$' <<<"$block" || fail "$smoke does not reuse sdk-cli-build"
-  grep -q 'tar -xzf "\$RUNNER_TEMP/sdk-cli-distributions/sdk-cli-distributions.tgz"' <<<"$block" ||
-    fail "$smoke does not restore the built distributions"
-done
 sdk_gate="$(workflow_job "$workflow" sdk-cli-e2e)"
 grep -q '^    needs: \[sdk-cli-build, sdk-lifecycle-e2e, sdk-error-taxonomy-e2e, cli-command-smoke\]$' <<<"$sdk_gate" ||
   fail "sdk-cli-e2e does not aggregate every deep smoke"
@@ -179,23 +165,9 @@ assert_sdk_gate fail skipped skipped skipped skipped
 assert_sdk_gate fail failure skipped skipped skipped
 assert_sdk_gate fail success cancelled success success
 assert_sdk_gate fail success failure success success
-dead_code="$(workflow_job "$workflow" dead-code-report)"
-[ -n "$dead_code" ] || fail "advisory dead-code report was dropped during SDK fan-out"
-grep -q '^    needs: \[unit, frontend, integration, format-lint, typecheck, migrations\]$' <<<"$dead_code" ||
-  fail "advisory dead-code report does not retain its post-gate scheduling"
-optional_filter="$(workflow_job "$workflow" optional-smoke-filter)"
-if grep -q '^    needs:' <<<"$optional_filter"; then
-  fail "optional smoke filter still waits for the merge graph"
-fi
-# Input selection is exercised against real git histories in ci-efficiency.test.ts.
-grep -Fq 'node scripts/ci-paths.mjs smokes' <<<"$optional_filter" ||
-  fail "optional smoke filter does not execute the shared event-range helper"
 vitest_job="$(workflow_job "$workflow" server-integration-vitest)"
-grep -q -- '--shard=${{ matrix.shard }}/5' <<<"$vitest_job" ||
+grep -q -- '--shard=${{ matrix.shard }}/3' <<<"$vitest_job" ||
   fail "static isolated Vitest shard is missing"
-if grep -q 'depot/tests-run-action' <<<"$vitest_job"; then
-  fail "timing regrouping is unsafe for the order-sensitive shared-DB suite"
-fi
 
 
 # ── provider dispatch (scripts/run-remote-ci.sh) ──────────────────────────
@@ -216,6 +188,19 @@ runner="$repo/scripts/run-remote-ci.sh"
   if REMOTE_CI_PROVIDER=local GATE_PROVISION=0 bash "$runner" nosuchjob >/dev/null 2>&1; then
     fail "unknown job in the local fallback was accepted"
   fi
+
+  # A deep smoke that fails inside the sdk-cli-e2e fan-in must fail the gate.
+  gate_bin="$(mktemp -d "${TMPDIR:-/tmp}/lobu-gate-bin.XXXXXX")"
+  for tool in node make; do printf '#!/bin/sh\nexit 0\n' > "$gate_bin/$tool"; done
+  chmod +x "$gate_bin/node" "$gate_bin/make"
+  for smoke in sdk-e2e sdk-e2e-error cli-smoke; do echo 'exit 0' > "scripts/$smoke.sh"; done
+  PATH="$gate_bin:$PATH" bash scripts/lib/gate-runner.sh sdk-cli-e2e >/dev/null 2>&1 ||
+    fail "sdk-cli-e2e failed with every smoke green"
+  echo 'exit 1' > scripts/sdk-e2e.sh
+  if PATH="$gate_bin:$PATH" bash scripts/lib/gate-runner.sh sdk-cli-e2e >/dev/null 2>&1; then
+    fail "a failed SDK smoke passed the sdk-cli-e2e gate"
+  fi
+  rm -rf "$gate_bin" scripts/sdk-e2e.sh scripts/sdk-e2e-error.sh scripts/cli-smoke.sh
 
   # Mocked daytona: list succeeds (logged in), create records its args then
   # fails. Explicit Daytona selection must pass memory in GB and fail

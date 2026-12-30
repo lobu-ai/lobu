@@ -56,7 +56,7 @@ export function createConnectionWebhookRoutes(
 					c.var.peerRemoteAddress,
         );
       }
-			return await manager.handleWebhook(connectionId, c.req.raw);
+			return await manager.handleWebhook(connectionId, c.req.raw, connection.platform);
     } catch (error) {
       throw routeFailure(c, c.json({ error: "Webhook processing failed" }, 500), error, "Webhook error",
         { connectionId });

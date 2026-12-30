@@ -7,7 +7,7 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
-import { createTestConnectorDefinition, createTestEntity, createTestEvent, createTestSession } from '../setup/test-fixtures';
+import { createTestConnectorDefinition, createTestEntity, createTestSession } from '../setup/test-fixtures';
 import { get, post } from '../setup/test-helpers';
 import { TestWorkspace } from '../setup/test-mcp-client';
 import { querySql } from '../../tools/admin/query_sql';
@@ -144,13 +144,9 @@ describe('connection change history read access', () => {
     expect(await changes('member', 'feed', connections.secret.feedId)).toEqual([]);
     expect((await changes('member', 'connection', connections.shared.id)).length).toBeGreaterThan(0);
 
-    // The feed deletion notice, in the shape manage_feeds gives it.
+    // The connection's feeds outlive it, so each writes its own notice when deleted.
     for (const key of ['shared', 'secret'] as const) {
-      await createTestEvent({
-        organization_id: ws.org.id, entity_id: entityId, semantic_type: 'change',
-        title: `Feed deleted: ${key}`, content: `Feed "${key}" was deleted.`,
-        metadata: { action: 'feed_deleted', feed_key: key, connection_id: connections[key].id },
-      });
+      await ws.owner.feeds.delete({ feed_id: connections[key].feedId } as never);
     }
 
     // Creating and deleting also write notices, shaped unlike the settings rows.

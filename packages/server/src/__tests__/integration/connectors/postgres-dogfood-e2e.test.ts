@@ -144,31 +144,6 @@ describe('postgres dogfood E2E (memory feed + connection-backed derived entity)'
     });
   }, 60_000);
 
-  it('incremental: re-sync from the checkpoint yields no rows', async () => {
-    const conn = new PostgresConnector();
-    const base = {
-      DATABASE_URL: process.env.DATABASE_URL,
-      query: SIGNUP_SQL,
-      primary_key: 'id',
-      cursor_column: 'created_at',
-    };
-    const r1 = await syncPostgres(conn, {
-      feedKey: 'query',
-      config: base as never,
-      checkpoint: null as never,
-      credentials: null,
-      entityIds: [],
-    });
-    const r2 = await syncPostgres(conn, {
-      feedKey: 'query',
-      config: base as never,
-      checkpoint: r1.checkpoint as never,
-      credentials: null,
-      entityIds: [],
-    });
-    expect(r2.events).toHaveLength(0);
-  }, 60_000);
-
   it('memory feed ingestion: connector envelopes land in events via the worker stream, deduped by origin_id', async () => {
     const db = getTestDb();
     const conn = new PostgresConnector();

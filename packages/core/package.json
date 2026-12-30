@@ -1,6 +1,6 @@
 {
   "name": "@lobu/core",
-  "version": "29.1.0",
+  "version": "29.4.0",
   "license": "Apache-2.0",
   "description": "Core types and utilities for Lobu agent platform",
   "repository": {
@@ -351,8 +351,7 @@
     "@sinclair/typebox": "^0.34.41",
     "acorn": "^8.16.0",
     "ajv": "^8.17.1",
-    "ajv-formats": "^3.0.1",
-    "winston": "^3.17.0"
+    "ajv-formats": "^3.0.1"
   },
   "peerDependencies": {
     "@opentelemetry/exporter-trace-otlp-grpc": "^0.221.0",

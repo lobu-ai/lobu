@@ -62,7 +62,7 @@ const OWNED_ROW = {
 
 function mockDeps(opts: MockOpts = {}) {
 	enqueued.length = 0;
-	// The agent-exists probe runs getDb()/createDbClientFromEnv `...` — return a
+	// The agent-exists probe runs getDb() `...` — return a
 	// truthy agent row so assertAgentInOrg passes.
 	// Spread the real module: vi.doMock is not hoisted or file-scoped, so a
 	// hand-listed shape leaks into later files in the same vitest worker and
@@ -72,7 +72,6 @@ function mockDeps(opts: MockOpts = {}) {
 		return {
 			...((await importOriginal()) as Record<string, unknown>),
 			getDb: () => tag,
-			createDbClientFromEnv: () => tag,
 		};
 	});
 	vi.doMock("../../gateway/services/platform-helpers.js", async () => {
@@ -375,19 +374,6 @@ describe("manage_conversations send", () => {
 });
 
 describe("manage_conversations list/get fencing", () => {
-	it("list scopes a MEMBER to their own owned threads (scope=user)", async () => {
-		vi.resetModules();
-		mockDeps({});
-		const manageConversations = await loadHandler();
-		const res = (await manageConversations(
-			{ action: "list", agent_id: "researcher" },
-			env,
-			memberCtx,
-		)) as Record<string, unknown>;
-		expect(res.action).toBe("list");
-		expect(Array.isArray(res.conversations)).toBe(true);
-	});
-
 	it("get returns a caller-owned conversation", async () => {
 		vi.resetModules();
 		mockDeps({ conversation: OWNED_ROW });

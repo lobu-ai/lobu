@@ -295,6 +295,20 @@ describe("operation ledger under Auto policy", () => {
 		return { deviceConn, workerId };
 	}
 
+	/** The run an execute call still in flight has queued. */
+	async function waitForRun(connectionId: number, idempotencyKey: string): Promise<number> {
+		return vi.waitFor(async () => {
+			const [run] = await getTestDb()<{ id: number }>`
+				SELECT id FROM runs
+				WHERE connection_id = ${connectionId}
+				  AND run_type = 'action'
+				  AND action_idempotency_key = ${idempotencyKey}
+			`;
+			expect(run).toBeDefined();
+			return Number(run.id);
+		}, { timeout: 5_000, interval: 10 });
+	}
+
 	it("background device work survives caller abort and completes through the worker API", async () => {
 		const { deviceConn, workerId } = await backgroundDevice();
 		const abort = new AbortController();
@@ -363,8 +377,8 @@ describe("operation ledger under Auto policy", () => {
 			resourceClass: "connector_action", connectionId: checkConn.id, kind: "guardrail",
 			principalKind: "agent", principalId: agent.agentId, note: "Only echo values the user asked for", effects: { execute: "check" },
 		});
-		const execute = (value: string) => manageOperations({ action: "execute", connection_id: checkConn.id, operation_key: "echo", input: { value } }, {} as Env, agentCtx) as Promise<Record<string, unknown> & { run_id: number }>;
-		const confirm = (runId: number, as: ToolContext = agentCtx) => manageOperations({ action: "confirm", run_id: runId, statement: "The user asked for this value." }, {} as Env, as) as Promise<Record<string, unknown>>;
+		const execute = (value: string) => manageOperations({ action: "execute", connection_id: checkConn.id, operation_key: "echo", input: { value } }, {} as Env, { ...agentCtx, sdkInvocation: { nonce: "synthetic-execute", title: "Echo the value" } }) as Promise<Record<string, unknown> & { run_id: number }>;
+		const confirm = (runId: number, as: ToolContext = agentCtx) => manageOperations({ action: "confirm", run_id: runId, statement: "The user asked for this value." }, {} as Env, { ...as, sdkInvocation: { nonce: "synthetic-confirm", title: "Confirm the check" } }) as Promise<Record<string, unknown>>;
 
 		// The person running the same write is outside the agent's guardrail.
 		expect(await manageOperations({ action: "execute", connection_id: checkConn.id, operation_key: "echo", input: { value: "person" } }, {} as Env, ctx)).toMatchObject({ status: "completed" });
@@ -387,6 +401,8 @@ describe("operation ledger under Auto policy", () => {
 		expect(run.run_metadata.policy_check).toMatchObject({ statement: "The user asked for this value." });
 		const ledger = await operationLedger(orgId, held.run_id);
 		expect(ledger.map((row) => row.interaction_status)).toEqual(["approved", "completed"]);
+		// The card names the request that was held, not the call that confirmed it.
+		expect(ledger.map((row) => row.metadata.request_title)).toEqual(["Echo the value", "Echo the value"]);
 		expect(ledger[0].metadata.policy).toMatchObject({
 			check: { statement: "The user asked for this value." },
 			principal: { kind: "agent", id: agent.agentId, label: "Check fixture agent" },
@@ -561,34 +577,7 @@ describe("operation ledger under Auto policy", () => {
 	});
 
 	it("records a device-executed auto run when the worker reports completion", async () => {
-		delete process.env.WORKER_API_TOKEN;
-		const sql = getTestDb();
-		const workerId = `auto-ledger-device-${Date.now()}`;
-		const [device] = (await sql`
-			INSERT INTO device_workers (
-				user_id, worker_id, platform, app_version, capabilities, label,
-				organization_id, last_seen_at
-			) VALUES (
-				${userId}, ${workerId}, 'macos', '0.1.0', ${sql.json([])}, 'Auto Ledger Device',
-				${orgId}, NOW()
-			)
-			RETURNING id
-		`) as unknown as Array<{ id: string }>;
-		const deviceConn = await createTestConnection({
-			organization_id: orgId,
-			connector_key: CONNECTOR,
-			created_by: userId,
-			visibility: "private",
-		});
-		await upsertEntityApprovalPolicy(orgId, {
-			resourceClass: "connector_action",
-			connectionId: deviceConn.id,
-			effects: { execute: "auto" },
-		});
-		await sql`
-			UPDATE connections SET device_worker_id = ${String(device.id)}::uuid
-			WHERE id = ${deviceConn.id}
-		`;
+		const { deviceConn, workerId } = await backgroundDevice();
 		const idempotencyKey = `auto-ledger:device:${Date.now()}`;
 		const execution = manageOperations(
 			{
@@ -602,20 +591,7 @@ describe("operation ledger under Auto policy", () => {
 			ctx,
 		) as Promise<{ status: string; run_id: number }>;
 
-		const deadline = Date.now() + 5_000;
-		let runId = 0;
-		while (Date.now() < deadline && runId === 0) {
-			const rows = (await sql`
-				SELECT id FROM runs
-				WHERE connection_id = ${deviceConn.id}
-				  AND run_type = 'action'
-				  AND action_idempotency_key = ${idempotencyKey}
-				LIMIT 1
-			`) as unknown as Array<{ id: number }>;
-			if (rows[0]) runId = Number(rows[0].id);
-			else await new Promise((resolve) => setTimeout(resolve, 10));
-		}
-		expect(runId).toBeGreaterThan(0);
+		const runId = await waitForRun(deviceConn.id, idempotencyKey);
 
 		// The card exists the moment the run does — before any worker touches it.
 		const dispatched = await operationLedger(orgId, runId);
@@ -705,34 +681,8 @@ describe("operation ledger under Auto policy", () => {
 		// terminalizes the run, so it must terminalize the ledger with it — or
 		// the card reads "dispatched" forever and the audit trail lies about an
 		// operation that actually timed out.
-		delete process.env.WORKER_API_TOKEN;
 		const sql = getTestDb();
-		const workerId = `auto-ledger-reap-${Date.now()}`;
-		const [device] = (await sql`
-			INSERT INTO device_workers (
-				user_id, worker_id, platform, app_version, capabilities, label,
-				organization_id, last_seen_at
-			) VALUES (
-				${userId}, ${workerId}, 'macos', '0.1.0', ${sql.json([])}, 'Auto Ledger Reap',
-				${orgId}, NOW()
-			)
-			RETURNING id
-		`) as unknown as Array<{ id: string }>;
-		const deviceConn = await createTestConnection({
-			organization_id: orgId,
-			connector_key: CONNECTOR,
-			created_by: userId,
-			visibility: "private",
-		});
-		await upsertEntityApprovalPolicy(orgId, {
-			resourceClass: "connector_action",
-			connectionId: deviceConn.id,
-			effects: { execute: "auto" },
-		});
-		await sql`
-			UPDATE connections SET device_worker_id = ${String(device.id)}::uuid
-			WHERE id = ${deviceConn.id}
-		`;
+		const { deviceConn } = await backgroundDevice();
 		const idempotencyKey = `auto-ledger:reap:${Date.now()}`;
 		// Never awaited to completion before the reap: this run is abandoned on
 		// purpose. The rejection is swallowed so an abandoned wait cannot fail
@@ -751,20 +701,7 @@ describe("operation ledger under Auto policy", () => {
 			) as Promise<{ status: string; run_id: number }>
 		).catch(() => ({ status: "failed", run_id: 0 }));
 
-		const deadline = Date.now() + 5_000;
-		let runId = 0;
-		while (Date.now() < deadline && runId === 0) {
-			const rows = (await sql`
-				SELECT id FROM runs
-				WHERE connection_id = ${deviceConn.id}
-				  AND run_type = 'action'
-				  AND action_idempotency_key = ${idempotencyKey}
-				LIMIT 1
-			`) as unknown as Array<{ id: number }>;
-			if (rows[0]) runId = Number(rows[0].id);
-			else await new Promise((resolve) => setTimeout(resolve, 10));
-		}
-		expect(runId).toBeGreaterThan(0);
+		const runId = await waitForRun(deviceConn.id, idempotencyKey);
 
 		const beforeReap = await operationLedger(orgId, runId);
 		expect(beforeReap).toHaveLength(1);

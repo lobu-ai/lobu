@@ -30,7 +30,6 @@ import {
   type RuntimeConnectorDefinition,
   ConnectorRuntime,
   calculateEngagementScore,
-  createHttpClient,
   type EventAttributionRule,
   type EventEnvelope,
   extensionDomScrape,
@@ -61,6 +60,10 @@ import {
   syncLinkedInDirectMessages,
   type LinkedInInboxCheckpoint,
 } from "./linkedin-inbox.js";
+import {
+  LINKEDIN_CONNECTION_ATTRIBUTIONS,
+  syncLinkedInConnections,
+} from "./linkedin-connections.js";
 import {
   prepareActivatedDraft,
   runDraftPageProgram,
@@ -182,11 +185,8 @@ const CREATE_ENGAGER_PEOPLE_GATE = {
 } as const;
 
 /**
- * Link a live `post` to its author. The Voyager feed (company_updates) exposes
- * the actor's immutable `urn:li:fsd_profile:<id>` as `author_member_id` plus the
- * `/in/<slug>`. Both are identities; NEITHER is `primary` — they match
- * EQUAL-WEIGHT so a slug-only person and a later member-id sighting union onto
- * one entity instead of forking. Real authors, so mint on no match.
+ * Link Voyager posts to the author's immutable member ID when present.
+ * Posts without a member ID can still resolve via the profile slug.
  */
 const LINKEDIN_POST_AUTHOR_ATTRIBUTIONS: EventAttributionRule[] = [
   {
@@ -199,6 +199,7 @@ const LINKEDIN_POST_AUTHOR_ATTRIBUTIONS: EventAttributionRule[] = [
         {
           namespace: LINKEDIN_IDENTITY.MEMBER_ID,
           eventPath: "metadata.author_member_id",
+          primary: true,
         },
         {
           namespace: LINKEDIN_IDENTITY.SLUG,
@@ -222,10 +223,8 @@ const LINKEDIN_POST_AUTHOR_ATTRIBUTIONS: EventAttributionRule[] = [
 
 /**
  * Link every stored 1:1 message to the member on the other side, whoever sent
- * it, so that person's page holds both sides of the conversation. The member
- * id and slug match equal-weight, like a post author's, so a person known by
- * either one is found and a sighting with both unions them. A real contact, so
- * mint on no match.
+ * it, so that person's page holds both sides of the conversation. Key the
+ * counterparty by member ID to keep reused profile slugs from routing messages.
  */
 const LINKEDIN_DIRECT_MESSAGE_ATTRIBUTIONS: EventAttributionRule[] = [
   {
@@ -238,6 +237,7 @@ const LINKEDIN_DIRECT_MESSAGE_ATTRIBUTIONS: EventAttributionRule[] = [
         {
           namespace: LINKEDIN_IDENTITY.MEMBER_ID,
           eventPath: "metadata.counterpart_member_id",
+          primary: true,
         },
         {
           namespace: LINKEDIN_IDENTITY.SLUG,
@@ -426,11 +426,7 @@ interface HomeFeedRow {
    * heuristic when present.
    */
   author_control_label?: string;
-  /**
-   * Post permalink, when a row carries one. The scrape spec that fed this is
-   * inert on current cards (see `post_url` in HOME_FEED_SCRAPE_CONFIG), so
-   * treat it as best-effort and prefer `post_identity` for durable identity.
-   */
+  /** Post permalink, when a row carries one. Home-feed cards expose none. */
   post_url?: string;
   /**
    * Rendered identifier carrying the stable post id: a readable shareId /
@@ -450,9 +446,7 @@ interface HomeFeedRow {
   reaction_count_text?: string;
   reaction_count_label?: string;
   comment_count_text?: string;
-  comment_count_label?: string;
   repost_count_text?: string;
-  repost_count_label?: string;
   /** Explicit browser-runtime proof that the post's thread was fully expanded. */
   comment_coverage?: HomeFeedCommentCoverage;
   /** Durable identity of an enclosing comment when this row is a nested reply. */
@@ -469,10 +463,20 @@ interface HomeFeedCommentCoverage {
 /** One rendered comment or reply, on the feed, activity and post pages alike. */
 const COMMENT_ROW_SELECTOR = '[id^="replaceableComment_urn:li:comment:"]';
 
-const HOME_FEED_COMMENT_COUNT_TEXT_SELECTOR =
-  ':scope:not([id^="replaceableComment_"]) div:has(+ hr + div button[aria-label="Open reactions menu"]):not([id^="replaceableComment_"] *) > div:last-child > div:first-child, .social-details-social-counts__comments, .social-details-social-counts__comments-count';
-const HOME_FEED_COMMENT_COUNT_LABEL_SELECTOR =
-  '.social-details-social-counts [aria-label*="comment" i], [aria-label$=" comment" i]:not([id^="replaceableComment_"] *), [aria-label$=" comments" i]:not([id^="replaceableComment_"] *)';
+/** An element of the post itself, never one inside a comment it contains. */
+const homeFeedPostOwn = (selector: string) =>
+  `:scope:not([id^="replaceableComment_"]) ${selector}:not([id^="replaceableComment_"] *)`;
+/** Profile photos and company logos of the row itself, not of nested comments. */
+const HOME_FEED_AVATAR_SELECTOR = [
+  "/profile-displayphoto",
+  "/profile-framedphoto",
+  "/company-logo",
+]
+  .flatMap((path) => [
+    homeFeedPostOwn(`img[src*="${path}"]`),
+    `:scope[id^="replaceableComment_"] img[src*="${path}"]:not(:scope [id^="replaceableComment_"] *)`,
+  ])
+  .join(", ");
 const HOME_FEED_POST_CONTROL_SELECTOR =
   '[role="button"]:not([id^="replaceableComment_"] *):not([componentkey^="commentsSectionContainer"] *), button:not([id^="replaceableComment_"] *):not([componentkey^="commentsSectionContainer"] *), a:not([id^="replaceableComment_"] *):not([componentkey^="commentsSectionContainer"] *)';
 const HOME_FEED_POST_IDENTITY_SELECTOR =
@@ -575,10 +579,9 @@ const HOME_FEED_SCRAPE_CONFIG = {
       group: 1,
     },
     expected: {
-      // Keep this aligned with the post-level comment count fields below. The
-      // count is not always interactive: LinkedIn also renders it as a plain
-      // counter wrapper or an aria-labelled span.
-      selector: `${HOME_FEED_COMMENT_COUNT_TEXT_SELECTOR}, ${HOME_FEED_COMMENT_COUNT_LABEL_SELECTOR}, ${HOME_FEED_POST_CONTROL_SELECTOR}`,
+      // Only a control that says "N comments" opens a thread. The count inside
+      // the Comment button is not one: clicking it starts a draft.
+      selector: HOME_FEED_POST_CONTROL_SELECTOR,
       textRegex: "^\\d[\\d,.]*(?:\\s*[kmb])?\\s+comments?",
       textRegexFlags: "i",
       regex: "(\\d[\\d,.]*(?:\\s*[kmb])?)\\s+comments?",
@@ -665,18 +668,6 @@ const HOME_FEED_SCRAPE_CONFIG = {
       take: "attr",
       attr: "aria-label",
     },
-    post_url: {
-      // Current cards expose neither a permalink anchor nor a post URN. Their
-      // control menu still has LinkedIn's own "Copy link to post" action, but
-      // the extension does not click clipboard-writing actions. `post_url` is
-      // therefore best-effort/empty; `post_identity` below is the durable key.
-      take: "clipboardAction",
-      triggerSelector: 'button[aria-label*="control menu for post by"]',
-      actionSelector: '[role="menuitem"]',
-      actionTextRegex: "^Copy link(?: to post)?$",
-      actionTextRegexFlags: "i",
-      maxWaitMs: 1500,
-    },
     post_identity: {
       // Readable commentary URNs and encoded comment-tool ids both carry the
       // durable post identity. parseRows decodes the latter before ingestion.
@@ -699,11 +690,11 @@ const HOME_FEED_SCRAPE_CONFIG = {
       },
     },
     avatars: {
-      // Profile photos and company logos sit inside the profile anchor, and
-      // their alt repeats its accessible name, so buildHomeFeedEvents pairs a
-      // photo with the author by NAME, the same way as `links`.
-      selector:
-        'a[href*="/in/"] img[src*="/profile-displayphoto"], a[href*="/company/"] img[src*="/company-logo"]',
+      // A photo's alt repeats its owner's accessible name, so
+      // buildHomeFeedEvents pairs it with the author by NAME, the same way as
+      // `links`. Some cards render the photo outside the profile anchor, so an
+      // anchor is not required.
+      selector: HOME_FEED_AVATAR_SELECTOR,
       take: "objectAll",
       parts: {
         url: { take: "attr", attr: "src" },
@@ -739,55 +730,31 @@ const HOME_FEED_SCRAPE_CONFIG = {
       take: "attr",
       attr: "id",
     },
-    // Engagement comes only from LinkedIn's dedicated social-count controls.
-    // Keep both visible text and accessible-label variants because the current
-    // feed uses both shapes across post types and experiments.
-    //
-    // Row scoping matters here: a post row CONTAINS its visible comment rows,
-    // and `querySelector` returns the first match in DOCUMENT order across the
-    // whole comma list, not the first branch that matches. So every branch that
-    // is not already anchored to `.social-details-social-counts` (the post's own
-    // block) carries `:not([id^="replaceableComment_"] *)`, which excludes
-    // elements inside a nested comment. The reaction fields then add a leading
-    // `:scope[id^="replaceableComment_"]` branch so a comment row reads its OWN
-    // reactions: the current feed puts the count beside an "Open reactions
-    // menu" button using obfuscated classes, while permalink pages still use a
-    // comment social-bar class with an experiment suffix (`--cr`). The semantic
-    // sibling branch covers the feed and the prefix class match covers the
-    // permalink shape. Current post cards put their count block immediately
-    // before the divider and action bar; those semantic siblings avoid the
-    // obfuscated classes. Comment and repost counts stay post-only — a
-    // comment's reply count is a different quantity.
+    // Post counts are the action buttons' own text: the Reaction, Comment and
+    // Repost buttons each render their number, or a zero-width space when there
+    // is none. A post row CONTAINS its visible comment rows, so the post
+    // branches exclude anything inside a comment, and the comment branches read
+    // only a comment's OWN reactions: the feed puts that count beside an "Open
+    // reactions menu" button, permalink pages use a comment social-bar class
+    // with an experiment suffix (`--cr`). Comment and repost counts stay
+    // post-only, since a comment's reply count is a different quantity.
     reaction_count_text: {
-      selector:
-        ':scope:not([id^="replaceableComment_"]) div:has(+ hr + div button[aria-label="Open reactions menu"]):not([id^="replaceableComment_"] *) > a:first-child, :scope[id^="replaceableComment_"] div:has(> button[aria-label="Open reactions menu"]) > :first-child, :scope[id^="replaceableComment_"] [class*="comments-comment-social-bar__reactions-count"], .social-details-social-counts__reactions-count, .social-details-social-counts__reactions',
+      selector: `${homeFeedPostOwn('button[aria-label^="Reaction button state:"]')}, :scope[id^="replaceableComment_"] div:has(> button[aria-label="Open reactions menu"]) > :first-child, :scope[id^="replaceableComment_"] [class*="comments-comment-social-bar__reactions-count"]`,
       take: "text",
     },
     reaction_count_label: {
       selector:
-        ':scope[id^="replaceableComment_"] [aria-label*=" reaction on " i], :scope[id^="replaceableComment_"] [aria-label*=" reactions on " i], .social-details-social-counts [aria-label*="reaction" i], [aria-label$=" reaction" i]:not([aria-label^="Reaction button state:" i]):not([id^="replaceableComment_"] *), [aria-label$=" reactions" i]:not([aria-label^="Reaction button state:" i]):not([id^="replaceableComment_"] *)',
+        ':scope[id^="replaceableComment_"] [aria-label*=" reaction on " i], :scope[id^="replaceableComment_"] [aria-label*=" reactions on " i]',
       take: "attr",
       attr: "aria-label",
     },
     comment_count_text: {
-      selector: HOME_FEED_COMMENT_COUNT_TEXT_SELECTOR,
+      selector: homeFeedPostOwn(':is(button, a)[aria-label="Comment"]'),
       take: "text",
-    },
-    comment_count_label: {
-      selector: HOME_FEED_COMMENT_COUNT_LABEL_SELECTOR,
-      take: "attr",
-      attr: "aria-label",
     },
     repost_count_text: {
-      selector:
-        ':scope:not([id^="replaceableComment_"]) div:has(+ hr + div button[aria-label="Open reactions menu"]):not([id^="replaceableComment_"] *) > div:last-child > a:last-child, .social-details-social-counts__reposts, .social-details-social-counts__reposts-count',
+      selector: homeFeedPostOwn(':is(button, a)[aria-label="Repost"]'),
       take: "text",
-    },
-    repost_count_label: {
-      selector:
-        '.social-details-social-counts [aria-label*="repost" i], [aria-label$=" repost" i]:not([id^="replaceableComment_"] *), [aria-label$=" reposts" i]:not([id^="replaceableComment_"] *)',
-      take: "attr",
-      attr: "aria-label",
     },
   },
 } as const;
@@ -804,12 +771,8 @@ const MY_ACTIVITY_LISTS = {
 
 function myActivityScrapeConfig(feedType: string, maxScrolls: number) {
   const { expandRows: _expandRows, ...cardConfig } = HOME_FEED_SCRAPE_CONFIG;
-  // post_url opens every card's control menu and waits for a copy-link item it
-  // never uses; activity cards carry post_identity, so skip that per-row wait.
-  const { post_url: _postUrl, ...fields } = cardConfig.fields;
   return {
     ...cardConfig,
-    fields,
     rowSelector: `div[componentkey^="expanded"][componentkey*="${feedType}"], ${COMMENT_ROW_SELECTOR}`,
     scroll: { ...cardConfig.scroll, max: maxScrolls },
   };
@@ -996,9 +959,6 @@ const POSTED_TIME_RE = /^(?:now|\d+\s?(?:s|m|h|d|w|mo|y|yr)s?)(?:\s*•.*)?$/i;
 
 type SearchPostRow = HomeFeedRow & {
   lines?: Array<{ t?: string }>;
-  action_reactions?: string;
-  action_comments?: string;
-  action_reposts?: string;
   author_badge?: string;
   body_links?: Array<{ h?: string }>;
   mentions?: Array<{ h?: string; t?: string }>;
@@ -1091,9 +1051,9 @@ function searchPostCard(
       bodyLine === undefined
         ? undefined
         : withLineBreaks(bodyLine, row.body_html),
-    reactions: searchActionCount(row.action_reactions),
-    comments: searchActionCount(row.action_comments),
-    reposts: searchActionCount(row.action_reposts),
+    reactions: searchActionCount(row.reaction_count_text),
+    comments: searchActionCount(row.comment_count_text),
+    reposts: searchActionCount(row.repost_count_text),
     links: row.links ?? [],
     body_links: bodyLinks,
     mentions: [...mentions.values()],
@@ -1170,18 +1130,6 @@ async function searchLinkedInPosts(ctx: ActionContext): Promise<ActionResult> {
                 selector: "p",
                 take: "objectAll",
                 parts: { t: { take: "text" } },
-              },
-              action_reactions: {
-                selector: '[aria-label^="Reaction button state:"]',
-                take: "text",
-              },
-              action_comments: {
-                selector: '[aria-label="Comment"]',
-                take: "text",
-              },
-              action_reposts: {
-                selector: 'button[aria-label="Repost"]',
-                take: "text",
               },
               // "Name Verified Profile 3rd+" / "Name Premium Profile 2nd".
               author_badge: {
@@ -1441,8 +1389,9 @@ function nameKey(name: string): string {
 function linkDisplayName(link: HomeFeedLink): string {
   const raw = link.name || "";
   // "View <Name>'s profile" / "View <Name>'s graphic" (person avatars) and
-  // "View company: <Name>" (company avatars).
-  const person = raw.match(/^View\s+(.+?)['’]s\s+(?:profile|graphic)/i);
+  // "View company: <Name>" (company avatars). A name ending in "s" takes a bare
+  // apostrophe: "View Ada Rivers’ profile".
+  const person = raw.match(/^View\s+(.+?)['’]s?\s+(?:profile|graphic)/i);
   if (person) return cleanHomeFeedDisplayName(person[1]);
   const company = raw.match(/^View company:\s+(.+)$/i);
   if (company) return cleanHomeFeedDisplayName(company[1]);
@@ -1694,30 +1643,14 @@ function maxHomeFeedCounter(
   return max > 0 ? max : undefined;
 }
 
-function homeFeedReactionCount(row: HomeFeedRow): number | undefined {
-  for (const value of [row.reaction_count_text, row.reaction_count_label]) {
-    const others = value?.match(
-      /\band\s+(\d[\d,.]*(?:\s*[kmb])?)\s+others?\s+reacted\b/i
-    );
-    if (others) return parseLinkedInCompactCount(others[1]) + 1;
-  }
-
-  const explicitTotal = maxHomeFeedCounter(row.reaction_count_text);
-  if (explicitTotal !== undefined) return explicitTotal;
-
-  const label = row.reaction_count_label;
-  if (!label) return undefined;
-  return maxHomeFeedCounter(label);
-}
-
 export function parseHomeFeedEngagement(row: HomeFeedRow): HomeFeedEngagement {
   return {
-    reactions: homeFeedReactionCount(row),
-    comments: maxHomeFeedCounter(
-      row.comment_count_text,
-      row.comment_count_label
-    ),
-    reposts: maxHomeFeedCounter(row.repost_count_text, row.repost_count_label),
+    // A comment's label also names its author, so read it only without a text.
+    reactions:
+      maxHomeFeedCounter(row.reaction_count_text) ??
+      maxHomeFeedCounter(row.reaction_count_label),
+    comments: maxHomeFeedCounter(row.comment_count_text),
+    reposts: maxHomeFeedCounter(row.repost_count_text),
   };
 }
 
@@ -1965,8 +1898,8 @@ function isHomeFeedRowNoise(
  * `post_identity`. The scrape-only componentkey never becomes an event origin,
  * and a post without either durable identity is not emitted. Native comments
  * carry their own durable id and point at the stable parent-post origin.
- * Home-feed posts expose no reliable timestamp, so the caller stamps
- * occurred_at with the sync time.
+ * occurred_at is the creation time a post or comment id carries. A groupPost id
+ * carries none, so it falls back to the caller's sync time.
  */
 export function buildHomeFeedEvents(
   rows: HomeFeedRow[],
@@ -2041,6 +1974,9 @@ export function buildHomeFeedEvents(
         normalizeLinkedInPostUrl(
           `urn:li:${nativeIdentity.parentNamespace}:${nativeIdentity.parentId}`
         );
+      const createdAt =
+        linkedInPostedAt(`urn:li:activity:${nativeIdentity.commentId}`) ??
+        linkedInPostedAt(`urn:li:${parentIdentityKey}`);
       const counts = parseHomeFeedEngagement(row);
       const commentMetadata: Record<string, unknown> = {
         ...context.metadata,
@@ -2077,7 +2013,7 @@ export function buildHomeFeedEvents(
         payload_text: body,
         attachments: normalizeHomeFeedMedia(row.comment_media),
         author_name: context.author,
-        occurred_at: occurredAt,
+        occurred_at: createdAt ? new Date(createdAt) : occurredAt,
         origin_type: "comment",
         ...(sourceUrl ? { source_url: sourceUrl } : {}),
         score: homeFeedEngagementScore(counts),
@@ -2091,6 +2027,7 @@ export function buildHomeFeedEvents(
     const originId = homeFeedPostOriginId(identityKey);
     if (seenOrigins.has(originId)) continue;
     seenOrigins.add(originId);
+    const createdAt = linkedInPostedAt(`urn:li:${identityKey}`);
     const counts = parseHomeFeedEngagement(row);
     // The identity key already proved a durable post id, so a canonical URL is
     // always derivable. Deriving it from the key is the normal path now that
@@ -2104,8 +2041,7 @@ export function buildHomeFeedEvents(
       payload_text: body,
       attachments: normalizeHomeFeedMedia(row.post_media),
       author_name: context.author,
-      // Feed posts expose no reliable timestamp; use the sync time.
-      occurred_at: occurredAt,
+      occurred_at: createdAt ? new Date(createdAt) : occurredAt,
       origin_type: "post",
       score: homeFeedEngagementScore(counts),
       // source_url is the durable post handle action callers (prepare_comment)
@@ -2210,67 +2146,6 @@ export function normalizeLinkedInPostUrl(input: string): string | null {
   }
 }
 
-function isLinkedInShortPostUrl(input: string | undefined): boolean {
-  if (!input) return false;
-  try {
-    const url = new URL(input);
-    return (
-      url.protocol === "https:" &&
-      url.hostname === "lnkd.in" &&
-      url.pathname.startsWith("/p/")
-    );
-  } catch {
-    return false;
-  }
-}
-
-// Short-link resolution is best-effort: an unresolved link fails the sync
-// loudly instead, so a failure is never retried.
-const shortLinkHttp = createHttpClient({
-  errorPrefix: "LinkedIn short link",
-  retry: false,
-});
-
-/** Resolve LinkedIn's Copy-link short URL to its durable post URN URL. */
-export async function resolveLinkedInShortPostUrl(
-  input: string
-): Promise<string | null> {
-  let shortUrl: URL;
-  try {
-    shortUrl = new URL(input);
-  } catch {
-    return null;
-  }
-  if (!isLinkedInShortPostUrl(shortUrl.href)) return null;
-
-  try {
-    // `raw`: the redirect this reads is a 3xx, which `request` would throw on.
-    const response = await shortLinkHttp.raw(shortUrl.href, {
-      method: "HEAD",
-      redirect: "manual",
-      signal: AbortSignal.timeout(5_000),
-    });
-    const location = response.headers.get("location");
-    if (!location) return normalizeLinkedInPostUrl(response.url);
-    return normalizeLinkedInPostUrl(new URL(location, shortUrl).href);
-  } catch {
-    return null;
-  }
-}
-
-export async function resolveHomeFeedPostUrls(
-  rows: HomeFeedRow[]
-): Promise<HomeFeedRow[]> {
-  return Promise.all(
-    rows.map(async (row) => {
-      const postUrl = row.post_url?.trim();
-      if (!postUrl || normalizeLinkedInPostUrl(postUrl)) return row;
-      const resolved = await resolveLinkedInShortPostUrl(postUrl);
-      return resolved ? { ...row, post_url: resolved } : row;
-    })
-  );
-}
-
 function unresolvedHomeFeedPostRows(rows: HomeFeedRow[]): HomeFeedRow[] {
   return rows.filter((row) => {
     if (!row?.id || !row.body) return false;
@@ -2285,18 +2160,6 @@ function unresolvedHomeFeedPostRows(rows: HomeFeedRow[]): HomeFeedRow[] {
   });
 }
 
-function unresolvedHomeFeedShortUrlCount(rows: HomeFeedRow[]): number {
-  return rows.filter((row) => {
-    if (!row?.id || !row.body || parseHomeFeedCommentIdentity(row.id)) {
-      return false;
-    }
-    const context = buildHomeFeedRowContext(row);
-    return (
-      !isHomeFeedRowNoise(row, context) && isLinkedInShortPostUrl(row.post_url)
-    );
-  }).length;
-}
-
 /** True when navigate landed on login / authwall rather than the post. */
 export function isLinkedInAuthWall(url: string | null | undefined): boolean {
   if (!url) return false;
@@ -2304,8 +2167,7 @@ export function isLinkedInAuthWall(url: string | null | undefined): boolean {
   return (
     lower.includes("/login") ||
     lower.includes("/authwall") ||
-    lower.includes("/checkpoint") ||
-    lower.includes("uas/login")
+    lower.includes("/checkpoint")
   );
 }
 
@@ -2333,7 +2195,7 @@ const LINKEDIN_HANDOFF_HOST_SELECTORS = [".comments-comment-box", "form"];
  * The banner points the user to the side panel for the run details.
  * Best-effort; LinkedIn re-renders may remove it.
  */
-export function buildInjectHandoffBannerExpression(opts: {
+function buildInjectHandoffBannerExpression(opts: {
   reason?: string;
   title?: string;
 }): string {
@@ -2726,7 +2588,12 @@ export function filterPostsSinceCheckpoint(
     if (!post.id || !post.text || seenIds.has(post.id)) continue;
     seenIds.add(post.id);
 
-    if (checkpointPostId && post.id === checkpointPostId) break;
+    if (checkpointPostId && post.id === checkpointPostId) {
+      // A pinned post is listed above newer ones, so its position only marks
+      // the end of the new posts when the checkpoint has no timestamp.
+      if (checkpointTimestamp === null) break;
+      continue;
+    }
     if (
       checkpointTimestamp !== null &&
       post.publishedAt.getTime() <= checkpointTimestamp
@@ -2841,7 +2708,11 @@ export function parseCompanyUpdates(
 
     // Get timestamp
     const metadata = resolve(el["*metadata"] ?? el.metadata);
-    const publishedAt = metadata?.publishedAt ?? el.createdAt ?? Date.now();
+    const publishedAt =
+      metadata?.publishedAt ??
+      el.createdAt ??
+      linkedInPostedAt(`urn:li:activity:${id}`) ??
+      Date.now();
 
     posts.push({
       id,
@@ -3069,8 +2940,8 @@ export default class LinkedInConnector extends ConnectorRuntime<
     key: "linkedin",
     name: "LinkedIn",
     description:
-      "Read LinkedIn feeds, notifications, and recent inbox messages through paired Chrome. Subscribe to source changes, store 1:1 message history on the people you talk to, answer direct messages, manage your network (connection requests, follows), and prepare message, post, or comment drafts for human submission.",
-    version: "3.29.2",
+      "Read LinkedIn feeds, notifications, and recent inbox messages through paired Chrome. Subscribe to source changes, store 1:1 message history on the people you talk to, store your connections and their headlines, answer direct messages, manage your network (connection requests, follows), and prepare message, post, or comment drafts for human submission.",
+    version: "3.30.1",
     faviconDomain: "linkedin.com",
     // Live feeds bind a signed-in Chrome account.
     browser: {
@@ -3147,6 +3018,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
           "Catch-up reached the end of what LinkedIn exposes, so earlier changes at this conversation or notification position may be missing.",
       },
       { key: "message", label: "Direct Message" },
+      { key: "connection", label: "Connection" },
       { key: "post", label: "Post" },
       { key: "comment", label: "Comment" },
       { key: "job_posting", label: "Job Posting" },
@@ -3223,6 +3095,36 @@ export default class LinkedInConnector extends ConnectorRuntime<
                 },
                 counterpart_slug: { type: "string" },
                 counterpart_name: { type: "string" },
+              },
+            },
+          },
+        },
+      },
+      connections: {
+        sync: (ctx) => syncLinkedInConnections(ctx),
+        key: "connections",
+        name: "Connections",
+        description:
+          "Store your 1st-degree connections, with their current headline and the date you connected, on each person. Leave the feed without a schedule and trigger it when you need a fresh list. Each pass reads the whole connection list without opening any profile, 100 people at a time. A changed headline, name or profile link is stored as a new version of that connection and the earlier version is kept, so comparing them shows who may have changed jobs; unchanged connections store nothing. Headlines are written by each person, so they may be out of date or name no employer. Removed connections stay stored.",
+        eventKinds: {
+          connection: {
+            description: "A 1st-degree LinkedIn connection",
+            attributions: LINKEDIN_CONNECTION_ATTRIBUTIONS,
+            metadataSchema: {
+              type: "object",
+              properties: {
+                member_id: { type: "string" },
+                slug: { type: "string" },
+                profile_url: { type: "string" },
+                headline: {
+                  type: "string",
+                  description: "The headline the person shows; empty when they show none.",
+                },
+                connected_at: {
+                  type: "string",
+                  format: "date-time",
+                  description: "When you connected.",
+                },
               },
             },
           },
@@ -4260,23 +4162,9 @@ export default class LinkedInConnector extends ConnectorRuntime<
   private async syncFeed(
     ctx: SyncContext<LinkedInCheckpoint, LinkedInConfig>
   ): Promise<SyncResult> {
-    const page = await this.collectFeed(ctx);
+    const page = await this.syncLive(ctx);
     await ctx.commit(page.events, page.checkpoint);
     return { status: "complete", metadata: page.metadata };
-  }
-
-  private async collectFeed(
-    ctx: SyncContext<LinkedInCheckpoint, LinkedInConfig>
-  ): Promise<LinkedInSyncPage> {
-    const feedKey = ctx.feedKey;
-    if (
-      feedKey === "home_feed" ||
-      feedKey === "company_updates" ||
-      feedKey === "jobs"
-    ) {
-      return this.syncLive(ctx);
-    }
-    throw new Error(`Unknown LinkedIn feed: ${feedKey}`);
   }
 
   // ── Live scrape dispatch ─────────────────────────────────────
@@ -4363,15 +4251,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
       );
     }
 
-    const resolvedRows = await resolveHomeFeedPostUrls(rows);
-    const unresolvedShortUrlCount =
-      unresolvedHomeFeedShortUrlCount(resolvedRows);
-    if (unresolvedShortUrlCount > 0) {
-      throw new Error(
-        `LinkedIn could not resolve ${unresolvedShortUrlCount} copied post short URL${unresolvedShortUrlCount === 1 ? "" : "s"} to a durable identity. No home-feed events were persisted.`
-      );
-    }
-    const unresolvedPosts = unresolvedHomeFeedPostRows(resolvedRows);
+    const unresolvedPosts = unresolvedHomeFeedPostRows(rows);
     if (unresolvedPosts.length > 0) {
       const count = unresolvedPosts.length;
       // The row id alone (no post text) is enough to spot a LinkedIn markup change.
@@ -4380,11 +4260,11 @@ export default class LinkedInConnector extends ConnectorRuntime<
       );
     }
 
-    const commentCoverage = summarizeHomeFeedCommentCoverage(resolvedRows);
+    const commentCoverage = summarizeHomeFeedCommentCoverage(rows);
 
     // Stamp the connection's engager setting on every event so the engager,
     // commenter, and replied-to rules can gate person creation on it.
-    const events = buildHomeFeedEvents(resolvedRows, new Date()).map(
+    const events = buildHomeFeedEvents(rows, new Date()).map(
       (event) => ({
         ...event,
         metadata: {
@@ -4403,7 +4283,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
     // older extension can't produce it, so identity degrades to name-only.
     // Surface it in metadata (rather than failing) so a stale extension is
     // observable — events still flow, just without slugs.
-    const objectAllSupported = homeFeedObjectAllSupported(resolvedRows);
+    const objectAllSupported = homeFeedObjectAllSupported(rows);
 
     return {
       events,
@@ -4451,11 +4331,12 @@ export default class LinkedInConnector extends ConnectorRuntime<
         responseTimeoutMs: 8000,
       },
       parseResponse: parseCompanyUpdates,
-      checkAuth: (currentUrl) =>
-        !currentUrl.includes("/login") && !currentUrl.includes("/authwall"),
+      checkAuth: (currentUrl) => !isLinkedInAuthWall(currentUrl),
     });
 
-    const posts = filterPostsSinceCheckpoint(result.items, checkpoint);
+    const posts = filterPostsSinceCheckpoint(result.items, checkpoint).sort(
+      (a, b) => b.publishedAt.getTime() - a.publishedAt.getTime()
+    );
     const events: EventEnvelope[] = posts.map((post) => ({
       origin_id: `li_post_${post.id}`,
       payload_text: post.text,
@@ -4484,10 +4365,6 @@ export default class LinkedInConnector extends ConnectorRuntime<
         shares: post.shares,
       },
     }));
-    events.sort(
-      (a, b) =>
-        new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime()
-    );
 
     return {
       events,
@@ -4530,8 +4407,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
         responseTimeoutMs: 8000,
       },
       parseResponse: parseJobListings,
-      checkAuth: (currentUrl) =>
-        !currentUrl.includes("/login") && !currentUrl.includes("/authwall"),
+      checkAuth: (currentUrl) => !isLinkedInAuthWall(currentUrl),
     });
 
     const seenIds = new Set<string>();
