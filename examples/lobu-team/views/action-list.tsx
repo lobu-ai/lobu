@@ -2920,7 +2920,7 @@ WHERE id=${c.origin} AND entity_type='task' AND deleted_at IS NULL LIMIT 1`
         ? "Blocked"
         : jobLabel(task);
   const showButtons =
-    !pending && (underway(task) || ["decision", "paused"].includes(c.phase));
+    underway(task) || (!pending && ["decision", "paused"].includes(c.phase));
   const labels = { retry: "Retry", stop: "Stop work", accept: "Accept result" };
   const reply = heldBy(m);
   const metaLine = (

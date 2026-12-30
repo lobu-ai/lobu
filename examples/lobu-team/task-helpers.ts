@@ -455,6 +455,50 @@ async function offerWriter(
 const responded = ({ home_response, home_cycle_at }: JobMetadata) =>
   home_response?.checkpoint === home_cycle_at ? home_response : undefined;
 
+/**
+ * The field only names a choice: apps can edit it too. Only a server-written
+ * receipt of a signed-in person's click on Home authorizes the decision.
+ * A receipt from before this checkpoint cannot be replayed against later work.
+ * As in `work-reconciler`, a personal token calling the web route over REST
+ * cannot be told apart from Web.
+ */
+async function verifiedChoice(
+  client: TaskReviewClient,
+  job: Job
+): Promise<string | undefined> {
+  const {
+    home_choice: choice,
+    home_cycle: cycle,
+    home_cycle_at,
+  } = job.metadata;
+  if (
+    !choice ||
+    choice === cycle.acted ||
+    !/^(accept|retry|stop)\/[^/]+$/.test(choice)
+  )
+    return undefined;
+  const outcomes = ["applied", "pending_approval"]
+    .map((outcome) => {
+      const path = `metadata->'interaction'->'result'->'${outcome}'`;
+      return `(${path}->>'entity_id'='${Number(job.id)}'
+        AND ${path}->'fields'->>'home_choice'='${choice.replaceAll("'", "''")}')`;
+    })
+    .join(" OR ");
+  const [receipt] = await client.query(
+    `SELECT id FROM events
+     WHERE semantic_type='audit' AND origin_type='view_interaction'
+       AND entity_ids @> ARRAY[${Number(job.id)}]::bigint[]
+       AND client_id IS NULL AND created_by IS NOT NULL
+       AND created_at >= '${iso(home_cycle_at)}'::timestamptz
+       AND metadata->'interaction'->>'surface'='web'
+       AND metadata->'interaction'->>'view'='action-list'
+       AND metadata->'interaction'->>'action'='decideWork'
+       AND (${outcomes})
+     ORDER BY id DESC LIMIT 1`
+  );
+  return receipt ? choice : undefined;
+}
+
 /** An answer an app saved on the subtask itself, after claiming it. */
 async function savedAnswer(
   client: TaskReviewClient,
@@ -507,10 +551,12 @@ async function advance(
   const state = jobState(job);
   if (state === "invalid" || state === "closed" || state === "edited")
     return state;
-  const choice = meta.home_choice;
-  const command =
-    choice && choice !== cycle.acted ? choice.split("/")[0] : undefined;
-  const acted = command ? { acted: choice } : {};
+  const choice = await verifiedChoice(client, job);
+  const command = choice?.split("/")[0];
+  // An ignored choice counts as handled too, or Home would show it as queued
+  // forever and hide the buttons a person needs to decide.
+  const handled = !!meta.home_choice && meta.home_choice !== cycle.acted;
+  const acted = handled ? { acted: meta.home_choice } : {};
   let next: Cycle | null = null;
   if (state === "obsolete" || command === "stop") {
     next = {
@@ -530,7 +576,7 @@ async function advance(
     // The draft is finished either way, so a blocked parent does not matter.
     next = { ...cycle, ...acted, phase: "done", reason: "Accepted on Home" };
   } else if (state === "blocked") {
-    if (cycle.reason === BLOCKED_REASON && !command) return state;
+    if (cycle.reason === BLOCKED_REASON && !handled) return state;
     next = {
       ...cycle,
       ...acted,
@@ -548,7 +594,8 @@ async function advance(
         retries: 0,
         reason: "Resumed",
       };
-    } else return cycle.phase;
+    } else if (handled && !command) next = { ...cycle, ...acted };
+    else return cycle.phase;
   } else {
     const claimed =
       responded(meta)?.action === "claim" &&
@@ -579,7 +626,7 @@ async function advance(
             };
     }
   }
-  await saveJob(client, job, next, options);
+  await saveJob(client, job, { ...next, ...acted }, options);
   return next.phase;
 }
 

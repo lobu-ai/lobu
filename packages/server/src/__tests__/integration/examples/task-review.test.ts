@@ -21,9 +21,10 @@ import {
   createTestAccessToken,
   createTestOAuthClient,
   createTestPAT,
+  createTestSession,
   seedOwnerContext,
 } from "../../setup/test-fixtures";
-import { mcpToolsCall } from "../../setup/test-helpers";
+import { mcpToolsCall, post } from "../../setup/test-helpers";
 import { useViewValidator } from "../../setup/view-validator";
 
 const TEST_ENV = {
@@ -135,6 +136,33 @@ async function setup() {
     };
     return {
       clientId,
+      async edit(entity_id: number, metadata: Record<string, unknown>) {
+        const result = await mcpToolsCall(
+          "run_sdk",
+          {
+            title: "Edit the synthetic helper",
+            script: `export default async (_ctx, client) => client.entities.update(${JSON.stringify({ entity_id, metadata })});`,
+          },
+          { token, orgSlug }
+        );
+        expect(result.success, JSON.stringify(result)).toBe(true);
+        expect(result.return_value).not.toMatchObject({ approval_queued: true });
+      },
+      async choose(entity_id: number, home_choice: string) {
+        const result = await mcpToolsCall(
+          "invoke_view_action",
+          {
+            view: "action-list",
+            action: "decideWork",
+            value: { entity_id, set: { home_choice } },
+            interaction_id: `app-${crypto.randomUUID()}`,
+          },
+          { token, orgSlug }
+        );
+        expect(result).toMatchObject({
+          applied: { entity_id, fields: { home_choice } },
+        });
+      },
       /** Read the due window, judge it, and let the reaction finish the run. */
       async run(
         judge: (
@@ -222,6 +250,24 @@ async function setup() {
     );
   /** Make a run due by touching a task that has no helper. */
   const nudge = () => createTask(`Import ${crypto.randomUUID()}`);
+  const choose = async (entity_id: number, home_choice: string) => {
+    await sdk.views.set({ source_code: viewSource });
+    const result = await post(
+      `/api/${orgSlug}/views/action-list/actions/decideWork`,
+      {
+        body: {
+          value: { entity_id, set: { home_choice } },
+          interaction_id: `web-${crypto.randomUUID()}`,
+        },
+        cookie: (await createTestSession(user.id)).cookieHeader,
+      }
+    );
+    const body = await result.json();
+    expect(result.status, JSON.stringify(body)).toBe(200);
+    expect(body).toMatchObject({
+      applied: { entity_id, fields: { home_choice } },
+    });
+  };
   return {
     sql,
     sdk,
@@ -234,6 +280,7 @@ async function setup() {
     helpers,
     edits,
     nudge,
+    choose,
   };
 }
 
@@ -357,6 +404,14 @@ describe("lobu-team task review", () => {
     expect(render()).toContain(">Retry</button>");
     job.metadata.home_cycle.phase = "paused";
     expect(render()).toContain(">Retry</button>");
+
+    // A queued choice hides the decision, but running work can still be stopped.
+    job.metadata.home_choice = "accept/synthetic-choice";
+    expect(render()).not.toContain("Stop work");
+    Object.assign(job.metadata, { status: base.status });
+    job.metadata.home_cycle.phase = "review";
+    expect(render()).toContain("Stop work");
+    Object.assign(job.metadata, { status: "blocked", home_choice: undefined });
 
     job.metadata.home_cycle.phase = "decision";
     for (const state of [
@@ -500,10 +555,7 @@ describe("lobu-team task review", () => {
     const [obsolete] = await f.helpers(moved);
     expect([stopped, obsolete]).toEqual([expect.any(Number), expect.any(Number)]);
 
-    await f.sdk.entities.update({
-      entity_id: stopped!,
-      metadata: { home_choice: "stop/synthetic-choice" },
-    });
+    await f.choose(stopped!, "stop/synthetic-choice");
     await f.sdk.entities.update({
       entity_id: moved,
       metadata: { status: "done" },
@@ -544,12 +596,100 @@ describe("lobu-team task review", () => {
       to_entity_id: f.parent,
       relationship_type_slug: "blocks",
     });
-    await f.sdk.entities.update({
-      entity_id: f.job,
-      metadata: { home_choice: "accept/synthetic-choice" },
-    });
+    await f.choose(f.job, "accept/synthetic-choice");
     await f.beta.run(() => ({}));
     expect(await f.state()).toMatchObject({ status: "done", phase: "done" });
+  });
+
+  it.each([
+    ["accept", "OAuth"],
+    ["stop", "OAuth"],
+    ["retry", "OAuth"],
+    ["accept", "PAT"],
+    ["stop", "PAT"],
+    ["retry", "PAT"],
+  ])(
+    "ignores an app's %s choice through %s without a web receipt",
+    async (action, login) => {
+      const f = await withDraft();
+      await f.beta.run(respond("decision", REVIEW_NOTE));
+      const before = await f.state();
+      expect(before).toMatchObject({ status: "blocked", phase: "decision" });
+      const app = login === "OAuth"
+        ? f.alpha
+        : await f.connectWithToken("Synthetic token app");
+      const choice = `${action}/synthetic-app-choice`;
+
+      await app.edit(f.job, { home_choice: choice });
+      expect((await f.task(f.job)).metadata.home_choice).toBe(choice);
+      await app.run(() => ({}));
+      // Handled without effect, so Home offers the buttons again.
+      expect(await f.state()).toEqual({ ...before, acted: choice });
+
+      const clicked = `${choice}-again`;
+      await f.sdk.views.set({ source_code: viewSource });
+      await app.choose(f.job, clicked);
+      await f.nudge();
+      await app.run(() => ({}));
+      expect(await f.state()).toEqual({ ...before, acted: clicked });
+
+      await f.choose(f.job, "accept/synthetic-person-choice");
+      await app.run(() => ({}));
+      expect(await f.state()).toMatchObject({ status: "done", phase: "done" });
+    }
+  );
+
+  it("does not transfer a web receipt to another helper or a different choice", async () => {
+    const f = await withDraft();
+    await f.beta.run(respond("decision", REVIEW_NOTE));
+    const before = await f.state();
+    const other = await f.createTask("Another piece of work");
+    await f.choose(other, "accept/synthetic-choice");
+    await f.alpha.edit(f.job, { home_choice: "accept/synthetic-choice" });
+    await f.alpha.run(() => ({}));
+    expect(await f.state()).toEqual({ ...before, acted: "accept/synthetic-choice" });
+
+    await f.choose(f.job, "retry/synthetic-choice");
+    await f.alpha.edit(f.job, { home_choice: "accept/synthetic-swap" });
+    await f.alpha.run(() => ({}));
+    expect(await f.state()).toEqual({ ...before, acted: "accept/synthetic-swap" });
+  });
+
+  it("resumes only from a current web receipt and applies it once", async () => {
+    const f = await withDraft();
+    // A choice made for an earlier checkpoint cannot decide a later draft.
+    await f.choose(f.job, "retry/synthetic-old-choice");
+    await f.beta.run(respond("decision", REVIEW_NOTE));
+    const before = await f.state();
+    expect(before).toMatchObject({
+      phase: "decision",
+      acted: "retry/synthetic-old-choice",
+    });
+    await f.nudge();
+    await f.alpha.run(() => ({}));
+    expect(await f.state()).toEqual(before);
+
+    await f.choose(f.job, "retry/synthetic-new-choice");
+    await f.alpha.run(() => ({}));
+    expect(await f.state()).toMatchObject({
+      status: "in_progress",
+      phase: "revise",
+      acted: "retry/synthetic-new-choice",
+    });
+    await f.alpha.run(respond("rewrite", `${DRAFT} The second page has 500 rows.`));
+    await f.beta.run(respond("decision", REVIEW_NOTE));
+    const later = await f.state();
+    expect(later.phase).toBe("decision");
+    await f.nudge();
+    await f.alpha.run(() => ({}));
+    expect(await f.state()).toEqual(later);
+
+    for (const replay of ["old", "new"]) {
+      const acted = `retry/synthetic-${replay}-choice`;
+      await f.alpha.edit(f.job, { home_choice: acted });
+      await f.alpha.run(() => ({}));
+      expect(await f.state()).toEqual({ ...later, acted });
+    }
   });
 
   it("pauses a helper subtask while its task is blocked, then resumes it", async () => {
