@@ -123,11 +123,12 @@ const STOPWORDS = new Set([
 ]);
 function matchesQueryTokens(query: string, ...fields: Array<string | null | undefined>): boolean {
   const tokens = query
+    .normalize('NFC')
     .toLowerCase()
-    .split(/[^a-z0-9.]+/)
+    .split(/[^\p{L}\p{M}\p{N}.]+/u)
     .filter((t) => t.length >= 3 && !STOPWORDS.has(t));
   if (tokens.length === 0) return false;
-  const hay = fields.filter((f): f is string => typeof f === 'string').map((f) => f.toLowerCase());
+  const hay = fields.filter((f): f is string => typeof f === 'string').map((f) => f.normalize('NFC').toLowerCase());
   return tokens.some((t) => hay.some((f) => f.includes(t)));
 }
 

@@ -16,8 +16,9 @@ import {
 } from "@lobu/core";
 import type { IMessageQueue } from "../infrastructure/queue/index.js";
 import { TERMINAL_DELIVERY_SEND_OPTS } from "../infrastructure/queue/index.js";
-import type { CoreServices, PlatformAdapter } from "../platform.js";
+import type { CoreServices, FileDelivery, PlatformAdapter } from "../platform.js";
 import type { ResponseRenderer } from "../platform/response-renderer.js";
+import { isHeadlessSource } from "../automation-run-session.js";
 import {
   buildMessagePayload,
   resolveAgentOptions,
@@ -174,6 +175,35 @@ export class ApiPlatform implements PlatformAdapter {
           err
         );
       });
+  }
+
+  /**
+   * The API client never sees an uploaded file unless it is told: unlike a chat
+   * platform, uploading here only stores the file behind a signed link.
+   *
+   * The upload call waits until this is published, so the notice leaves before
+   * the agent can finish its turn. Queued like a card, a row that a non-owning
+   * pod claims is retried a second later, and `complete` could overtake it: the
+   * client would close its stream without the file. If no pod with the client's
+   * connection could be told, the upload fails rather than report a delivery.
+   * A headless turn has no client to miss it.
+   */
+  async notifyFileDelivered(delivery: FileDelivery): Promise<void> {
+    if (!this.services) throw new Error("API platform is not initialized");
+    const sseManager = this.services.getSseManager();
+    const published = await sseManager.broadcast(delivery.conversationId, "file-uploaded", {
+      ...delivery.file,
+      platform: this.name,
+      messageId: delivery.messageId,
+      timestamp: Date.now(),
+    });
+    if (
+      !published &&
+      !sseManager.hasActiveConnection(delivery.conversationId) &&
+      !isHeadlessSource(delivery.source)
+    ) {
+      throw new Error("The file was stored, but its client could not be notified");
+    }
   }
 
   /**

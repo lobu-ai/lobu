@@ -169,8 +169,12 @@ export interface ToolContext {
   sourceContext: ToolSourceContext | null;
   /** `x-lobu-apply-id` when this call belongs to a `lobu apply` run (REST proxy only). */
   applyId?: string | null;
-  /** Server-only seed shared by browser operations within one SDK invocation. */
-  sdkBrowserInvocation?: { nonce: string; title: string };
+  /**
+   * The SDK script call this context runs in. `title` is the caller's own
+   * heading for it, empty when it gave none; `nonce` groups the call's browser
+   * operations under one owner.
+   */
+  sdkInvocation?: { nonce: string; title: string };
   /** Persistent MCP session id driving this call; null off the MCP transport. */
   mcpSessionId?: string | null;
   /**

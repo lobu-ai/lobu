@@ -17,6 +17,15 @@ const fixtures = [
   ["no_permission", "provider_permission", false],
   ["restricted_action", "provider_permission", false],
   ["ratelimited", "provider_rate_limited", true],
+  // A message Slack refuses on its content is a permanent rejection: retrying
+  // the same bytes can never succeed, and the old mapping hid the reason
+  // behind delivery_unknown.
+  ["msg_too_long", "provider_rejected", false],
+  ["invalid_blocks", "provider_rejected", false],
+  ["invalid_arguments", "provider_rejected", false],
+  ["no_text", "provider_rejected", false],
+  ["msg_blocks_too_long", "provider_rejected", false],
+  ["too_many_blocks", "provider_rejected", false],
   ["unknown_error", "delivery_unknown", true],
 ] as const;
 

@@ -971,8 +971,37 @@ export async function deleteAuthProfile(
       WHERE organization_id = ${organizationId}
         AND name LIKE ${`auth-profile/${deleted.id}/%`}
     `;
+    if (deleted.account_id) await clearUnusedConnectorTokens(tx, organizationId, deleted.account_id);
     return deleted;
   });
+}
+
+/**
+ * Drop a connector sign-in's tokens once no profile uses it.
+ *
+ * The row stays. A live connection still pointing at it is what makes the
+ * connect callback refuse a link issued before the removal, and deleting the
+ * row would null that pointer. An `account` row without the
+ * `lobu-connector:<organization>:` prefix may be how a person signs in to
+ * Lobu, so it is never touched.
+ */
+async function clearUnusedConnectorTokens(
+  tx: DbClient,
+  organizationId: string,
+  accountId: string
+): Promise<void> {
+  // Lock first, look second: a refresh in progress commits its new tokens
+  // before this returns, and of two profiles removed together the later one
+  // sees the other gone. Accounts lock last here, as in every other writer.
+  await tx`SELECT id FROM account WHERE id = ${accountId} FOR UPDATE`;
+  await tx`
+    UPDATE account
+    SET "accessToken" = NULL, "refreshToken" = NULL, "idToken" = NULL,
+        "accessTokenExpiresAt" = NULL, "refreshTokenExpiresAt" = NULL, "updatedAt" = NOW()
+    WHERE id = ${accountId}
+      AND starts_with("accountId", ${`lobu-connector:${organizationId}:`})
+      AND NOT EXISTS (SELECT 1 FROM auth_profiles WHERE account_id = ${accountId})
+  `;
 }
 
 export async function getPrimaryAuthProfileForKind(params: {

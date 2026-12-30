@@ -16,6 +16,7 @@ import {
   validateDeviceConnectorManifests,
   type DeviceConnectorManifest,
 } from '../../worker-api/device-manifests';
+import { withoutWaitingForAutowireLock } from '../setup/autowire-lock';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import {
   createTestConnection,
@@ -2311,6 +2312,30 @@ describe('device connector manifests', () => {
     expect(artifact.compiled_code_hash).toBe(
       deviceManifestHash(v2Manifest as DeviceConnectorManifest)
     );
+  });
+
+  it('lets a settled device check in and claim work while its connector lock is held', async () => {
+    const { userId, orgId, workerId } = await seedDeviceOwner('chrome-extension');
+    const chromeManifest = chromeConnectorManifest();
+    const checkIn = () =>
+      poll(workerId, [chromeManifest], 'chrome-extension', {
+        [CHROME_MANIFEST_CAPABILITY]: true,
+      });
+    expect((await checkIn()).status).toBe(200);
+    await settleRunsAndFeeds(orgId);
+    const rows = await readChromeConnectorRows(orgId);
+    const messagesFeed = rows.feeds.find((feed) => feed.feed_key === 'messages');
+    const runId = await insertPendingManifestRun({
+      orgId,
+      connectionId: Number(rows.connections[0].id),
+      feedId: Number(messagesFeed!.id),
+      manifest: chromeManifest as DeviceConnectorManifest,
+    });
+
+    const response = await withoutWaitingForAutowireLock(userId, CHROME_MANIFEST_KEY, checkIn);
+
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as { run_id?: number }).run_id).toBe(runId);
   });
 
   it('fails claim authorization closed when under-lock reconciliation fails', async () => {

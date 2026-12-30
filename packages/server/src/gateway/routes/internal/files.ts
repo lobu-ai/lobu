@@ -2,16 +2,20 @@
 
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
-import {
-	createLogger,
-} from "@lobu/core";
-import { Hono } from "hono";
+import { createLogger, type WorkerTokenData } from "@lobu/core";
+import { TURN_INPUT_RUN_HEADER } from "@lobu/core/agent-tooling";
+import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import {
+  agentTurnIdentityFromClaims,
+  resolveTurnInitiatingInput,
+  withTurnInputRun,
+} from "../../../tools/turn-write-idempotency.js";
 import {
   type ArtifactStore,
   MAX_ARTIFACT_BYTES,
 } from "../../files/artifact-store.js";
-import type { PlatformRegistry } from "../../platform.js";
+import type { FileDelivery, PlatformRegistry } from "../../platform.js";
 import type { IFileHandler } from "../../platform/file-handler.js";
 import { errorResponse, getVerifiedWorker } from "../shared/helpers.js";
 import { authenticateWorker } from "./middleware.js";
@@ -71,6 +75,31 @@ async function resolveFileHandler(
       teamId: options.teamId,
     }) ?? null
   );
+}
+
+/** Report a stored file to the verified input this call answers, including steering. */
+async function notifyFileDelivered(
+  c: Context,
+  platformRegistry: PlatformRegistry,
+  worker: WorkerTokenData,
+  file: FileDelivery["file"]
+): Promise<void> {
+  if (!worker.platform) return;
+  const platform = platformRegistry.get(worker.platform);
+  if (!platform?.notifyFileDelivered) return;
+  const turn = withTurnInputRun(
+    agentTurnIdentityFromClaims(worker),
+    c.req.header(TURN_INPUT_RUN_HEADER)
+  );
+  const messageId = turn
+    ? (await resolveTurnInitiatingInput(turn)).messageId
+    : worker.messageId;
+  await platform.notifyFileDelivered({
+    conversationId: worker.conversationId,
+    source: worker.source,
+    messageId,
+    file,
+  });
 }
 
 /**
@@ -211,15 +240,16 @@ export function createFileRoutes(
             logger.info(`Published artifact fallback: ${artifact.artifactId}`);
           }
 
-          return c.json({
-            success: true,
+          const delivered = {
             fileId: result.fileId,
             permalink: result.permalink,
             name: result.name,
             size: result.size,
-            delivery: result.delivery || "platform-upload",
+            delivery: result.delivery || ("platform-upload" as const),
             artifactId: result.artifactId,
-          });
+          };
+          await notifyFileDelivered(c, platformRegistry, worker, delivered);
+          return c.json({ success: true, ...delivered });
         }
       );
     } catch (error) {
@@ -318,7 +348,7 @@ export function createFileRoutes(
           contentType: entry.type || "application/octet-stream",
           publicGatewayUrl,
         });
-        return {
+        const delivered = {
           fileId: artifact.artifactId,
           permalink: artifact.downloadUrl,
           name: artifact.filename,
@@ -326,6 +356,8 @@ export function createFileRoutes(
           delivery: "artifact-url" as const,
           artifactId: artifact.artifactId,
         };
+        await notifyFileDelivered(c, platformRegistry, worker, delivered);
+        return delivered;
       });
 
       const uploadResults = await Promise.allSettled(uploadPromises);

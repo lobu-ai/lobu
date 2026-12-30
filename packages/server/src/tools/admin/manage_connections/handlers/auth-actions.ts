@@ -48,6 +48,7 @@ export async function handleReauthenticate(
       c.connector_key,
       c.auth_profile_id,
       c.created_by AS connection_created_by,
+      c.device_worker_id,
       ap.profile_kind,
       ap.status AS auth_profile_status
     FROM connections c
@@ -68,6 +69,7 @@ export async function handleReauthenticate(
     connector_key: string;
     auth_profile_id: number | null;
     connection_created_by: string | null;
+    device_worker_id: string | null;
     profile_kind: string | null;
     auth_profile_status: string | null;
   };
@@ -163,6 +165,7 @@ export async function handleReauthenticate(
     connectorKey: row.connector_key,
     authProfileId: row.auth_profile_id,
     createdByUserId: ctx.userId,
+    deviceWorkerId: row.device_worker_id,
   });
 
   return {

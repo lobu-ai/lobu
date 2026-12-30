@@ -2,6 +2,7 @@ import type { Options, ValidateFunction } from 'ajv';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { createAjv, formatAjvError } from '@lobu/core/ajv';
+import { TARGET_FIELD } from '../authz/policy-conditions';
 import { expectedShapeHint } from './input-shape-hint';
 import type { OperationDescriptor } from './types';
 import { getErrorMessage } from '@lobu/core';
@@ -37,6 +38,8 @@ export function validateOperationInput(
   operation: OperationDescriptor,
   input: Record<string, unknown>
 ): string | null {
+  // Policy rules read this key as what Lobu looked up, so no caller may supply it.
+  if (Object.hasOwn(input, TARGET_FIELD)) return `"${TARGET_FIELD}" is set by Lobu and can't be part of the input`;
   const schema = operation.input_schema;
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return null;
 

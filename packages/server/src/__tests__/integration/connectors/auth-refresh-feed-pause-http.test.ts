@@ -12,7 +12,7 @@ import { createAuthProfile, type AuthProfileKind } from '../../../utils/auth-pro
 import { createConnectToken } from '../../../utils/connect-tokens';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestPAT, createTestSession, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestOrganization, createTestPAT, createTestSession, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
 
 const KEY = 'synthetic.auth-refresh';
 const WORKER = 'synthetic-auth-refresh-worker';
@@ -536,11 +536,19 @@ describe('a device signs in the connector it runs, over HTTP', () => {
   const deviceToken = (userId: string, organizationId: string) =>
     createTestPAT(userId, organizationId, { scope: 'device_worker:run' });
 
-  /** A personal workspace whose owner connects a connector that runs on their device and asks for a code. */
-  async function connectOnDevice() {
+  /** A workspace whose owner connects a connector that runs on their device and asks for a code. */
+  async function connectOnDevice(workspace: 'personal' | 'team' = 'personal') {
     const sql = getTestDb();
     const user = await createTestUser({ email: 'device-owner@test.example.com' });
-    const { organizationId, slug } = await ensurePersonalOrganization(user);
+    const personal = await ensurePersonalOrganization(user);
+    let organizationId = personal.organizationId;
+    let slug: string = personal.slug;
+    if (workspace === 'team') {
+      const team = await createTestOrganization({ name: 'Device sign-in team' });
+      await addUserToOrganization(user.id, team.id, 'owner');
+      organizationId = team.id;
+      slug = team.slug;
+    }
     const token = await deviceToken(user.id, organizationId);
     const client = deviceClient(token);
     expect((await client.poll(1)).run_id).toBeUndefined();
@@ -579,7 +587,7 @@ describe('a device signs in the connector it runs, over HTTP', () => {
       run: (await sql`SELECT status, claimed_by, auth_signal, checkpoint, error_message FROM runs WHERE id = ${runId}`)[0],
       profile: (await sql`SELECT status, auth_data FROM auth_profiles WHERE id = ${run.auth_profile_id}`)[0],
     });
-    return { user, organizationId, token, client, runId, cookieHeader, sendCode, state };
+    return { user, organizationId, token, client, manage, runId, cookieHeader, sendCode, state };
   }
 
   /** Each endpoint's answer to one caller, none of which may give the code away. */
@@ -598,8 +606,8 @@ describe('a device signs in the connector it runs, over HTTP', () => {
     return answers;
   }
 
-  it('claims the sign-in, shows its prompt, reads the code and stores the credentials', async () => {
-    const s = await connectOnDevice();
+  it.each(['personal', 'team'] as const)('claims the sign-in, shows its prompt, reads the code and stores the credentials in a %s workspace', async (workspace) => {
+    const s = await connectOnDevice(workspace);
     const job = await s.client.poll(1);
     expect(job).toMatchObject({ run_id: s.runId, run_type: 'auth' });
     await s.sendCode();
@@ -688,6 +696,31 @@ describe('a device signs in the connector it runs, over HTTP', () => {
     const colleagueDevice = deviceClient(await deviceToken(colleague.id, s.organizationId), 'colleague-device');
     expect((await colleagueDevice.poll(1)).run_id).toBeUndefined();
     expect(await s.client.poll(1)).toMatchObject({ run_id: s.runId });
+  });
+
+  it('gives a repeated sign-in to the device of the connection only', async () => {
+    const s = await connectOnDevice('team');
+    const sql = getTestDb();
+    await sql`UPDATE runs SET status = 'timeout', completed_at = now() WHERE id = ${s.runId}`;
+    const [connection] = await sql`SELECT id FROM connections WHERE organization_id = ${s.organizationId}`;
+    const started = await s.manage({ action: 'reauthenticate', connection_id: Number(connection.id) });
+    expect(started.auth_run_id).not.toBe(s.runId);
+
+    // The same person's other device, which could run the connector too.
+    expect((await deviceClient(s.token, 'other-device').poll(1)).run_id).toBeUndefined();
+    expect(await s.client.poll(1)).toMatchObject({ run_id: started.auth_run_id, run_type: 'auth' });
+  });
+
+  it('leaves the sign-in to the fleet when the device only lends its browser', async () => {
+    const s = await connectOnDevice();
+    const sql = getTestDb();
+    await sql`UPDATE device_workers SET platform = 'chrome-extension' WHERE worker_id = ${DEVICE}`;
+    await sql`UPDATE connector_definitions SET required_capability = NULL WHERE key = ${KEY}`;
+    const extension = new WorkerClient({ apiUrl: baseUrl, workerId: DEVICE, authToken: s.token.token,
+      platform: 'chrome-extension', capabilities: { 'os.shell': true } });
+    expect((await extension.poll(1)).run_id).toBeUndefined();
+    const fleet = new WorkerClient({ apiUrl: baseUrl, workerId: WORKER, authToken: TOKEN, capabilities: {} });
+    expect(await fleet.poll(1)).toMatchObject({ run_id: s.runId, run_type: 'auth' });
   });
 
   it('times out a sign-in that no device of its starter takes', async () => {

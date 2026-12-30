@@ -302,7 +302,7 @@ async function readyWhatsAppTab(
       }
       if (verdict?.state === "logged_out") {
         throw new ActionRefusal(
-          "WhatsApp Web is not signed in on the paired Chrome. Open https://web.whatsapp.com and scan the QR from WhatsApp → Settings → Linked Devices, then retry.",
+          "WhatsApp Web is not signed in on the paired browser. Open https://web.whatsapp.com there and link it from WhatsApp → Settings → Linked Devices, then retry.",
           "AUTH_MISSING"
         );
       }

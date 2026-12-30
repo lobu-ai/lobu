@@ -63,10 +63,29 @@ function hasImageSignature(data: string, mimeType: string): boolean {
   return header.startsWith("RIFF") && header.slice(8, 12) === "WEBP";
 }
 
+const MAX_LISTED_FILES = 5;
+
+/** What to call a file the tool returned. Never its URI, which may be signed. */
+function fileLabel(file: Record<string, unknown>): string {
+  for (const value of [file.title, file.name, file.mimeType]) {
+    const label = typeof value === "string" ? value.trim() : "";
+    if (label) return label.slice(0, 120);
+  }
+  return "unnamed file";
+}
+
+/** One line however many files there are: a Lobu read can link 64 of them. */
+function undeliveredFilesNote(labels: string[]): string {
+  const listed = labels.slice(0, MAX_LISTED_FILES).join(", ");
+  const more = labels.length - MAX_LISTED_FILES;
+  return `Files not delivered, contents unread: ${listed}${more > 0 ? ` and ${more} more` : ""}. Do not infer what they contain.`;
+}
+
 /**
  * Preserve MCP pixels as Pi image blocks. Links alone never become pixels;
  * callers must resolve them through their permission-aware resource reader.
- * Unsupported/malformed/over-budget images produce a visible diagnostic.
+ * Unsupported/malformed/over-budget images produce a visible diagnostic, and so
+ * do files and audio, which have no Pi block.
  */
 export function mcpToolResult(
   content: unknown,
@@ -78,6 +97,7 @@ export function mcpToolResult(
   let count = 0;
   let total = 0;
   let hasImageLink = false;
+  const undelivered: string[] = [];
   const diagnostics = new Set<string>();
   for (const raw of Array.isArray(content) ? content : []) {
     if (!raw || typeof raw !== "object") continue;
@@ -87,7 +107,8 @@ export function mcpToolResult(
       continue;
     }
     if (part.type === "resource_link") {
-      hasImageLink ||= isToolImageMimeType(part.mimeType);
+      if (isToolImageMimeType(part.mimeType)) hasImageLink = true;
+      else undelivered.push(fileLabel(part));
       continue;
     }
     const resource =
@@ -108,8 +129,11 @@ export function mcpToolResult(
         typeof resource.mimeType === "string" &&
         resource.mimeType.startsWith("image/")
       )
-    )
+    ) {
+      if (resource) undelivered.push(fileLabel(resource));
+      else if (part.type === "audio") undelivered.push(fileLabel(part));
       continue;
+    }
     const mimeType = resource ? resource.mimeType : part.mimeType;
     const data = resource ? resource.blob : part.data;
     const size = imageBytes(data);
@@ -149,6 +173,8 @@ export function mcpToolResult(
     diagnostics.add(
       "Image bytes were not supplied. A resource link alone is not a visual observation."
     );
+  if (undelivered.length > 0)
+    diagnostics.add(undeliveredFilesNote(undelivered));
   for (const text of diagnostics) result.content.push({ type: "text", text });
   if (result.content.length === 0)
     result.content.push({ type: "text", text: fallback });

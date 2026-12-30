@@ -25,6 +25,7 @@ import { renderLobuPage } from '../gateway/auth/oauth-templates';
 import { getChatInstanceManager } from '../lobu/gateway';
 import { escapeHtml } from '../utils/html';
 import logger from '../utils/logger';
+import { getWorkspaceRole } from '../utils/organization-access';
 import { joinPublicOrganization } from '../workspace/join-public';
 import { routeFailure } from '../diagnostics';
 
@@ -183,15 +184,6 @@ async function organizationInfo(sql: DbClient, organizationId: string): Promise<
   };
 }
 
-async function memberRole(sql: DbClient, userId: string, organizationId: string): Promise<string | null> {
-  const rows = await sql<{ role: string }>`
-    SELECT role FROM "member"
-    WHERE "userId" = ${userId} AND "organizationId" = ${organizationId}
-    LIMIT 2
-  `;
-  return rows.length === 1 ? rows[0].role : null;
-}
-
 /** The connection that delivered the offer must still be a live chat connection. */
 async function connectionIsLive(sql: DbClient, claim: ChatIdentityLinkClaim): Promise<boolean> {
   const rows = await sql`
@@ -269,7 +261,7 @@ async function redeemChatIdentityLink(token: string, user: SessionUser, join: bo
   if (!claim || !initialKey) return { status: 'invalid' };
   if (!(await signInProvesClaim(sql, user.id, claim))) return { status: 'unproven', claim };
   const org = await organizationInfo(sql, claim.organizationId);
-  let role = await memberRole(sql, user.id, claim.organizationId);
+  let role = await getWorkspaceRole(sql, claim.organizationId, user.id);
   let joined = false;
   if (!role && join && org.isPublic && org.slug) {
     // Membership persists independently of the identity-link transaction below.
@@ -290,7 +282,7 @@ async function redeemChatIdentityLink(token: string, user: SessionUser, join: bo
     const locked = await readChatIdentityLink(token, tx);
     const key = locked ? claimKey(locked) : null;
     if (!locked || !key || locked.organizationId !== claim.organizationId) return { status: 'invalid' };
-    if (!(await memberRole(tx, user.id, locked.organizationId))) {
+    if (!(await getWorkspaceRole(tx, locked.organizationId, user.id))) {
       return { status: 'not_member', organization: org };
     }
     if (!(await connectionIsLive(tx, locked))) return { status: 'invalid' };
@@ -406,7 +398,7 @@ export function createChatIdentityRoutes(overrides: Partial<ChatIdentityRouteDep
     }
     const org = await organizationInfo(sql, claim.organizationId);
     const name = `<strong>${escapeHtml(org.name)}</strong>`;
-    const isMember = Boolean(await memberRole(sql, session.user.id, claim.organizationId));
+    const isMember = Boolean(await getWorkspaceRole(sql, claim.organizationId, session.user.id));
     if (!isMember && !org.isPublic) return c.html(notMemberPage(org, lobuAccount, token), 403);
     const accounts = await accountsList(claim, lobuAccount);
     if (!isMember) {

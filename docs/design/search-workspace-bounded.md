@@ -36,15 +36,17 @@ capped candidate arms, then scores only those candidates:
   picks rows.
 - **Full-text arm.** `search_tsv @@ tsquery` through the global
   `idx_events_search_tsv` GIN, ranked by `ts_rank_cd`, capped at 200.
-- **Substring arm.** `payload_text ILIKE '%q%'` through the global trigram GIN
-  `idx_events_raw_content_trgm`, capped at the newest 200.
+- **Substring arm.** `payload_text ILIKE '%q%'` through the trigram GIN
+  `idx_events_live_org_content_trgm`, capped at the newest 200. That index holds
+  the live rows of each workspace under the workspace's id. The arm falls back
+  to the global `idx_events_raw_content_trgm` while it is absent.
   When few rows are expected to hold the phrase's inner words, the lookup finds
   them through `idx_events_search_tsv` instead and checks the literal text.
   That route misses a phrase a row holds only inside an HTML tag.
   A query of one word that many rows hold checks the newest rows first, and stops
   there once 200 of them hold it. A time-windowed search always uses the lookup.
 
-The arms' indexes have no workspace in the key. The two problems that follow
+The vector and full-text indexes have no workspace in the key. The two problems that follow
 were measured below.
 
 ### 1. Recall quality: the vector arm misses most of the right rows
@@ -268,7 +270,7 @@ without an embedding continue through the chronological list path.
 | `idx_events_live_org_effective_date` | 198MB | (org, effective date, id) where live |
 | database | 39GB | 165GB free on the volume |
 
-Extensions: pgvector 0.8.1, pg_trgm 1.6. `btree_gin` is not installed. The
+Extensions when measured: pgvector 0.8.1, pg_trgm 1.6, no `btree_gin`. The
 server is PostgreSQL 18.1.
 
 ## Options
@@ -330,7 +332,8 @@ benchmark candidate.**
 
 ### Text arms
 
-**T1. `btree_gin` plus two partial composite GIN indexes.** The SQL would be:
+**T1. `btree_gin` plus two partial composite GIN indexes. The trigram one
+shipped as `idx_events_live_org_content_trgm`; see [Workspace trigram index](#workspace-trigram-index).** The proposal was:
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS btree_gin;
@@ -404,7 +407,7 @@ new table and no new column.
    change and goes through confirmation first.
 1c. **Ranking scale (section 4), product decision.** Bound or normalise the
    text term and stop rows without embeddings from using the raw text score.
-2. **Part 2, needs approval.** `CREATE EXTENSION btree_gin` plus the two partial
+2. **Part 2, trigram index shipped, tsv index not built.** `CREATE EXTENSION btree_gin` plus the two partial
    composite GIN indexes (T1). They are built concurrently, benchmarked against
    the plan shapes below, and dropped if the win is under 30%. The global text
    indexes stay until Part 2 is proven.
@@ -435,8 +438,9 @@ the next levers if the 6s budget is threatened again as the corpus grows.
   that drops an `indisvalid = false` leftover before
   `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, and a `HEAL_MIGRATIONS` entry in
   `invalid-index-heal-migration.test.ts`.
-- **Extension.** `CREATE EXTENSION IF NOT EXISTS btree_gin` goes in its own
-  transactional migration first. The operator image already ships contrib.
+- **Extension.** `CREATE EXTENSION IF NOT EXISTS btree_gin` can share the
+  index's `transaction:false` file, because its statements run one at a time and
+  a retry skips it. The operator image already ships contrib.
 - **Order.**
   1. Merge the tsv index first and measure it.
   2. Then the trigram index, which is the larger build.
@@ -444,10 +448,40 @@ the next levers if the 6s budget is threatened again as the corpus grows.
      rollout.
 - **Query change.** None should be needed: the arms already filter
   `organization_id = $org AND superseded_by IS NULL`. If the planner still
-  prefers the BitmapAnd, change the direct arm's predicate shape. Never use a
-  planner hint.
+  prefers the BitmapAnd, change the direct arm's predicate shape. The shipped
+  trigram index needed no such change. The substring arm does set three planner
+  costs, so that it can check rows in parallel.
 - **Rollback.** `DROP INDEX CONCURRENTLY` on both indexes, then
   `DROP EXTENSION btree_gin`. Nothing reads them by name.
+
+### Workspace trigram index
+
+Measured on synthetic data: 2.4M events, 1.44M live, 576k of them in the
+largest workspace, PostgreSQL 18 on four shared cores. Milliseconds for the
+substring statement alone, without its 1.2s limit:
+
+| phrase | global index | workspace index | with parallel workers | 4 at once, without / with workers |
+|---|---|---|---|---|
+| "pricing plans" | 1704 | 465 | 255 | 472 / 521 |
+| "support team" (no match) | 2076 | 522 | 256 | 525 / 557 |
+| "open source" | 4776 | 1150 | 497 | 1167 / 1209 |
+| "error code" | 6056 | 1503 | 629 | 1517 / 1533 |
+| "code support" | 6493 | 1568 | 670 | 1578 / 1617 |
+
+- The index removes other workspaces' rows and superseded rows. What is left is
+  checking the text of each row that may match. The planner expects few such
+  rows for a phrase missing from its statistics, so it stays in one process.
+  Zero `parallel_setup_cost`, `parallel_tuple_cost` and
+  `min_parallel_table_scan_size`, for that transaction only, let two workers
+  share the check. With `parallel_tuple_cost` left alone, the plan changed with
+  the rows `ANALYZE` had sampled.
+- With all four admission slots busy, the workers gain nothing on four cores,
+  and the slowest run was up to about 20% slower. The most common phrases then
+  pass the limit, and the search reports partial coverage. "open source" only
+  does so with the workers.
+- Raising `cpu_tuple_cost` also gave parallel plans, but it made a common word
+  slower for a caller who sees few rows.
+- Build 3m27s and 948 MB. Inserts took about 0.4 ms more per row.
 
 ## Verification plan
 

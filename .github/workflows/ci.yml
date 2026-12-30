@@ -228,7 +228,7 @@ jobs:
         # every execution, not just cache misses, because the dist cache only
         # contains the bundle once some run has built it.
         run: |
-          if [ ! -f packages/server/dist/server.bundle.mjs ] || [ ! -f packages/server/dist/server-main.bundle.mjs ] || [ ! -f packages/server/dist/guest.bundle.js ]; then
+          if [ ! -f packages/server/dist/server.bundle.mjs ] || [ ! -f packages/server/dist/server-main.bundle.mjs ] || [ ! -f packages/server/dist/guest.bundle.js ] || [ ! -f packages/server/dist/pdf-text.bundle.js ]; then
             cd packages/server && bun run build:server && cd ../..
           fi
 

@@ -44,12 +44,15 @@ export async function resolveMemberSchemaFields(
  * to someone else. The email only finds a record; its live `auth_user_id` claim
  * says whose it is, and that person may since have moved to another address.
  * Writing to such a record would hand it to whoever has the address now.
+ * With `userId`, the user who has this email, their own record is included
+ * whatever address it shows.
  */
 async function lockMemberRecordsByEmail(
   tx: DbClient,
   organizationId: string,
   emailField: string,
-  email: string
+  email: string,
+  userId: string | null = null
 ): Promise<Array<{ id: number; metadata: Record<string, unknown> | null }>> {
   // `OF e` keeps the lock on the member rows: a bare FOR UPDATE would also
   // lock the org's shared `$member` entity_types row, serializing unrelated
@@ -59,7 +62,8 @@ async function lockMemberRecordsByEmail(
      FROM entities e
      JOIN entity_types et ON et.id = e.entity_type_id
      CROSS JOIN LATERAL (
-       SELECT count(*) > count(u.id) AS someone_elses
+       SELECT count(*) > count(u.id) AS someone_elses,
+         bool_or(ei.identifier = $4 AND ei.source_connector = 'auth:signup') AS own
        FROM entity_identities ei
        LEFT JOIN "user" u ON u.id = ei.identifier AND lower(u.email) = lower($3)
        WHERE ei.entity_id = e.id
@@ -69,12 +73,12 @@ async function lockMemberRecordsByEmail(
      ) claim
      WHERE et.slug = '$member'
        AND e.organization_id = $1
-       AND e.metadata->>$2 = $3
+       AND (e.metadata->>$2 = $3 OR claim.own)
        AND e.deleted_at IS NULL
        AND NOT claim.someone_elses
      ORDER BY e.id
      FOR UPDATE OF e`,
-    [organizationId, emailField, email]
+    [organizationId, emailField, email, userId]
   );
 }
 
@@ -277,15 +281,39 @@ export async function updateMemberEntityAccess(
   });
 }
 
+/** Soft-delete a former member's record, and any other for their email that is not someone else's. */
+export async function deleteMemberEntity(
+  organizationId: string,
+  user: { id: string; email: string }
+): Promise<void> {
+  await retireMemberRecords(organizationId, (tx, emailField) =>
+    lockMemberRecordsByEmail(tx, organizationId, emailField, user.email, user.id)
+  );
+}
+
 /**
- * Delete a $member entity by email (soft-delete).
+ * Soft-delete the placeholder of an invitation that was cancelled or rejected.
+ * The invitee may have joined another way meanwhile; the record is then theirs.
  */
-export async function deleteMemberEntity(organizationId: string, email: string): Promise<void> {
+export async function deleteInviteeEntity(organizationId: string, email: string): Promise<void> {
+  await retireMemberRecords(organizationId, async (tx, emailField) => {
+    const joined = await tx`
+      SELECT 1 FROM member m JOIN "user" u ON u.id = m."userId"
+      WHERE m."organizationId" = ${organizationId} AND lower(u.email) = lower(${email})
+      LIMIT 1
+    `;
+    return joined.length > 0 ? [] : lockMemberRecordsByEmail(tx, organizationId, emailField, email);
+  });
+}
+
+async function retireMemberRecords(
+  organizationId: string,
+  lockRecords: (tx: DbClient, emailField: string) => Promise<Array<{ id: number }>>
+): Promise<void> {
   await ensureMemberEntityType(organizationId);
   const { emailField } = await resolveMemberSchemaFields(organizationId);
-  const sql = getDb();
-  await withEntityWriteTransaction(sql, async (tx) => {
-    const rows = await lockMemberRecordsByEmail(tx, organizationId, emailField, email);
+  await withEntityWriteTransaction(getDb(), async (tx) => {
+    const rows = await lockRecords(tx, emailField);
     await patchEntityRows({
       tx,
       ids: rows.map((row) => Number(row.id)),
