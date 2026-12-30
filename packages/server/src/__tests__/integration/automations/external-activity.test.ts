@@ -752,4 +752,26 @@ describe('external Automation activity', () => {
     expect(await work(other)).toEqual([]);
     await expect(handleClaimNextWindow({ action: 'claim_next_window', automation_id: id } as never, ENV, other)).rejects.toThrow(/another agent/);
   });
+
+  it('records authenticated client provenance instead of caller-supplied client_id or run_metadata.client_id', async () => {
+    const id = await createExternal();
+    const authenticated = { ...ctx, clientId: 'synthetic-authenticated-client' };
+    const claim = await handleClaimNextWindow({ action: 'claim_next_window', automation_id: id } as never, ENV, authenticated);
+    await handleCompleteWindow({ action: 'complete_window', automation_id: id, run_id: claim.run_id,
+      window_token: claim.context.window_token, extracted_data: { signals: [] },
+      client_id: 'synthetic-spoofed-client',
+      run_metadata: { client_id: 'synthetic-smuggled-client' } } as never, ENV, authenticated);
+    const [row] = await sql`SELECT run_metadata FROM runs WHERE id = ${claim.run_id}`;
+    expect(row.run_metadata.client_id).toBe('synthetic-authenticated-client');
+
+    // Without a clientId or explicit client_id, run_metadata.client_id must not smuggle provenance.
+    const id2 = await createExternal({ slug: 'synthetic-external-provenance-2' });
+    const sessionOnly = { ...ctx, clientId: null };
+    const claim2 = await handleClaimNextWindow({ action: 'claim_next_window', automation_id: id2 } as never, ENV, sessionOnly);
+    await handleCompleteWindow({ action: 'complete_window', automation_id: id2, run_id: claim2.run_id,
+      window_token: claim2.context.window_token, extracted_data: { signals: [] },
+      run_metadata: { client_id: 'synthetic-smuggled-client' } } as never, ENV, sessionOnly);
+    const [row2] = await sql`SELECT run_metadata FROM runs WHERE id = ${claim2.run_id}`;
+    expect(row2.run_metadata?.client_id).toBeUndefined();
+  });
 });
