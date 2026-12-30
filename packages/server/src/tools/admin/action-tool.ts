@@ -34,6 +34,8 @@ import type { Env } from '../../index';
 import type { ToolContext } from '../registry';
 import { withValidatedArgs } from '../validate-args';
 import { requireField, routeAction } from './action-router';
+import { registerApprovedActionRunner } from './action-tool-registry';
+import type { PendingActionApproval } from './govern-action';
 
 interface ActionDefinition<S extends TObject = TObject, R = unknown> {
   /** TypeBox variant for this action (must carry the `action` literal). */
@@ -60,13 +62,13 @@ function runActions<T extends AnyActions>(
   args: ArgsOf<T>,
   env: Env,
   ctx: ToolContext
-): Promise<ResultOf<T>> {
+): Promise<ResultOf<T> | PendingActionApproval> {
   const record = args as Record<string, unknown> & { action: string };
   const handlers: Record<string, () => Promise<ResultOf<T>>> = {};
   for (const [name, def] of Object.entries(actions)) {
     handlers[name] = () => def.handler(args, ctx, env);
   }
-  return routeAction<ResultOf<T>>(toolName, record.action, ctx, handlers);
+  return routeAction<ResultOf<T>>(toolName, record, ctx, handlers);
 }
 
 /**
@@ -82,11 +84,21 @@ export function defineActionTool<T extends AnyActions>(
   options?: { beforeValidate?: (args: unknown) => void }
 ): {
   schema: TUnion<Array<T[keyof T]['schema']>>;
-  run: (args: ArgsOf<T>, env: Env, ctx: ToolContext) => Promise<ResultOf<T>>;
+  run: (args: ArgsOf<T>, env: Env, ctx: ToolContext) => Promise<ResultOf<T> | PendingActionApproval>;
 } {
   const schema = Type.Union(Object.values(actions).map((def) => def.schema)) as TUnion<
     Array<T[keyof T]['schema']>
   >;
+  registerApprovedActionRunner(toolName, {
+    schema,
+    run: withValidatedArgs(
+      toolName,
+      schema,
+      (args: ArgsOf<T>, env: Env, ctx: ToolContext) =>
+        actions[(args as { action: string }).action]!.handler(args, ctx, env),
+      options?.beforeValidate
+    ),
+  });
   return {
     schema,
     run: withValidatedArgs(
@@ -111,7 +123,7 @@ export function defineFlatActionTool<TArgs extends { action: string }, R>(
       handler: (args: TArgs, ctx: ToolContext, env: Env) => Promise<R>;
     };
   }
-): (args: TArgs, env: Env, ctx: ToolContext) => Promise<R> {
+): (args: TArgs, env: Env, ctx: ToolContext) => Promise<R | PendingActionApproval> {
   return (args, env, ctx) => {
     const record = args as Record<string, unknown> & { action: string };
     const handlers: Record<string, () => Promise<R>> = {};
@@ -125,7 +137,7 @@ export function defineFlatActionTool<TArgs extends { action: string }, R>(
         return def.handler(args, ctx, env);
       };
     }
-    return routeAction<R>(toolName, args.action, ctx, handlers);
+    return routeAction<R>(toolName, args, ctx, handlers);
   };
 }
 

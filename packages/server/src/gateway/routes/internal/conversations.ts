@@ -631,11 +631,13 @@ export function createConversationsRoutes(): Hono<WorkerContext> {
         {} as never,
         workerToolContext({ ...worker, organizationId: worker.organizationId, agentId: worker.agentId })
       );
+      if ("status" in schedule) return c.json({ scheduled: false, ...schedule });
       if (schedule.error) {
         return errorResponse(c, schedule.error, 422);
       }
       return c.json({ scheduled: true, schedule: schedule.schedule });
     } catch (error) {
+      if (error instanceof ToolUserError) return errorResponse(c, error.message, 403);
       throw routeFailure(c, errorResponse(c, "Internal server error", 500), error,
         "schedule followup failed");
     }

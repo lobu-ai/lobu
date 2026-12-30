@@ -28,6 +28,8 @@ import { compileProposedChangeVisibility, compileRunConnectionVisibility } from 
 import { type EventReadScope, eventReadScopeFromToolContext } from "../../../../authz/event-read-scope";
 import { listOrgActivity } from "../activity-feed";
 import { ENTITY_CHANGE_ACTION_KEYS } from "../../run-decider";
+import { HELD_ACTION_KEY } from "../../action-tool-registry";
+import { heldActionFor, heldActionResultFor } from "../../held-actions";
 import {
 	MANAGE_SKILLS_ACTION_KEY,
 	mayReadSkillBodies,
@@ -94,6 +96,7 @@ async function skillBodiesFor(
 function publicRunRecord(
 	{ proposal_readable: proposalReadable, ...stored }: Record<string, unknown>,
 	skillBodies: boolean,
+	ctx: ToolContext,
 ): Record<string, unknown> {
 	const row: Record<string, unknown> = proposalReadable
 		? stored
@@ -111,7 +114,15 @@ function publicRunRecord(
 				? publicAutomationFields(row.input)
 				: row.operation_key === MANAGE_SKILLS_ACTION_KEY && !skillBodies
 					? skillProposalEventCopy(row.input)
-					: row.input,
+					: row.operation_key === HELD_ACTION_KEY && row.input !== null
+						? heldActionFor(ctx, row.input)
+						: row.input,
+		...(row.operation_key === HELD_ACTION_KEY && row.input !== null
+			? {
+				output: heldActionResultFor(ctx, row.input, row.output),
+				error_message: heldActionResultFor(ctx, row.input, row.error_message),
+			}
+			: {}),
 		initiator_ref:
 			row.initiator_kind === "automation"
 				? publicAutomationFields(row.initiator_ref)
@@ -302,7 +313,7 @@ export async function handleListRuns(
   const skillBodies = await skillBodiesFor(pageRows, ctx);
   const runs = await Promise.all(
     pageRows.map(async ({ policy_principal_kind, policy_principal_id, stored_error_code, ...row }) => ({
-      ...publicRunRecord(row, skillBodies),
+      ...publicRunRecord(row, skillBodies, ctx),
       error_code: runFailureCode(row.run_type, row.error_message, stored_error_code),
       policy_principal: await policyPrincipalOf(
         policy_principal_kind as string | null,
@@ -383,6 +394,7 @@ export async function handleGetRun(
 				error_code: runFailureCode(row.run_type, row.error_message, stored_error_code),
 			},
 			await skillBodiesFor(rows, ctx),
+			ctx,
 		),
 	};
 }

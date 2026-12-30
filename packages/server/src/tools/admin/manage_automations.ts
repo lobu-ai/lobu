@@ -54,6 +54,7 @@ import { assertAutomationInstructions } from '../../automations/triggers';
 import type { ToolContext } from '../registry';
 import { withValidatedArgs } from '../validate-args';
 import { defineFlatActionTool, flatAction } from './action-tool';
+import type { PendingActionApproval } from './govern-action';
 import { skillConfigReadAllowed, skillConfigReadAllowedFor } from '../../authz/skill-config-access';
 import { requireAutomationAccess, resolveAutomationSkillNames } from './manage_automations/shared';
 import {
@@ -127,7 +128,7 @@ async function manageAutomationsImpl(
   args: ManageAutomationsArgs,
   env: Env,
   ctx: ToolContext
-): Promise<ManageAutomationsResult> {
+): Promise<ManageAutomationsResult | PendingActionApproval> {
   if (args.automation_id !== undefined) {
     parsePositiveIntegerId(args.automation_id, 'automation_id');
   }

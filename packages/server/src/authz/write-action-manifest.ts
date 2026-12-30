@@ -61,9 +61,27 @@ interface ClassManifest {
 	readonly actions: readonly WriteAction[];
 	/** The effects legal for this class. An effect outside this set is illegal for the class. */
 	readonly effects: readonly WriteEffect[];
+	/** Actions with a narrower effect set than the class. */
+	readonly actionEffects?: Readonly<Partial<Record<WriteAction, readonly WriteEffect[]>>>;
+	/** Workspace rules bind connected apps too. Elsewhere an app follows only rules naming apps. */
+	readonly bindsApps?: true;
 	/** The effect applied when no policy row matches, per action. */
 	readonly defaultEffect: Readonly<Partial<Record<WriteAction, WriteEffect>>>;
 }
+
+const CHANGE_ACTIONS = ["create", "update", "delete"] as const;
+const AUTO_CHANGES = { create: "auto", update: "auto", delete: "auto" } as const;
+
+/** A workspace-setup class: Auto until a rule asks for approval or blocks. */
+const SETUP_CLASS: ClassManifest = {
+	actions: CHANGE_ACTIONS,
+	effects: ["auto", "approval", "deny"],
+	bindsApps: true,
+	defaultEffect: AUTO_CHANGES,
+};
+
+/** Private text goes to a reader the approval card cannot scope, so it is allowed or refused, never held. */
+const NOT_HELD = ["auto", "deny"] as const;
 
 /**
  * Per-class legal actions/effects + no-row defaults. Defaults are stated
@@ -153,6 +171,27 @@ export const WRITE_ACTION_MANIFEST: Readonly<
 			delete_relationship_type: "auto",
 		},
 	},
+	// The classes below are enforced in one place, before the tool's handler
+	// runs. `action-governance.ts` maps each tool action to its class.
+	connection: SETUP_CLASS,
+	connector: SETUP_CLASS,
+	credential: SETUP_CLASS,
+	workspace_config: SETUP_CLASS,
+	relationship: SETUP_CLASS,
+	memory: {
+		// `update` replaces a saved note or relabels it.
+		actions: CHANGE_ACTIONS,
+		effects: ["auto", "approval", "deny"],
+		actionEffects: { create: NOT_HELD, update: NOT_HELD },
+		bindsApps: true,
+		defaultEffect: AUTO_CHANGES,
+	},
+	message: {
+		actions: ["create"],
+		effects: NOT_HELD,
+		bindsApps: true,
+		defaultEffect: { create: "auto" },
+	},
 };
 
 /** True when `(action, effect)` is a legal pair for this class. */
@@ -162,7 +201,7 @@ export function isLegalActionEffect(
 	effect: WriteEffect,
 ): boolean {
 	const m = WRITE_ACTION_MANIFEST[resourceClass];
-	return m.actions.includes(action) && m.effects.includes(effect);
+	return m.actions.includes(action) && (m.actionEffects?.[action] ?? m.effects).includes(effect);
 }
 
 /**

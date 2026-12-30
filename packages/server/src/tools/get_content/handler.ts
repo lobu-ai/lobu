@@ -72,6 +72,7 @@ import { handleAutomationMode } from './automation-mode';
 import { readAutomationChanges } from './changes';
 import { resolveMcpActivityScope } from './mcp-activity-filter';
 import { withValidatedArgs } from '../validate-args';
+import { revealHeldActions } from '../admin/held-actions';
 import { revealSkillApprovalProposals } from '../admin/manage_skills';
 
 const MAX_EXACT_CONTENT_IDS = 2000;
@@ -992,6 +993,7 @@ async function getContentImpl(
     // Skill approval events carry digested bodies; a reader allowed to see
     // skill bodies gets the full proposal back from its run.
     await revealSkillApprovalProposals(sql, ctx, contentItems);
+    await revealHeldActions(sql, ctx, contentItems);
     await stampPendingProposalCounts(sql, ctx.organizationId, contentItems);
 
     // A partial page never claims to be the last one: the skipped arm may hold

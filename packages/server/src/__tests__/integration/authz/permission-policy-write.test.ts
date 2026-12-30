@@ -119,6 +119,20 @@ beforeEach(async () => {
 });
 
 describe("permission policy HTTP writes", () => {
+	it("stores workspace setup rules, and refuses asking about text the approval card cannot scope", async () => {
+		const accepted = await request("PUT", { resource_class: "connection", effects: { create: "auto", delete: "approval" } });
+		expect(accepted.status).toBe(200);
+		expect((await accepted.json()).policy).toMatchObject({
+			resource_class: "connection", principal_kind: null, effects: { create: "auto", delete: "approval" },
+		});
+		for (const [resource_class, action] of [["memory", "create"], ["memory", "update"], ["message", "create"]]) {
+			expect((await request("PUT", { resource_class, effects: { [action]: "approval" } })).status).toBe(400);
+			expect((await request("PUT", { resource_class, effects: { [action]: "deny" } })).status).toBe(200);
+		}
+		expect((await request("PUT", { resource_class: "message", effects: { delete: "deny" } })).status).toBe(400);
+		expect((await request("PUT", { resource_class: "workspace", effects: { create: "deny" } })).status).toBe(400);
+	});
+
 	it("requires a human session for agent connector restriction writes and deletes", async () => {
 		const agent = agentId;
 		expect((await request("PUT", connectorPolicy, { agent })).status).toBe(200);

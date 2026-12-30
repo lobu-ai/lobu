@@ -35,6 +35,8 @@ import {
 import { withAccessRemedy } from "../../../access-fix";
 import { ENTITY_CHANGE_ACTION_KEYS, runDeciderUserIdSql } from "../../run-decider";
 import type { ToolContext } from "../../../registry";
+import { HELD_ACTION_KEY } from "../../action-tool-registry";
+import { applyHeldAction, describeHeldAction, isHeldAction } from "../../held-actions";
 import {
 	type ApprovalReviewer,
 	requireApprovalCard,
@@ -375,6 +377,15 @@ function getBuilderApprovalHandlers(): BuilderApprovalHandler[] {
 				isManageSkillsProposal(p) ? describeManageSkillsProposal(p) : MANAGE_SKILLS_ACTION_KEY,
 		},
 		{
+			// Any other tool action the workspace policy held before it ran.
+			actionKey: HELD_ACTION_KEY,
+			nounLabel: "Request",
+			isValidProposal: isHeldAction,
+			apply: (p, ctx, env) =>
+				applyHeldAction(p as Parameters<typeof applyHeldAction>[0], ctx, env),
+			describe: describeHeldAction,
+		},
+		{
 			// An agent-authored ask. Unlike the builder families there is no held
 			// mutation to apply — the human's ANSWER is the entire outcome, so
 			// "apply" just returns it and the generic path persists it to
@@ -514,7 +525,10 @@ async function failBuilderRun(
 			organizationId,
 			"failed",
 			`${handler.nounLabel}: ${desc} — failed`,
-			`Builder action failed: ${desc} — ${errorMessage}`,
+			// The card leaves a held change's error to its readers (`revealHeldActions`).
+			handler.actionKey === HELD_ACTION_KEY
+				? `${handler.nounLabel} failed: ${desc}`
+				: `Builder action failed: ${desc} — ${errorMessage}`,
 			{ error_message: errorMessage },
 			reviewer,
 			tx,

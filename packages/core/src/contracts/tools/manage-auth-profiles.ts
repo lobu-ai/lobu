@@ -85,12 +85,14 @@ export const CreateAuthProfileAction = Type.Object({
   credentials: Type.Optional(
     Type.Record(Type.String(), Type.String(), {
       description: "Schema-driven auth values for env or OAuth app profiles",
+      writeOnly: true,
     })
   ),
   http: Type.Optional(HttpAuthBindingSchema),
   auth_data: Type.Optional(
     Type.Record(Type.String(), Type.Any(), {
       description: "Raw auth/session payload for browser-backed profiles",
+      writeOnly: true,
     })
   ),
   app_auth_profile_slug: Type.Optional(
@@ -115,8 +117,12 @@ export const UpdateAuthProfileAction = Type.Object({
   auth_profile_slug: Type.String({ description: "Existing auth profile slug" }),
   display_name: Type.Optional(Type.String()),
   slug: Type.Optional(Type.String({ description: "New auth profile slug" })),
-  credentials: Type.Optional(Type.Record(Type.String(), Type.String())),
-  auth_data: Type.Optional(Type.Record(Type.String(), Type.Any())),
+  credentials: Type.Optional(
+    Type.Record(Type.String(), Type.String(), { writeOnly: true })
+  ),
+  auth_data: Type.Optional(
+    Type.Record(Type.String(), Type.Any(), { writeOnly: true })
+  ),
   app_auth_profile_slug: Type.Optional(
     Type.String({
       description:

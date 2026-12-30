@@ -7,6 +7,12 @@ import {
   spyOn,
   test,
 } from "bun:test";
+import { agentDeleteCommand } from "../../commands/agent";
+import {
+  providersDeleteCommand,
+  providersSetDefaultCommand,
+  providersUpdateCommand,
+} from "../../commands/providers/manage";
 import { ApiClient, listOrganizations, resolveApiClient } from "../api-client";
 import * as context from "../context";
 import * as credentials from "../credentials";
@@ -53,6 +59,45 @@ describe("ApiClient", () => {
     expect(client.get("/fail")).rejects.toThrow(
       "GET /fail failed: Error message"
     );
+  });
+});
+
+describe("a change the workspace policy holds for approval", () => {
+  const realFetch = globalThis.fetch;
+  const realToken = process.env.LOBU_API_TOKEN;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    if (realToken === undefined) delete process.env.LOBU_API_TOKEN;
+    else process.env.LOBU_API_TOKEN = realToken;
+    mock.restore();
+  });
+
+  const org = { org: "fixture" };
+  test.each([
+    [
+      "providers delete",
+      () => providersDeleteCommand("one", { ...org, yes: true }),
+    ],
+    ["providers set-default", () => providersSetDefaultCommand("one", org)],
+    [
+      "providers rename",
+      () => providersUpdateCommand("one", { ...org, name: "New" }),
+    ],
+    ["agent delete", () => agentDeleteCommand("one", { ...org, yes: true })],
+  ])("%s does not report it as done", async (_name, command) => {
+    process.env.LOBU_API_TOKEN = "synthetic-token";
+    globalThis.fetch = mock(
+      async () =>
+        new Response(
+          JSON.stringify({ status: "pending_approval", run_id: 123 })
+        )
+    ) as unknown as typeof fetch;
+    const printed = spyOn(console, "log").mockImplementation(() => undefined);
+    await expect(command()).rejects.toMatchObject({
+      code: "approval_pending",
+      message: expect.stringContaining("123"),
+    });
+    expect(printed).not.toHaveBeenCalled();
   });
 });
 

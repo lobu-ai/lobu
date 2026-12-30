@@ -4,12 +4,17 @@ import logger from '../../utils/logger';
 import { enforceAdminToolAllowlist, enforceRoleScopeAccess, isSystemContext } from '../access-control';
 import type { ToolContext } from '../registry';
 import { getErrorMessage } from "@lobu/core";
+import { governAction, type PendingActionApproval } from './govern-action';
 
 /**
  * Routes admin tool actions to handler functions with standardized error wrapping.
  *
+ * Every action-routed tool call passes here, whichever surface made it, so the
+ * access tier and the workspace policy are both enforced here before the
+ * handler runs. A call the policy holds answers with its pending approval.
+ *
  * Usage:
- *   return routeAction('manage_entity', args.action, ctx, {
+ *   return routeAction('manage_entity', args, ctx, {
  *     create: () => handleCreate(args, env, ctx),
  *     update: () => handleUpdate(id, args, env, ctx),
  *     list: () => handleList(args, env, ctx),
@@ -48,10 +53,11 @@ export async function enforceActionAccess(toolName: string, action: string, ctx:
 
 export async function routeAction<TResult>(
   toolName: string,
-  action: string,
+  args: { action: string },
   ctx: ToolContext,
   handlers: Record<string, () => Promise<TResult>>
-): Promise<TResult> {
+): Promise<TResult | PendingActionApproval> {
+  const { action } = args;
   const handler = handlers[action];
   if (!handler) {
     // Unknown action is a caller/input fault (a 4xx), not an operational error.
@@ -59,6 +65,8 @@ export async function routeAction<TResult>(
   }
 
   await enforceActionAccess(toolName, action, ctx);
+  const held = await governAction(toolName, action, args, ctx);
+  if (held) return held;
 
   try {
     return await handler();

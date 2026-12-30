@@ -63,12 +63,13 @@ const OWNED_ROW = {
 function mockDeps(opts: MockOpts = {}) {
 	enqueued.length = 0;
 	// The agent-exists probe runs getDb() `...` — return a
-	// truthy agent row so assertAgentInOrg passes.
+	// truthy agent row so assertAgentInOrg passes. The policy check reads the same
+	// row as a rule, which always has `effects`.
 	// Spread the real module: vi.doMock is not hoisted or file-scoped, so a
 	// hand-listed shape leaks into later files in the same vitest worker and
 	// surfaces there as `No "<export>" export is defined on the mock`.
 	vi.doMock("../../db/client.js", async (importOriginal) => {
-		const tag = () => Promise.resolve([{ ok: 1 }]);
+		const tag = () => Promise.resolve([{ ok: 1, effects: {} }]);
 		return {
 			...((await importOriginal()) as Record<string, unknown>),
 			getDb: () => tag,

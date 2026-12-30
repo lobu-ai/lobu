@@ -2182,6 +2182,13 @@ export type ManageEntityResponses = {
           }>;
         }>;
         next_cursor: string | null;
+      }
+    | {
+        status: "pending_approval";
+        action: string;
+        run_id: number;
+        event_id: number;
+        message: string;
       };
 };
 
@@ -3755,6 +3762,13 @@ export type ManageConnectionsResponses = {
         connection_id: number;
         channel_id: string;
         about_entity_ids: Array<number>;
+      }
+    | {
+        status: "pending_approval";
+        action: string;
+        run_id: number;
+        event_id: number;
+        message: string;
       };
 };
 
@@ -4676,6 +4690,13 @@ export type ManageFeedsResponses = {
         triggered: false;
         reason: string;
         message: string;
+      }
+    | {
+        status: "pending_approval";
+        action: string;
+        run_id: number;
+        event_id: number;
+        message: string;
       };
 };
 
@@ -4941,6 +4962,13 @@ export type ManageInferenceProvidersResponses = {
       }
     | {
         success: true;
+      }
+    | {
+        status: "pending_approval";
+        action: string;
+        run_id: number;
+        event_id: number;
+        message: string;
       };
 };
 
@@ -5199,6 +5227,13 @@ export type ManageAuthProfilesResponses = {
         auth_profile: {
           [key: string]: unknown;
         } | null;
+      }
+    | {
+        status: "pending_approval";
+        action: string;
+        run_id: number;
+        event_id: number;
+        message: string;
       };
 };
 
@@ -7664,12 +7699,20 @@ export type ManageClassifiersResponses = {
   /**
    * Successful response
    */
-  200: {
-    success: boolean;
-    action: string;
-    message?: string;
-    data?: unknown;
-  };
+  200:
+    | {
+        success: boolean;
+        action: string;
+        message?: string;
+        data?: unknown;
+      }
+    | {
+        status: "pending_approval";
+        action: string;
+        run_id: number;
+        event_id: number;
+        message: string;
+      };
 };
 
 export type ManageClassifiersResponse =
@@ -8801,6 +8844,13 @@ export type ManageViewsResponses = {
             }>;
           }>;
         } | null;
+      }
+    | {
+        status: "pending_approval";
+        action: string;
+        run_id: number;
+        event_id: number;
+        message: string;
       };
 };
 

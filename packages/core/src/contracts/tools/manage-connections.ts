@@ -372,6 +372,7 @@ export const InstallConnectorAction = Type.Object({
     Type.Record(Type.String(), Type.String(), {
       description:
         "Reusable auth values for env_keys and OAuth client keys. Stored as auth profiles.",
+      writeOnly: true,
     })
   ),
 });
@@ -620,6 +621,7 @@ export const UpdateConnectorAuthAction = Type.Object({
   }),
   auth_values: Type.Record(Type.String(), Type.String(), {
     description: "Auth values to upsert (env_keys and OAuth client keys)",
+    writeOnly: true,
   }),
 });
 

@@ -7,7 +7,8 @@
  * scope still governs execution (`auth/tool-access.ts`).
  */
 
-import type { TSchema } from "@sinclair/typebox";
+import { type TSchema, Type } from "@sinclair/typebox";
+import { ACTION_GOVERNANCE } from "../../authz/action-governance";
 import type { Env } from "../../index";
 import {
 	GetContentSchema,
@@ -21,6 +22,7 @@ import {
 	getAutomation,
 } from "../get_automation";
 import type { ToolAnnotations, ToolContext, ToolDefinition } from "../registry";
+import { PendingActionApprovalSchema } from "./govern-action";
 import {
 	ManageAgentsSchema,
 	ManageAgentsResultSchema,
@@ -305,6 +307,12 @@ const ENTRIES: AdminToolEntry[] = [
 	},
 ];
 
+/** A tool whose actions the shared policy gate can hold also answers with the pending approval. */
+function withPendingApproval(toolName: string, resultSchema: TSchema): TSchema {
+	const held = Object.values(ACTION_GOVERNANCE[toolName] ?? {}).some((entry) => typeof entry === "object");
+	return held ? Type.Union([resultSchema, PendingActionApprovalSchema]) : resultSchema;
+}
+
 export const ADMIN_TOOLS: ToolDefinition[] = ENTRIES.map((entry) => ({
 	name: entry.name,
 	description: entry.description,
@@ -313,6 +321,6 @@ export const ADMIN_TOOLS: ToolDefinition[] = ENTRIES.map((entry) => ({
 		publicInputSchema: PublicGetContentSchema,
 	}),
 	annotations: entry.annotations ?? WRITE,
-	...(entry.resultSchema && { outputSchema: entry.resultSchema }),
+	...(entry.resultSchema && { outputSchema: withPendingApproval(entry.name, entry.resultSchema) }),
 	handler: entry.handler,
 }));
