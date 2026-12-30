@@ -22,7 +22,7 @@ export interface EventAttachmentReader extends ReaderIdentity {
 }
 
 /** Only the identity: roles and policies are looked up again at download. */
-export function eventAttachmentReader(ctx: ToolContext, eventId: number): EventAttachmentReader {
+export function eventAttachmentReader(ctx: ReaderIdentity, eventId: number): EventAttachmentReader {
   return {
     eventId,
     organizationId: ctx.organizationId,

@@ -1,4 +1,7 @@
 import { type DbClient, parsePgNumberArray, pgBigintArray } from '../db/client';
+import { trustedSessionAutomation } from '../automations/automation-source';
+import { encodeExternalAutomationClaimOwner } from '../automations/external-claim-owner';
+import type { ToolContext } from '../tools/registry';
 import { ToolUserError } from '../utils/errors';
 import { type EventReadScope, eventReadSql } from './event-read-scope';
 import { chatConnectionSql, SOURCE_CONNECTIONS } from './resource-visibility';
@@ -112,8 +115,16 @@ export const RUN_READ_SOURCES_KEY = 'read_sources';
  * event stands for every other with the same limits, so this stays small.
  */
 export async function recordRunReads(
-  sql: DbClient, organizationId: string, runId: number, eventIds: number[], feedIds: number[],
+  sql: DbClient,
+  caller: Pick<ToolContext, 'organizationId' | 'userId' | 'agentId' | 'clientId' | 'actingAutomationId' | 'actingRunId' | 'sourceContext'>,
+  automationId: number, runId: number, eventIds: number[], feedIds: number[],
 ): Promise<void> {
+  const { organizationId } = caller;
+  const session = trustedSessionAutomation(caller);
+  const ownsSession = session?.automationId === automationId && session.runId === runId;
+  const externalOwner = !ownsSession && (caller.userId || caller.agentId || caller.clientId)
+    ? encodeExternalAutomationClaimOwner(caller) : null;
+  if (!ownsSession && externalOwner == null) return;
   const events = new Map<string, number>();
   if (eventIds.length > 0) {
     const rows = await sql.unsafe<SourceLimit & { id: number }>(`
@@ -136,7 +147,9 @@ export async function recordRunReads(
     UPDATE runs SET run_metadata = COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object(
       ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object('event_ids', ${merged('event_ids')}, 'feed_ids', ${merged('feed_ids')}))
     WHERE id = ${runId} AND organization_id = ${organizationId} AND run_type = 'automation'
+      AND automation_id = ${automationId}
       AND status IN ('claimed', 'running')
+      ${ownsSession ? sql`` : sql`AND status = 'running' AND claimed_by = ${externalOwner} AND expires_at > current_timestamp`}
       AND NOT COALESCE(run_metadata -> ${RUN_READ_SOURCES_KEY}::text, '{}'::jsonb) @> ${sql.json(read)}::jsonb
   `;
 }

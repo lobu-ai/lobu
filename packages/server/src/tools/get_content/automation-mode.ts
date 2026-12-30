@@ -54,6 +54,10 @@ import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { entityReadRestrictions } from '../../authz/entity-read-policy';
 import { eventReadSqlLiteral } from '../../authz/event-read-scope';
 import { recordRunReads } from '../../authz/event-inheritance';
+import { ArtifactStore } from '../../gateway/files/artifact-store';
+import { getLobuCoreServices } from '../../lobu/gateway';
+import { resolvePublicGatewayUrl } from '../../utils/public-origin';
+import { refreshEventArtifactDownloadUrls } from './render';
 
 // ============================================
 // Content Query (inlined from automation-content-query)
@@ -756,7 +760,8 @@ export async function handleAutomationMode(
   args: GetContentArgs,
   env: Env,
   sql: DbClient,
-  context: Pick<ToolContext, 'agentId' | 'actingAutomationId' | 'abortSignal'> & {
+  context: Pick<ToolContext, 'agentId' | 'actingAutomationId' | 'actingRunId' | 'clientId' | 'abortSignal'> &
+    Partial<Pick<ToolContext, 'isAuthenticated' | 'automationReadPrincipalId' | 'personalMemoryPrincipal'>> & {
     /** Required: the device access rule reads the caller's tier from these. */
     sourceContext: ToolContext['sourceContext'] | null;
     tokenType: ToolContext['tokenType'] | null;
@@ -1061,6 +1066,20 @@ export async function handleAutomationMode(
     automation.organization_id as string,
     contentData.readableEvents
   );
+  // Refresh raw event sources before normalization so both projections carry
+  // reader-bound links, and their signed bytes count toward the response budget.
+  const artifactStore = getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore();
+  for (const name of eventSourceNames) {
+    refreshEventArtifactDownloadUrls({
+      items: (sourcesContent[name] ?? []) as ContentItem[],
+      ctx: {
+        ...context, userId: visibilityUserId,
+        isAuthenticated: context.isAuthenticated ?? false, tokenType: context.tokenType ?? 'anonymous',
+      },
+      publicGatewayUrl: resolvePublicGatewayUrl(),
+      artifactStore,
+    });
+  }
   let allContent = normalizeEventSources(sourcesContent, eventSourceNames, indexingStatuses);
 
   for (const [name, rows] of Object.entries(preparationSources)) {
@@ -1089,10 +1108,12 @@ export async function handleAutomationMode(
   // fence. External run-bound reads carry the run whose snapshot supplied the
   // version, window, and content set. Interactive ad-hoc reads remain unbound.
   const tokenRunId = boundRunId ?? null;
-  if (tokenRunId != null) {
-    await recordRunReads(sql, context.organizationId, tokenRunId, contentIds,
-      contentData.requiredSources.map((source) => source.feed_id));
-  }
+  const recordReads = async () => {
+    if (tokenRunId != null) {
+      await recordRunReads(sql, context, automationId, tokenRunId, contentIds,
+        contentData.requiredSources.map((source) => source.feed_id));
+    }
+  };
   const signWindow = () => generateWindowToken(
     {
       automation_id: automationId,
@@ -1263,7 +1284,10 @@ export async function handleAutomationMode(
 
   const serializedBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8');
   const initial = response();
-  if (serializedBytes(initial) <= AUTOMATION_READ_MAX_BYTES) return initial;
+  if (serializedBytes(initial) <= AUTOMATION_READ_MAX_BYTES) {
+    await recordReads();
+    return initial;
+  }
 
   // Reserve the entire fixed envelope before admitting primary event rows.
   // Context sources have no cursor: never trim them to make a response fit.
@@ -1330,5 +1354,6 @@ export async function handleAutomationMode(
   setSourceCursors();
   const bounded = response();
   if (serializedBytes(bounded) > AUTOMATION_READ_MAX_BYTES) throw cannotFit();
+  await recordReads();
   return bounded;
 }

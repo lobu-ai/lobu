@@ -16,6 +16,7 @@ describe('Automation response byte budget', () => {
   let api: TestApiClient;
   let wire: TestMcpClient;
   let orgId: string;
+  let ownerId: string;
   let entityId: number;
   let feedId: number;
   let agentId: string;
@@ -25,6 +26,7 @@ describe('Automation response byte budget', () => {
     await cleanupTestDatabase();
     const org = await createTestOrganization({ name: 'Response Budget Org' });
     const user = await createTestUser({ email: 'response-budget@test.example.com' });
+    ownerId = user.id;
     orgId = org.id;
     await addUserToOrganization(user.id, org.id, 'owner');
     api = await TestApiClient.for({ organizationId: org.id, userId: user.id, memberRole: 'owner' });
@@ -144,6 +146,44 @@ describe('Automation response byte budget', () => {
     expect(result.page.next_cursor.id).toBe(Number(result.sources.content.at(-1)?.id));
   });
 
+  it('records only the admitted prefix for the current window executor', async () => {
+    const sql = getTestDb();
+    const privateConnection = await createTestConnection({
+      organization_id: orgId, connector_key: 'test.connector', created_by: ownerId, visibility: 'private',
+    });
+    const omittedId = expectedIds.at(-1)!;
+    const [original] = await sql`SELECT connection_id FROM events WHERE id = ${omittedId}`;
+    await sql`UPDATE events SET connection_id = ${privateConnection.id} WHERE id = ${omittedId}`;
+    try {
+      const created = await automation('response-budget-read-tracking');
+      const claimed = await api.automations.claimNextWindow({ automation_id: created.automation_id, limit: 500 });
+      if (claimed.status !== 'claimed') throw new Error('Expected a paged window claim');
+      const admittedIds = claimed.context.content.map(row => Number((row as { id: number }).id));
+      expect(admittedIds.length).toBeGreaterThan(0);
+      expect(admittedIds.length).toBeLessThan(ROW_COUNT);
+      expect(admittedIds).not.toContain(omittedId);
+      const tracked = async () => {
+        const [run] = await sql`SELECT run_metadata->'read_sources' AS reads FROM runs WHERE id = ${claimed.run_id}`;
+        return run.reads.event_ids.map(Number) as number[];
+      };
+      expect(await tracked()).not.toEqual([]);
+      expect((await tracked()).every(id => admittedIds.includes(id))).toBe(true);
+      // A subsequent knowledge.read by the lease holder records the next page.
+      const last = claimed.context.page.next_cursor!;
+      const next = await api.knowledge.read({
+        automation_id: Number(created.automation_id), run_id: claimed.run_id, limit: 500,
+        before_occurred_at: last.occurred_at, before_id: last.id,
+      }) as { content: Array<{ id: number }> };
+      const nextIds = next.content.map(row => Number(row.id));
+      expect(nextIds.length).toBeGreaterThan(0);
+      expect((await tracked()).some(id => nextIds.includes(id))).toBe(true);
+      const deliveredIds = [...admittedIds, ...nextIds];
+      expect((await tracked()).every(id => deliveredIds.includes(id))).toBe(true);
+    } finally {
+      await sql`UPDATE events SET connection_id = ${original.connection_id} WHERE id = ${omittedId}`;
+    }
+  });
+
   it.each([true, false])('budgets duplicate events using source precedence (primary first: %s)', async (primaryFirst) => {
     const primary = { name: 'content', query: `@feed:${feedId}` };
     const duplicate = {
@@ -190,6 +230,12 @@ describe('Automation response byte budget', () => {
     expect(result.success).toBe(false);
     expect(result.error?.message).toMatch(/Automation knowledge response cannot fit its byte budget/);
     expect(result.error?.message).not.toMatch(/OutputSizeExceeded/);
+    await expect(api.automations.claimNextWindow({ automation_id: created.automation_id, limit: 500 }))
+      .rejects.toMatchObject({ httpStatus: 422 });
+    const rejected = await getTestDb()`SELECT run_metadata->'read_sources' AS reads FROM runs
+      WHERE automation_id = ${Number(created.automation_id)}`;
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reads).toBeNull();
     const completed = await getTestDb()`SELECT id FROM runs
       WHERE automation_id = ${Number(created.automation_id)} AND status = 'completed'`;
     expect(completed).toEqual([]);

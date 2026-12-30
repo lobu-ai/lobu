@@ -20,7 +20,6 @@ import { getConfiguredEmbeddingModel, indexingStatusSql } from '../../utils/embe
 import { resolveEventKindData, resolveEventKindDefinition } from '../../utils/event-kind-validation';
 import { buildResourcePermalink } from '../../utils/url-builder';
 import { AUDIT_SEMANTIC_TYPE } from '../constants';
-import type { ToolContext } from '../registry';
 import type {
   ContentRow,
   IndexingStatus,
@@ -60,7 +59,7 @@ function isOwnArtifactUrl(url: string, artifactId: string): boolean {
  */
 export function refreshEventArtifactDownloadUrls(opts: {
   items: Pick<ContentItem, 'id' | 'attachments' | 'origin_id' | 'connection_id' | 'feed_id'>[];
-  ctx: ToolContext;
+  ctx: Parameters<typeof eventAttachmentReader>[0];
   publicGatewayUrl: string;
   artifactStore: Pick<ArtifactStore, 'buildDownloadUrl'>;
 }): void {

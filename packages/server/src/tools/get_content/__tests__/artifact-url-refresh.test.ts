@@ -1,5 +1,6 @@
 import type { ContentItem } from '@lobu/connector-sdk';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
+import { ArtifactStore } from '../../../gateway/files/artifact-store';
 import type { ToolContext } from '../../registry';
 import { refreshEventArtifactDownloadUrls } from '../render';
 
@@ -27,6 +28,33 @@ function recordingStore() {
 const ctx = { organizationId: 'org-1', userId: 'user-1', isAuthenticated: true } as ToolContext;
 
 describe('refreshEventArtifactDownloadUrls', () => {
+  test('issues a usable token bound to the event and the verified reader identity', () => {
+    vi.stubEnv('ENCRYPTION_KEY', Buffer.alloc(32, 1).toString('hex'));
+    try {
+      const store = new ArtifactStore('/tmp/attachment-refresh-test');
+      const artifactId = '11111111-1111-4111-8111-111111111111';
+      const reader = { ...ctx, tokenType: 'oauth' as const, agentId: 'reader-agent', actingAutomationId: 7 };
+      const items = [{
+        id: 12, origin_id: 'source-item', connection_id: 42,
+        attachments: [{ artifact_id: artifactId, download_url: OURS(artifactId) }],
+      }];
+      refreshEventArtifactDownloadUrls({
+        items, ctx: reader, publicGatewayUrl: 'https://gateway.example.test/lobu', artifactStore: store,
+      });
+      const token = new URL(items[0].attachments[0].download_url).searchParams.get('token')!;
+      expect(store.validateDownloadToken(token, artifactId)).toEqual({
+        valid: true,
+        binding: 'event:org-1:connection:42:source-item',
+        reader: {
+          eventId: 12, organizationId: 'org-1', userId: 'user-1', isAuthenticated: true,
+          tokenType: 'oauth', agentId: 'reader-agent', actingAutomationId: 7,
+        },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   test('re-mints each attachment URL under the event binding', () => {
     const store = recordingStore();
     const items = [

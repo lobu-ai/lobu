@@ -122,7 +122,9 @@ async function completeRun(
     UPDATE runs SET status = 'running', claimed_at = NOW(), claimed_by = ${`lobu:${h.agentId}`}
     WHERE id = ${queued.runId}
   `;
-  const knowledge = (await client.knowledge.read({
+  const knowledge = (await client.withAuth({
+    actingAutomationId: h.automationId, actingRunId: queued.runId,
+  }).knowledge.read({
     automation_id: h.automationId,
     run_id: queued.runId,
   })) as { window_token: string };
@@ -523,6 +525,28 @@ describe('Automation event output entity_ids', () => {
       expect(await canRead(workspace.member, id)).toBe(true);
     });
 
+    it('keeps a coworker preview out of the executing run source requirements', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      await addSource(h, 'private');
+      const coworkerConnection = await createTestConnection({
+        organization_id: h.workspace.org.id, connector_key: 'fixture.documents',
+        created_by: h.workspace.users.admin.id, visibility: 'private',
+      });
+      const coworkerEvent = await addEvent(h, Number(coworkerConnection.id));
+      await completeRun(h, { risks: [] }, { beforeComplete: async (runId) => {
+        const preview = await h.workspace.admin.knowledge.read({
+          automation_id: h.automationId, run_id: runId,
+        }) as { content: Array<{ id: number }> };
+        expect(preview.content.map(row => Number(row.id))).toContain(Number(coworkerEvent.id));
+        const [run] = await h.sql`SELECT run_metadata->'read_sources' AS reads FROM runs WHERE id = ${runId}`;
+        expect(run.reads.event_ids.map(Number)).not.toContain(Number(coworkerEvent.id));
+        const saved = await h.api.withAuth({ actingAutomationId: h.automationId, actingRunId: runId })
+          .knowledge.save({ content: 'Digest author private report', semantic_type: 'note' }) as { id: number };
+        expect(await canRead(h.workspace.owner, Number(saved.id))).toBe(true);
+        expect(await canRead(h.workspace.admin, Number(saved.id))).toBe(false);
+      } });
+    });
+
     it.each(['while it runs', 'from its reaction'] as const)(
       'gives a report a run saves %s, and its attachment, the limits of both groups it read',
       async (when) => {
@@ -591,6 +615,25 @@ describe('Automation event output entity_ids', () => {
           const memberLink = (await link(workspace.member))!;
           const ownerLink = (await link(workspace.owner))!;
           expect(await download(memberLink)).toBe(200);
+          const consumer = await workspace.owner.automations.create({
+            slug: 'attachment-consumer', prompt: 'Read the report.',
+            sources: [{ name: 'content', query: `SELECT * FROM events WHERE id = ${id}` }],
+          }) as { automation_id: string };
+          type AttachmentRead = {
+            content: Array<{ attachments: Array<{ download_url: string }> }>;
+            sources: { content: Array<{ attachments: Array<{ download_url: string }> }> };
+          };
+          await arrivalsSettled();
+          const preview = await workspace.member.knowledge.read({
+            automation_id: Number(consumer.automation_id), since: 'today', until: 'today',
+          }) as AttachmentRead;
+          const claimed = await workspace.owner.automations.claimNextWindow({ automation_id: consumer.automation_id });
+          if (claimed.status !== 'claimed') throw new Error('Expected an attachment window claim');
+          const links = [preview, claimed.context as AttachmentRead].flatMap(read => [
+            read.content[0].attachments[0].download_url,
+            read.sources.content[0].attachments[0].download_url,
+          ]);
+          for (const url of links) expect(await download(url)).toBe(200);
           // The stored link names no reader, so copying it out with SQL gives nothing.
           const [stored] = await h.sql`SELECT attachments->0->>'download_url' AS url FROM events WHERE id = ${id}`;
           expect(await download(String(stored.url))).toBe(404);
@@ -605,6 +648,8 @@ describe('Automation event output entity_ids', () => {
           expect(await canOpenAttachment(authFor(member.id, 'member'))).toBe(false);
           // A link handed out before the revocation stops working with it.
           expect(await download(memberLink)).toBe(404);
+          for (const url of links.slice(0, 2)) expect(await download(url)).toBe(404);
+          for (const url of links.slice(2)) expect(await download(url)).toBe(200);
           // Someone who still holds both groups keeps everything.
           expect(await canRead(workspace.owner, id)).toBe(true);
           expect(await download(ownerLink)).toBe(200);
