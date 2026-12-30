@@ -48,6 +48,7 @@ import {
   deliverNotificationTask,
   getUnreadCount,
   listNotifications,
+  unreadNotificationFilter,
 } from "../../../notifications/service";
 import { createAutomationRun } from "../../../runs/queue-service";
 import { computePendingWindow } from "../../../utils/window-utils";
@@ -294,6 +295,43 @@ describe("automation material-change digest", () => {
       content_ids: [eventId, Number(changes.id)],
     }) as { content: { id: number }[] };
     expect(read.content.map(row => Number(row.id))).toEqual([]);
+  });
+
+  it("works out a reader's access once per inbox read, not once per notification", async () => {
+    const { sql, workspace, automationId } = await setupDigestAutomation();
+    const organizationId = workspace.org.id;
+    const userId = workspace.users.owner.id;
+    const notices = 200;
+    await sql`
+      WITH notice AS (
+        INSERT INTO events (organization_id, automation_id, origin_id, title, payload_text, semantic_type, metadata, occurred_at, created_at)
+        SELECT ${organizationId}, ${automationId}, 'inbox-scale-' || n, 'Notice ' || n, 'Notice', 'notification',
+          '{"notification_type":"generic"}'::jsonb, NOW(), NOW()
+        FROM generate_series(1, ${notices}::int) n
+        RETURNING id
+      )
+      INSERT INTO notification_targets (event_id, user_id) SELECT id, ${userId} FROM notice
+    `;
+    expect(await getUnreadCount(organizationId, userId)).toBe(notices);
+
+    const filter = unreadNotificationFilter(sql, userId, { organizationId });
+    const [row] = await sql<{ "QUERY PLAN": unknown }>`
+      EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+      SELECT count(*) FROM notification_targets t JOIN events e ON e.id = t.event_id ${filter.join}
+      WHERE e.organization_id = ${organizationId} AND t.user_id = ${userId} AND ${filter.visible}
+    `;
+    type PlanNode = { "Relation Name"?: string; "Actual Loops": number; Plans?: PlanNode[] };
+    const raw = row["QUERY PLAN"];
+    const [{ Plan: root }] = (typeof raw === "string" ? JSON.parse(raw) : raw) as [{ Plan: PlanNode }];
+    // Only the restricted-resource sets read this table, so its scans show how
+    // often the reader's access was rebuilt.
+    const scans = (node: PlanNode): number[] => [
+      ...(node["Relation Name"] === "entity_types" ? [node["Actual Loops"]] : []),
+      ...(node.Plans ?? []).flatMap(scans),
+    ];
+    const loops = scans(root);
+    expect(loops.length).toBeGreaterThan(0);
+    expect(Math.max(...loops)).toBeLessThan(notices / 10);
   });
 
   it("a material-change run enqueues one digest, queues one notification, and posts once via delivery", async () => {

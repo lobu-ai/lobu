@@ -1727,6 +1727,17 @@ function unreadSql(
 }
 
 /**
+ * Which inbox a read covers. Name the workspace whenever the read has one:
+ * {@link reachableNotificationSql} explains the cost of leaving it out.
+ */
+interface InboxScope {
+	/** The one workspace read, or null for an inbox that spans workspaces. */
+	organizationId: string | null;
+	/** The record read blocks of an agent reading its user's inbox. */
+	restrictions?: EntityReadRestrictions;
+}
+
+/**
  * A notification its reader may still see: one from a workspace the reader is
  * a member of right now, or an invitation addressed to the reader, which
  * arrives before membership. So a reader removed from a workspace stops
@@ -1734,14 +1745,17 @@ function unreadSql(
  * reading its user's inbox passes its record read blocks (`restrictions`).
  * Queries alias the target `t` and its event `e`.
  */
-function reachableNotificationSql(sql: DbClient, userId: string, restrictions: EntityReadRestrictions = []) {
+function reachableNotificationSql(sql: DbClient, userId: string, { organizationId, restrictions = [] }: InboxScope) {
 	const params: unknown[] = [];
 	const readable = eventReadPolicySql(restrictions, "e", params);
-	// Account-wide inboxes span workspaces. Bind access to the row's own
-	// organization. Decision notices keep their separate approver audience.
+	// Decision notices keep their separate approver audience.
 	const principal = sqlLiteral(userId);
-	const access = connectionFkVisibilitySql("e", "e.organization_id", principal)
-		+ resourceVisibilitySql("e", "e.organization_id", principal, "NULL::text");
+	// The access rules are sets built from the organization alone. A fixed one
+	// lets Postgres build each set once per read; the row's own rebuilds them for
+	// every notification, so only an inbox that spans workspaces uses it.
+	const organization = organizationId === null ? "e.organization_id" : sqlLiteral(organizationId);
+	const access = connectionFkVisibilitySql("e", organization, principal)
+		+ resourceVisibilitySql("e", organization, principal, "NULL::text");
 	return sql`${sql.unsafe(inlineSqlParams(readable, params))}
 	AND (e.automation_id IS NULL OR e.metadata->>'notification_type' NOT IN ('generic', 'agent_message')
 		OR (TRUE ${sql.unsafe(access)})) AND (
@@ -1762,12 +1776,12 @@ function reachableNotificationSql(sql: DbClient, userId: string, restrictions: E
  * actionable", and the per-row read state. Queries alias the target `t` and its
  * event `e`.
  */
-export function unreadNotificationFilter(sql: DbClient, userId: string, restrictions?: EntityReadRestrictions) {
+export function unreadNotificationFilter(sql: DbClient, userId: string, scope: InboxScope) {
 	const authorization = connectionAuthorizationSql(sql, userId);
 	const approval = approvalDecisionSql(sql, userId);
 	return {
 		join: sql`${authorization.join} ${approval.join}`,
-		visible: sql`(${authorization.visible}) AND ${reachableNotificationSql(sql, userId, restrictions)}`,
+		visible: sql`(${authorization.visible}) AND ${reachableNotificationSql(sql, userId, scope)}`,
 		unread: unreadSql(sql, authorization, approval),
 		isRead: sql`(t.read_at IS NOT NULL OR ${draftSettledSql(sql, approval)})`,
 	};
@@ -2024,7 +2038,7 @@ export async function listNotifications(opts: {
     WHERE e.organization_id = ${opts.organizationId}
       AND t.user_id = ${opts.userId}
       AND (${authorization.visible})
-      AND ${reachableNotificationSql(sql, opts.userId, opts.restrictions)}
+      AND ${reachableNotificationSql(sql, opts.userId, opts)}
       AND (${cursor}::bigint IS NULL OR e.id < ${cursor})
       AND (${!unreadOnly} OR ${unread})
       ${
@@ -2079,7 +2093,7 @@ export async function getUnreadCount(
 	userId: string,
 ): Promise<number> {
 	const sql = getDb();
-	const filter = unreadNotificationFilter(sql, userId);
+	const filter = unreadNotificationFilter(sql, userId, { organizationId });
 	const rows = (await sql`
     SELECT COUNT(*)::int AS count
     FROM notification_targets t

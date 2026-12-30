@@ -92,7 +92,7 @@ routes.get("/", mcpAuth, async (c) => {
 		return c.json({ error: "Invalid activity kind" }, 400);
 	}
 	const sql = getDb();
-	const unread = unreadNotificationFilter(sql, userId);
+	const unread = unreadNotificationFilter(sql, userId, { organizationId: null });
 	// A workspace lists only activity attributed to it at write time, ordered
 	// by its own last call there. Unfiltered (account) reads list every row
 	// with a null organizationId, which clients route to the account reader.
