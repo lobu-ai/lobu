@@ -2885,15 +2885,31 @@ function WorkItem({ task, directory, expanded = false, inside = false }) {
     m = task.metadata;
   const [choice, choose] = useState(null);
   const [show, setShow] = useState(expanded || inside);
+  // A helper's parent can be older than every task in the schedule's recent page.
+  const parentEdit = useQuery(
+    Number.isSafeInteger(c?.origin) && c.origin > 0
+      ? sql`SELECT id, updated_at FROM entities
+WHERE id=${c.origin} AND entity_type='task' AND deleted_at IS NULL LIMIT 1`
+      : null
+  );
   const { net, openTask, apps, busy, decide } = directory;
   if (!c) return null;
   const p = net.index.get(c.origin);
+  const parentRow = parentEdit.data?.[0];
+  const parentAt =
+    !parentEdit.error &&
+    !parentEdit.truncated &&
+    !parentEdit.truncatedColumns?.length &&
+    Number(parentRow?.id) === c.origin
+      ? parentRow.updated_at
+      : null;
   const pending = m.home_choice && m.home_choice !== c.acted;
-  const outdated =
-    p &&
-    ms(directory.edits.get(c.origin)) > ms(c.snapshot) &&
-    c.phase !== "stopped";
-  const uncertain = !p || !directory.ready || !directory.edits.has(c.origin);
+  const outdated = p && ms(parentAt) > ms(c.snapshot) && c.phase !== "stopped";
+  const uncertain =
+    !p ||
+    !directory.ready ||
+    parentEdit.loading ||
+    !Number.isFinite(Date.parse(parentAt));
   const blocked =
     (!!p && net.blocked(p)) || net.relations(task).some((r) => r.waiting);
   const stage = pending

@@ -1,6 +1,10 @@
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { AutomationClaimNextWindowResult } from "@lobu/core/contracts/tools/manage-automations";
+import { transform } from "esbuild";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import teamConfig, {
   issueTriage,
@@ -284,6 +288,91 @@ describe("lobu-team task review", () => {
     await f.sdk.views.set({ source_code: viewSource });
     const saved = await f.sdk.views.get({ key: "action-list" });
     expect(saved).toMatchObject({ source_code: viewSource });
+  });
+
+  it("checks helper parents outside the 500 most recently edited tasks", async () => {
+    const f = await withDraft();
+    await f.sql`INSERT INTO entities (organization_id, entity_type_id, name, slug, metadata, created_by)
+      SELECT organization_id, entity_type_id, 'Recent task ' || n, 'recent-task-' || n, metadata, created_by
+      FROM entities CROSS JOIN generate_series(1, 500) n WHERE id = ${f.parent}`;
+
+    // Render the real component with query results supplied by the real SDK.
+    // Appending exports keeps this test seam out of the deployed view module.
+    const compiled = await transform(
+      `${viewSource}\nexport { WorkItem, taskNetwork, scheduleRead };`,
+      { loader: "tsx", format: "cjs" }
+    );
+    const require = createRequire(import.meta.url);
+    const queries: Array<{ text: string }> = [];
+    let read: Record<string, unknown> = { data: null, loading: true };
+    const module = { exports: {} as Record<string, any> };
+    new Function("require", "module", "exports", compiled.code)(
+      (name: string) => name === "@lobu/views"
+        ? {
+            ...require(name),
+            useQuery: (input: { text: string }) => { queries.push(input); return read; },
+          }
+        : require(name),
+      module,
+      module.exports
+    );
+    const { WorkItem, taskNetwork, scheduleRead } = module.exports;
+    const recent = await f.sdk.query(scheduleRead.text);
+    const edits = new Map(recent.map((row) => [Number(row.task_id), row.edited_at]));
+    expect(edits.has(f.parent)).toBe(false);
+    const parent = { id: f.parent, metadata: (await f.task(f.parent)).metadata };
+    const base = (await f.task(f.job)).metadata;
+    const job = {
+      id: f.job,
+      parent_id: f.parent,
+      name: "Synthetic helper",
+      metadata: {
+        ...base,
+        status: "blocked",
+        home_cycle: { ...base.home_cycle, phase: "decision" },
+      },
+    };
+    const directory = {
+      apps: [],
+      edits,
+      ready: true,
+      links: new Map(),
+      net: taskNetwork([parent, job], []),
+    };
+    const render = () => renderToStaticMarkup(createElement(WorkItem, {
+      task: job, directory, expanded: true,
+    }));
+    expect(render()).not.toContain("Accept result");
+    const load = async () => {
+      const query = queries.at(-1);
+      if (query) read = { data: await f.sdk.query(query.text), loading: false };
+    };
+    await load();
+    expect(render()).toContain("Accept result");
+    expect(render()).toContain(">Retry</button>");
+    job.metadata.home_cycle.phase = "paused";
+    expect(render()).toContain(">Retry</button>");
+
+    job.metadata.home_cycle.phase = "decision";
+    for (const state of [
+      { data: [], loading: false },
+      { data: read.data, error: "Parent read failed" },
+      { data: read.data, truncated: true },
+      { data: read.data, truncatedColumns: ["updated_at"] },
+      { data: read.data, loading: true },
+      { data: [{ id: f.parent, updated_at: "invalid" }] },
+      { data: [{ id: f.job, updated_at: base.home_cycle.snapshot }] },
+    ]) {
+      read = state;
+      expect(render()).not.toContain("Accept result");
+      expect(render()).not.toContain(">Retry</button>");
+      expect(render()).toContain("Stop work");
+    }
+    await f.sql`UPDATE entities SET updated_at = now() WHERE id = ${f.parent}`;
+    await load();
+    expect(render()).toContain("The parent changed");
+    expect(render()).not.toContain("Accept result");
+    expect(render()).not.toContain(">Retry</button>");
   });
 
   it("publishes a ranking of the tasks it was shown, and stays quiet until a task changes", async () => {
