@@ -39,8 +39,7 @@ interface GatewayOptions {
 	connectionStore: AgentConnectionStore;
 	/** Provide bundled providers programmatically (skips file loading). */
 	providerRegistry?: ProviderRegistryEntry[];
-	/** Override the default secret-store registry (embedded mode). */
-	secretStore?: SecretStoreRegistry;
+	secretStore: SecretStoreRegistry;
 	/** Resolve provider credentials dynamically at runtime (embedded mode). */
 	providerCredentialResolver?: RuntimeProviderCredentialResolver;
 	/**

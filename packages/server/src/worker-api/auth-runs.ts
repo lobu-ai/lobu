@@ -34,7 +34,7 @@ export async function getActiveAuthRun(c: Context<{ Bindings: Env }>) {
       return c.json({ error: 'Invalid connection_id' }, 400);
     }
 
-    const auth = await createAuth(c.env, c.req.raw);
+    const auth = await createAuth(c.env);
     const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
     const userId = session?.user?.id;
     if (!userId) {
@@ -77,7 +77,7 @@ export async function getAuthRun(c: Context<{ Bindings: Env }>) {
       return c.json({ error: 'Invalid run id' }, 400);
     }
 
-    const auth = await createAuth(c.env, c.req.raw);
+    const auth = await createAuth(c.env);
     const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
     const userId = session?.user?.id;
     if (!userId) {
@@ -175,7 +175,7 @@ export async function postAuthSignal(c: Context<{ Bindings: Env }>) {
       return c.json({ error: 'Missing signal name' }, 400);
     }
 
-    const auth = await createAuth(c.env, c.req.raw);
+    const auth = await createAuth(c.env);
     const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
     const userId = session?.user?.id;
     if (!userId) {

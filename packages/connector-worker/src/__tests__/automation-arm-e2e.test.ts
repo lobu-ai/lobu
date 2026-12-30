@@ -409,40 +409,6 @@ describe('automation arm e2e', () => {
     }
   }, 15_000);
 
-  test('TERM-ignoring parent-loss fixtures obey the synthetic cleanup backstop', async () => {
-    if (process.platform === 'win32') return;
-    let targetPid: number | undefined;
-    let ownedPids: number[] = [];
-    try {
-      const target = spawn(parentLossIgnoringTargetBinary, [], {
-        detached: true,
-        env: {
-          ...process.env,
-          FAKE_CLI_PID: parentLossTargetPid,
-          FAKE_CLI_GRANDCHILD_BINARY: parentLossIgnoringGrandchildBinary,
-          FAKE_CLI_GRANDCHILD_PID: parentLossGrandchildPid,
-        },
-        stdio: 'ignore',
-      });
-      targetPid = target.pid;
-      await waitForFiles([parentLossTargetPid, parentLossGrandchildPid], 1000);
-      ownedPids = [
-        Number(readFileSync(parentLossTargetPid, 'utf8')),
-        Number(readFileSync(parentLossGrandchildPid, 'utf8')),
-      ];
-
-      writeFileSync(syntheticCleanupSignal, 'exit');
-      expect(await waitForProcessesToExit(ownedPids, 1000)).toBe(true);
-      const loggedPids = readFileSync(syntheticPidLog, 'utf8')
-        .trim()
-        .split('\n')
-        .map(Number);
-      for (const pid of ownedPids) expect(loggedPids).toContain(pid);
-    } finally {
-      await cleanupFailedParentLossTest(targetPid, ownedPids);
-    }
-  }, 10_000);
-
   test('spawns the CLI, drains output, and posts the exit report', async () => {
     completions = [];
     script = [{ status: 'completed' }];

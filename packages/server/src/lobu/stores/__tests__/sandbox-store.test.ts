@@ -6,7 +6,7 @@
  * credentials survive.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { cleanupTestDatabase, getTestDb } from "../../../__tests__/setup/test-db";
 import {
   addUserToOrganization,
@@ -39,11 +39,6 @@ async function countSandboxSecrets(
 describe("deleteSandbox credential sweep", () => {
   beforeEach(async () => {
     await cleanupTestDatabase();
-  });
-
-  afterEach(async () => {
-    const db = getTestDb();
-    await db`TRUNCATE sandboxes, agent_secrets`;
   });
 
   it("deletes the sandbox's vault credentials with the row", async () => {

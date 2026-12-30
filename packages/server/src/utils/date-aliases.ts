@@ -30,7 +30,6 @@ interface ParsedDateAlias {
   /** Midnight UTC of the named day, or the instant itself. */
   date: Date;
   precision: DatePrecision;
-  originalInput: string;
 }
 
 type CalendarOffset = { days?: number; months?: number };
@@ -70,26 +69,16 @@ export function parseDateAlias(alias: string, referenceDate: Date = new Date()):
 
   const named = NAMED_ALIASES.get(lowered);
   if (named) {
-    return {
-      date: utcDayStartBefore(referenceDate, named),
-      precision: 'day',
-      originalInput: alias,
-    };
+    return { date: utcDayStartBefore(referenceDate, named), precision: 'day' };
   }
 
   const relative = parseRelativeAlias(lowered);
   if (relative) {
-    return {
-      date: utcDayStartBefore(referenceDate, relative),
-      precision: 'day',
-      originalInput: alias,
-    };
+    return { date: utcDayStartBefore(referenceDate, relative), precision: 'day' };
   }
 
   const iso = parseIsoDate(unquoted);
-  if (iso) {
-    return { ...iso, originalInput: alias };
-  }
+  if (iso) return iso;
 
   throw new Error(
     `Invalid date alias: "${alias}". ` +
@@ -116,7 +105,7 @@ function parseRelativeAlias(value: string): CalendarOffset | null {
  * is that instant; one without is read as UTC wall time, and names a whole day
  * when it carries no time of day.
  */
-function parseIsoDate(value: string): Pick<ParsedDateAlias, 'date' | 'precision'> | null {
+function parseIsoDate(value: string): ParsedDateAlias | null {
   try {
     // Temporal admits an offset only after a time of day, so this is an instant.
     return {

@@ -224,33 +224,6 @@ export class CredentialService {
   }
 
   /**
-   * Public method for refreshing tokens with explicit OAuth config.
-   * Used by the MCP proxy to refresh tokens using connector-specific OAuth settings.
-   *
-   * Serialized per account under a Postgres advisory lock with the stored
-   * refresh token re-read inside the lock — so concurrent refreshes across
-   * replicas can't both rotate and clobber each other's persisted token.
-   */
-  async refreshWithConfig(config: {
-    tokenUrl: string;
-    clientId: string;
-    clientSecret?: string;
-    refreshToken: string;
-    authMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
-    resource?: string;
-    accountId: string;
-  }): Promise<{ accessToken: string; expiresAt: Date; refreshToken?: string } | null> {
-    const result = await this.refreshAccountUnderLock(config.accountId, {
-      tokenUrl: config.tokenUrl,
-      clientId: config.clientId,
-      clientSecret: config.clientSecret,
-      authMethod: config.authMethod,
-      resource: config.resource,
-    });
-    return result === GRANT_REJECTED ? null : result;
-  }
-
-  /**
    * Whether an account's stored grant still works, checked the way execution
    * would use it: an expired access token is refreshed under the account lock.
    * A provider rejection is handled exactly as on execution (tokens cleared,

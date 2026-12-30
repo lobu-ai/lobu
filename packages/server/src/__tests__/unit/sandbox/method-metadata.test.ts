@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import {
-	BANNED_PATHS,
 	METHOD_METADATA,
 	type MethodAccess,
 } from "../../../sandbox/method-metadata";
@@ -109,12 +108,6 @@ describe("method-metadata", () => {
 	it("uses dotted path keys", () => {
 		for (const path of Object.keys(METHOD_METADATA)) {
 			expect(path).toMatch(/^[a-zA-Z]+(\.[a-zA-Z]+)?$/);
-		}
-	});
-
-	it("never exposes banned paths", () => {
-		for (const banned of BANNED_PATHS) {
-			expect(METHOD_METADATA).not.toHaveProperty(banned);
 		}
 	});
 

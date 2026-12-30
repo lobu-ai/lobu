@@ -78,8 +78,7 @@ export function connectorWebhookCallbackUrl(connectionId: number): string {
  * Build a default writable secret store backed by Postgres (`agent_secrets`).
  * The connect routes run outside the gateway's CoreServices, so they can't
  * reach its injected store; a fresh PostgresSecretStore writes the same
- * org-scoped rows and mints the same `secret://` refs. AWS-SM is only needed
- * to READ `aws-sm://` refs, which freshly-minted webhook secrets never are.
+ * org-scoped rows and mints the same `secret://` refs.
  */
 function defaultSecretStore(): PostgresSecretStore {
   return new PostgresSecretStore();

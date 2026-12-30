@@ -26,67 +26,39 @@ const basePayload = {
   },
 };
 
-function createConsumer(overrides?: {
-  chatResponseBridge?: unknown;
-  renderer?: unknown;
-}) {
-  const queue = {
-    start: mock(async () => undefined),
-    stop: mock(async () => undefined),
-    createQueue: mock(async () => undefined),
-    work: mock(async () => undefined),
-  };
-  const renderer = overrides?.renderer ?? {
+function createConsumer(
+  overrides: {
+    chatResponseBridge?: unknown;
+    renderer?: unknown;
+    adapter?: unknown;
+    hasActiveConnection?: boolean;
+  } = {}
+) {
+  const renderer = overrides.renderer ?? {
     handleCompletion: mock(async () => undefined),
     handleError: mock(async () => undefined),
   };
-  const platformRegistry = {
-    get: mock(() => ({ getResponseRenderer: () => renderer })),
-  };
+  const adapter =
+    "adapter" in overrides
+      ? overrides.adapter
+      : { getResponseRenderer: () => renderer };
+  const platformRegistry = { get: mock(() => adapter) };
   const sseManager = {
     broadcast: mock(() => undefined),
-    hasActiveConnection: mock(() => true),
+    hasActiveConnection: mock(() => overrides.hasActiveConnection ?? true),
   };
   const consumer = new UnifiedThreadResponseConsumer(
-    queue as any,
+    { send: mock(async () => "id") } as any,
     platformRegistry as any,
     sseManager as any
   ) as any;
-  if (overrides?.chatResponseBridge) {
+  if (overrides.chatResponseBridge) {
     consumer.setChatResponseBridge(overrides.chatResponseBridge as any);
   }
-  return { consumer, platformRegistry, renderer };
+  return { consumer, platformRegistry, renderer: renderer as any, sseManager };
 }
 
 describe("UnifiedThreadResponseConsumer interaction card owner-routing", () => {
-  function makeInteractionConsumer(hasActiveConnection: boolean) {
-    const queue = {
-      start: mock(async () => undefined),
-      stop: mock(async () => undefined),
-      createQueue: mock(async () => undefined),
-      work: mock(async () => undefined),
-    };
-    const broadcast = mock(() => undefined);
-    const sseManager = {
-      broadcast,
-      hasActiveConnection: mock(() => hasActiveConnection),
-    };
-    const platformRegistry = {
-      get: mock(() => ({
-        getResponseRenderer: () => ({
-          handleCompletion: mock(async () => undefined),
-          handleError: mock(async () => undefined),
-        }),
-      })),
-    };
-    const consumer = new UnifiedThreadResponseConsumer(
-      queue as any,
-      platformRegistry as any,
-      sseManager as any
-    ) as any;
-    return { consumer, broadcast, sseManager };
-  }
-
   const interactionPayload = {
     messageId: "m-int-1",
     channelId: "api:conv-1",
@@ -103,7 +75,7 @@ describe("UnifiedThreadResponseConsumer interaction card owner-routing", () => {
   };
 
   test("re-queues an ask_user card when this pod does not own the SSE", async () => {
-    const { consumer, broadcast, sseManager } = makeInteractionConsumer(false);
+    const { consumer, sseManager } = createConsumer({ hasActiveConnection: false });
 
     await expect(
       consumer.handleThreadResponse({ id: "job-1", data: interactionPayload })
@@ -111,18 +83,18 @@ describe("UnifiedThreadResponseConsumer interaction card owner-routing", () => {
 
     expect(sseManager.hasActiveConnection).toHaveBeenCalledWith("api:conv-1");
     // Must NOT broadcast into the wrong pod's SseManager.
-    expect(broadcast).not.toHaveBeenCalled();
+    expect(sseManager.broadcast).not.toHaveBeenCalled();
   });
 
   test("delivers the card on the pod that owns the SSE connection", async () => {
-    const { consumer, broadcast } = makeInteractionConsumer(true);
+    const { consumer, sseManager } = createConsumer();
 
     await consumer.handleThreadResponse({
       id: "job-2",
       data: interactionPayload,
     });
 
-    const questionBroadcasts = broadcast.mock.calls.filter(
+    const questionBroadcasts = sseManager.broadcast.mock.calls.filter(
       (call: any[]) => call[1] === "question"
     );
     expect(questionBroadcasts.length).toBe(1);
@@ -137,32 +109,6 @@ describe("UnifiedThreadResponseConsumer interaction card owner-routing", () => {
 });
 
 describe("UnifiedThreadResponseConsumer headless owner-gate exemption", () => {
-  function makeApiConsumer(hasActiveConnection: boolean) {
-    const queue = {
-      start: mock(async () => undefined),
-      stop: mock(async () => undefined),
-      createQueue: mock(async () => undefined),
-      work: mock(async () => undefined),
-    };
-    const renderer = {
-      handleCompletion: mock(async () => undefined),
-      handleError: mock(async () => undefined),
-    };
-    const sseManager = {
-      broadcast: mock(() => undefined),
-      hasActiveConnection: mock(() => hasActiveConnection),
-    };
-    const platformRegistry = {
-      get: mock(() => ({ getResponseRenderer: () => renderer })),
-    };
-    const consumer = new UnifiedThreadResponseConsumer(
-      queue as any,
-      platformRegistry as any,
-      sseManager as any
-    ) as any;
-    return { consumer, renderer, sseManager };
-  }
-
   // Worker terminal rows for headless turns carry teamId "api" without
   // `platform`, plus the dispatch-time source echoed in platformMetadata.
   const automationTerminal = {
@@ -177,7 +123,7 @@ describe("UnifiedThreadResponseConsumer headless owner-gate exemption", () => {
   };
 
   test("automation terminal success row is delivered on first claim with no SSE anywhere", async () => {
-    const { consumer, renderer, sseManager } = makeApiConsumer(false);
+    const { consumer, renderer, sseManager } = createConsumer({ hasActiveConnection: false });
 
     await consumer.handleThreadResponse({ id: "job-1", data: automationTerminal });
 
@@ -187,7 +133,7 @@ describe("UnifiedThreadResponseConsumer headless owner-gate exemption", () => {
 
   for (const source of ["connector-repair", "scheduled-job", "internal"]) {
     test(`${source} terminal row bypasses the owner-gate`, async () => {
-      const { consumer, renderer } = makeApiConsumer(false);
+      const { consumer, renderer } = createConsumer({ hasActiveConnection: false });
 
       await consumer.handleThreadResponse({
         id: `job-${source}`,
@@ -202,7 +148,7 @@ describe("UnifiedThreadResponseConsumer headless owner-gate exemption", () => {
   }
 
   test("direct-api terminal row is still owner-gated", async () => {
-    const { consumer, renderer } = makeApiConsumer(false);
+    const { consumer, renderer } = createConsumer({ hasActiveConnection: false });
 
     await expect(
       consumer.handleThreadResponse({
@@ -218,7 +164,7 @@ describe("UnifiedThreadResponseConsumer headless owner-gate exemption", () => {
   });
 
   test("terminal row without any source is still owner-gated", async () => {
-    const { consumer, renderer } = makeApiConsumer(false);
+    const { consumer, renderer } = createConsumer({ hasActiveConnection: false });
     const { platformMetadata, ...noMeta } = automationTerminal;
     void platformMetadata;
 
@@ -230,32 +176,6 @@ describe("UnifiedThreadResponseConsumer headless owner-gate exemption", () => {
 });
 
 describe("UnifiedThreadResponseConsumer owner-gate last-attempt fallback", () => {
-  function makeApiConsumer() {
-    const queue = {
-      start: mock(async () => undefined),
-      stop: mock(async () => undefined),
-      createQueue: mock(async () => undefined),
-      work: mock(async () => undefined),
-    };
-    const renderer = {
-      handleCompletion: mock(async () => undefined),
-      handleError: mock(async () => undefined),
-    };
-    const sseManager = {
-      broadcast: mock(() => undefined),
-      hasActiveConnection: mock(() => false),
-    };
-    const platformRegistry = {
-      get: mock(() => ({ getResponseRenderer: () => renderer })),
-    };
-    const consumer = new UnifiedThreadResponseConsumer(
-      queue as any,
-      platformRegistry as any,
-      sseManager as any
-    ) as any;
-    return { consumer, renderer };
-  }
-
   const directApiTerminal = {
     messageId: "m-d-1",
     channelId: "api_u1",
@@ -268,7 +188,7 @@ describe("UnifiedThreadResponseConsumer owner-gate last-attempt fallback", () =>
   };
 
   test("success row delivers locally on the final attempt instead of dropping the reply", async () => {
-    const { consumer, renderer } = makeApiConsumer();
+    const { consumer, renderer } = createConsumer({ hasActiveConnection: false });
 
     await consumer.handleThreadResponse({
       id: "job-final-ok",
@@ -281,7 +201,7 @@ describe("UnifiedThreadResponseConsumer owner-gate last-attempt fallback", () =>
   });
 
   test("still re-queues while attempts remain", async () => {
-    const { consumer, renderer } = makeApiConsumer();
+    const { consumer, renderer } = createConsumer({ hasActiveConnection: false });
 
     await expect(
       consumer.handleThreadResponse({
@@ -295,7 +215,7 @@ describe("UnifiedThreadResponseConsumer owner-gate last-attempt fallback", () =>
   });
 
   test("re-queues when the queue supplies no attempt budget", async () => {
-    const { consumer } = makeApiConsumer();
+    const { consumer } = createConsumer({ hasActiveConnection: false });
 
     await expect(
       consumer.handleThreadResponse({ id: "job-nobudget", data: directApiTerminal })
@@ -305,18 +225,7 @@ describe("UnifiedThreadResponseConsumer owner-gate last-attempt fallback", () =>
 
 describe("UnifiedThreadResponseConsumer dead-letters instead of silent drops", () => {
   test("missing platform adapter throws so the row retries then dead-letters", async () => {
-    const queue = {
-      start: mock(async () => undefined),
-      stop: mock(async () => undefined),
-      createQueue: mock(async () => undefined),
-      work: mock(async () => undefined),
-    };
-    const platformRegistry = { get: mock(() => undefined) };
-    const consumer = new UnifiedThreadResponseConsumer(
-      queue as any,
-      platformRegistry as any,
-      { broadcast: mock(() => undefined) } as any
-    ) as any;
+    const { consumer } = createConsumer({ adapter: undefined });
 
     await expect(
       consumer.handleThreadResponse({
@@ -327,20 +236,9 @@ describe("UnifiedThreadResponseConsumer dead-letters instead of silent drops", (
   });
 
   test("platform without renderer throws so the row retries then dead-letters", async () => {
-    const queue = {
-      start: mock(async () => undefined),
-      stop: mock(async () => undefined),
-      createQueue: mock(async () => undefined),
-      work: mock(async () => undefined),
-    };
-    const platformRegistry = {
-      get: mock(() => ({ getResponseRenderer: () => undefined })),
-    };
-    const consumer = new UnifiedThreadResponseConsumer(
-      queue as any,
-      platformRegistry as any,
-      { broadcast: mock(() => undefined) } as any
-    ) as any;
+    const { consumer } = createConsumer({
+      adapter: { getResponseRenderer: () => undefined },
+    });
 
     await expect(
       consumer.handleThreadResponse({
@@ -419,8 +317,7 @@ describe("UnifiedThreadResponseConsumer API guardrail bookkeeping", () => {
   );
 
   test("a pod without the SSE owner persists no chips before re-queueing", async () => {
-    const { consumer } = createConsumer();
-    consumer.sseManager.hasActiveConnection = () => false;
+    const { consumer } = createConsumer({ hasActiveConnection: false });
     consumer.finalizeSuggestions = mock(async () => undefined);
     await expect(consumer.handleThreadResponse({
       id: "job-chips-owner",
@@ -556,31 +453,15 @@ describe("chat interaction fan-out consumer (handleChatInteraction)", () => {
   }
 
   function makeConsumer(ensureDeliverable: boolean) {
-    const queue = {
-      start: mock(async () => undefined),
-      stop: mock(async () => undefined),
-      createQueue: mock(async () => undefined),
-      work: mock(async () => undefined),
-      send: mock(async () => "id"),
-    };
-    const platformRegistry = { get: mock(() => undefined) };
-    const sseManager = { broadcast: mock(() => undefined) };
-    const consumer = new UnifiedThreadResponseConsumer(
-      queue as any,
-      platformRegistry as any,
-      sseManager as any
-    ) as any;
     const chatResponseBridge = {
       ensureDeliverable: mock(async () => ensureDeliverable),
-      handleCompletion: mock(async () => undefined),
-      handleError: mock(async () => undefined),
     };
-    consumer.setChatResponseBridge(chatResponseBridge);
+    const { consumer } = createConsumer({ chatResponseBridge });
     const svc = new InteractionService();
     // Wire the interaction service with a not-warm-locally producer guard so
     // re-emit drives the consumer-side path under test.
     consumer.setInteractionService(svc, (_id: string) => false);
-    return { consumer, svc, chatResponseBridge, platformRegistry };
+    return { consumer, svc, chatResponseBridge };
   }
 
   test("re-queues (throws) and does NOT render on a pod that can't serve the connection", async () => {
@@ -614,30 +495,5 @@ describe("chat interaction fan-out consumer (handleChatInteraction)", () => {
     // card onto connection conn-A's warm pod.
     expect(rendered.length).toBe(0);
     expect(chatResponseBridge.ensureDeliverable).not.toHaveBeenCalled();
-  });
-
-  test("idempotent / at-most-once: a re-claim of the SAME card renders once via the bridge dedup", async () => {
-    // Simulate the bridge's per-connection handledEvents dedup: a listener that
-    // renders each id at most once. Both the local emit (owner pod produced) and
-    // the queue re-emit carry the SAME id, so the second is a no-op — proving no
-    // double-render across the produce+consume seam.
-    const { consumer, svc } = makeConsumer(true);
-    const handled = new Set<string>();
-    let renders = 0;
-    svc.on("question:created", (e: any) => {
-      if (handled.has(e.id)) return; // mirrors bridge markHandled(event.id)
-      handled.add(e.id);
-      renders += 1;
-    });
-
-    // First delivery (e.g. local emit on the owner pod, or first queue claim).
-    svc.emit("question:created", makeChatInteractionRow().customEvent.data.event);
-    // Second delivery of the same card via the queue consumer (re-claim/retry).
-    await consumer.handleThreadResponse({
-      id: "job-3",
-      data: makeChatInteractionRow(),
-    });
-
-    expect(renders).toBe(1);
   });
 });

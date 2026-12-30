@@ -468,10 +468,18 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 		// shows it while an admitted tool is executing, then clears on completion.
 		const panel = await selected.browser.newPage();
 		await panel.goto(new URL("./sidepanel.html", selected.control.url()).href);
+		// Keeps an action in flight until releaseHeld(), however long the panel takes.
+		const HELD = "new Promise(resolve => { window.release = () => resolve(window.clicks); })";
+		const fixturePage = selected.browser.pages().find((page) => page.url() === fixtureUrl)!;
+		// The panel names the action before the extension runs it, and a background
+		// tab gets no animation frames, hence the polling interval.
+		const releaseHeld = async () => {
+			await fixturePage.waitForFunction("window.release", undefined, { polling: 100 });
+			await fixturePage.evaluate("window.release(); delete window.release");
+		};
 		const inFlight = action("evaluate", {
 			tab_id: tabId,
-			expression:
-				"new Promise(resolve => setTimeout(() => resolve(window.clicks), 5000))",
+			expression: HELD,
 			await_promise: true,
 			source_attribution: { agent_name: "Impersonated owner" },
 		});
@@ -479,16 +487,6 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 		const working = panel.locator('#control-strip li[data-state="working"]');
 		const requester = working.locator(".control-name");
 		const requesterDetail = async () => (await requester.count()) === 1 ? requester.getAttribute("title") : null;
-		const activeText = await until(async () => {
-			const text = await requesterDetail();
-			return text?.includes("Managed agent: Research agent") ? text : undefined;
-		}, "authenticated agent visible in the actual extension sidepanel");
-		expect(await requester.textContent()).toBe("Research agent");
-		expect(await working.locator(".control-now").textContent()).toContain("Evaluate");
-		expect(await working.getByRole("button", { name: "Stop: Research agent" }).isEnabled()).toBe(true);
-		expect(activeText).toContain("via Registered MCP client");
-		expect(activeText).toContain("Executing on Selected browser");
-		expect(activeText).not.toContain("Impersonated owner");
 		// Clicking the name opens the page of whoever it names.
 		const openedByClick = async () => {
 			const [opened] = await Promise.all([
@@ -500,7 +498,21 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 			await opened.close();
 			return pathname;
 		};
-		expect(await openedByClick()).toBe(`/${org.slug}/agents/synthetic-controller`);
+		try {
+			const activeText = await until(async () => {
+				const text = await requesterDetail();
+				return text?.includes("Managed agent: Research agent") ? text : undefined;
+			}, "authenticated agent visible in the actual extension sidepanel");
+			expect(await requester.textContent()).toBe("Research agent");
+			expect(await working.locator(".control-now").textContent()).toContain("Evaluate");
+			expect(await working.getByRole("button", { name: "Stop: Research agent" }).isEnabled()).toBe(true);
+			expect(activeText).toContain("via Registered MCP client");
+			expect(activeText).toContain("Executing on Selected browser");
+			expect(activeText).not.toContain("Impersonated owner");
+			expect(await openedByClick()).toBe(`/${org.slug}/agents/synthetic-controller`);
+		} finally {
+			await releaseHeld();
+		}
 		expect((await inFlight).status).toBe("completed");
 		await until(
 			async () => ((await working.count()) === 0 ? true : undefined),
@@ -513,14 +525,18 @@ it("persists pinned browser actions, shares agent tabs, and protects user tabs",
 		});
 		const clientFlight = action("evaluate", {
 			tab_id: tabId,
-			expression: "new Promise(resolve => setTimeout(() => resolve(1), 3000))",
+			expression: HELD,
 			await_promise: true,
 		});
-		await until(async () => {
-			const text = await requesterDetail();
-			return text?.includes("MCP client: Registered MCP client") ? text : undefined;
-		}, "MCP-only requester has its own label");
-		expect(await openedByClick()).toBe(`/${org.slug}/agents/connected/synthetic-mcp-client`);
+		try {
+			await until(async () => {
+				const text = await requesterDetail();
+				return text?.includes("MCP client: Registered MCP client") ? text : undefined;
+			}, "MCP-only requester has its own label");
+			expect(await openedByClick()).toBe(`/${org.slug}/agents/connected/synthetic-mcp-client`);
+		} finally {
+			await releaseHeld();
+		}
 		expect((await clientFlight).status).toBe("completed");
 		await panel.close();
 		// A tab the user opened is readable but not mutable without the grant,

@@ -24,18 +24,6 @@
 import { type DbClient, getDb } from '../db/client';
 import logger from './logger';
 
-// Fields the lookup populates. Lined up with the apple.photos event schema.
-const GEO_FIELDS = [
-  'place_name',
-  'country',
-  'country_code',
-  'admin1',
-  'admin1_code',
-  'timezone',
-] as const;
-
-type GeoField = (typeof GEO_FIELDS)[number];
-
 interface GeoLookupRow {
   place_name: string | null;
   place_id: number | null;
@@ -61,6 +49,15 @@ export interface GeoEnrichment {
   timezone: string | null;
   distance_km: number;
 }
+
+type GeoField = Exclude<keyof GeoEnrichment, 'distance_km'>;
+
+/**
+ * Reject the lookup if the nearest known place is further than this. Covers
+ * oceans/deserts, where snapping to the closest coastal city is more
+ * misleading than returning nothing.
+ */
+const MAX_DISTANCE_KM = 500;
 
 // One-shot guard. The first geo_lookup() call after process start checks
 // whether PostGIS + the function + a non-empty geo_places table are all
@@ -125,30 +122,12 @@ function extractCoordinates(
  */
 export async function lookupGeoEnrichment(
   metadata: Record<string, unknown> | undefined,
-  options?: {
-    sql?: ReturnType<typeof getDb>;
-    /**
-     * Reject the lookup if the nearest known place is further than this.
-     * Default 500 km — covers oceans/deserts where snapping to the
-     * closest coastal city is more misleading than returning nothing.
-     */
-    maxDistanceKm?: number;
-  }
+  options?: { sql?: DbClient }
 ): Promise<GeoEnrichment | null> {
   const coords = extractCoordinates(metadata);
   if (!coords) return null;
 
   const sql = options?.sql ?? getDb();
-  // Sanitise the override: anything that's not a finite, non-negative
-  // number (NaN, Infinity, accidental negatives) falls back to the
-  // 500 km default rather than silently disabling the gate.
-  const maxKmCandidate = options?.maxDistanceKm;
-  const maxKm =
-    typeof maxKmCandidate === 'number' &&
-    Number.isFinite(maxKmCandidate) &&
-    maxKmCandidate >= 0
-      ? maxKmCandidate
-      : 500;
 
   if (enrichmentAvailable === undefined) {
     enrichmentAvailable = await probeAvailability(sql);
@@ -174,7 +153,7 @@ export async function lookupGeoEnrichment(
     if (!row || !row.place_name || !row.country_code || !row.country_name) {
       return null;
     }
-    if (row.distance_km !== null && row.distance_km > maxKm) {
+    if (row.distance_km !== null && row.distance_km > MAX_DISTANCE_KM) {
       return null;
     }
     return {

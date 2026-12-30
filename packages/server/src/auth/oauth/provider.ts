@@ -982,7 +982,7 @@ export class OAuthProvider {
   /**
    * Approve a device code (called after user authenticates and consents).
    *
-   * `scopeOverride` lets the consent layer narrow the granted scope based on
+   * `scope` lets the consent layer narrow the granted scope based on
    * the user's role (e.g. drop `mcp:admin` for non-admin members) before the
    * device code is exchanged for tokens.
    */
@@ -990,7 +990,7 @@ export class OAuthProvider {
     userCode: string,
     userId: string,
     organizationId: string | null,
-    scopeOverride: string | null | undefined,
+    scope: string | null,
     grantedOrganizationIds: readonly string[]
   ): Promise<string | null> {
     // Logs the UPDATE's own result, so a later `authorization_pending` poll for
@@ -1018,8 +1018,8 @@ export class OAuthProvider {
         UPDATE oauth_device_codes
         SET status = 'approved',
             organization_id = ${organizationId},
-            granted_organization_ids = ${pgTextArray([...grantedOrganizationIds])}::text[]
-            ${scopeOverride === undefined ? tx`` : tx`, scope = ${scopeOverride}`}
+            granted_organization_ids = ${pgTextArray([...grantedOrganizationIds])}::text[],
+            scope = ${scope}
         WHERE user_code = ${userCode}
           AND user_id = ${userId}
           AND status = 'pending'

@@ -362,15 +362,7 @@ function oncePerTurnInput<A>(surface: string, handler: Handler<A>): Handler<A> {
 	};
 }
 
-/**
- * Record an Automation reaction for a mutating action once its handler
- * returns. Reaction tracking took the declared source verbatim — no session
- * precedence, no ownership check — so an unowned id credited another
- * Automation's feedback record. Still gated on the caller HAVING declared a
- * source: resolving one for every reaction session would start tracking
- * mutations that were never tracked before, which is a product change, not
- * this fix.
- */
+/** Record an Automation reaction for a mutating action once its handler returns. */
 function trackedMutation<A extends TrackedMutationArgs>(
 	handler: Handler<A>,
 ): Handler<A> {
@@ -1138,36 +1130,25 @@ async function resolveLinkedColumns(
 				const trimmed = [...new Set([...values].map((v) => v.trim()).filter((v) => v !== ""))];
 				if (trimmed.length === 0) return;
 				const valuesLiteral = pgTextArray(trimmed);
-				const rows =
+				const lookup =
 					lookupField === "slug"
-						? await sql<{
-								id: number; slug: string;
-								entity_type: string;
-								name: string;
-								lookup_value: string;
-							}>`
-              SELECT e.id, e.slug, et.slug AS entity_type, e.name, e.slug AS lookup_value
+						? sql`e.slug`
+						: lookupField === "name"
+							? sql`e.name`
+							: sql`(e.metadata->>${lookupField})`;
+				const rows = await sql<{
+					id: number; slug: string;
+					entity_type: string;
+					name: string;
+					lookup_value: string;
+				}>`
+              SELECT e.id, e.slug, et.slug AS entity_type, e.name, ${lookup} AS lookup_value
               FROM entities e
               JOIN entity_types et ON et.id = e.entity_type_id
               WHERE e.organization_id = ${organizationId}
                 AND e.deleted_at IS NULL
                 AND et.slug = ${entityType}
-                AND e.slug = ANY(${valuesLiteral}::text[])
-            `
-						: await sql<{
-								id: number; slug: string;
-								entity_type: string;
-								name: string;
-								lookup_value: string;
-							}>`
-              SELECT e.id, e.slug, et.slug AS entity_type, e.name,
-                ${lookupField === "name" ? sql`e.name` : sql`(e.metadata->>${lookupField})`} AS lookup_value
-              FROM entities e
-              JOIN entity_types et ON et.id = e.entity_type_id
-              WHERE e.organization_id = ${organizationId}
-                AND e.deleted_at IS NULL
-                AND et.slug = ${entityType}
-                AND ${lookupField === "name" ? sql`e.name` : sql`(e.metadata->>${lookupField})`} = ANY(${valuesLiteral}::text[])
+                AND ${lookup} = ANY(${valuesLiteral}::text[])
             `;
 				if (rows.length === 0) return;
 				const readable = await filterEntityReadRows(sql, rows, readRestrictions);

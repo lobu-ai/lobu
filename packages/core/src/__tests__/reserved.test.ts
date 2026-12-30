@@ -3,8 +3,6 @@ import {
   isReservedEntityTypeSlug,
   isSystemEntityType,
   normalizeEntityTypeSlug,
-  RESERVED_ENTITY_TYPE_SLUGS,
-  RESERVED_PATHS,
 } from "../reserved";
 
 describe("isSystemEntityType", () => {
@@ -64,13 +62,5 @@ describe("normalizeEntityTypeSlug", () => {
       "stock--movement-"
     );
     expect(normalizeEntityTypeSlug("$MEMBER")).toBe("$member");
-  });
-});
-
-describe("lists", () => {
-  it("exports path and entity-type reserved sets", () => {
-    expect(RESERVED_PATHS).toContain("memory");
-    expect(RESERVED_PATHS).toContain("www");
-    expect(RESERVED_ENTITY_TYPE_SLUGS).toContain("organization");
   });
 });

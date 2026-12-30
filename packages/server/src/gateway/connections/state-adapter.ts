@@ -182,15 +182,7 @@ class LobuStateAdapter implements StateAdapter {
         AND (expires_at IS NULL OR expires_at > now())
       LIMIT 1
     `;
-    if (rows.length === 0) {
-      // Opportunistic cleanup of the same key if it's expired.
-      await this.sql`
-        DELETE FROM chat_state_cache
-        WHERE key_prefix = ${this.keyPrefix} AND cache_key = ${key}
-          AND expires_at <= now()
-      `;
-      return null;
-    }
+    if (rows.length === 0) return null;
     try {
       return JSON.parse(rows[0]!.value) as T;
     } catch {
@@ -220,8 +212,7 @@ class LobuStateAdapter implements StateAdapter {
    * claim must therefore be re-acquirable.
    *
    * A bare `ON CONFLICT DO NOTHING` blocks on the row's EXISTENCE, not its
-   * validity, and expired rows are only swept opportunistically inside `get()`
-   * — which this path never calls. That turned every TTL here into "once,
+   * validity, and expired rows stay until the periodic sweep. That turned every TTL here into "once,
    * permanently": a Telegram message id claimed by one bot silently discarded a
    * different bot's message months later, since ids restart at 1 per bot chat.
    *
@@ -407,6 +398,23 @@ class LobuStateAdapter implements StateAdapter {
       );
     }
   }
+}
+
+/** Rows one sweep may delete; the next run continues a backlog. */
+const EXPIRED_CACHE_BATCH = 10_000;
+
+/** Delete expired cache rows. Reads already ignore them; NULL never expires. */
+export async function sweepExpiredChatCache(): Promise<number> {
+  const deleted = await getDb()`
+    DELETE FROM chat_state_cache
+    WHERE ctid IN (
+      SELECT ctid FROM chat_state_cache
+      WHERE expires_at <= now()
+      LIMIT ${EXPIRED_CACHE_BATCH}
+      FOR UPDATE SKIP LOCKED
+    )
+  `;
+  return deleted.count;
 }
 
 /**

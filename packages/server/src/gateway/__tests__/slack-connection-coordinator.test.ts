@@ -731,13 +731,13 @@ describe("SlackConnectionCoordinator", () => {
     expect(forwarded).toEqual([seeded.id]);
   });
 
-  test("resolveAdapterConfig sources app creds from env (requireOAuth)", async () => {
+  test("resolveAdapterConfig sources app creds from env", async () => {
     process.env.SLACK_SIGNING_SECRET = "env-signing";
     process.env.SLACK_CLIENT_ID = "env-client-id";
     process.env.SLACK_CLIENT_SECRET = "env-client-secret";
 
     const coordinator = new SlackConnectionCoordinator(makeDeps());
-    const config = coordinator.resolveAdapterConfig({ requireOAuth: true });
+    const config = coordinator.resolveAdapterConfig();
 
     expect(config).toMatchObject({
       platform: "slack",
@@ -752,9 +752,6 @@ describe("SlackConnectionCoordinator", () => {
     expect(() => coordinator.resolveAdapterConfig()).toThrow(
 			/SLACK_SIGNING_SECRET/,
     );
-		expect(() =>
-			coordinator.resolveAdapterConfig({ requireOAuth: true }),
-		).toThrow(/SLACK_SIGNING_SECRET/);
   });
 
   test("handleAppWebhook prefers an exact team match", async () => {

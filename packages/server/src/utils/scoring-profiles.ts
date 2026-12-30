@@ -1,16 +1,11 @@
-const SCORING_PROFILE_VALUES = [
-  'engagement_percentile_content_60_40',
-  'engagement_percentile_content_70_30_shortform',
-  'inverse_rating_content_50_50',
-  'inverse_rating_engagement_content_30_40_30',
-  'inverse_rating_helpful_content_30_40_30',
-  'inverse_rating_thumbs_content_30_40_30',
-  'inverse_rating_votesum_content_30_40_30',
-] as const;
-
-type ScoringProfile = (typeof SCORING_PROFILE_VALUES)[number];
-
-const SCORING_PROFILE_SET = new Set<string>(SCORING_PROFILE_VALUES);
+type ScoringProfile =
+  | 'engagement_percentile_content_60_40'
+  | 'engagement_percentile_content_70_30_shortform'
+  | 'inverse_rating_content_50_50'
+  | 'inverse_rating_engagement_content_30_40_30'
+  | 'inverse_rating_helpful_content_30_40_30'
+  | 'inverse_rating_thumbs_content_30_40_30'
+  | 'inverse_rating_votesum_content_30_40_30';
 
 const SCORING_PROFILE_SQL_MAP: Record<ScoringProfile, string> = {
   engagement_percentile_content_60_40: `
@@ -63,50 +58,14 @@ const DEFAULT_PROFILE_BY_CONNECTOR_KEY: Record<string, ScoringProfile> = {
 
 const FALLBACK_PROFILE: ScoringProfile = 'engagement_percentile_content_60_40';
 
-function canonicalizeFormula(value: string): string {
-  return value.replace(/\s+/g, '').trim();
-}
-
-const LEGACY_FORMULA_TO_PROFILE = new Map<string, ScoringProfile>(
-  Object.entries(SCORING_PROFILE_SQL_MAP).map(([profile, sql]) => [
-    canonicalizeFormula(sql),
-    profile as ScoringProfile,
-  ])
-);
-
-function isScoringProfile(value: unknown): value is ScoringProfile {
-  return typeof value === 'string' && SCORING_PROFILE_SET.has(value);
-}
-
 export function getScoringFormulaSql(profile: ScoringProfile): string {
   return SCORING_PROFILE_SQL_MAP[profile];
 }
 
-function getDefaultScoringProfileForConnectorKey(
+export function getDefaultScoringProfileForConnectorKey(
   connectorKey: string | null | undefined
 ): ScoringProfile {
   if (!connectorKey) return FALLBACK_PROFILE;
   const normalizedType = connectorKey.toLowerCase();
   return DEFAULT_PROFILE_BY_CONNECTOR_KEY[normalizedType] ?? FALLBACK_PROFILE;
-}
-
-function normalizeStoredScoringProfile(
-  storedValue: string | null | undefined
-): ScoringProfile | null {
-  if (!storedValue) return null;
-  const trimmed = storedValue.trim();
-  if (trimmed.length === 0) return null;
-  if (isScoringProfile(trimmed)) {
-    return trimmed;
-  }
-  return LEGACY_FORMULA_TO_PROFILE.get(canonicalizeFormula(trimmed)) ?? null;
-}
-
-export function resolveStoredScoringProfile(
-  storedValue: string | null | undefined,
-  connectorKey: string | null | undefined
-): ScoringProfile {
-  const normalized = normalizeStoredScoringProfile(storedValue);
-  if (normalized) return normalized;
-  return getDefaultScoringProfileForConnectorKey(connectorKey);
 }

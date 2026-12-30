@@ -74,8 +74,8 @@ export interface AppInstallationTenantKey {
 export interface AppInstallationUpsert extends AppInstallationTenantKey {
   organizationId: string;
   authProfileId?: number | null;
-  /** Defaults to 'active'. */
-  status?: AppInstallationStatus;
+  /** An upsert always activates; demote with setStatus. */
+  status?: "active";
   metadata?: Record<string, any>;
   /**
    * Metadata keys whose value on an EXISTING active row (same provider tuple +
@@ -241,7 +241,6 @@ export interface AppInstallationStore {
   ): Promise<AppInstallationRow | null>;
 
   getById(id: number): Promise<AppInstallationRow | null>;
-  listByOrg(organizationId: string): Promise<AppInstallationRow[]>;
   setStatus(id: number, status: AppInstallationStatus): Promise<void>;
   /** Convenience for `setStatus(id, "revoked")`. */
   revoke(id: number): Promise<void>;
@@ -317,29 +316,10 @@ export function createPostgresAppInstallationStore(): AppInstallationStore {
   return {
     async upsert(install) {
       const sql = getDb();
-      const status: AppInstallationStatus = install.status ?? "active";
       const authProfileId = install.authProfileId ?? null;
       const metadata = install.metadata ?? {};
 
-      // A non-active upsert can't conflict on the partial unique index, so it
-      // needs no transfer step: just record the row for the tuple+org.
-      if (status !== "active") {
-        const rows = await sql`
-          INSERT INTO app_installations (
-            organization_id, provider, provider_instance, provider_app_id,
-            external_tenant_id, auth_profile_id, status, metadata, updated_at
-          )
-          VALUES (
-            ${install.organizationId}, ${install.provider}, ${install.providerInstance},
-            ${install.providerAppId}, ${install.externalTenantId}, ${authProfileId},
-            ${status}, ${sql.json(metadata)}, now()
-          )
-          RETURNING *
-        `;
-        return rowToInstallation(rows[0]);
-      }
-
-      // Activating: do the reject/transfer atomically. A transaction-scoped
+      // Do the reject/transfer atomically. A transaction-scoped
       // advisory lock keyed on the tenant tuple serializes ALL concurrent
       // activations for that tuple (across replicas — the lock lives in
       // Postgres, not memory), so the demote+activate is a single ordered step
@@ -484,7 +464,7 @@ export function createPostgresAppInstallationStore(): AppInstallationStore {
         // place instead of inserting a duplicate. This is the invariant: at most
         // ONE row per (provider, tuple, org). Without it, an A->B->A transfer
         // would leave org A with two rows (the original demoted one + a fresh
-        // active one), and listByOrg/list would return duplicate ids.
+        // active one).
         const existingRows = await tx`
           SELECT * FROM app_installations
           WHERE provider = ${install.provider}
@@ -602,16 +582,6 @@ export function createPostgresAppInstallationStore(): AppInstallationStore {
         SELECT * FROM app_installations WHERE id = ${id} LIMIT 1
       `;
       return rows.length ? rowToInstallation(rows[0]) : null;
-    },
-
-    async listByOrg(organizationId) {
-      const sql = getDb();
-      const rows = await sql`
-        SELECT * FROM app_installations
-        WHERE organization_id = ${organizationId}
-        ORDER BY created_at DESC, id DESC
-      `;
-      return rows.map(rowToInstallation);
     },
 
     async setStatus(id, status) {

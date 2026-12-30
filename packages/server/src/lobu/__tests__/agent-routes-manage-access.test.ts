@@ -13,23 +13,17 @@
  * soulMd/guardrails/tool surface) via the REST routes.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
   ensureDbForGatewayTests,
   resetTestDatabase,
 } from "../../gateway/__tests__/helpers/db-setup.js";
-import {
-  authStash,
-  coreServicesStash,
-  installRouteTestMocks,
-} from "./helpers/route-test-mocks";
+import { authStash, installRouteTestMocks } from "./helpers/route-test-mocks";
 
 installRouteTestMocks();
 
 const ORG = "org-manage-access";
 const AGENT = "manage-access-agent";
-/** Mirrors the `authStash` default in ./helpers/route-test-mocks. */
-const DEFAULT_MEMBER_ROLE = "owner";
 
 async function seedOrgAndAgent(): Promise<void> {
   const { getDb } = await import("../../db/client.js");
@@ -63,40 +57,15 @@ async function importSandboxRoutes() {
   return mod.sandboxRoutes;
 }
 
-/** Every `authStash` field this file overwrites, as found on entry. */
-let stashOnEntry: typeof authStash;
-
 beforeAll(async () => {
-  stashOnEntry = { ...authStash };
   await ensureDbForGatewayTests();
 }, 60_000);
 
 beforeEach(async () => {
   await resetTestDatabase();
   await seedOrgAndAgent();
-  authStash.user = {
-    id: "u1",
-    name: "Test",
-    email: "u1@test",
-    emailVerified: true,
-  };
   authStash.organizationId = ORG;
-  authStash.authSource = "session";
-  authStash.mcpAuthInfo = null;
-  // `authStash` is process-wide and shared by every src/lobu route test (see
-  // the helper's header): bun runs all files in ONE process, so a file that
-  // leaves a non-default value here breaks whichever sibling runs next and
-  // relies on the default. `deployment-routes.test.ts` already save/restores
-  // around its own override. So reset to the helper default (`owner`) here,
-  // let each test opt into `member` explicitly, and put the whole stash back
-  // in `afterAll` — otherwise this file's role, org and user leak out of it.
-  authStash.memberRole = DEFAULT_MEMBER_ROLE;
-  coreServicesStash.services = null;
 }, 30_000);
-
-afterAll(() => {
-  Object.assign(authStash, stashOnEntry);
-});
 
 describe("agent management mutations — role gate", () => {
   test("member: PATCH /config is denied", async () => {
@@ -447,9 +416,25 @@ describe("agent list wire keys", () => {
         ('org-other', ${AGENT}, 'telegram', 'theirs-1'),
         ('org-other', ${AGENT}, 'telegram', 'theirs-2')
     `;
-    const res = await (await importAgentRoutes()).request("/");
-    const body = (await res.json()) as { agents: Array<Record<string, unknown>> };
-    expect(body.agents.find((item) => item.agentId === AGENT)?.userCount).toBe(1);
+    await sql`
+      INSERT INTO connections (organization_id, connector_key, slug, status, agent_id, credential_mode) VALUES
+        (${ORG}, 'telegram', 'counted-telegram', 'active', ${AGENT}, 'byo'),
+        (${ORG}, 'slack', 'counted-slack', 'paused', ${AGENT}, 'byo')
+    `;
+    const app = await importAgentRoutes();
+    const body = (await (await app.request("/")).json()) as { agents: Array<Record<string, unknown>> };
+    expect(body.agents.find((item) => item.agentId === AGENT)).toMatchObject({
+      userCount: 1,
+      clientCount: 1,
+      connectionCount: 2,
+      activeConnectionCount: 1,
+      platforms: ["slack", "telegram"],
+    });
+    expect(await (await app.request(`/${AGENT}`)).json()).toMatchObject({
+      clientCount: 1,
+      connectionCount: 2,
+      activeConnectionCount: 1,
+    });
   });
 
   test("GET / names what the agent last did: a reply or a run it analyzed", async () => {

@@ -24,7 +24,6 @@ import { mcpAuth } from "./auth/middleware";
 import { oauthRoutes } from "./auth/oauth/routes";
 import { findExistingPersonalOrg } from "./auth/personal-org-provisioning";
 import { credentialRoutes } from "./auth/routes";
-import { compareWorkerToken } from "./auth/worker-token";
 import {
 	type EntityApprovalPolicy,
 	listEntityApprovalPolicies,
@@ -129,6 +128,7 @@ import {
 	restUpdateContentClassification,
 } from "./rest-api";
 import { getSchedulerHealth } from "./scheduled/scheduler-health";
+import { constantTimeEqual } from "./utils/constant-time-equal";
 import { isCloudMode } from "./utils/cloud-mode";
 import { entityLinkMatchSql } from "./utils/content-search";
 import {
@@ -765,7 +765,8 @@ app.use("/api/workers/*", async (c, next) => {
 	const expected = c.env.WORKER_API_TOKEN;
 	const provided = c.req.header("Authorization")?.replace("Bearer ", "");
 
-	if (compareWorkerToken(provided, expected)) {
+	// An unset WORKER_API_TOKEN never matches, so it never grants trusted access.
+	if (constantTimeEqual(provided, expected)) {
 		c.set("workerAuthMode", "trusted");
 		c.set("workerUserId", null);
 		c.set("workerOrgIds", null);

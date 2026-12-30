@@ -305,13 +305,14 @@ export interface ChatSenderReach {
  */
 export interface StoredPAT {
   id: number;
-  key_hash: string;
-  key_prefix: string;
+  token_hash: string;
+  token_prefix: string;
   user_id: string;
   organization_id: string | null;
   name: string;
   description: string | null;
   scope: string | null;
+  worker_id: string | null;
   expires_at: Date | null;
   last_used_at: Date | null;
   revoked_at: Date | null;

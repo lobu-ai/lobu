@@ -8,54 +8,6 @@ import { AGENT_TOOL_NAMES, getMcpTools, getRawDispatchTools } from '../tools/reg
 import { deepCopyStrict } from './schema-copy';
 
 /**
- * Recursively deep copies schema properties while filtering out hidden ones
- * Preserves all JSON Schema fields (patternProperties, additionalProperties, anyOf, etc.)
- */
-function deepCopySchema(schema: any): any {
-  if (schema === null || schema === undefined) {
-    return schema;
-  }
-
-  // Handle arrays (for anyOf, oneOf, allOf, etc.)
-  if (Array.isArray(schema)) {
-    return schema.map(deepCopySchema);
-  }
-
-  // Handle primitives
-  if (typeof schema !== 'object') {
-    return schema;
-  }
-
-  // Deep copy object, preserving all fields
-  const copied: Record<string, any> = {};
-  for (const [key, value] of Object.entries(schema)) {
-    // Skip internal TypeBox fields that shouldn't be in OpenAPI
-    if (key === '$id' || key === 'static') {
-      continue;
-    }
-
-    // Recursively copy the value
-    copied[key] = deepCopySchema(value);
-  }
-
-  return copied;
-}
-
-/**
- * Filters out hidden properties (marked with x-hidden: true) from schema
- */
-function filterHiddenProperties(properties: Record<string, any>): Record<string, any> {
-  const filtered: Record<string, any> = {};
-  for (const [key, prop] of Object.entries(properties)) {
-    if (!prop['x-hidden']) {
-      // Deep copy each property to preserve all schema fields
-      filtered[key] = deepCopySchema(prop);
-    }
-  }
-  return filtered;
-}
-
-/**
  * Normalizes schema for ChatGPT compatibility
  * - Removes patternProperties (ChatGPT's OpenAPI validator doesn't support it)
  * - Converts objects with patternProperties to use additionalProperties: {} instead
@@ -114,33 +66,17 @@ function normalizeSchemaForChatGPT(properties: Record<string, any>): Record<stri
 }
 
 /**
- * Converts TypeBox/JSON Schema to OpenAPI request body format
+ * Converts a tool input schema to the flat object schema ChatGPT accepts
  */
-function schemaToRequestBody(schema: any): any {
-  const filteredProperties = schema.properties ? filterHiddenProperties(schema.properties) : {};
-
-  // Normalize for ChatGPT compatibility (add additionalProperties: true for patternProperties)
-  const normalizedProperties = normalizeSchemaForChatGPT(filteredProperties);
-
-  // Filter required fields to only include non-hidden properties
-  const filteredRequired = (schema.required || []).filter(
-    (key: string) => !schema.properties?.[key]?.['x-hidden']
-  );
-
+function schemaForChatGPT(schema: any): any {
+  const copy = deepCopyStrict(schema);
   return {
-    required: true,
-    content: {
-      'application/json': {
-        schema: {
-          type: schema.type || 'object',
-          properties: normalizedProperties,
-          required: filteredRequired,
-          // Allow additional properties for ChatGPT compatibility
-          // ChatGPT's strict validation would otherwise reject nested object properties
-          additionalProperties: true,
-        },
-      },
-    },
+    type: copy.type || 'object',
+    properties: normalizeSchemaForChatGPT(copy.properties ?? {}),
+    required: copy.required ?? [],
+    // Allow additional properties for ChatGPT compatibility
+    // ChatGPT's strict validation would otherwise reject nested object properties
+    additionalProperties: true,
   };
 }
 
@@ -163,6 +99,54 @@ function truncateDescription(text: string, maxLength: number = 300): string {
   return `${truncated.substring(0, lastSpace > 0 ? lastSpace : maxLength - 3)}...`;
 }
 
+const ERROR_RESPONSE = {
+  content: {
+    'application/json': {
+      schema: { type: 'object', properties: { error: { type: 'string' } } },
+    },
+  },
+} as const;
+
+/** The `POST /api/{orgSlug}/{tool}` operation both projections share. */
+function toolOperation(
+  tool: { name: string; description: string; internal?: boolean },
+  inputSchema: unknown,
+  outputSchema: unknown
+): Record<string, any> {
+  return {
+    summary: tool.description.split('.')[0], // First sentence as summary
+    // 300 chars max for ChatGPT compatibility
+    description: truncateDescription(tool.description, 300),
+    operationId: tool.name,
+    ...(tool.internal && { 'x-internal': true }),
+    parameters: [
+      {
+        name: 'orgSlug',
+        in: 'path',
+        required: true,
+        description: 'Organization slug (workspace identifier)',
+        schema: { type: 'string' },
+      },
+    ],
+    requestBody: {
+      required: true,
+      content: { 'application/json': { schema: inputSchema } },
+    },
+    responses: {
+      '200': {
+        description: 'Successful response',
+        content: { 'application/json': { schema: outputSchema } },
+      },
+      '400': { description: 'Bad request - invalid parameters', ...ERROR_RESPONSE },
+      '403': {
+        description: 'Forbidden - your role or token scope does not allow this action',
+        ...ERROR_RESPONSE,
+      },
+      '404': { description: 'Tool not found', ...ERROR_RESPONSE },
+    },
+  };
+}
+
 /**
  * Generates OpenAPI 3.1.0 spec from tool registry
  */
@@ -174,90 +158,13 @@ export function generateOpenAPISpec(serverUrl: string) {
   const paths: Record<string, any> = {};
 
   for (const tool of tools) {
-    const method = 'post';
-    const path = `/api/{orgSlug}/${tool.name}`;
-
-    if (!paths[path]) {
-      paths[path] = {};
-    }
-
-    // Truncate description to 300 chars max for ChatGPT compatibility
-    const truncatedDesc = truncateDescription(tool.description, 300);
-
-    const operation: any = {
-      summary: tool.description.split('.')[0], // First sentence as summary
-      description: truncatedDesc,
-      operationId: tool.name,
-      parameters: [
-        {
-          name: 'orgSlug',
-          in: 'path',
-          required: true,
-          description: 'Organization slug (workspace identifier)',
-          schema: { type: 'string' },
-        },
-      ],
-      responses: {
-        '200': {
-          description: 'Successful response',
-          content: {
-            'application/json': {
-              schema: {
-                type: 'object',
-                properties: {},
-                additionalProperties: true,
-              },
-            },
-          },
-        },
-        '400': {
-          description: 'Bad request - invalid parameters',
-          content: {
-            'application/json': {
-              schema: {
-                type: 'object',
-                properties: {
-                  error: { type: 'string' },
-                },
-              },
-            },
-          },
-        },
-        '403': {
-          description: 'Forbidden - your role or token scope does not allow this action',
-          content: {
-            'application/json': {
-              schema: {
-                type: 'object',
-                properties: {
-                  error: { type: 'string' },
-                },
-              },
-            },
-          },
-        },
-        '404': {
-          description: 'Tool not found',
-          content: {
-            'application/json': {
-              schema: {
-                type: 'object',
-                properties: {
-                  error: { type: 'string' },
-                },
-              },
-            },
-          },
-        },
-      },
+    paths[`/api/{orgSlug}/${tool.name}`] = {
+      post: toolOperation({ name: tool.name, description: tool.description }, schemaForChatGPT(tool.inputSchema), {
+        type: 'object',
+        properties: {},
+        additionalProperties: true,
+      }),
     };
-
-    // Add request body or parameters based on method
-    if (method === 'post') {
-      operation.requestBody = schemaToRequestBody(tool.inputSchema);
-    }
-
-    paths[path][method] = operation;
   }
 
   return {
@@ -291,14 +198,6 @@ export function generateOpenAPISpec(serverUrl: string) {
 // 2020-12, which IS the OpenAPI 3.1 schema dialect, so the schemas drop in with
 // no conversion. One TypeBox source, two projections — no hand-maintained spec.
 
-const ERROR_RESPONSE = {
-  content: {
-    'application/json': {
-      schema: { type: 'object', properties: { error: { type: 'string' } } },
-    },
-  },
-} as const;
-
 /**
  * OpenAPI `paths` for the whole dispatch-tool surface (`POST /api/{orgSlug}/{tool}`),
  * with faithful TypeBox input/output schemas. Merged into the gateway document so the
@@ -309,43 +208,14 @@ export function generateStrictToolPaths(): Record<string, any> {
   const paths: Record<string, any> = {};
 
   for (const tool of getRawDispatchTools()) {
-    const path = `/api/{orgSlug}/${tool.name}`;
-    const responseSchema = tool.outputSchema
-      ? deepCopyStrict(tool.outputSchema)
-      : { type: 'object', additionalProperties: true };
-
-    paths[path] = {
-      post: {
-        summary: tool.description.split('.')[0],
-        description: truncateDescription(tool.description, 300),
-        operationId: tool.name,
-        ...(tool.internal && { 'x-internal': true }),
-        parameters: [
-          {
-            name: 'orgSlug',
-            in: 'path',
-            required: true,
-            description: 'Organization slug (workspace identifier)',
-            schema: { type: 'string' },
-          },
-        ],
-        requestBody: {
-          required: true,
-          content: { 'application/json': { schema: deepCopyStrict(tool.inputSchema) } },
-        },
-        responses: {
-          '200': {
-            description: 'Successful response',
-            content: { 'application/json': { schema: responseSchema } },
-          },
-          '400': { description: 'Bad request - invalid parameters', ...ERROR_RESPONSE },
-          '403': {
-            description: 'Forbidden - your role or token scope does not allow this action',
-            ...ERROR_RESPONSE,
-          },
-          '404': { description: 'Tool not found', ...ERROR_RESPONSE },
-        },
-      },
+    paths[`/api/{orgSlug}/${tool.name}`] = {
+      post: toolOperation(
+        tool,
+        deepCopyStrict(tool.inputSchema),
+        tool.outputSchema
+          ? deepCopyStrict(tool.outputSchema)
+          : { type: 'object', additionalProperties: true }
+      ),
     };
   }
 

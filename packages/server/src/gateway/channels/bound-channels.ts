@@ -78,19 +78,12 @@ export async function resolveBoundChannelRows(
   // agent_id — a managed Slack install has agent_id NULL but its bindings still
   // belong to the agent that linked them, so filtering on the connection would
   // hide managed-install channels from agent-scoped list/search/audience paths.
-  const agentFilterA = agentId ? sql`AND b.agent_id = ${agentId}` : sql``;
-  const agentFilterB = agentId ? sql`AND b.agent_id = ${agentId}` : sql``;
+  const agentFilter = agentId ? sql`AND b.agent_id = ${agentId}` : sql``;
   const ownAgentFilter = agentId ? sql`AND ob.agent_id = ${agentId}` : sql``;
-  const connFilterA = slugFilter
+  const connFilter = slugFilter
     ? sql`AND b.connection_slug = ${slugFilter}`
     : sql``;
-  const connFilterB = slugFilter
-    ? sql`AND b.connection_slug = ${slugFilter}`
-    : sql``;
-  const connDbFilterA = connectionDbId != null
-    ? sql`AND b.connection_id = ${connectionDbId}`
-    : sql``;
-  const connDbFilterB = connectionDbId != null
+  const connDbFilter = connectionDbId != null
     ? sql`AND b.connection_id = ${connectionDbId}`
     : sql``;
   // A connector-transport connection's runtime id is its numeric row id, not
@@ -134,9 +127,9 @@ export async function resolveBoundChannelRows(
           AND b.organization_id = ${organizationId}
           AND b.connection_status = 'active'
           AND b.credential_mode IS NOT NULL
-          ${agentFilterA}
-          ${connFilterA}
-          ${connDbFilterA}
+          ${agentFilter}
+          ${connFilter}
+          ${connDbFilter}
 
         UNION ALL
 
@@ -158,9 +151,9 @@ export async function resolveBoundChannelRows(
             b.connection_team_id IS NULL
             OR b.team_id = b.connection_team_id
           )
-          ${agentFilterB}
-          ${connFilterB}
-          ${connDbFilterB}
+          ${agentFilter}
+          ${connFilter}
+          ${connDbFilter}
           -- Skip channels the org/agent already owns via branch A.
           AND NOT EXISTS (${ownChannel})
 
@@ -178,9 +171,9 @@ export async function resolveBoundChannelRows(
         WHERE b.organization_id = ${organizationId}
           AND b.connection_organization_id <> ${organizationId}
           AND (b.automation_id, b.connection_id, b.channel_id) IN (${linkedChats})
-          ${agentFilterB}
+          ${agentFilter}
           ${connFilterC}
-          ${connDbFilterB}
+          ${connDbFilter}
           AND NOT EXISTS (${ownChannel})
       ) candidates
       ORDER BY id, platform, channel_id, created_at ASC

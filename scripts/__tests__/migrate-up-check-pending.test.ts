@@ -80,6 +80,9 @@ describe("migrate-up --check-pending", () => {
       MIGRATIONS_DIR: dir,
     });
 
-    expect(result.exitCode).not.toBe(NOTHING_PENDING);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.toString()).toMatch(
+      /Duplicate migration version 20260803140000/
+    );
   });
 });

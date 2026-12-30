@@ -6,7 +6,6 @@
  *   1. Auth — missing sessions on protected routes
  *   2. Cross-org isolation — requests for another org's entity return 403/404, never leak data
  *   3. Agent CRUD access control — non-owner cannot PATCH/DELETE; admin bypasses; malformed body
- *   4. Input validation — invalid agentId format, missing body
  */
 
 import {
@@ -20,7 +19,6 @@ import {
 import { createPostgresAgentConfigStore } from "../../lobu/stores/postgres-stores.js";
 import { orgContext } from "../../lobu/stores/org-context.js";
 import { AgentMetadataStore } from "../auth/agent-metadata-store.js";
-import { AgentSettingsStore } from "../auth/settings/agent-settings-store.js";
 import { UserAgentsStore } from "../auth/user-agents-store.js";
 import type { SettingsTokenPayload } from "../auth/settings/token-service.js";
 import { createAgentRoutes } from "../routes/public/agents.js";
@@ -54,7 +52,6 @@ function makeSession(
 
 describe("auth: missing sessions", () => {
   let agentMetadataStore: AgentMetadataStore;
-  let agentSettingsStore: AgentSettingsStore;
   let userAgentsStore: UserAgentsStore;
 
   beforeAll(async () => {
@@ -65,7 +62,6 @@ describe("auth: missing sessions", () => {
     await resetTestDatabase();
     const configStore = createPostgresAgentConfigStore();
     agentMetadataStore = new AgentMetadataStore(configStore);
-    agentSettingsStore = new AgentSettingsStore(configStore);
     userAgentsStore = new UserAgentsStore();
 
     await orgContext.run({ organizationId: ORG_A }, async () => {
@@ -87,7 +83,6 @@ describe("auth: missing sessions", () => {
     const app = createAgentRoutes({
       userAgentsStore,
       agentMetadataStore,
-      agentSettingsStore,
     });
 
     const response = await orgContext.run({ organizationId: ORG_A }, () =>
@@ -96,28 +91,10 @@ describe("auth: missing sessions", () => {
     expect(response.status).toBe(401);
   });
 
-  test("POST /api/v1/agents without session returns 401", async () => {
-    const app = createAgentRoutes({
-      userAgentsStore,
-      agentMetadataStore,
-      agentSettingsStore,
-    });
-
-    const response = await orgContext.run({ organizationId: ORG_A }, () =>
-      app.request("/", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentId: "new-agent", name: "New Agent" }),
-      })
-    );
-    expect(response.status).toBe(401);
-  });
-
   test("PATCH /api/v1/agents/:agentId without session returns 401", async () => {
     const app = createAgentRoutes({
       userAgentsStore,
       agentMetadataStore,
-      agentSettingsStore,
     });
 
     const response = await orgContext.run({ organizationId: ORG_A }, () =>
@@ -136,7 +113,6 @@ describe("auth: missing sessions", () => {
 
 describe("cross-org isolation: agents cannot leak across organizations", () => {
   let agentMetadataStoreA: AgentMetadataStore;
-  let agentSettingsStoreA: AgentSettingsStore;
   let userAgentsStoreA: UserAgentsStore;
   let agentMetadataStoreB: AgentMetadataStore;
 
@@ -148,7 +124,6 @@ describe("cross-org isolation: agents cannot leak across organizations", () => {
     await resetTestDatabase();
     const configStoreA = createPostgresAgentConfigStore();
     agentMetadataStoreA = new AgentMetadataStore(configStoreA);
-    agentSettingsStoreA = new AgentSettingsStore(configStoreA);
     userAgentsStoreA = new UserAgentsStore();
 
     const configStoreB = createPostgresAgentConfigStore();
@@ -188,7 +163,6 @@ describe("cross-org isolation: agents cannot leak across organizations", () => {
     const app = createAgentRoutes({
       userAgentsStore: userAgentsStoreA,
       agentMetadataStore: agentMetadataStoreB, // org-b's store
-      agentSettingsStore: agentSettingsStoreA,
     });
 
     // Run in org-b context — u-a is not the owner of agent-org-b
@@ -210,7 +184,6 @@ describe("cross-org isolation: agents cannot leak across organizations", () => {
 
 describe("agent CRUD: access control and input validation", () => {
   let agentMetadataStore: AgentMetadataStore;
-  let agentSettingsStore: AgentSettingsStore;
   let userAgentsStore: UserAgentsStore;
 
   beforeAll(async () => {
@@ -221,7 +194,6 @@ describe("agent CRUD: access control and input validation", () => {
     await resetTestDatabase();
     const configStore = createPostgresAgentConfigStore();
     agentMetadataStore = new AgentMetadataStore(configStore);
-    agentSettingsStore = new AgentSettingsStore(configStore);
     userAgentsStore = new UserAgentsStore();
 
     await orgContext.run({ organizationId: ORG_A }, async () => {
@@ -243,7 +215,6 @@ describe("agent CRUD: access control and input validation", () => {
     return createAgentRoutes({
       userAgentsStore,
       agentMetadataStore,
-      agentSettingsStore,
     });
   }
 
@@ -305,58 +276,6 @@ describe("agent CRUD: access control and input validation", () => {
     expect(response.status).toBe(400);
   });
 
-  test("POST /agents with missing agentId returns 400", async () => {
-    setAuthProvider(() => makeSession({ userId: "owner", oauthUserId: "owner" }));
-
-    const response = await orgContext.run({ organizationId: ORG_A }, () =>
-      buildApp().request("/", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "No ID" }), // missing agentId
-      })
-    );
-    expect(response.status).toBe(400);
-  });
-
-  test("POST /agents with missing name returns 400", async () => {
-    setAuthProvider(() => makeSession({ userId: "owner", oauthUserId: "owner" }));
-
-    const response = await orgContext.run({ organizationId: ORG_A }, () =>
-      buildApp().request("/", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentId: "new-one" }), // missing name
-      })
-    );
-    expect(response.status).toBe(400);
-  });
-
-  test("POST /agents with agentId that starts with a digit is rejected (400)", async () => {
-    setAuthProvider(() => makeSession({ userId: "owner", oauthUserId: "owner" }));
-
-    const response = await orgContext.run({ organizationId: ORG_A }, () =>
-      buildApp().request("/", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentId: "1starts-with-digit", name: "Bad ID" }),
-      })
-    );
-    expect(response.status).toBe(400);
-  });
-
-  test("POST /agents with duplicate agentId returns 409", async () => {
-    setAuthProvider(() => makeSession({ userId: "owner", oauthUserId: "owner" }));
-
-    const response = await orgContext.run({ organizationId: ORG_A }, () =>
-      buildApp().request("/", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentId: "my-agent", name: "Dup" }),
-      })
-    );
-    expect(response.status).toBe(409);
-  });
-
   test("admin session can PATCH another user's agent", async () => {
     setAuthProvider(() =>
       makeSession({ userId: "admin-user", isAdmin: true })
@@ -402,80 +321,6 @@ describe("agent CRUD: access control and input validation", () => {
     );
     // Hono's json() throws on parse failure — should surface as 500 or 400
     // depending on Hono version, but never 200.
-    expect(response.status).not.toBe(200);
-  });
-});
-
-
-// ─── 4. Input validation edge cases ──────────────────────────────────────────
-
-describe("input validation: agentId format and edge cases", () => {
-  let agentMetadataStore: AgentMetadataStore;
-  let agentSettingsStore: AgentSettingsStore;
-  let userAgentsStore: UserAgentsStore;
-
-  beforeAll(async () => {
-    await ensureDbForGatewayTests();
-  });
-
-  beforeEach(async () => {
-    await resetTestDatabase();
-    const configStore = createPostgresAgentConfigStore();
-    agentMetadataStore = new AgentMetadataStore(configStore);
-    agentSettingsStore = new AgentSettingsStore(configStore);
-    userAgentsStore = new UserAgentsStore();
-  });
-
-  afterEach(() => {
-    setAuthProvider(null);
-  });
-
-  function buildApp() {
-    return createAgentRoutes({
-      userAgentsStore,
-      agentMetadataStore,
-      agentSettingsStore,
-    });
-  }
-
-  test("agentId shorter than 3 chars is rejected (400)", async () => {
-    setAuthProvider(() => makeSession({ userId: "u1", oauthUserId: "u1" }));
-
-    const response = await orgContext.run({ organizationId: ORG_A }, () =>
-      buildApp().request("/", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentId: "ab", name: "Too Short" }),
-      })
-    );
-    expect(response.status).toBe(400);
-  });
-
-  test("agentId longer than 60 chars is rejected (400)", async () => {
-    setAuthProvider(() => makeSession({ userId: "u1", oauthUserId: "u1" }));
-
-    const longId = "a" + "b".repeat(60); // 61 chars
-    const response = await orgContext.run({ organizationId: ORG_A }, () =>
-      buildApp().request("/", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentId: longId, name: "Too Long" }),
-      })
-    );
-    expect(response.status).toBe(400);
-  });
-
-  test("POST /agents with totally missing body returns error", async () => {
-    setAuthProvider(() => makeSession({ userId: "u1", oauthUserId: "u1" }));
-
-    const response = await orgContext.run({ organizationId: ORG_A }, () =>
-      buildApp().request("/", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        // No body at all
-      })
-    );
-    // Empty body causes JSON parse failure → 500 or 400 but not 200
     expect(response.status).not.toBe(200);
   });
 });

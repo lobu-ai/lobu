@@ -4,7 +4,6 @@
  * Centralized functions for run operations including:
  * - Sync run creation
  * - Action run creation
- * - JSON utilities for duplicate detection
  */
 
 import { snapshotAutomationScript } from '../automations/preparation';
@@ -375,11 +374,15 @@ export async function deviceManifestAdmissionError(
   connectorVersion: string,
   deviceWorkerId: string | null,
   artifact: { manifestBacked: boolean; manifestHash: string | null },
-  action?: { key: string; input: Record<string, unknown> | null }
+  action?: { key: string; input: Record<string, unknown> | null },
+  /** Pass the connection's browser resource when it is already loaded. */
+  loadedBrowser?: Awaited<ReturnType<typeof connectionBrowserResource>>
 ): Promise<DeviceAdmissionRefusal | null> {
   const pinError = describeMissingBrowserExecutionPin(connectorKey, deviceWorkerId);
   if (pinError) return { message: pinError, code: 'PRECONDITION_FAILED' };
-  const browser = await connectionBrowserResource(organizationId, connectionId, connectorVersion, sql);
+  const browser = loadedBrowser === undefined
+    ? await connectionBrowserResource(organizationId, connectionId, connectorVersion, sql)
+    : loadedBrowser;
   if (browser && (!browser.deviceWorkerId || (browser.requirement.accountProbe &&
     (!browser.live || !browser.authProfileId || browser.profileDeviceId !== browser.deviceWorkerId)))) {
     return {
@@ -622,12 +625,12 @@ async function createSyncRunWithClient(
     return { ok: false, reason: 'connector_version_unrunnable' };
   }
   const connectorVersion = resolved.version;
+  const browser = await connectionBrowserResource(feed.organization_id, feed.connection_id, connectorVersion, sql);
   const admissionError = await deviceManifestAdmissionError(
     sql, feed.organization_id, feed.connection_id, feed.connector_key,
-    connectorVersion, feed.device_worker_id, resolved
+    connectorVersion, feed.device_worker_id, resolved, undefined, browser
   );
   if (admissionError) throw new ToolUserError(admissionError.message, 409);
-  const browser = await connectionBrowserResource(feed.organization_id, feed.connection_id, connectorVersion, sql);
   const browserMetadata = browser ? { browser_binding: browserBindingSnapshot(browser) } : {};
 
   // Manual feeds (schedule null) keep next_run_at null after enqueue so they
@@ -642,38 +645,26 @@ async function createSyncRunWithClient(
   // connector activity made never-claimed dispatch failures overwrite source
   // health. poll.ts marks the feed pending atomically with a successful claim.
   // A dry run must not move the schedule either.
-  const inserted = dryRun
-    ? await sql`
-    INSERT INTO runs (
-      organization_id, run_type, feed_id, connection_id,
-      connector_key, connector_version, connector_artifact_hash, status, approval_status, created_at,
-      dry_run, target_device_worker_id, run_metadata
-    ) VALUES (
-      ${feed.organization_id}, 'sync', ${feedId}, ${feed.connection_id},
-      ${feed.connector_key}, ${connectorVersion}, ${resolved.manifestHash}, 'pending', 'auto', current_timestamp,
-      true, ${feed.device_worker_id == null ? null : sql`${feed.device_worker_id}::uuid`}, ${sql.json(browserMetadata)}
-    )
-    RETURNING id
-  `
-    : await sql`
+  const inserted = await sql`
     WITH inserted AS (
       INSERT INTO runs (
         organization_id, run_type, feed_id, connection_id,
         connector_key, connector_version, connector_artifact_hash, status, approval_status, created_at,
-        target_device_worker_id, run_metadata
+        dry_run, target_device_worker_id, run_metadata
       ) VALUES (
         ${feed.organization_id}, 'sync', ${feedId}, ${feed.connection_id},
         ${feed.connector_key}, ${connectorVersion}, ${resolved.manifestHash}, 'pending', 'auto', current_timestamp,
-        ${feed.device_worker_id == null ? null : sql`${feed.device_worker_id}::uuid`}, ${sql.json(browserMetadata)}
+        ${dryRun}, ${feed.device_worker_id == null ? null : sql`${feed.device_worker_id}::uuid`}, ${sql.json(browserMetadata)}
       )
       RETURNING id, feed_id
+    ), advanced AS (
+      UPDATE feeds f
+      SET next_run_at = ${nextRunAt},
+          updated_at = current_timestamp
+      FROM inserted i
+      WHERE f.id = i.feed_id AND NOT ${dryRun}::boolean
     )
-    UPDATE feeds f
-    SET next_run_at = ${nextRunAt},
-        updated_at = current_timestamp
-    FROM inserted i
-    WHERE f.id = i.feed_id
-    RETURNING i.id
+    SELECT id FROM inserted
   `;
   const runId = Number((inserted[0] as { id: unknown }).id);
 
@@ -739,6 +730,10 @@ async function findActiveAutomationRun(
     id: Number((existing[0] as { id: unknown }).id),
     status: String((existing[0] as { status: unknown }).status),
   };
+}
+
+function automationRunIdempotencyKey(params: CreateAutomationRunParams): string {
+  return `automation:${params.automationId}:${params.dispatchSource}:${params.windowStart}:${params.windowEnd}`;
 }
 
 async function createAutomationRunWithClient(
@@ -887,13 +882,7 @@ async function createAutomationRunWithClient(
     source_fingerprint: windowEnd === params.windowEnd ? params.sourceFingerprint : undefined,
     ...((boundTruncated ?? windowEnd !== params.windowEnd) ? { window_truncated: true } : {}),
   };
-  const idempotencyKey = [
-    'automation',
-    params.automationId,
-    params.dispatchSource,
-    params.windowStart,
-    params.windowEnd,
-  ].join(':');
+  const idempotencyKey = automationRunIdempotencyKey(params);
 
   const inserted = await sql`
     INSERT INTO runs (
@@ -981,17 +970,10 @@ async function createAutomationRunInternal(
     return await sql.begin(async (tx) => createAutomationRunWithClient(tx, params));
   } catch (error) {
     if (isUniqueViolation(error, 'runs_idempotency_key_uniq')) {
-      const idempotencyKey = [
-        'automation',
-        params.automationId,
-        params.dispatchSource,
-        params.windowStart,
-        params.windowEnd,
-      ].join(':');
       const rows = await sql`
         SELECT id, status
         FROM runs
-        WHERE idempotency_key = ${idempotencyKey}
+        WHERE idempotency_key = ${automationRunIdempotencyKey(params)}
           AND status = ANY(${runStatusLiteral(ACTIVE_RUN_STATUSES)}::text[])
         LIMIT 1
       `;
@@ -1472,12 +1454,20 @@ export async function createAutomationEventRun(
   }
 }
 
-/**
- * Create an action run.
- *
- * @param params Action run parameters
- * @returns Run ID
- */
+function unresolvedVersionError(
+  connectorKey: string,
+  { reason, version }: { reason: string; version?: string }
+): Error {
+  if (reason === 'no-definition') {
+    return new Error(`No active connector definition found for '${connectorKey}'.`);
+  }
+  return new Error(
+    reason === 'no-version'
+      ? `No connector version '${version}' found for '${connectorKey}'. Build/register connector code first.`
+      : `Connector '${connectorKey}' has no compiled code or source_path for version '${version}'.`
+  );
+}
+
 /**
  * Create an auth run to drive a connector's interactive authenticate() flow.
  * The auth profile must already exist (typically in 'pending_auth' status).
@@ -1498,19 +1488,7 @@ export async function createAuthRun(params: {
     connectorKey: params.connectorKey,
     requireRunnable: true,
   });
-  if (!resolved.ok) {
-    if (resolved.reason === 'no-definition') {
-      throw new Error(`No active connector definition found for '${params.connectorKey}'.`);
-    }
-    if (resolved.reason === 'no-version') {
-      throw new Error(
-        `No connector version '${resolved.version}' found for '${params.connectorKey}'.`
-      );
-    }
-    throw new Error(
-      `Connector '${params.connectorKey}' has no compiled code or source_path for version '${resolved.version}'.`
-    );
-  }
+  if (!resolved.ok) throw unresolvedVersionError(params.connectorKey, resolved);
   const connectorVersion = resolved.version;
 
   try {
@@ -1710,33 +1688,21 @@ export async function createConnectorOperationRun(params: {
     requireRunnable: params.requireCompiledCode ?? false,
     pinnedVersion: pinnedDeviceVersion,
   });
-  if (!resolved.ok) {
-    if (resolved.reason === 'no-definition') {
-      throw new Error(`No active connector definition found for '${params.connectorKey}'.`);
-    }
-    if (resolved.reason === 'no-version') {
-      throw new Error(
-        `No connector version '${resolved.version}' found for '${params.connectorKey}'. Build/register connector code first.`
-      );
-    }
-    throw new Error(
-      `Connector '${params.connectorKey}' has no compiled code or source_path for version '${resolved.version}'.`
-    );
-  }
+  if (!resolved.ok) throw unresolvedVersionError(params.connectorKey, resolved);
   const connectorVersion = resolved.version;
 
+  const browser = await connectionBrowserResource(params.organizationId, params.connectionId, connectorVersion, sql);
   // Record a new unavailable action as terminal. Keeping the existing INSERT
   // conflict path preserves a completed idempotent result when its device is offline.
   const admissionError = params.approvalMode === 'device'
     ? await deviceManifestAdmissionError(
         sql, params.organizationId, params.connectionId, params.connectorKey,
         connectorVersion, targetDeviceWorkerId, resolved,
-        { key: params.operationKey, input: params.operationInput }
+        { key: params.operationKey, input: params.operationInput }, browser
       )
     : null;
 
   const activationUrls = params.activation ? normalizePageActivationUrls(params.activation.urls) : [];
-  const browser = await connectionBrowserResource(params.organizationId, params.connectionId, connectorVersion, sql);
   const browserMetadata = browser ? { ...params.runMetadata, browser_binding: browserBindingSnapshot(browser) } : params.runMetadata;
   const runMetadata = params.activation
     ? { ...browserMetadata, page_activation_identity: 'exact' }

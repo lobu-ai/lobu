@@ -2797,13 +2797,14 @@ export async function listEntities(
   const readable = eventReadSql(eventRead, 'ev', params);
 
   const plainSort = metadataSortField !== null || sortBy === 'name' || sortBy === 'created_at' || sortBy === 'domain';
+  const contentSort = sortBy === 'total_content';
 
 	const baseQuery = `
     FROM entities e
     JOIN entity_types et ON et.id = e.entity_type_id
     LEFT JOIN entities pe ON e.parent_id = pe.id AND ${parentReadPredicate}
     LEFT JOIN entity_types pet ON pet.id = pe.entity_type_id
-    ${plainSort ? '' : `LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM current_event_records ev WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')} AND ev.organization_id = e.organization_id ${readable}) tc ON true`}
+    ${!contentSort ? '' : `LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM current_event_records ev WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')} AND ev.organization_id = e.organization_id ${readable}) tc ON true`}
     LEFT JOIN LATERAL (
       SELECT COUNT(DISTINCT c.connector_key) as cnt
       FROM feeds f
@@ -2817,8 +2818,9 @@ export async function listEntities(
     WHERE ${whereClause}
   `;
 
-  // Plain-column sorts select page ids before enrichment and batch the
-  // content counts. Computed sorts need counts before selecting the page.
+  // Plain-column sorts select page ids before enrichment. Computed sorts need
+  // their counts before selecting the page. Content counts are batched for the
+  // page unless they are the sort key.
   const pageIdQuery = `SELECT e2.id FROM entities e2
           JOIN entity_types et2 ON et2.id = e2.entity_type_id
           WHERE ${renderWhere('e2', 'et2')}
@@ -2833,7 +2835,7 @@ export async function listEntities(
   `;
   const pageQuery = (pageIdClause = '') => `SELECT
       e.id, et.slug AS entity_type, e.name, e.slug, pe.id AS parent_id, e.metadata, e.created_at,
-      ${plainSort ? '0' : 'COALESCE(tc.cnt, 0)'} as total_content,
+      ${contentSort ? 'COALESCE(tc.cnt, 0)' : '0'} as total_content,
       COALESCE(ac.cnt, 0) as active_connections,
       COALESCE(ic.cnt, 0) as automations_count,
       COALESCE(cc.cnt, 0) as children_count,
@@ -2844,12 +2846,26 @@ export async function listEntities(
     LIMIT ${limit + 1}
     ${plainSort ? '' : `OFFSET ${offset}`}`;
   const fetchPage = async (db: DbClient) => {
+    const countTotal = () => cancellable(db.unsafe<{ total_count: number }>(
+      `SELECT CAST(COUNT(*) AS INTEGER) as total_count ${countFrom}`,
+      params.slice(0, filterParamCount)
+    ), ctx.abortSignal);
+    const countContent = (entityIds: number[]) => batchTotalContentCounts(db, {
+      organizationId: ctx.organizationId,
+      eventRead,
+      entityIds,
+      signal: ctx.abortSignal,
+    });
     if (!plainSort) {
-      const totalCountResult = await cancellable(db.unsafe<{ total_count: number }>(
-        `SELECT CAST(COUNT(*) AS INTEGER) as total_count ${baseQuery}`,
-        params
-      ), ctx.abortSignal);
-      const result = await cancellable(db.unsafe<CreatedEntity>(pageQuery(), params), ctx.abortSignal);
+      const totalCountResult = await countTotal();
+      const result = await cancellable(
+        db.unsafe<CreatedEntity>(pageQuery(), contentSort ? params : params.slice(0, enrichParamCount)),
+        ctx.abortSignal
+      );
+      if (!contentSort) {
+        const contentCounts = await countContent(result.slice(0, limit).map((row) => Number(row.id)));
+        for (const row of result) row.total_content = contentCounts.get(Number(row.id)) ?? 0;
+      }
       return { totalCountResult, result, hasMoreIds: null as boolean | null };
     }
     const pageIds = (
@@ -2858,22 +2874,14 @@ export async function listEntities(
     const hasMoreIds = pageIds.length > limit;
     const ids = hasMoreIds ? pageIds.slice(0, limit) : pageIds;
     const [totalCountResult, result, contentCounts] = await Promise.all([
-      cancellable(db.unsafe<{ total_count: number }>(
-        `SELECT CAST(COUNT(*) AS INTEGER) as total_count ${countFrom}`,
-        params.slice(0, filterParamCount)
-      ), ctx.abortSignal),
+      countTotal(),
       ids.length > 0
         ? cancellable(db.unsafe<CreatedEntity>(
             pageQuery(`AND e.id = ANY('${pgBigintArray(ids)}'::bigint[])`),
             params.slice(0, enrichParamCount),
           ), ctx.abortSignal)
         : Promise.resolve([] as CreatedEntity[]),
-      batchTotalContentCounts(db, {
-        organizationId: ctx.organizationId,
-        eventRead,
-        entityIds: ids,
-        signal: ctx.abortSignal,
-      }),
+      countContent(ids),
     ]);
     for (const row of result) {
       row.total_content = contentCounts.get(Number(row.id)) ?? 0;

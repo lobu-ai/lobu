@@ -36,10 +36,6 @@ async function recallQuery(agentId?: string): Promise<string> {
 }
 
 describe('recall candidate routing', () => {
-  it('uses the candidate path for workspace-wide recall', async () => {
-    expect(await recallQuery()).toContain('search_candidates AS');
-  });
-
   it('uses the exact path for agent-scoped recall', async () => {
     const query = await recallQuery('fixture-agent');
     expect(query).not.toContain('search_candidates AS');
@@ -66,6 +62,7 @@ describe('recall candidate routing', () => {
         transactions.at(-1)!.push(query);
       }
       if (!agentId) {
+        expect(queries.at(-1)).toContain('search_candidates AS');
         expect(transactions.length).toBeGreaterThan(2);
         expect(transactions.slice(1, -1).every(statements => statements.length === 2)).toBe(true);
       }

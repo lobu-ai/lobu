@@ -34,8 +34,6 @@ describe('feed shape resolved from Discovery alone', () => {
         }
       }
     }
-    console.log(`${rows.length} list methods resolved; syncToken-capable:`);
-    console.table(rows.filter((r) => r.syncToken));
     // The one ambiguous response (both `results` and `spaces`) is refused, not
     // guessed: a feed over it must name its page array.
     expect(failures).toEqual([

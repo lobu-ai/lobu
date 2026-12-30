@@ -26,7 +26,7 @@
 
 import type { DbClient } from '../db/client';
 import { AUTOMATION_REACTION_TASK } from '../scheduled/task-definitions';
-import { enqueueTasksInTransaction } from '../scheduled/task-scheduler';
+import { enqueueAutomationTask } from './enqueue-task';
 
 /**
  * Everything the handler needs to REHYDRATE the reaction context from durable
@@ -60,26 +60,9 @@ export async function enqueueAutomationReaction(
   payload: AutomationReactionTaskPayload,
   compiledScript: string
 ): Promise<number> {
-  const idempotencyKey = automationReactionIdempotencyKey(payload.sourceRunId);
-  const taskRunIds = await enqueueTasksInTransaction(tx, [
-    {
-      name: AUTOMATION_REACTION_TASK,
-      payload,
-      opts: {
-        idempotencyKey,
-        maxAttempts: 3,
-        organizationId: payload.organizationId,
-        automationId: payload.automationId,
-        parentRunId: payload.sourceRunId,
-      },
-    },
-  ]);
-  const taskRunId = taskRunIds.get(idempotencyKey);
-  if (taskRunId === undefined) {
-    throw new Error(
-      `Failed to resolve queued reaction task for source run ${payload.sourceRunId}`
-    );
-  }
+  const taskRunId = await enqueueAutomationTask(
+    tx, AUTOMATION_REACTION_TASK, automationReactionIdempotencyKey(payload.sourceRunId), payload,
+  );
   // Keep #3205's three-field payload while preserving the old inline path's
   // completion-time script. The task row is committed by this same transaction,
   // so a later script edit or clear cannot change an already-queued effect.

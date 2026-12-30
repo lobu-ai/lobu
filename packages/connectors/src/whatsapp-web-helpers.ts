@@ -77,11 +77,7 @@ export interface WhatsAppMessage {
   mentions_me?: boolean;
   /** Verified phone/LID identities of the paired account actually @mentioned. */
   own_mention_jids?: string[];
-  edited?: boolean;
-  edit_timestamp?: number | null;
   revoked?: boolean;
-  is_forwarded?: boolean;
-  is_starred?: boolean;
   is_system_event?: boolean;
   [key: string]: unknown;
 }
@@ -164,10 +160,8 @@ export function normalizeRelayedMessage(
   }
   const senderJid = canonicalizeJid(raw.sender_jid);
   const fromMe = Boolean(raw.from_me);
-  // Retired history-sync fields must not survive through the raw-field spread.
-  const { participant: _droppedParticipant, reactions: _droppedReactions, ...rest } = raw;
   return {
-    ...rest,
+    ...raw,
     id,
     chat_jid: chatJid,
     sender_jid: fromMe ? null : senderJid,

@@ -104,7 +104,7 @@ describe('Jira OAuth callback stamps cloud_id (e2e)', () => {
       )
       VALUES (
         ${org.id}, 'jira', 'jira-conn', 'Jira Connection', 'pending_auth', 'org', ${user.id},
-        ${sql.json({ fetch_limit: 25 })}
+        ${sql.json({ fetch_limit: 25, site_cloud_id: 'stale', site_url: 'https://stale.atlassian.net', site_name: 'Stale' })}
       )
       RETURNING id
     `) as Array<{ id: number }>;

@@ -368,3 +368,9 @@ export async function captureLogEvents<T>(event: string, run: () => Promise<T>) 
   const { result, records } = await captureLogRecords(run);
   return { result, logs: records.filter((record) => record.event === event) };
 }
+
+/** The issue occurrences `run` logs for failed operation runs. */
+export async function captureOperationFailures<T>(run: () => Promise<T>) {
+  const { result, records } = await captureLogRecords(run);
+  return { result, recorded: records.filter(({ source }) => source === 'operation_failure') };
+}

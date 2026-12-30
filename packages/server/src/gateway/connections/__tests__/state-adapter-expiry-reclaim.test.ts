@@ -4,6 +4,7 @@ import { getDb } from "../../../db/client.js";
 import {
   createConnectedGatewayStateAdapter,
   createGatewayStateAdapter,
+  sweepExpiredChatCache,
 } from "../state-adapter.js";
 
 const hasDb = Boolean(process.env.DATABASE_URL);
@@ -45,10 +46,6 @@ describe("LobuStateAdapter.setIfNotExists expiry semantics", () => {
     const adapter = await connect();
     const k = key("expired");
 
-    // 🚨 Do NOT assert `get()` before the claim. `get` opportunistically DELETES
-    // an expired row on miss, which removes the condition under test and makes
-    // this pass against the unfixed code. The bug only surfaces on a claim path
-    // that never reads first — exactly what the SDK's dedupe does.
     await adapter.set(k, "stale", -1000);
     expect(await adapter.setIfNotExists(k, "fresh", 60_000)).toBe(true);
     expect(await adapter.get(k)).toBe("fresh");
@@ -100,6 +97,23 @@ describe("LobuStateAdapter.setIfNotExists expiry semantics", () => {
 
     expect(winner).toHaveLength(1);
     expect(await adapter.get(k)).toBe(winner[0]!.value);
+  });
+});
+
+describe("sweepExpiredChatCache", () => {
+  test.skipIf(!hasDb)("deletes only expired rows", async () => {
+    const adapter = await connect();
+    const [expired, live, permanent] = [key("swept"), key("kept"), key("kept-forever")];
+    await adapter.set(expired, "old", -1000);
+    await adapter.set(live, "live", 60_000);
+    await adapter.set(permanent, "permanent");
+
+    expect(await sweepExpiredChatCache()).toBeGreaterThan(0);
+
+    const sql = getDb();
+    const stored = await Promise.all([expired, live, permanent].map(async (k) =>
+      (await sql`SELECT 1 FROM chat_state_cache WHERE cache_key = ${k}`).length));
+    expect(stored).toEqual([0, 1, 1]);
   });
 });
 

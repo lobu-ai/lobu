@@ -462,13 +462,6 @@ describe('Jira feed source read', () => {
     ).rejects.toThrow(/OAuth credentials/);
   });
 
-  test('issues supports both sync and source read on one feed', () => {
-    const c = new JiraConnector();
-    expect(typeof c.definition.feeds?.issues?.sync).toBe('function');
-    expect(typeof c.definition.feeds?.issues?.read).toBe('function');
-    expect(c.definition.version).toBe('1.1.5');
-  });
-
   test('offers every scope Jira requires to deliver issue and comment webhooks', () => {
     const c = new JiraConnector();
     expect(c.definition.authSchema?.methods?.[0]?.optionalScopes).toEqual([

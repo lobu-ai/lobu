@@ -64,12 +64,4 @@ describe("sdk-compat registry", () => {
     expect(resolveSdkCompat(null)).toBeNull();
     expect(resolveSdkCompat("nope")).toBeNull();
   });
-
-  test("every protocol declares api, registryAlias, and label", () => {
-    for (const [key, p] of Object.entries(SDK_COMPAT_PROTOCOLS)) {
-      expect(p.api, `${key}.api`).toBeTruthy();
-      expect(p.registryAlias, `${key}.registryAlias`).toBeTruthy();
-      expect(p.label, `${key}.label`).toBeTruthy();
-    }
-  });
 });

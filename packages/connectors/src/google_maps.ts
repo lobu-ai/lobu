@@ -335,7 +335,7 @@ async function readListIndex(browser: ChromeActionDispatcher, tabId: number): Pr
 }
 
 function openedList(body: string, row: OpenList): MapsSavedList {
-	const list = parseMapsList(body, row.visibility);
+	const list = parseMapsList(body);
 	// The drawer label can be a shorter line than the list's own name. The size is what
 	// the clicked row promised; the payload's name and id are what gets stored.
 	if (row.count != null && list.declared != null && list.declared !== row.count) {

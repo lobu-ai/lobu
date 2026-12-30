@@ -10,7 +10,7 @@
  * schema, description, request body and piece of turn-ending prose. The tools
  * are plain `fetch` calls to
  * `/internal/...` under a worker bearer; making the package isolate-loadable
- * was a matter of keeping the winston-bearing `@lobu/core` root out of its
+ * was a matter of keeping the `@lobu/core` root out of its
  * import graph (`@lobu/core/agent-tooling`), not of porting any tool.
  *
  * What this module adds is only the seam: which tools the policy admitted,

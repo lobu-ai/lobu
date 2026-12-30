@@ -1,6 +1,6 @@
 import type { AutomationScriptContext } from '@lobu/connector-sdk';
 import type { Env } from '../index';
-import { getDb, pgBigintArray } from '../db/client';
+import { getDb } from '../db/client';
 import { AUTOMATION_SCRIPT_TASK } from '../scheduled/task-definitions';
 import { classifyRunOutcome } from '../runs/run-outcome';
 import { bookCompletedArrivalWindow } from './schedule-cursor';
@@ -11,6 +11,8 @@ import { reactionErrorIsNonTransient } from './reaction-task';
 import { markAutomationRunFailed } from './run-completion';
 import { enqueueAutomationReaction } from './reaction-enqueue';
 import type { AutomationScriptTaskPayload } from './script-enqueue';
+import { loadScriptEntities } from './script-entities';
+import { automationTriggerSignals } from './workspace-event-contract';
 
 /** At-least-once execution over a pinned script/window. External writes need run-scoped idempotency. */
 export async function runAutomationScriptTask(
@@ -53,14 +55,6 @@ export async function runAutomationScriptTask(
     throw new Error('Automation preparation has not succeeded');
   }
   const ids = module?.entities ?? (Array.isArray(run.entity_ids) ? run.entity_ids.map(Number) : []);
-  const entities =
-    ids.length > 0
-      ? await sql`
-    SELECT e.id, e.name, et.slug AS entity_type, e.metadata
-    FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
-    WHERE e.id = ANY(${pgBigintArray(ids)}::bigint[]) AND e.organization_id = ${payload.organizationId}
-  `
-      : [];
   const context: AutomationScriptContext & { sources?: Record<string, Record<string, unknown>[]>; extracted_data?: Record<string, unknown> } = {
     ...(module ? { sources: run.run_metadata?.preparation_sources ?? {}, extracted_data: {} } : {}),
     window: {
@@ -69,15 +63,8 @@ export async function runAutomationScriptTask(
       window_start: input.window_start,
       window_end: input.window_end,
     },
-    trigger_signals:
-      input.trigger_signals ??
-      (input.trigger_signal ? [input.trigger_signal] : []),
-    entities: entities.map((e) => ({
-      id: Number(e.id),
-      name: String(e.name),
-      entity_type: String(e.entity_type),
-      metadata: e.metadata ?? {},
-    })),
+    trigger_signals: automationTriggerSignals(input),
+    entities: await loadScriptEntities(sql, payload.organizationId, ids),
     automation: {
       id: payload.automationId,
       slug: String(run.slug),

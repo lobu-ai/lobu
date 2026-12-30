@@ -39,24 +39,6 @@ describe("external Automation claim owner", () => {
 		).toBe(true);
 	});
 
-	it("still reads a legacy session-bearing row as external", () => {
-		expect(
-			isExternalAutomationClaimOwner(
-				'external:{"user_id":"u1","agent_id":null,"client_id":"c1","mcp_session_id":"s1"}',
-			),
-		).toBe(true);
-	});
-
-	it("reads a legacy row whose ONLY identity was the session as external", () => {
-		// `trigger` routes on this predicate. Returning false here would push a
-		// real external claim into the worker lane.
-		expect(
-			isExternalAutomationClaimOwner(
-				'external:{"user_id":null,"agent_id":null,"client_id":null,"mcp_session_id":"s1"}',
-			),
-		).toBe(true);
-	});
-
 	it("rejects worker claims and malformed owners", () => {
 		expect(isExternalAutomationClaimOwner("gateway-abc")).toBe(false);
 		expect(isExternalAutomationClaimOwner("mac-abc")).toBe(false);

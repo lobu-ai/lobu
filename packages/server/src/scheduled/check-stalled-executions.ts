@@ -547,17 +547,8 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
       // RETURNING + per-row INSERT loop) could leave a row in `timeout` with
       // no retry queued when a crash landed between the two writes (lobu#862).
       //
-      // The retry INSERT uses `WHERE NOT EXISTS (SELECT 1 FROM runs ...)`
-      // to dedupe against any currently-active sync run on the same
-      // feed. The partial unique index `idx_runs_active_sync_per_feed`
-      // still backs this (it's the same predicate, and the index is
-      // what makes the check cheap); the NOT EXISTS shape avoids
-      // PostgreSQL `ON CONFLICT` inference quirks against partial
-      // unique indexes inside a CTE — which can throw the constraint
-      // violation instead of DO NOTHING. NOT EXISTS evaluates the
-      // dedup predicate against the same snapshot as the surrounding
-      // CTE, so the cross-CTE visibility rule that breaks ON CONFLICT
-      // doesn't apply here.
+      // The retry INSERT needs no dedupe: `idx_runs_active_sync_per_feed` allows
+      // one active sync per feed, and the reaped row holds that slot until here.
       //
       // The advisory lock still serialises cross-pod sweeps — the CTE
       // narrows the window to "one transaction tick" but doesn't replace
@@ -651,19 +642,6 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
           WHERE f.consecutive_failures = 1
             AND f.status = 'active'
             AND f.deleted_at IS NULL
-            AND NOT EXISTS (
-              -- Look for an unrelated active sync run on the same feed.
-              -- Exclude timed_out.id because in PostgreSQL the sibling
-              -- CTE UPDATE is not visible here (all CTEs see the same
-              -- snapshot), so the row we just reaped still appears as
-              -- running. Without this exclusion, every reap would
-              -- dedupe against itself and no retries would ever land.
-              SELECT 1 FROM public.runs r
-              WHERE r.feed_id = t.feed_id
-                AND r.run_type = 'sync'
-                AND r.status IN ('pending', 'claimed', 'running')
-                AND r.id NOT IN (SELECT id FROM timed_out)
-            )
           RETURNING id, feed_id
         )
         SELECT
@@ -671,10 +649,6 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
           (SELECT count(*)::int FROM retries) AS retries_created,
           (SELECT count(*)::int FROM charged_embedding_events
             WHERE attempts >= ${EMBEDDING_OUTBOX_RETRY_ALERT_THRESHOLD}) AS high_embedding_retries,
-          (SELECT count(*)::int FROM charged_feeds
-            WHERE consecutive_failures = 1
-              AND status = 'active'
-              AND deleted_at IS NULL) AS sync_eligible,
           (SELECT coalesce(
              json_agg(json_build_object(
                'feedId', feed_id,
@@ -693,9 +667,8 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
         reaped: number;
         retries_created: number;
         high_embedding_retries: number;
-        sync_eligible: number;
-        charged_feeds: unknown;
-        never_claimed_run_ids: unknown;
+        charged_feeds: Array<{ feedId: number; runId: number; consecutiveFailures: number }>;
+        never_claimed_run_ids: number[];
       }>;
 
       const reapedRow = reaped[0];
@@ -704,7 +677,6 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
         actionsReaped +
         (reapedRow?.reaped ?? 0);
       const retriesCreated = reapedRow?.retries_created ?? 0;
-      const syncEligible = reapedRow?.sync_eligible ?? 0;
       recordEmbeddingOutboxRetriesAtThreshold(reapedRow?.high_embedding_retries ?? 0);
 
       if (reapedCount === 0) {
@@ -713,32 +685,11 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
 
       // After the reap committed, like every other lane: the feed is already
       // paused, and a lost announcement must never undo that.
-      const chargedFeedsRaw = reapedRow?.charged_feeds;
-      const chargedFeeds = Array.isArray(chargedFeedsRaw)
-        ? chargedFeedsRaw
-        : typeof chargedFeedsRaw === 'string'
-          ? JSON.parse(chargedFeedsRaw)
-          : [];
-      for (const charged of chargedFeeds as Array<{
-        feedId: number;
-        runId: number;
-        consecutiveFailures: number;
-      }>) {
-        await announceFeedAutoPause({
-          feedId: Number(charged.feedId),
-          runId: Number(charged.runId),
-          consecutiveFailures: Number(charged.consecutiveFailures),
-        });
+      for (const charged of reapedRow?.charged_feeds ?? []) {
+        await announceFeedAutoPause(charged);
       }
 
-      const neverClaimedRaw = reapedRow?.never_claimed_run_ids;
-      neverClaimedRunIds.push(
-        ...((Array.isArray(neverClaimedRaw)
-          ? neverClaimedRaw
-          : typeof neverClaimedRaw === 'string'
-            ? JSON.parse(neverClaimedRaw)
-            : []) as number[])
-      );
+      neverClaimedRunIds.push(...(reapedRow?.never_claimed_run_ids ?? []));
       const dispatchFailures = await describeDispatchFailures(reserved, neverClaimedRunIds);
       for (const failure of dispatchFailures) {
         incrementCounter('lobu_worker_dispatch_failures_total', {
@@ -774,16 +725,6 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
         },
         '[reaper] Marked stale connector runs as timeout'
       );
-
-      // The delta is eligible charged feeds that did not produce a retry
-      // because the NOT EXISTS guard observed another active sync.
-      const skippedRetries = syncEligible - retriesCreated;
-      if (skippedRetries > 0) {
-        logger.info(
-          { count: skippedRetries },
-          '[reaper] Skipped sync retries — another active sync run exists'
-        );
-      }
 
       return {
         acquired: true,

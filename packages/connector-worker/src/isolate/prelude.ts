@@ -1812,12 +1812,7 @@ var exports = module.exports;
         for (var b = 0; b < decoded.length; b++) u8B64[b] = decoded.charCodeAt(b);
         return u8B64;
       }
-      var res = utf8Encode(data);
-      if (res instanceof Uint8Array) return res;
-      var unescaped = unescape(encodeURIComponent(data));
-      var u8Fallback = new Uint8Array(unescaped.length);
-      for (var u = 0; u < unescaped.length; u++) u8Fallback[u] = unescaped.charCodeAt(u);
-      return u8Fallback;
+      return utf8Encode(data);
     }
     if (data instanceof Uint8Array) {
       // Node COPIES a typed array (only Buffer.from(arrayBuffer) shares
@@ -1853,15 +1848,7 @@ var exports = module.exports;
       return hex;
     }
     // Buffer preserves a BOM as text; Response/TextDecoder strip it by default.
-    var decoded = hostSync('textDecode', 'utf-8', slice, false, true);
-    if (typeof decoded === 'string') return decoded;
-    var s = '';
-    for (var k = 0; k < slice.length; k++) s += String.fromCharCode(slice[k]);
-    try {
-      return decodeURIComponent(escape(s));
-    } catch {
-      return s;
-    }
+    return hostSync('textDecode', 'utf-8', slice, false, true);
   };
   Uint8Array.prototype.write = function (str, offset, length, encoding) {
     var off = offset || 0;
@@ -2200,12 +2187,7 @@ var exports = module.exports;
               controller.close();
               closedResolve();
             } else {
-              var bin = atob(res.data);
-              var u8 = new Uint8Array(bin.length);
-              for (var i = 0; i < bin.length; i++) {
-                u8[i] = bin.charCodeAt(i);
-              }
-              controller.enqueue(u8);
+              controller.enqueue(res.data);
             }
           });
         });
@@ -2221,12 +2203,8 @@ var exports = module.exports;
     var writable = new WritableStream({
       write: function (chunk) {
         return openPromise.then(function () {
-          var u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
-          var bin = '';
-          for (var i = 0; i < u8.length; i++) {
-            bin += String.fromCharCode(u8[i]);
-          }
-          return hostAsync('socketWrite', socketId, btoa(bin));
+          // Always a copy: a view would carry its whole backing buffer across.
+          return hostAsync('socketWrite', socketId, new Uint8Array(chunk));
         });
       },
       close: function () {

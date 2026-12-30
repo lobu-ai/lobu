@@ -79,30 +79,43 @@ describe('GitHub bounded feed traversal', () => {
     expect(second.events.map(e => e.origin_id)).toEqual(['discussion_synthetic_pagination_2']);
   });
 
-  test('discussion comments exhaust inner pages before advancing the discussion', async () => {
+  test('discussion comments read a batch, exhausting inner pages before moving on', async () => {
     const connector = new GitHubConnector();
-    const cursors: Array<Record<string, unknown>> = [];
-    connector.requestGraphQL = async ({ variables }: { variables: Record<string, unknown> }) => {
-      cursors.push(variables);
+    // Discussion number -> how many comments it has.
+    const discussions = [3, 150, 0, 2, 120, 1, ...Array(40).fill(0), 4].map((count, index) => ({
+      number: index + 1, count,
+    }));
+    let requests = 0;
+    connector.requestGraphQL = async ({ variables }: { variables: Record<string, any> }) => {
+      requests++;
+      const from = Number(variables.cursor ?? 0);
+      const page = discussions.slice(from, from + variables.first);
       return { data: { repository: { discussions: {
-        nodes: [{ number: variables.cursor ? 2 : 1, comments: {
-          nodes: [{ id: String(cursors.length), body: 'comment', createdAt: old, updatedAt: old }],
-          pageInfo: { hasNextPage: cursors.length === 1, endCursor: 'comment-1' },
-        } }],
-        pageInfo: { hasNextPage: !variables.cursor, endCursor: 'discussion-1' },
+        edges: page.map(({ number, count }) => {
+          const start = Number(variables.commentCursor ?? 0);
+          const end = Math.min(start + 100, count);
+          return { cursor: String(number), node: { number, comments: {
+            nodes: Array.from({ length: end - start }, (_, i) => ({
+              id: `${number}-${start + i}`, body: 'comment', createdAt: old, updatedAt: old,
+            })),
+            pageInfo: { hasNextPage: end < count, endCursor: String(end) },
+          } } };
+        }),
+        pageInfo: { hasNextPage: from + page.length < discussions.length, endCursor: String(from + page.length) },
       } } } };
     };
     let checkpoint: Record<string, unknown> | null = { last_sync_at: old };
-    const events = [];
-    for (let i = 0; i < 3; i++) {
+    const ids: string[] = [];
+    let status = 'more';
+    while (status === 'more') {
       const result = await runSync(connector, { ...ctx, feedKey: 'discussion_comments', checkpoint });
-      expect(result.status).toBe(i === 2 ? 'complete' : 'more');
-      events.push(...result.events); checkpoint = result.checkpoint;
+      expect(result.events.length).toBeLessThan(200);
+      ids.push(...result.events.map(e => e.origin_id));
+      checkpoint = result.checkpoint; status = result.status;
     }
-    expect(events).toHaveLength(3);
-    expect(cursors.map(v => [v.cursor, v.commentCursor])).toEqual([
-      [undefined, undefined], [undefined, 'comment-1'], ['discussion-1', undefined],
-    ]);
+    expect(ids).toEqual(discussions.flatMap(({ number, count }) =>
+      Array.from({ length: count }, (_, i) => `discussion_comment_synthetic_pagination_${number}-${i}`)));
+    expect(requests).toBe(6);
   });
 
   test('a comment on a pull request hangs off the pull request event', async () => {

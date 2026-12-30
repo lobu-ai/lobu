@@ -62,6 +62,29 @@ export async function isManagedLenderConnect(params: {
 // Device-worker binding resolution
 // ============================================
 
+/** The error for a second live connection of one connector on one device, or null when it is free. */
+export async function findDevicePinConflict(params: {
+  organizationId: string;
+  connectorKey: string;
+  deviceWorkerId: string;
+  /** How the error names the connector. */
+  label: string;
+  excludeConnectionId?: number;
+}): Promise<string | null> {
+  const [taken] = await getDb()<{ id: number }>`
+    SELECT id FROM connections
+    WHERE organization_id = ${params.organizationId}
+      AND connector_key = ${params.connectorKey}
+      AND device_worker_id = ${params.deviceWorkerId}
+      AND deleted_at IS NULL
+      AND id IS DISTINCT FROM ${params.excludeConnectionId ?? null}
+    LIMIT 1
+  `;
+  return taken
+    ? `A ${params.label} connection (id: ${taken.id}) is already assigned to that device in this org.`
+    : null;
+}
+
 /**
  * Validate + normalize a connection's device-worker binding (the "Run on"
  * target). Returns the resolved id (or `null` = serverless, in the Lobu server) or an error string.

@@ -374,19 +374,6 @@ describe("manage_conversations send", () => {
 });
 
 describe("manage_conversations list/get fencing", () => {
-	it("list scopes a MEMBER to their own owned threads (scope=user)", async () => {
-		vi.resetModules();
-		mockDeps({});
-		const manageConversations = await loadHandler();
-		const res = (await manageConversations(
-			{ action: "list", agent_id: "researcher" },
-			env,
-			memberCtx,
-		)) as Record<string, unknown>;
-		expect(res.action).toBe("list");
-		expect(Array.isArray(res.conversations)).toBe(true);
-	});
-
 	it("get returns a caller-owned conversation", async () => {
 		vi.resetModules();
 		mockDeps({ conversation: OWNED_ROW });

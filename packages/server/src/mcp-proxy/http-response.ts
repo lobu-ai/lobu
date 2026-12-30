@@ -353,32 +353,32 @@ export interface McpJsonRpcInspection {
 	sessionError: boolean;
 }
 
+/** Decode the JSON values of a complete body: one, or one per SSE data frame. */
+function parseMcpValues(bytes: Uint8Array, contentType: string | null): unknown[] {
+	const text = new TextDecoder().decode(bytes);
+	if (!(contentType ?? "").toLowerCase().includes("text/event-stream")) return [JSON.parse(text)];
+	new McpSseFrameCounter(MCP_SSE_FRAME_LIMIT).consume(bytes);
+	return text
+		.replace(/\r\n?/g, "\n")
+		.split("\n\n")
+		.map((frame) =>
+			frame
+				.split("\n")
+				.filter((line) => line.startsWith("data:"))
+				.map((line) => line.slice(5).trimStart())
+				.join("\n"),
+		)
+		.filter(Boolean)
+		.map((data) => JSON.parse(data));
+}
+
 /** Inspect only a complete bounded body; malformed or non-JSON bodies remain unknown. */
 export function inspectMcpJsonRpcBody(
 	bytes: Uint8Array,
 	contentType: string | null,
 ): McpJsonRpcInspection {
 	try {
-		const text = new TextDecoder().decode(bytes);
-		let values: unknown[];
-		if ((contentType ?? "").toLowerCase().includes("text/event-stream")) {
-			new McpSseFrameCounter(MCP_SSE_FRAME_LIMIT).consume(bytes);
-			const normalizedText = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-			values = normalizedText
-				.split("\n\n")
-				.map((frame) =>
-					frame
-						.split("\n")
-						.filter((line) => line.startsWith("data:"))
-						.map((line) => line.slice(5).trimStart())
-						.join("\n"),
-				)
-				.filter(Boolean)
-				.map((data) => JSON.parse(data));
-		} else {
-			values = [JSON.parse(text)];
-		}
-
+		const values = parseMcpValues(bytes, contentType);
 		const messages = values.flatMap((value) => (Array.isArray(value) ? value : [value]));
 		let sawSuccess = false;
 		let sawError = false;
@@ -517,21 +517,8 @@ export async function parseJsonRpcResponse(
 		return { jsonrpc: "2.0", id: null, result: {} };
 	}
 	const body = await readResponseBody(response, options);
-	const text = new TextDecoder().decode(body.bytes);
-	const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
 	try {
-		if (!contentType.includes("text/event-stream")) return selectExpectedResponse([JSON.parse(text)], expectedId);
-		const values: unknown[] = [];
-		new McpSseFrameCounter(MCP_SSE_FRAME_LIMIT).consume(body.bytes);
-		const normalizedText = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-		for (const frame of normalizedText.split("\n\n")) {
-			const data = frame
-				.split(/\r?\n/)
-				.filter((line) => line.startsWith("data:"))
-				.map((line) => line.slice(5).trimStart())
-				.join("\n");
-			if (data) values.push(JSON.parse(data));
-		}
+		const values = parseMcpValues(body.bytes, response.headers.get("content-type"));
 		if (values.length === 0) throw new Error("SSE response contained no data payload");
 		return selectExpectedResponse(values, expectedId);
 	} catch (error) {

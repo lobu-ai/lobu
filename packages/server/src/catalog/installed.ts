@@ -42,7 +42,7 @@ function automationEventsForUi(
 	feedsSchema?: unknown,
 	bundled?: { automation_events?: unknown; feeds_schema?: unknown },
 	useBundledFallback = false,
-): Array<Record<string, unknown>> | undefined {
+): Array<Record<string, unknown>> {
 	// Same precedence as trigger validation (persisted > bundled legacy >
 	// derived from eventKinds, gated on shared-version provenance) so the
 	// picker can never advertise a value Automation creation rejects.
@@ -52,8 +52,7 @@ function automationEventsForUi(
 		bundled,
 		useBundledFallback,
 	});
-	const merged = withPlatformAutomationEvents(source);
-	return merged.length > 0 ? (merged as Array<Record<string, unknown>>) : undefined;
+	return withPlatformAutomationEvents(source) as Array<Record<string, unknown>>;
 }
 
 const configStore = createPostgresAgentConfigStore();
@@ -301,13 +300,6 @@ export async function listAgentInstalled(
 	}
 
 	return result;
-}
-
-export async function listInstalledConnectorIds(
-	organizationId: string
-): Promise<string[]> {
-	const rows = await listScopedConnectorDefinitions({ organizationId });
-	return rows.map((row) => row.key);
 }
 
 export function parseKindsParam<T extends string>(

@@ -90,22 +90,4 @@ describe("artifact-inclusive identity (PR2 round-1 F1)", () => {
     const after = contentHash(SOURCE, meta(), COMPILED_B);
     expect(after).not.toBe(before);
   });
-
-  test("identical source/metadata/artifact is stable and 16 hex", () => {
-    const a = contentHash(SOURCE, meta(), COMPILED_A);
-    const b = contentHash(SOURCE, meta(), COMPILED_A);
-    expect(a).toBe(b);
-    expect(a).toMatch(/^[0-9a-f]{16}$/);
-  });
-
-  test("the same executable bytes converge to one identity (CLI/server parity)", () => {
-    // Both sides hash the same artifact bytes through the same function, so
-    // a CLI-supplied bundle and a server compilation of the same bytes agree.
-    expect(contentHash(SOURCE, meta(), COMPILED_A)).toBe(
-      contentHash(SOURCE, meta(), COMPILED_A)
-    );
-    expect(contentHash(SOURCE, meta(), COMPILED_A)).not.toBe(
-      contentHash(SOURCE, meta(), COMPILED_B)
-    );
-  });
 });

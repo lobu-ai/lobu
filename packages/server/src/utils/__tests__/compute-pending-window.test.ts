@@ -9,7 +9,7 @@
  * pins the bookkeeping itself.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import {
   advanceAutomationArrivalMark,
   automationArrivalHorizon,
@@ -65,10 +65,6 @@ describe('the arrival mark', () => {
     orgId = org.id;
     userId = user.id;
     sql = getTestDb() as unknown as DbClient;
-  });
-
-  afterEach(async () => {
-    await cleanupTestDatabase();
   });
 
   it('hands out [mark, horizon) from the database clock', async () => {

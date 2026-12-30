@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { describeError, initTracing, shutdownTracing } from '@lobu/core';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-node';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Env } from '../../index';
 import { upsertEntityApprovalPolicy } from '../../authz/entity-policy';
 import { createConnectorOperationRun, createSyncRun } from '../../runs/queue-service';
@@ -25,7 +25,7 @@ import {
   createTestUser,
   seedOwnerContext,
 } from '../setup/test-fixtures';
-import { post } from '../setup/test-helpers';
+import { captureOperationFailures, post } from '../setup/test-helpers';
 
 const KEY = 'chrome.test_admission';
 const CAPABILITY = 'browser.scripting';
@@ -168,22 +168,6 @@ async function pollDevice(device: { workerId: string }, advertised: DeviceConnec
   });
   expect(response.status).toBe(200);
   return response.json() as Promise<{ run_id?: number }>;
-}
-
-/** The issue occurrences logged for failed operation runs while `work` ran. */
-async function recordedOperationFailures(work: () => Promise<unknown>) {
-  const write = vi.spyOn(process.stdout, 'write');
-  try {
-    await work();
-    return write.mock.calls
-      .map(([line]) => String(line))
-      .join('')
-      .split('\n')
-      .filter((line) => line.includes('"operation_failure"'))
-      .map((line) => JSON.parse(line.slice(line.indexOf('{'))));
-  } finally {
-    write.mockRestore();
-  }
 }
 
 describe('manifest-backed device pin admission', () => {
@@ -339,7 +323,7 @@ describe('manifest-backed device pin admission', () => {
       fixture.ctx,
     ) as Promise<{ success: boolean; error?: { name: string; code?: string } }>;
     let replay!: Awaited<ReturnType<typeof manageOperations>>;
-    const recorded = await recordedOperationFailures(async () => {
+    const { recorded } = await captureOperationFailures(async () => {
       const result = await execute();
 
       expect(result.success).toBe(false);
@@ -397,10 +381,11 @@ describe('manifest-backed device pin admission', () => {
     await setLastSeen('1 hour');
     let refused!: Awaited<ReturnType<typeof submit>>;
     let replayed!: Awaited<ReturnType<typeof submit>>;
-    expect(await recordedOperationFailures(async () => {
+    const { recorded } = await captureOperationFailures(async () => {
       refused = await submit('offline-write');
       replayed = await submit('offline-write');
-    })).toEqual([]);
+    });
+    expect(recorded).toEqual([]);
 
     expect(refused).toMatchObject({
       status: 'failed',
@@ -454,7 +439,7 @@ describe('manifest-backed device pin admission', () => {
   it('records a background admission refusal under the fingerprint it returns', async () => {
     const fixture = await seedFixture(manifest('0.9.0'));
     let result!: Awaited<ReturnType<typeof manageOperations>>;
-    const recorded = await recordedOperationFailures(async () => {
+    const { recorded } = await captureOperationFailures(async () => {
       result = await manageOperations(
         { action: 'execute', connection_id: fixture.connection.id, operation_key: 'submit', input: {}, background: true },
         {} as Env,
@@ -501,7 +486,7 @@ describe('manifest-backed device pin admission', () => {
       if (runId === undefined) await new Promise((resolve) => setTimeout(resolve, 25));
     }
     expect(runId).toBeDefined();
-    const recorded = await recordedOperationFailures(async () => {
+    const { recorded } = await captureOperationFailures(async () => {
       const completion = await post('/api/workers/complete-action', {
         body: {
           run_id: runId,

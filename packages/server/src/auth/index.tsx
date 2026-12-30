@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
 import { passkey } from "@better-auth/passkey";
-import { APIError, betterAuth } from "better-auth";
+import { type Account, APIError, betterAuth } from "better-auth";
 import { getOAuthState } from "better-auth/api";
 import { magicLink, organization, phoneNumber } from "better-auth/plugins";
 import { bearer } from "better-auth/plugins/bearer";
@@ -270,6 +270,45 @@ export async function createAuth(
 		sessionApi
 			? resolveSession(sessionApi, headers, { workspaceScoped: true })
 			: Promise.resolve(null);
+
+	const afterAccountWrite = async (
+		account: Account,
+		context: { request?: Request | null } | null,
+	) => {
+		if (isSsoProviderId(account.providerId)) return;
+		const { id, userId, providerId, accessToken, scope, accountId, idToken } =
+			account;
+		const accountSummary = {
+			id,
+			userId,
+			providerId,
+			accessToken,
+			scope,
+			accountId,
+			idToken,
+		};
+		try {
+			const { provisionConnectorFromSocialLogin } = await import(
+				"./social-login-provisioning"
+			);
+			await provisionConnectorFromSocialLogin({
+				env,
+				organizationId,
+				request: context?.request ?? undefined,
+				account: accountSummary,
+			});
+		} catch (error) {
+			console.error(
+				"[Auth] Failed to auto-provision connector from social login:",
+				error,
+			);
+		}
+		// Chat sign-in (Slack, Google, …): collapse the platform member onto this
+		// $member by stamping the provider's chat identity, and keep it stamped on a
+		// re-link or token refresh. Which providers qualify comes from the registry.
+		// Fire-and-forget.
+		void persistLoginChatIdentity(accountSummary);
+	};
 
 	const auth = betterAuth({
 		...(env.BETTER_AUTH_SECRET ? { secret: env.BETTER_AUTH_SECRET } : {}),
@@ -915,18 +954,8 @@ export async function createAuth(
 			// origin verification accurate for Vite dev (SPA on a different
 			// port than the API) and prod.
 			passkey({
-				rpID: (() => {
-					const origin = getConfiguredPublicOrigin();
-					if (origin) {
-						try {
-							const host = new URL(origin).hostname;
-							if (host) return host;
-						} catch {
-							/* fallthrough to default */
-						}
-					}
-					return "localhost";
-				})(),
+				rpID:
+					safeParseUrl(getConfiguredPublicOrigin())?.hostname || "localhost",
 				rpName: "Lobu",
 				origin: null,
 			}),
@@ -1084,86 +1113,10 @@ export async function createAuth(
 						}
 						return { data: account };
 					},
-					after: async (account, context) => {
-						if (isSsoProviderId(account.providerId)) return;
-						const accountSummary = {
-							id: account.id,
-							userId: account.userId,
-							providerId: account.providerId,
-							accessToken: (account as Record<string, unknown>).accessToken as
-								| string
-								| null,
-							scope: (account as Record<string, unknown>).scope as
-								| string
-								| null,
-							accountId: (account as Record<string, unknown>).accountId as
-								| string
-								| null,
-							idToken: (account as Record<string, unknown>).idToken as
-								| string
-								| null,
-						};
-						try {
-							const { provisionConnectorFromSocialLogin } = await import(
-								"./social-login-provisioning"
-							);
-							await provisionConnectorFromSocialLogin({
-								env,
-								organizationId,
-								request: context?.request ?? undefined,
-								account: accountSummary,
-							});
-						} catch (error) {
-							console.error(
-								"[Auth] Failed to auto-provision connector from social login:",
-								error,
-							);
-						}
-						// Chat sign-in (Slack, Google, …): collapse the platform member onto
-						// this $member by stamping the provider's chat identity. Which
-						// providers qualify comes from the registry. Fire-and-forget.
-						void persistLoginChatIdentity(accountSummary);
-					},
+					after: afterAccountWrite,
 				},
 				update: {
-					after: async (account, context) => {
-						if (isSsoProviderId(account.providerId)) return;
-						const accountSummary = {
-							id: account.id,
-							userId: account.userId,
-							providerId: account.providerId,
-							accessToken: (account as Record<string, unknown>).accessToken as
-								| string
-								| null,
-							scope: (account as Record<string, unknown>).scope as
-								| string
-								| null,
-							accountId: (account as Record<string, unknown>).accountId as
-								| string
-								| null,
-							idToken: (account as Record<string, unknown>).idToken as
-								| string
-								| null,
-						};
-						try {
-							const { provisionConnectorFromSocialLogin } = await import(
-								"./social-login-provisioning"
-							);
-							await provisionConnectorFromSocialLogin({
-								env,
-								organizationId,
-								request: context?.request ?? undefined,
-								account: accountSummary,
-							});
-						} catch (error) {
-							console.error(
-								"[Auth] Failed to refresh connector provisioning from social login:",
-								error,
-							);
-						}
-						// Re-link / token refresh: keep the chat identity stamped.
-						void persistLoginChatIdentity(accountSummary);
-					},
+					after: afterAccountWrite,
 				},
 			},
 		},

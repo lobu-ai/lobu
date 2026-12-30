@@ -33,6 +33,7 @@
 import { CHANNEL_READ_IDENTITIES } from './sources.js';
 import { enforcedConnectionsSelectSql } from './acl-state.js';
 import { ownedChatConnectionsSelectSql } from './connection-visibility.js';
+import { memberClaimEntityIdSql } from './member-claim-predicate.js';
 import type { ChannelReadIdentity } from '@lobu/connector-sdk';
 import type { AuthzScope } from './scope.js';
 
@@ -63,25 +64,7 @@ export function compileChannelMessagesVisibility(
 
   // The requester's `$member` entity, resolved on the auth-signup claim only
   // (same guard as compileResourceVisibility — server-written, unforgeable).
-  const requesterMemberSubquery = `(
-    SELECT mei.entity_id
-    FROM public.entity_identities mei
-    JOIN public.entities me
-      ON me.id = mei.entity_id
-     AND me.organization_id = mei.organization_id
-     AND me.deleted_at IS NULL
-    JOIN public.entity_types met
-      ON met.id = me.entity_type_id
-     AND met.organization_id = me.organization_id
-     AND met.slug = '$member'
-    WHERE mei.organization_id = ${orgParam}
-      AND mei.namespace = 'auth_user_id'
-      AND mei.identifier = ${userParam}
-      AND mei.scope_key IS NULL
-      AND mei.source_connector = 'auth:signup'
-      AND mei.deleted_at IS NULL
-    LIMIT 1
-  )`;
+  const requesterMemberSubquery = `(${memberClaimEntityIdSql(orgParam, userParam)} LIMIT 1)`;
 
   // The tenant/team the channel key is scoped by, resolved from the row's
   // connection (platform-neutral): the row's own team_id, else the connection's

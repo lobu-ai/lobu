@@ -30,7 +30,6 @@ import {
   type RuntimeConnectorDefinition,
   ConnectorRuntime,
   calculateEngagementScore,
-  createHttpClient,
   type EventAttributionRule,
   type EventEnvelope,
   extensionDomScrape,
@@ -427,11 +426,7 @@ interface HomeFeedRow {
    * heuristic when present.
    */
   author_control_label?: string;
-  /**
-   * Post permalink, when a row carries one. The scrape spec that fed this is
-   * inert on current cards (see `post_url` in HOME_FEED_SCRAPE_CONFIG), so
-   * treat it as best-effort and prefer `post_identity` for durable identity.
-   */
+  /** Post permalink, when a row carries one. Home-feed cards expose none. */
   post_url?: string;
   /**
    * Rendered identifier carrying the stable post id: a readable shareId /
@@ -673,18 +668,6 @@ const HOME_FEED_SCRAPE_CONFIG = {
       take: "attr",
       attr: "aria-label",
     },
-    post_url: {
-      // Current cards expose neither a permalink anchor nor a post URN. Their
-      // control menu still has LinkedIn's own "Copy link to post" action, but
-      // the extension does not click clipboard-writing actions. `post_url` is
-      // therefore best-effort/empty; `post_identity` below is the durable key.
-      take: "clipboardAction",
-      triggerSelector: 'button[aria-label*="control menu for post by"]',
-      actionSelector: '[role="menuitem"]',
-      actionTextRegex: "^Copy link(?: to post)?$",
-      actionTextRegexFlags: "i",
-      maxWaitMs: 1500,
-    },
     post_identity: {
       // Readable commentary URNs and encoded comment-tool ids both carry the
       // durable post identity. parseRows decodes the latter before ingestion.
@@ -788,12 +771,8 @@ const MY_ACTIVITY_LISTS = {
 
 function myActivityScrapeConfig(feedType: string, maxScrolls: number) {
   const { expandRows: _expandRows, ...cardConfig } = HOME_FEED_SCRAPE_CONFIG;
-  // post_url opens every card's control menu and waits for a copy-link item it
-  // never uses; activity cards carry post_identity, so skip that per-row wait.
-  const { post_url: _postUrl, ...fields } = cardConfig.fields;
   return {
     ...cardConfig,
-    fields,
     rowSelector: `div[componentkey^="expanded"][componentkey*="${feedType}"], ${COMMENT_ROW_SELECTOR}`,
     scroll: { ...cardConfig.scroll, max: maxScrolls },
   };
@@ -2167,67 +2146,6 @@ export function normalizeLinkedInPostUrl(input: string): string | null {
   }
 }
 
-function isLinkedInShortPostUrl(input: string | undefined): boolean {
-  if (!input) return false;
-  try {
-    const url = new URL(input);
-    return (
-      url.protocol === "https:" &&
-      url.hostname === "lnkd.in" &&
-      url.pathname.startsWith("/p/")
-    );
-  } catch {
-    return false;
-  }
-}
-
-// Short-link resolution is best-effort: an unresolved link fails the sync
-// loudly instead, so a failure is never retried.
-const shortLinkHttp = createHttpClient({
-  errorPrefix: "LinkedIn short link",
-  retry: false,
-});
-
-/** Resolve LinkedIn's Copy-link short URL to its durable post URN URL. */
-export async function resolveLinkedInShortPostUrl(
-  input: string
-): Promise<string | null> {
-  let shortUrl: URL;
-  try {
-    shortUrl = new URL(input);
-  } catch {
-    return null;
-  }
-  if (!isLinkedInShortPostUrl(shortUrl.href)) return null;
-
-  try {
-    // `raw`: the redirect this reads is a 3xx, which `request` would throw on.
-    const response = await shortLinkHttp.raw(shortUrl.href, {
-      method: "HEAD",
-      redirect: "manual",
-      signal: AbortSignal.timeout(5_000),
-    });
-    const location = response.headers.get("location");
-    if (!location) return normalizeLinkedInPostUrl(response.url);
-    return normalizeLinkedInPostUrl(new URL(location, shortUrl).href);
-  } catch {
-    return null;
-  }
-}
-
-export async function resolveHomeFeedPostUrls(
-  rows: HomeFeedRow[]
-): Promise<HomeFeedRow[]> {
-  return Promise.all(
-    rows.map(async (row) => {
-      const postUrl = row.post_url?.trim();
-      if (!postUrl || normalizeLinkedInPostUrl(postUrl)) return row;
-      const resolved = await resolveLinkedInShortPostUrl(postUrl);
-      return resolved ? { ...row, post_url: resolved } : row;
-    })
-  );
-}
-
 function unresolvedHomeFeedPostRows(rows: HomeFeedRow[]): HomeFeedRow[] {
   return rows.filter((row) => {
     if (!row?.id || !row.body) return false;
@@ -2240,18 +2158,6 @@ function unresolvedHomeFeedPostRows(rows: HomeFeedRow[]): HomeFeedRow[] {
     }
     return !homeFeedPostIdentityKey(row, context);
   });
-}
-
-function unresolvedHomeFeedShortUrlCount(rows: HomeFeedRow[]): number {
-  return rows.filter((row) => {
-    if (!row?.id || !row.body || parseHomeFeedCommentIdentity(row.id)) {
-      return false;
-    }
-    const context = buildHomeFeedRowContext(row);
-    return (
-      !isHomeFeedRowNoise(row, context) && isLinkedInShortPostUrl(row.post_url)
-    );
-  }).length;
 }
 
 /** True when navigate landed on login / authwall rather than the post. */
@@ -2289,7 +2195,7 @@ const LINKEDIN_HANDOFF_HOST_SELECTORS = [".comments-comment-box", "form"];
  * The banner points the user to the side panel for the run details.
  * Best-effort; LinkedIn re-renders may remove it.
  */
-export function buildInjectHandoffBannerExpression(opts: {
+function buildInjectHandoffBannerExpression(opts: {
   reason?: string;
   title?: string;
 }): string {
@@ -4256,23 +4162,9 @@ export default class LinkedInConnector extends ConnectorRuntime<
   private async syncFeed(
     ctx: SyncContext<LinkedInCheckpoint, LinkedInConfig>
   ): Promise<SyncResult> {
-    const page = await this.collectFeed(ctx);
+    const page = await this.syncLive(ctx);
     await ctx.commit(page.events, page.checkpoint);
     return { status: "complete", metadata: page.metadata };
-  }
-
-  private async collectFeed(
-    ctx: SyncContext<LinkedInCheckpoint, LinkedInConfig>
-  ): Promise<LinkedInSyncPage> {
-    const feedKey = ctx.feedKey;
-    if (
-      feedKey === "home_feed" ||
-      feedKey === "company_updates" ||
-      feedKey === "jobs"
-    ) {
-      return this.syncLive(ctx);
-    }
-    throw new Error(`Unknown LinkedIn feed: ${feedKey}`);
   }
 
   // ── Live scrape dispatch ─────────────────────────────────────
@@ -4359,15 +4251,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
       );
     }
 
-    const resolvedRows = await resolveHomeFeedPostUrls(rows);
-    const unresolvedShortUrlCount =
-      unresolvedHomeFeedShortUrlCount(resolvedRows);
-    if (unresolvedShortUrlCount > 0) {
-      throw new Error(
-        `LinkedIn could not resolve ${unresolvedShortUrlCount} copied post short URL${unresolvedShortUrlCount === 1 ? "" : "s"} to a durable identity. No home-feed events were persisted.`
-      );
-    }
-    const unresolvedPosts = unresolvedHomeFeedPostRows(resolvedRows);
+    const unresolvedPosts = unresolvedHomeFeedPostRows(rows);
     if (unresolvedPosts.length > 0) {
       const count = unresolvedPosts.length;
       // The row id alone (no post text) is enough to spot a LinkedIn markup change.
@@ -4376,11 +4260,11 @@ export default class LinkedInConnector extends ConnectorRuntime<
       );
     }
 
-    const commentCoverage = summarizeHomeFeedCommentCoverage(resolvedRows);
+    const commentCoverage = summarizeHomeFeedCommentCoverage(rows);
 
     // Stamp the connection's engager setting on every event so the engager,
     // commenter, and replied-to rules can gate person creation on it.
-    const events = buildHomeFeedEvents(resolvedRows, new Date()).map(
+    const events = buildHomeFeedEvents(rows, new Date()).map(
       (event) => ({
         ...event,
         metadata: {
@@ -4399,7 +4283,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
     // older extension can't produce it, so identity degrades to name-only.
     // Surface it in metadata (rather than failing) so a stale extension is
     // observable — events still flow, just without slugs.
-    const objectAllSupported = homeFeedObjectAllSupported(resolvedRows);
+    const objectAllSupported = homeFeedObjectAllSupported(rows);
 
     return {
       events,

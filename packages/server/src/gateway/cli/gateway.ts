@@ -228,12 +228,6 @@ export function createGatewayApp(
   }
 
   if (mcpProxy) {
-    app.all("/", async (c, next) => {
-      if (mcpProxy.isMcpRequest(c)) {
-        return mcpProxy.getApp().fetch(c.req.raw);
-      }
-      return next();
-    });
     app.route("/mcp", mcpProxy.getApp());
     logger.debug("MCP proxy routes enabled at :8080/mcp/*");
   }
@@ -547,7 +541,6 @@ export function createGatewayApp(
       const agentManagementRouter = createAgentRoutes({
         userAgentsStore,
         agentMetadataStore,
-        agentSettingsStore,
       });
       app.route("/api/v1/agents", agentManagementRouter);
       logger.debug("Agent management routes enabled at :8080/api/v1/agents/*");

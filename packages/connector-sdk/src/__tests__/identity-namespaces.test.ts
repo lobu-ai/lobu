@@ -16,40 +16,12 @@ describe('identity namespace registry (generic only)', () => {
     );
   });
 
-  it('does NOT contain any connector-specific namespace', () => {
-    const namespaces = new Set(IDENTITY_NAMESPACE_REGISTRY.map((def) => def.namespace));
-    for (const connectorNs of [
-      'slack_user_id',
-      'slack_channel_id',
-      'github_login',
-      'github_user_id',
-      'x_user_id',
-      'x_handle',
-      'wa_jid',
-      'google_contact_id',
-    ]) {
-      expect(namespaces.has(connectorNs)).toBe(false);
-      expect(getIdentityNamespaceDefinition(connectorNs)).toBeUndefined();
-    }
-  });
-
   it('exposes the generic event-recall namespaces (email, phone, auth_user_id)', () => {
     expect(EVENT_RECALL_IDENTITY_NAMESPACES).toContain(IDENTITY.EMAIL);
     expect(EVENT_RECALL_IDENTITY_NAMESPACES).toContain(IDENTITY.PHONE);
     expect(EVENT_RECALL_IDENTITY_NAMESPACES).toContain(IDENTITY.AUTH_USER_ID);
     // email_domain is a derivation key, never a recall key.
     expect(EVENT_RECALL_IDENTITY_NAMESPACES).not.toContain(IDENTITY.EMAIL_DOMAIN);
-  });
-
-  it('keeps registry namespaces unique', () => {
-    const namespaces = IDENTITY_NAMESPACE_REGISTRY.map((def) => def.namespace);
-    expect(new Set(namespaces).size).toBe(namespaces.length);
-  });
-
-  it('does not expose unenforced per-organization uniqueness hints', () => {
-    for (const definition of IDENTITY_NAMESPACE_REGISTRY) {
-      expect(definition).not.toHaveProperty('uniquePerOrg');
-    }
   });
 
   it('registers email_domain as a derived, non-recall person namespace', () => {

@@ -34,6 +34,7 @@
  */
 
 import { getDb } from "../../../db/client.js";
+import { resolveEntityCreator } from "../../../utils/resolve-entity-creator.js";
 import { createLogger } from "@lobu/core";
 import { GITHUB_IDENTITY } from "@lobu/connectors/github-identity";
 import { ensureMemberOfType } from "../../../authz/access-graph.js";
@@ -132,20 +133,6 @@ export async function defaultFetchOrgMembers(
 	return members;
 }
 
-/** Resolve an org owner/admin as `entities.created_by` (NOT NULL). */
-async function resolveOrgCreator(orgId: string): Promise<string | null> {
-	const sql = getDb();
-	const rows = await sql<{ userId: string }>`
-		SELECT "userId"
-		FROM "member"
-		WHERE "organizationId" = ${orgId}
-		ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
-		         "createdAt" ASC
-		LIMIT 1
-	`;
-	return rows.length > 0 ? rows[0].userId : null;
-}
-
 /**
  * Find-or-create the `company` entity for the org, identified by the org's
  * github_login (+ immutable github_user_id when known). Reuses the person
@@ -217,7 +204,11 @@ export async function buildGithubTeamGraph(params: {
 	if (params.account.type !== "Organization") return EMPTY_RESULT;
 	if (params.members.length === 0) return EMPTY_RESULT;
 
-	const creatorUserId = await resolveOrgCreator(params.organizationId);
+	const creatorUserId = await resolveEntityCreator(
+		getDb(),
+		params.organizationId,
+		null,
+	);
 	if (!creatorUserId) {
 		logger.warn(
 			{ organization_id: params.organizationId },

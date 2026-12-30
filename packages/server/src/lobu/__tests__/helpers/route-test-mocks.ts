@@ -43,20 +43,8 @@ function defaultAuth(): AuthStash {
 export const authStash: AuthStash = defaultAuth();
 
 /**
- * Mutable holder for whatever `getChatInstanceManager()` should return —
- * a delegating stub (agent-routes-apply.test.ts) or the real
- * ChatInstanceManager (agent-routes-rest-platform.test.ts).
- */
-export const chatManagerStash: { manager: any } = { manager: null };
-
-/**
- * Mutable holder for whatever `getLobuCoreServices()` should return. Defaults
- * to `null` (the historical semantics every other route test relies on); the
- * OAuth-route test (agent-routes-oauth-redirect.test.ts) sets it to a REAL
- * `AuthProfilesManager` + OAuth state store (DB-backed, via
- * `buildRealClaudeAuthStack()`) so the
- * `/providers/:provider/oauth/{start,code}` handlers run against the genuine
- * `upsertProfile` guard — not a fake that would mask a missing `userId`.
+ * Mutable holder for whatever `getLobuCoreServices()` should return. `null` by
+ * default; inference-providers-oauth.test.ts sets a real, DB-backed stack.
  */
 export const coreServicesStash: { services: any } = { services: null };
 
@@ -71,7 +59,6 @@ let installed = false;
 export function installRouteTestMocks(): void {
   beforeEach(() => {
     Object.assign(authStash, defaultAuth());
-    chatManagerStash.manager = null;
     coreServicesStash.services = null;
   });
   if (installed) return;
@@ -97,7 +84,7 @@ export function installRouteTestMocks(): void {
   }));
 
   mock.module('../../gateway', () => ({
-    getChatInstanceManager: () => chatManagerStash.manager,
+    getChatInstanceManager: () => null,
     getLobuCoreServices: () => coreServicesStash.services,
     initLobuGateway: async () => null,
     stopLobuGateway: async () => {},

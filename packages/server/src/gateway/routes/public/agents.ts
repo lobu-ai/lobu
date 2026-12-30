@@ -1,20 +1,14 @@
 /**
- * Agent Management Routes - Create, list, update, and delete user agents
+ * Agent Management Routes - List and update user agents
  *
  * Routes:
- * - POST /api/v1/agents - Create a new agent
  * - GET /api/v1/agents - List user's agents (requires token)
  * - PATCH /api/v1/agents/{agentId} - Update agent name/description
- * - DELETE /api/v1/agents/{agentId} - Delete an agent
  */
 
 import { createLogger } from "@lobu/core";
 import { Hono } from "hono";
 import type { AgentMetadataStore } from "../../auth/agent-metadata-store.js";
-import type {
-  AgentSettings,
-  AgentSettingsStore,
-} from "../../auth/settings/agent-settings-store.js";
 import type { SettingsTokenPayload } from "../../auth/settings/token-service.js";
 import type { UserAgentsStore } from "../../auth/user-agents-store.js";
 import { orgContext } from "../../../lobu/stores/org-context.js";
@@ -28,16 +22,9 @@ import { routeFailure } from "../../../diagnostics.js";
 
 const logger = createLogger("agent-routes");
 
-/** Environment-configurable limits */
-const MAX_AGENTS_PER_USER = parseInt(
-  process.env.MAX_AGENTS_PER_USER || "0",
-  10
-);
-
 interface AgentRoutesConfig {
   userAgentsStore: UserAgentsStore;
   agentMetadataStore: AgentMetadataStore;
-  agentSettingsStore: AgentSettingsStore;
 }
 
 /**
@@ -54,7 +41,7 @@ interface AgentRoutesConfig {
  */
 async function listOwnedAgentInstances(
   payload: SettingsTokenPayload,
-  config: Pick<AgentRoutesConfig, "userAgentsStore" | "agentMetadataStore">
+  config: AgentRoutesConfig
 ): Promise<Array<{ agentId: string; organizationId: string }>> {
   const lookupUserId = resolveSettingsLookupUserId(payload);
   const byKey = new Map<string, { agentId: string; organizationId: string }>();
@@ -87,97 +74,8 @@ async function listOwnedAgentInstances(
   return [...byKey.values()];
 }
 
-/**
- * Sanitize user-provided agentId.
- * Lowercase alphanumeric with hyphens, 3-60 chars, must start with a letter.
- */
-function sanitizeAgentId(input: string): string | null {
-  const cleaned = input.toLowerCase().replace(/[^a-z0-9-]/g, "-");
-  if (cleaned.length < 3 || cleaned.length > 60) return null;
-  if (!/^[a-z]/.test(cleaned)) return null;
-  return cleaned;
-}
-
 export function createAgentRoutes(config: AgentRoutesConfig): Hono {
   const router = new Hono();
-
-  // POST /api/v1/agents - Create a new agent
-  router.post("/", async (c) => {
-    const payload = await requireSession(c);
-    if (payload instanceof Response) return payload;
-
-    try {
-      const lookupUserId = resolveSettingsLookupUserId(payload);
-      const body = await c.req.json<{
-        agentId: string;
-        name: string;
-        description?: string;
-      }>();
-
-      if (!body.agentId || !body.name) {
-        return errorResponse(c, "agentId and name are required", 400);
-      }
-
-      const agentId = sanitizeAgentId(body.agentId);
-      if (!agentId) {
-        return errorResponse(
-          c,
-          "Invalid agentId. Must be 3-40 chars, lowercase alphanumeric with hyphens, starting with a letter.",
-          400
-        );
-      }
-
-      // Check if agentId already exists
-      const existing = await config.agentMetadataStore.hasAgent(agentId);
-      if (existing) {
-        return errorResponse(c, "An agent with this ID already exists", 409);
-      }
-
-      // Check per-user limit (admins bypass)
-      if (!payload.isAdmin && MAX_AGENTS_PER_USER > 0) {
-        const userAgents = await listOwnedAgentInstances(payload, config);
-        if (userAgents.length >= MAX_AGENTS_PER_USER) {
-          return errorResponse(
-            c,
-            `Agent limit reached (${MAX_AGENTS_PER_USER}). Delete an existing agent first.`,
-            429
-          );
-        }
-      }
-
-      // Create metadata
-      await config.agentMetadataStore.createAgent(
-        agentId,
-        body.name,
-        payload.platform,
-        lookupUserId,
-        { description: body.description }
-      );
-
-      // Create empty settings row.
-      const defaultSettings: Omit<AgentSettings, "updatedAt"> = {};
-      await config.agentSettingsStore.saveSettings(agentId, defaultSettings);
-
-      // Associate with user
-      await config.userAgentsStore.addAgent(
-        payload.platform,
-        lookupUserId,
-        agentId
-      );
-
-      logger.info(
-        `Created agent ${agentId} for user ${payload.platform}/${payload.userId}`
-      );
-
-      return c.json({
-        agentId,
-        name: body.name,
-        settingsUrl: `/api/v1/agents/${encodeURIComponent(agentId)}/config`,
-      });
-    } catch (error) {
-      throw routeFailure(c, errorResponse(c, "Internal server error", 500), error, "Failed to create agent");
-    }
-  });
 
   // GET /api/v1/agents - List user's agents
   router.get("/", async (c) => {
@@ -212,17 +110,12 @@ export function createAgentRoutes(config: AgentRoutesConfig): Hono {
     }
   });
 
-  const ownershipAccessConfig = {
-    userAgentsStore: config.userAgentsStore,
-    agentMetadataStore: config.agentMetadataStore,
-  };
-
   // PATCH /api/v1/agents/{agentId} - Update agent name/description
   router.patch("/:agentId", async (c) =>
     withOwnedAgent(
       c,
       {
-        access: ownershipAccessConfig,
+        access: config,
         errorLabel: "Failed to update agent",
       },
       async ({ agentId }) => {
@@ -263,11 +156,9 @@ export function createAgentRoutes(config: AgentRoutesConfig): Hono {
     )
   );
 
-  // NOTE: DELETE /api/v1/agents/:agentId is served by the session-only handler
-  // in `agent.ts` (mounted first; Hono is first-match), and the APP/CLI delete
-  // via `/api/:orgSlug/agents/:id` (org-context middleware; bindings/settings
-  // cleaned by the composite `(org_id, agent_id)` FK ON DELETE CASCADE). A
-  // second item-DELETE here would be dead code, so it is intentionally absent.
+  // NOTE: POST /api/v1/agents and DELETE /api/v1/agents/:agentId are served by
+  // `agent.ts` (mounted first; Hono is first-match). A second handler here
+  // would be dead code, so both are intentionally absent.
 
   logger.debug("Agent management routes registered");
   return router;

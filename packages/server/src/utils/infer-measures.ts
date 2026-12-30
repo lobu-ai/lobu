@@ -13,6 +13,7 @@
  * without an explicit init step.
  */
 import { Dialect, ast, parse } from '@polyglot-sql/sdk';
+import { identName } from './sql-ast';
 
 type Node = ast.Expression;
 
@@ -78,18 +79,6 @@ function unwrapWrappers(node: Node): Node {
     cur = inner as Node;
   }
   return cur;
-}
-
-/** Pull a bare identifier string out of polyglot's `{ name, quoted }` shapes. */
-function identName(value: unknown): string | null {
-  if (typeof value === 'string') return value;
-  if (value && typeof value === 'object') {
-    const o = value as Record<string, unknown>;
-    if (typeof o.name === 'string') return o.name;
-    if (o.name && typeof o.name === 'object') return identName(o.name);
-    if (o.this) return identName(o.this);
-  }
-  return null;
 }
 
 /**

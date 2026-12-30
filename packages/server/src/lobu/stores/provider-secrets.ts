@@ -904,14 +904,18 @@ export interface ResolvedInferenceProviderConfig {
 	custom: boolean;
 }
 
-export async function resolveInferenceProviderConfig(
+/** One live provider row: its block for the modality and its key, from one read. */
+async function readInferenceProvider(
 	organizationId: string,
 	slug: string,
 	modality: InferenceModality,
-): Promise<ResolvedInferenceProviderConfig | null> {
-	const sql = getDb();
-	const rows = (await sql`
-		SELECT p.capabilities -> ${modality} AS block, s.ciphertext
+) {
+	const [row] = await getDb()<{
+		kind: string;
+		block: InferenceCapabilityBlock | null;
+		ciphertext: string | null;
+	}>`
+		SELECT p.kind, p.capabilities -> ${modality} AS block, s.ciphertext
 		FROM inference_providers p
 		LEFT JOIN agent_secrets s
 		  ON s.organization_id = p.organization_id
@@ -920,33 +924,41 @@ export async function resolveInferenceProviderConfig(
 		WHERE p.organization_id = ${organizationId} AND p.slug = ${slug}
 		  AND p.deleted_at IS NULL
 		LIMIT 1
-	`) as Array<{
-		block: InferenceCapabilityBlock | null;
-		ciphertext: string | null;
-	}>;
+	`;
+	if (!row) return null;
+	return {
+		kind: row.kind,
+		block: row.block,
+		resolved: () => {
+			let apiKey: string | undefined;
+			if (row.ciphertext) {
+				try {
+					apiKey = decrypt(row.ciphertext);
+				} catch (error) {
+					logger.warn(
+						`Failed to decrypt inference-provider key for ${organizationId}/${slug}: ${getErrorMessage(error)}`,
+					);
+				}
+			}
+			return {
+				baseUrl: row.block?.base_url,
+				model: row.block?.model,
+				modelsEndpoint: row.block?.models_endpoint,
+				apiKey,
+			};
+		},
+	};
+}
 
-	const row = rows[0];
+export async function resolveInferenceProviderConfig(
+	organizationId: string,
+	slug: string,
+	modality: InferenceModality,
+): Promise<ResolvedInferenceProviderConfig | null> {
+	const row = await readInferenceProvider(organizationId, slug, modality);
 	// No live row, or the row has no block for this modality ⇒ static fallback.
 	if (!row?.block) return null;
-
-	let apiKey: string | undefined;
-	if (row.ciphertext) {
-		try {
-			apiKey = decrypt(row.ciphertext);
-		} catch (error) {
-			logger.warn(
-				`Failed to decrypt inference-provider key for ${organizationId}/${slug}: ${getErrorMessage(error)}`,
-			);
-		}
-	}
-
-	return {
-		baseUrl: row.block.base_url,
-		model: row.block.model,
-		modelsEndpoint: row.block.models_endpoint,
-		apiKey,
-		custom: Boolean(row.block.base_url),
-	};
+	return { ...row.resolved(), custom: Boolean(row.block.base_url) };
 }
 
 interface ResolvedInferenceProviderCredential {
@@ -967,43 +979,8 @@ export async function resolveInferenceProviderCredential(
 	slug: string,
 	modality: InferenceModality,
 ): Promise<ResolvedInferenceProviderCredential | null> {
-	const sql = getDb();
-	const rows = (await sql`
-		SELECT p.kind, p.capabilities -> ${modality} AS block, s.ciphertext
-		FROM inference_providers p
-		LEFT JOIN agent_secrets s
-		  ON s.organization_id = p.organization_id
-		 AND ('secret://' || p.organization_id || '/' || s.name) = p.api_key_ref
-		 AND (s.expires_at IS NULL OR s.expires_at > now())
-		WHERE p.organization_id = ${organizationId} AND p.slug = ${slug}
-		  AND p.deleted_at IS NULL
-		LIMIT 1
-	`) as Array<{
-		kind: string;
-		block: InferenceCapabilityBlock | null;
-		ciphertext: string | null;
-	}>;
-	const row = rows[0];
-	if (!row) return null;
-
-	let apiKey: string | undefined;
-	if (row.ciphertext) {
-		try {
-			apiKey = decrypt(row.ciphertext);
-		} catch (error) {
-			logger.warn(
-				`Failed to decrypt inference-provider key for ${organizationId}/${slug}: ${getErrorMessage(error)}`,
-			);
-		}
-	}
-
-	return {
-		kind: row.kind,
-		baseUrl: row.block?.base_url,
-		model: row.block?.model,
-		modelsEndpoint: row.block?.models_endpoint,
-		apiKey,
-	};
+	const row = await readInferenceProvider(organizationId, slug, modality);
+	return row && { kind: row.kind, ...row.resolved() };
 }
 
 /**

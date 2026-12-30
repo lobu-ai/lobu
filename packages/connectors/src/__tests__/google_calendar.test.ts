@@ -410,7 +410,7 @@ const SCOPE_REJECTION_BODY = JSON.stringify({
 });
 
 describe('GoogleCalendarConnector event kind', () => {
-  test('emits the calendar_event kind shared with the other calendar connectors', async () => {
+  test('every emitted origin_type is declared in the feed eventKinds registry', async () => {
     const connector = new GoogleCalendarConnector();
     const { client } = fakeHttp([
       { items: [calEvent('a', '2026-01-01T10:00:00Z')], nextSyncToken: 'S' },
@@ -428,22 +428,6 @@ describe('GoogleCalendarConnector event kind', () => {
     // already emit. A connector-specific synonym here is invisible to any
     // consumer that filters on the shared kind.
     expect(result.events[0].origin_type).toBe('calendar_event');
-  });
-
-  test('every emitted origin_type is declared in the feed eventKinds registry', async () => {
-    const connector = new GoogleCalendarConnector();
-    const { client } = fakeHttp([
-      { items: [calEvent('a', '2026-01-01T10:00:00Z')], nextSyncToken: 'S' },
-    ]);
-    connector.client = () => client;
-
-    const result = await runSync(connector, {
-      feedKey: 'events',
-      config: { calendar_id: 'primary', max_results: 100 },
-      credentials: { accessToken: 'tok' },
-      checkpoint: {},
-    });
-
     // `event_kinds` is a CLOSED allowlist once non-empty: the server rejects a
     // write whose semantic_type is absent from feeds_schema[feed].eventKinds.
     // Renaming one side without the other silently stops ingestion, so pin
@@ -577,7 +561,6 @@ describe('GoogleCalendarConnector incremental sync', () => {
 describe('GoogleCalendarConnector source-readable events feed', () => {
   test('events supports sync and read while changes supports sync only', () => {
     const connector = new GoogleCalendarConnector();
-    expect(connector.definition.version).toBe('1.1.2');
     expect(typeof connector.definition.feeds.events.sync).toBe('function');
     expect(typeof connector.definition.feeds.events.read).toBe('function');
     expect(typeof connector.definition.feeds.changes.sync).toBe('function');

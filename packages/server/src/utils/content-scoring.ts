@@ -10,7 +10,6 @@ import {
   buildConnectionVisibilityClause,
   buildEntityLinkUnion,
   type EntityIdentityScope,
-  entityLinkMatchSql,
   fetchEntityIdentityScopes,
 } from './content-search';
 import {
@@ -29,7 +28,7 @@ import {
 } from './content-search/sql-fragments';
 import type { DbClient } from '../db/client';
 import logger from './logger';
-import { getScoringFormulaSql, resolveStoredScoringProfile } from './scoring-profiles';
+import { getDefaultScoringProfileForConnectorKey, getScoringFormulaSql } from './scoring-profiles';
 import { validateAndFormatIds, validateNumericId } from './sql-validation';
 import { boundedQuery } from './bounded-read';
 import {
@@ -156,8 +155,8 @@ async function buildFilterConditionsAndJoins(
   sql: DbClient,
   entityId: number,
   filters: NormalizedScoreFilters,
-  baseParamIndex: number = 1,
-  entityScopes?: EntityIdentityScope[]
+  baseParamIndex: number,
+  entityScopes: EntityIdentityScope[]
 ): Promise<{
   filterConditions: string[];
   additionalJoins: string[];
@@ -166,23 +165,15 @@ async function buildFilterConditionsAndJoins(
 }> {
   let paramIndex = baseParamIndex;
   const params: unknown[] = [];
-  // Use the trimmed UNION when scopes were pre-fetched. Falls back to the
-  // legacy 7-branch UNION (kept for the few callers that don't pre-fetch).
-  let entityLinkSql: string;
-  if (entityScopes !== undefined) {
-    const link = buildEntityLinkUnion({
-      entityIdLiteral: entityId,
-      scopes: entityScopes,
-      alias: 'f',
-      baseParamIndex: paramIndex,
-    });
-    entityLinkSql = link.sql;
-    params.push(...link.params);
-    paramIndex += link.params.length;
-  } else {
-    entityLinkSql = entityLinkMatchSql(`${entityId}::bigint`);
-  }
-  const filterConditions: string[] = [entityLinkSql];
+  const link = buildEntityLinkUnion({
+    entityIdLiteral: entityId,
+    scopes: entityScopes,
+    alias: 'f',
+    baseParamIndex: paramIndex,
+  });
+  params.push(...link.params);
+  paramIndex += link.params.length;
+  const filterConditions: string[] = [link.sql];
   const additionalJoins: string[] = [];
 
   if (filters?.connection_ids && filters.connection_ids.length > 0) {
@@ -424,8 +415,7 @@ export async function getNormalizedScoreContent(
     `
     SELECT DISTINCT
       s.id,
-      s.connector_key as type,
-      NULL::text as scoring_formula
+      s.connector_key as type
     FROM current_event_records f
     LEFT JOIN connections s ON f.connection_id = s.id
     WHERE ${conditions.join(' AND ')}
@@ -444,8 +434,7 @@ export async function getNormalizedScoreContent(
   for (const source of sources) {
     // Validate source.id is a valid integer (defense in depth)
     const sourceId = validateNumericId(Number(source.id), 'source.id');
-    const scoringProfile = resolveStoredScoringProfile(
-      source.scoring_formula as string | null | undefined,
+    const scoringProfile = getDefaultScoringProfileForConnectorKey(
       source.type as string | null | undefined
     );
     const formula = getScoringFormulaSql(scoringProfile);

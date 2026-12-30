@@ -344,21 +344,15 @@ esac
       expect(result.stdout).toContain(`attested CI run for ${sha}: 123`);
     }, 25_000);
 
-    it(`${file} still fails within a bounded wait if CI never succeeds`, () => {
-      const result = waitForCi(file, 1_000);
-      expect(result.status).not.toBe(0);
-      expect(result.stdout).toContain("not observed within the bounded wait");
-      expect(result.waitedSeconds).toBeGreaterThanOrEqual(20 * 60);
-      expect(result.waitedSeconds).toBeLessThan(
-        (job(file, "attest")["timeout-minutes"] ?? 0) * 60
-      );
-    }, 25_000);
-
-    it(`${file} never substitutes a green CI run for a different commit`, () => {
+    it(`${file} fails within a bounded wait and never accepts another commit's green CI`, () => {
       const result = waitForCi(file, 1, "b".repeat(40));
       expect(result.status).not.toBe(0);
       expect(result.stdout).toContain("not observed within the bounded wait");
       expect(result.stdout).not.toContain("attested CI run for");
+      expect(result.waitedSeconds).toBeGreaterThanOrEqual(20 * 60);
+      expect(result.waitedSeconds).toBeLessThan(
+        (job(file, "attest")["timeout-minutes"] ?? 0) * 60
+      );
     }, 25_000);
   }
 });
