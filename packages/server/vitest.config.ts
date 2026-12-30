@@ -31,6 +31,9 @@ export default defineConfig({
     // separate process whose env does not reliably reach the forked workers.
     env: {
       AUTOMATION_ARRIVAL_SETTLE_MS: "0",
+      // An unset URL falls back to the production setup catalog. Discovery
+      // ignores non-HTTP origins. Cloud tests supply their own local server.
+      LOBU_CLOUD_URL: "about:blank",
     },
     // Integration tests need a DB ready before any test file starts. Unit tests
     // don't touch the DB, so they run fast regardless.
