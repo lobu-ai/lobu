@@ -15,6 +15,15 @@ const deliveryCodes = new Map([
   ["no_permission", "provider_permission"],
   ["restricted_action", "provider_permission"],
   ["ratelimited", "provider_rate_limited"],
+  // Content rejections: Slack refuses these bytes for good, so retrying the
+  // same message can never succeed. Mapping them to delivery_unknown (the old
+  // fallback) made a permanent rejection look transient and hid its reason.
+  ["msg_too_long", "provider_rejected"],
+  ["msg_blocks_too_long", "provider_rejected"],
+  ["too_many_blocks", "provider_rejected"],
+  ["invalid_blocks", "provider_rejected"],
+  ["invalid_arguments", "provider_rejected"],
+  ["no_text", "provider_rejected"],
 ]);
 
 /** Normalize provider structure before the shared delivery classifier sees it. */
