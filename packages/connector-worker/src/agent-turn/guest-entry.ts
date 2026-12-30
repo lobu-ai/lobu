@@ -29,7 +29,7 @@ import { estimatePromptTokenCost, memoryFlushDue, MEMORY_FLUSH_STATE_CUSTOM_TYPE
 import { isRetrievalTool, summarizeToolTrace } from '@lobu/core/tool-trace-summary';
 import { askAside, createNativeSession, nativeSessionJsonl, promptNativeSession } from './native-session.js';
 import { MAX_TOOL_CALLS_PER_TURN } from './types.js';
-import type { AgentTurnEvent, AgentTurnInput, AgentTurnOutput, AgentTurnTool, AgentTurnSteer, RuntimeExecRequest, RuntimeExecResult } from './types.js';
+import type { AgentTurnEvent, AgentTurnFile, AgentTurnInput, AgentTurnOutput, AgentTurnTool, AgentTurnSteer, RuntimeExecRequest, RuntimeExecResult } from './types.js';
 import {
   createWorkspace, INPUT_DIR, SKILLS_DIR,
   type AgentWorkspace, type WorkspaceSeedFile,
@@ -304,6 +304,37 @@ function baseName(name: string): string {
   return segment === '.' || segment === '..' ? 'attachment' : segment;
 }
 
+/** An attachment that has bytes, and where it and its text go in the workspace. */
+interface PlacedFile {
+  file: AgentTurnFile & { data: string };
+  path: string;
+  text?: { path: string; content: string };
+}
+
+/**
+ * Give every readable attachment its own path. Two uploads may share a name,
+ * and an extracted text must not land on a file the user sent.
+ */
+function placeFiles(files: AgentTurnInput['files']): PlacedFile[] {
+  const taken = new Set<string>();
+  const claim = (name: string): string => {
+    const dot = name.lastIndexOf('.');
+    const [stem, extension] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+    let candidate = name;
+    for (let copy = 2; taken.has(candidate); copy++) candidate = `${stem} (${copy})${extension}`;
+    taken.add(candidate);
+    return `${INPUT_DIR}/${candidate}`;
+  };
+  const placed: PlacedFile[] = (files ?? [])
+    .filter((file): file is PlacedFile['file'] => file.data !== undefined)
+    .map((file) => ({ file, path: claim(baseName(file.name)) }));
+  for (const entry of placed) {
+    const content = entry.file.text;
+    if (content !== undefined) entry.text = { path: claim(`${baseName(entry.path)}.txt`), content };
+  }
+  return placed;
+}
+
 /**
  * Put the turn's attachments and skills in the filesystem before the model runs.
  *
@@ -312,9 +343,9 @@ function baseName(name: string): string {
  */
 async function seedWorkspace(workspace: AgentWorkspace, input: AgentTurnInput): Promise<void> {
   const seeds: WorkspaceSeedFile[] = [];
-  for (const file of input.files ?? []) {
-    if (file.data === undefined) continue;
-    seeds.push({ path: `${INPUT_DIR}/${baseName(file.name)}`, data: file.data });
+  for (const { file, path, text } of placeFiles(input.files)) {
+    seeds.push({ path, data: file.data });
+    if (text) seeds.push({ path: text.path, text: text.content });
   }
   for (const skill of input.skills ?? []) {
     const dir = skillDirectoryName(skill.name);
@@ -338,13 +369,19 @@ async function seedWorkspace(workspace: AgentWorkspace, input: AgentTurnInput): 
  */
 function describeFiles(files: AgentTurnInput['files'], canRead: boolean): string {
   if (!files || files.length === 0) return '';
-  const describe = (file: NonNullable<AgentTurnInput['files']>[number]) =>
-    `- ${INPUT_DIR}/${baseName(file.name)} (${file.mimeType}${file.size !== undefined ? `, ${file.size} bytes` : ''})`;
+  const describe = ({ file, path, text }: PlacedFile) => {
+    const notes = [
+      ...(text ? [`its extracted text is in ${text.path}`] : []),
+      ...(file.textNote ? [file.textNote] : []),
+    ];
+    return `- ${path} (${file.mimeType}${file.size !== undefined ? `, ${file.size} bytes` : ''})`
+      + (notes.length > 0 ? `: ${notes.join('; ')}` : '');
+  };
   // A seeded file is only READABLE if this turn actually carries a tool that
   // opens one. Without `read` or `bash`, the bytes are on the filesystem and
   // unreachable, so naming a path would send the model after a tool it was
   // never given — worse than telling it plainly that it cannot open the file.
-  const readable = canRead ? files.filter((file) => file.data !== undefined) : [];
+  const readable = canRead ? placeFiles(files) : [];
   const unopenable = canRead
     ? files.filter((file) => file.data === undefined)
     : files;
@@ -595,6 +632,8 @@ export async function runAgentTurn(
     // replies too, so it cannot safely stand in for an unsettled owner answer.
     let ownerText = '';
     let stopReason: string | null = null;
+    // Whether the newest assistant message hit the output limit with no text.
+    let cutOffEmpty = false;
     let usage: AgentTurnOutput['usage'] = null;
     // While the pre-compaction memory flush runs, nothing it produces is the
     // turn's answer: no deltas leave the isolate and no text is kept.
@@ -699,6 +738,7 @@ export async function runAgentTurn(
         const settled = assistantText(message.content);
         if (settled.trim()) answer = settled;
         if (typeof message.stopReason === 'string') stopReason = message.stopReason;
+        cutOffEmpty = message.stopReason === 'length' && !settled.trim();
         if (message.usage) {
           usage = {
             input: (usage?.input ?? 0) + (message.usage.input ?? 0),
@@ -806,7 +846,11 @@ export async function runAgentTurn(
     const finalText = ownerAnswer ?? ownerText;
     // Tool-only turns can already have delivered their reply. Reject only a
     // provider-only turn with nothing to show, after native recovery settles.
+    // A final message cut off before any text is a failed reply even after a
+    // tool, unless the reply already went out in-band.
     const ended = (guardStopped ? null : agent.state.errorMessage) ||
+      (cutOffEmpty && !guardStopped && !repliedInBand
+        ? 'The model reached its output limit before writing a reply. Any actions it already took still stand.' : null) ||
       (!finalText.trim() && toolsUsed.size === 0 && steeredToolsUsed.size === 0
         ? 'The model returned no response. Please try again.' : null);
 

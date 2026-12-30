@@ -219,6 +219,7 @@ export async function buildRuntimeComponents() {
         "server.bundle.mjs",
         "server-main.bundle.mjs",
         "guest.bundle.js",
+        "pdf-text.bundle.js",
       ])
         copy(
           join(root, "packages/server/dist", name),

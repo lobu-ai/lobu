@@ -186,6 +186,8 @@ const config: KnipConfig = {
         // loads the compiled index; its tests run through `zapier test`.
         "integrations/zapier/src/index.ts",
         "integrations/zapier/src/test/*.test.ts",
+        // Agents run skill scripts by path.
+        "integrations/tell-who-asked/skills/*/scripts/*.mjs",
       ],
     },
   },

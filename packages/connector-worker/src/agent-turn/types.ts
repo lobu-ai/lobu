@@ -86,6 +86,10 @@ export interface AgentTurnFile {
   size?: number;
   /** Base64 of the file's bytes. Absent when the host could not resolve them. */
   data?: string;
+  /** The text the host extracted from a PDF, seeded beside the file. */
+  text?: string;
+  /** What the model must know about `text`: why it is absent, or cut short. */
+  textNote?: string;
 }
 
 /**

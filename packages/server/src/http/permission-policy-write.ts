@@ -36,6 +36,7 @@ import { limitsForTargets } from "../authz/operation-quota-usage";
 import { resolvePolicyPerson } from "../authz/policy-person";
 import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import type { PolicyCallFacts, PolicyCodeResult } from "../authz/policy-code";
+import { TARGET_FIELD } from "../authz/policy-conditions";
 import { evaluatePolicyCodeConditions } from "../policies/custom";
 import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
 import { policyDryRun, policyWriteTransaction } from "./policy-dry-run";
@@ -176,6 +177,7 @@ function sampleInput(value: string | undefined): Record<string, unknown> | undef
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
 		throw new Error("input must be a JSON object of at most 16 KB.");
+	if (Object.hasOwn(parsed, TARGET_FIELD)) throw new Error(`input can't contain "${TARGET_FIELD}", which Lobu sets itself.`);
 	return parsed as Record<string, unknown>;
 }
 
@@ -527,7 +529,7 @@ export async function explainPermissionPolicy(c: Context) {
 	const caller = { kind: actor.kind, id: actor.id };
 	// With a sample input, code conditions run live on it with the evaluator admission uses. An
 	// agent's preview call starts a conversation with nothing in it yet; other callers have none.
-	const facts: PolicyCallFacts | null = input === undefined ? null : {
+	const facts: Omit<PolicyCallFacts, "target"> | null = input === undefined ? null : {
 		connector: resolved.connection.connector_key, operation: resolved.operation.operation_key, connection_id: connectionId,
 		input, caller, person, conversation: actor.kind === "agent" ? { id: "preview", operations: [], truncated: false } : null,
 	};

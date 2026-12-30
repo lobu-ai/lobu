@@ -47,6 +47,8 @@ export interface SettingsTokenPayload {
   prefillGrants?: string[];
   /** Optional source context for post-install notifications */
   sourceContext?: SettingsSourceContext;
+  /** Set when the holder used company sign-in: the only workspace it opens. */
+  ssoWorkspace?: string;
   /** Settings mode: "admin" has full access, "user" is restricted by allowedScopes */
   settingsMode?: "admin" | "user";
   /** Scopes the user is allowed to configure (only relevant when settingsMode is "user") */

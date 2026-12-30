@@ -371,6 +371,10 @@ async function serveStaticFile(
 }
 
 const app = new Hono<{ Bindings: Env }>();
+// Outermost, so every sign-in and token check below, the mounted gateway's
+// included, records the person it admitted (`auth/sso/access.ts`).
+app.use("/*", (_c, next) => withRequestPerson(next));
+
 app.use("/*", compress({ threshold: 1024 }));
 
 // Browser-origin validation is a security boundary for Streamable HTTP MCP.
@@ -856,9 +860,12 @@ app.use("/api/workers/*", async (c, next) => {
 			// personal org alone is a valid scope.
 			const boundOrgId = c.var.organizationId;
 			const personalOrg = await findExistingPersonalOrg(userId, getDb());
-			const orgIds = Array.from(
-				new Set(
-					[boundOrgId, personalOrg?.id].filter((id): id is string => !!id),
+			const orgIds = await openWorkspaces(
+				userId,
+				Array.from(
+					new Set(
+						[boundOrgId, personalOrg?.id].filter((id): id is string => !!id),
+					),
 				),
 			);
 			if (orgIds.length === 0) {
@@ -910,6 +917,7 @@ import { executeWorkerOperation } from "./worker-api/execute-operation";
 import { dispatchChromeAction } from "./worker-api/dispatch-chrome-action";
 import { stampSlackIdentityForUser } from "./auth/subject-identities";
 import { resolveSession, serveAuthRequest } from './auth/resolve-session';
+import { mayOpenWorkspace, openWorkspaces, withRequestPerson } from './auth/sso/access';
 import { organizationLiveSql } from './workspace/deletion-state';
 
 app.post("/api/workers/dispatch-chrome-action", dispatchChromeAction);
@@ -1020,7 +1028,9 @@ app.get("/api/organizations", async (c) => {
 	let userId: string | null = null;
 	try {
 		const auth = await createAuth(c.env);
-		const session = await resolveSession(auth, c.req.raw.headers);
+		const session = await resolveSession(auth, c.req.raw.headers, {
+			workspaceScoped: true,
+		});
 		userId = session?.session?.userId || null;
 	} catch {
 		// No session
@@ -1533,7 +1543,7 @@ async function resolveClaimSessionUser(
 ): Promise<string | null> {
 	try {
 		const auth = await createAuth(env);
-		const session = await resolveSession(auth, req.headers);
+		const session = await resolveSession(auth, req.headers, { workspaceScoped: true });
 		return session?.user?.id ?? null;
 	} catch {
 		return null;
@@ -1544,8 +1554,8 @@ async function resolveClaimSessionUser(
 // provider-agnostic, shared by every claim provider.
 function claimEngineDeps(): ClaimEngineDeps {
 	return {
-		resolveMemberOrgs: async (userId) =>
-			(await getDb()`
+		resolveMemberOrgs: async (userId) => {
+			const orgs = (await getDb()`
 				SELECT o.id, o.slug, o.name,
 					(o.metadata::jsonb)->>'personal_org_for_user_id' IS NOT NULL
 						AS "isPersonal"
@@ -1553,7 +1563,10 @@ function claimEngineDeps(): ClaimEngineDeps {
 				WHERE m."userId" = ${userId}
 					AND ${getDb().unsafe(organizationLiveSql("o"))}
 				ORDER BY "isPersonal", o.name
-			`) as ClaimEligibleOrg[],
+			`) as ClaimEligibleOrg[];
+			const open = new Set(await openWorkspaces(userId, orgs.map((org) => org.id)));
+			return orgs.filter((org) => open.has(org.id));
+		},
 		resolveOrgIfMember: async (userId, orgSlugOrId) => {
 			const rows = (await getDb()`
 				SELECT o.id
@@ -1563,7 +1576,7 @@ function claimEngineDeps(): ClaimEngineDeps {
 					AND ${getDb().unsafe(organizationLiveSql("o"))}
 				LIMIT 1
 			`) as Array<{ id: string }>;
-			return rows[0]?.id ?? null;
+			return rows[0] && (await mayOpenWorkspace(rows[0].id, userId)) ? rows[0].id : null;
 		},
 		resolveOrgSlug: async (organizationId) => {
 			const orgRows = (await getDb()`
@@ -1979,7 +1992,10 @@ app.get("*", async (c) => {
 						? await viteDev.transformIndexHtml(c.req.path, rendered)
 						: rendered,
 				);
-				c.header("Cache-Control", publicPageModel.cacheControl);
+				// Rendered into the same shell as `serveStaticFile` sends: it names
+				// this release's chunks, which the next deploy deletes. A cache that
+				// replays it breaks the page, and reloading replays it again.
+				c.header("Cache-Control", "no-store");
 				c.header("Vary", "Accept, Cookie");
 				return c.html(html, publicPageModel.status as 200 | 404);
 			}

@@ -30,6 +30,7 @@ import { slugifyConnectionName } from '../../utils/connections';
 import logger from '../../utils/logger';
 import { deviceManifestHash } from '../../worker-api/device-manifests';
 import { reconcileDeviceCapabilities } from '../../worker-api/device-reconcile';
+import { withoutWaitingForAutowireLock } from '../setup/autowire-lock';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import { post } from '../setup/test-helpers';
 
@@ -468,8 +469,10 @@ describe('device reconcile feed re-arm', () => {
     expect(paused.next_run_at).toBeNull();
     expect(paused.consecutive_failures).toBeGreaterThanOrEqual(feedBackoff.pauseThreshold);
 
-    // No manifest change here: the paused feed alone forces the slow wire
-    // path, which is exactly the every-poll re-arm this guards against.
+    // Wiring never resumes this feed, so the pause alone is nothing to wire...
+    await withoutWaitingForAutowireLock(userId, CONNECTOR, () => reconcileDeviceCapabilities(userId));
+    // ...and an upgrade, which does run the wire path, still leaves it paused.
+    await advertise('1.0.1');
     await reconcileDeviceCapabilities(userId);
 
     const after = await feedRow();

@@ -19,6 +19,7 @@ import type { Context } from 'hono';
 import { getDb } from '../db/client';
 import type { Env } from '../index';
 import { errorMessage, ToolUserError } from '../utils/errors';
+import { getWorkspaceRole } from '../utils/organization-access';
 import { enqueueAutomationRunForAutomation } from '../automations/automation';
 import { routeFailure } from '../diagnostics';
 
@@ -102,12 +103,7 @@ export async function triggerAutomationForDevice(c: Context<{ Bindings: Env }>) 
   const orgIds = c.var.workerOrgIds ?? [];
   if (!orgIds.includes(automation.organization_id)) {
     // workerUserId is guaranteed non-null by the guard above.
-    const memberRows = (await sql`
-      SELECT 1 FROM "member"
-      WHERE "organizationId" = ${automation.organization_id} AND "userId" = ${workerUserId}
-      LIMIT 1
-    `) as unknown as Array<unknown>;
-    if (memberRows.length === 0) {
+    if (!(await getWorkspaceRole(sql, automation.organization_id, workerUserId))) {
       return c.json({ error: 'Forbidden' }, 403);
     }
   }

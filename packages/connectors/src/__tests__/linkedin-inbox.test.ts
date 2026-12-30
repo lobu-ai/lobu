@@ -1640,6 +1640,8 @@ function messenger(options: {
   profiles?: Record<string, string>;
   /** Members the signed-in member is connected to. */
   connections?: string[];
+  /** The connection list, newest first. */
+  connectionList?: any[];
 }) {
   const profile = "urn:li:fsd_profile:synthetic-self";
   const posts: any[] = [];
@@ -1669,6 +1671,13 @@ function messenger(options: {
         ([vanity, member]) => vanity === name.toLowerCase() || member === `urn:li:fsd_profile:${name}`
       );
       data = { elements: found ? [{ entityUrn: found[1], publicIdentifier: found[0] }] : [] };
+    } else if (url.includes("/relationships/dash/connections?")) {
+      const query = new URL(url, "https://www.linkedin.com").searchParams;
+      const start = Number(query.get("start"));
+      data = {
+        elements: (options.connectionList ?? []).slice(start, start + Number(query.get("count"))),
+        paging: { start, count: Number(query.get("count")), links: [] },
+      };
     } else if (url.includes("/relationships/dash/memberRelationships/")) {
       const member = decodeURIComponent(url.slice(url.lastIndexOf("/") + 1)).replace(
         "fsd_memberRelationship",
@@ -2296,6 +2305,159 @@ describe("LinkedIn direct messages", () => {
     } finally {
       dom.window.close();
     }
+  });
+  describe("connections feed", () => {
+    const connection = (id: string, profile: Record<string, unknown> | null, createdAt = 1700000000000) => ({
+      createdAt,
+      connectedMember: `urn:li:fsd_profile:${id}`,
+      ...(profile ? { connectedMemberResolutionResult: profile } : {}),
+    });
+    const person = (index: number) =>
+      connection(`ACoAASynthetic${index}`, {
+        firstName: "Person",
+        lastName: String(index),
+        headline: `Engineer ${index}`,
+        publicIdentifier: `person-${index}-synthetic`,
+      }, 1700000000000 - index);
+    function harness(connectionList: any[], options: { member?: string } = {}) {
+      const { dom, calls } = messenger({ conversations: [], messages: {}, connectionList, ...options });
+      const browser = {
+        dispatch: async (op: string, input: any) =>
+          op === "navigate" ? { tab_id: 42 } : { value: await dom.window.eval(input.expression) },
+      };
+      const state: { checkpoint: any } = { checkpoint: null };
+      const sync = async () => {
+        const committed: any[] = [];
+        const result = await new LinkedInConnector().sync({
+          feedKey: "connections",
+          browser,
+          sessionState: { account_id: "urn:li:fs_miniProfile:synthetic-self" },
+          checkpoint: state.checkpoint,
+          config: {},
+          credentials: null,
+          entityIds: [],
+          commit: async (events: any[], next: any) => {
+            committed.push(...events);
+            state.checkpoint = next;
+          },
+        } as any);
+        return { result, committed };
+      };
+      const starts = () =>
+        calls
+          .filter((url) => url.includes("/relationships/dash/connections?"))
+          .map((url) => Number(new URL(url, "https://www.linkedin.com").searchParams.get("start")));
+      return { dom, calls, state, sync, starts };
+    }
+
+    test("stores each person's headline, date and encoded profile name, and skips closed accounts", async () => {
+      const { dom, sync, state } = harness([
+        connection("ACoAASyntheticA", { firstName: "Işıl", lastName: "Örnek", headline: " CTO  at Example ", publicIdentifier: "Işıl-örnek" }),
+        connection("ACoAASyntheticB", { firstName: "Sam", lastName: "", headline: "", publicIdentifier: "ACoAASyntheticB" }),
+        connection("ACoAASyntheticC", null),
+      ]);
+      try {
+        const { result, committed } = await sync();
+        expect(result).toEqual({ status: "complete", metadata: { items_found: 2, items_skipped: 1 } });
+        expect(committed).toEqual([
+          {
+            origin_id: "li_connection_ACoAASyntheticA",
+            origin_type: "connection",
+            title: "Işıl Örnek",
+            payload_text: "CTO at Example",
+            source_url: "https://www.linkedin.com/in/I%C5%9F%C4%B1l-%C3%B6rnek",
+            occurred_at: new Date(1700000000000),
+            metadata: {
+              member_id: "ACoAASyntheticA",
+              slug: "i%c5%9f%c4%b1l-%c3%b6rnek",
+              profile_url: "https://www.linkedin.com/in/I%C5%9F%C4%B1l-%C3%B6rnek",
+              headline: "CTO at Example",
+              connected_at: "2023-11-14T22:13:20.000Z",
+            },
+          },
+          {
+            origin_id: "li_connection_ACoAASyntheticB",
+            origin_type: "connection",
+            title: "Sam",
+            payload_text: "Sam",
+            occurred_at: new Date(1700000000000),
+            metadata: { member_id: "ACoAASyntheticB", headline: "", connected_at: "2023-11-14T22:13:20.000Z" },
+          },
+        ]);
+        expect(state.checkpoint).toEqual({ linkedin_connections: { account: SELF } });
+      } finally {
+        dom.window.close();
+      }
+    });
+
+    test("reads the whole list across runs, starts again from the newest next time, and drops a stale unfinished pass", async () => {
+      const { dom, calls, state, sync, starts } = harness(Array.from({ length: 1150 }, (_, index) => person(index)));
+      try {
+        const first = await sync();
+        expect(first.result.status).toBe("more");
+        expect(state.checkpoint.linkedin_connections.start).toBe(1000);
+        const second = await sync();
+        expect(second.result.status).toBe("complete");
+        expect(new Set([...first.committed, ...second.committed].map((event) => event.origin_id)).size).toBe(1150);
+        expect(starts()).toEqual([0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200]);
+
+        calls.length = 0;
+        await sync();
+        expect(starts()[0]).toBe(0);
+        // Two hours old: the people added since would be missed by resuming.
+        state.checkpoint.linkedin_connections.started_at -= 2 * 60 * 60 * 1000;
+        calls.length = 0;
+        await sync();
+        expect(starts()[0]).toBe(0);
+      } finally {
+        dom.window.close();
+      }
+    });
+
+    const closed = (count: number) =>
+      Array.from({ length: count }, (_, index) => connection(`ACoAAClosed${index}`, null));
+
+    test.each([
+      ["last", [...Array.from({ length: 100 }, (_, index) => person(index)), ...closed(1)], 100, 1],
+      ["first", [...closed(100), person(1)], 1, 100],
+      ["only", closed(1), 0, 1],
+    ] as Array<[string, any[], number, number]>)("advances past closed accounts on the %s page", async (_, list, found, skipped) => {
+      const { dom, sync, state } = harness(list);
+      try {
+        const { result } = await sync();
+        expect(result).toEqual({ status: "complete", metadata: { items_found: found, items_skipped: skipped } });
+        expect(state.checkpoint).toEqual({ linkedin_connections: { account: SELF } });
+      } finally {
+        dom.window.close();
+      }
+    });
+
+    test("reports a list without visible profiles, then continues past it on retry", async () => {
+      const { dom, sync } = harness([...closed(1000), person(1)]);
+      try {
+        await expect(sync()).rejects.toThrow("without any visible profile");
+        const { result, committed } = await sync();
+        expect(result.status).toBe("complete");
+        expect(committed.map((event) => event.title)).toEqual(["Person 1"]);
+      } finally {
+        dom.window.close();
+      }
+    });
+
+    test("refuses another signed-in account and a changed list format", async () => {
+      const other = harness([person(1)], { member: "urn:li:fsd_profile:synthetic-other" });
+      const changed = harness([{ createdAt: 1 }]);
+      const unnamed = harness([connection("ACoAASyntheticD", { displayName: "Renamed field" })]);
+      try {
+        await expect(other.sync()).rejects.toThrow("does not match the connection's saved account");
+        expect(other.starts()).toEqual([]);
+        await expect(changed.sync()).rejects.toThrow("identity or date is unavailable");
+        await expect(unnamed.sync()).rejects.toThrow("source format changed");
+        expect(unnamed.state.checkpoint).toBeNull();
+      } finally {
+        for (const { dom } of [other, changed, unnamed]) dom.window.close();
+      }
+    });
   });
 });
 

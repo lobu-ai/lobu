@@ -63,6 +63,10 @@ import { persistLoginChatIdentity } from "./subject-identities";
 import { AUTH_CLIENT_IP_HEADER, authAbuseProtection, authRateLimitStorage, withTrustedAuthIP } from "./abuse-protection";
 import { accountDeletionPlugin } from "./account-delete";
 import { accountSecurity } from "./account-security";
+import { isSsoCallbackPath, isSsoProviderId } from "./sso/access";
+import { companySignIn } from "./sso/login";
+import { ssoSessionGuard } from "./sso/session-guard";
+import { DISABLED_SSO_PATHS, guardProviderMutation, ssoSetup } from "./sso/setup";
 
 /** SPA page the magic-link email opens; it forwards to verify on click. */
 const MAGIC_LINK_CONFIRM_PATH = "/auth/magic-link";
@@ -261,6 +265,11 @@ export async function createAuth(
 	// instance's API (see `workspaceDeletionPlugin`); it is bound once built.
 	let sessionApi: { api: { getSession: (opts: { headers: Headers }) => Promise<any> } } | null =
 		null;
+	// `ssoSessionGuard` keeps a company sign-in to its own workspace on these.
+	const resolveRequestSession = (headers: Headers) =>
+		sessionApi
+			? resolveSession(sessionApi, headers, { workspaceScoped: true })
+			: Promise.resolve(null);
 
 	const auth = betterAuth({
 		...(env.BETTER_AUTH_SECRET ? { secret: env.BETTER_AUTH_SECRET } : {}),
@@ -274,7 +283,7 @@ export async function createAuth(
 		}),
 		baseURL: resolveBaseUrl({ request }),
 		basePath: "/api/auth",
-		disabledPaths: ["/two-factor/send-otp", "/two-factor/verify-otp"],
+		disabledPaths: ["/two-factor/send-otp", "/two-factor/verify-otp", ...DISABLED_SSO_PATHS],
 
 		emailAndPassword: {
 			enabled: authConfig.emailPassword,
@@ -369,6 +378,11 @@ export async function createAuth(
 		// Plugins
 		plugins: [
 			authAbuseProtection(env),
+			// Company sign-in (SAML or OIDC), one provider per workspace. The guard
+			// comes before every plugin whose endpoints it limits.
+			ssoSessionGuard(resolveRequestSession),
+			ssoSetup(resolveRequestSession),
+			companySignIn(guardProviderMutation),
 			// Self-describing login providers (Slack, …) that Better Auth has no
 			// built-in for. Same library + same downstream as `socialProviders`
 			// (account rows → the account.create hook → connector provisioning +
@@ -389,19 +403,20 @@ export async function createAuth(
 			// `POST /organization/delete` hides and stops the workspace and keeps its
 			// rows (`organization-delete.ts`). Better Auth's own synchronous cascade
 			// is disabled so it can never run.
-			workspaceDeletionPlugin((headers) =>
-				sessionApi ? resolveSession(sessionApi, headers) : Promise.resolve(null),
-			),
+			workspaceDeletionPlugin(resolveRequestSession),
 			// After the deletion guard, so a deleting workspace refuses role
 			// changes first.
-			memberRolePlugin((headers) =>
-				sessionApi ? resolveSession(sessionApi, headers) : Promise.resolve(null),
-			),
+			memberRolePlugin(resolveRequestSession),
 			// Organization plugin with teams support
 			organization({
 				allowUserToCreateOrganization: true,
 				creatorRole: "owner",
 				disableOrganizationDeletion: true,
+				// Declared so `guardProviderMutation` can read it in the SSO
+				// plugin's transaction. Better Auth never writes or returns it.
+				schema: { organization: { additionalFields: {
+					ssoRequiredAt: { type: "date", required: false, input: false, returned: false },
+				} } },
 				organizationHooks: {
 					// If a user manually creates a private org while they have no
 					// personal-org marker yet, tag it as their personal one. Without
@@ -991,6 +1006,9 @@ export async function createAuth(
 							console.error("[Auth] Failed to provision personal org:", error);
 						}
 						noteUserCreated(user.id, personalOrgId);
+						// Their company brought them in, and the welcome email is about a
+						// personal workspace that company sign-in does not open.
+						if (isSsoCallbackPath(context?.path)) return;
 
 						if ((!env.CLOUDFLARE_EMAIL_API_TOKEN || !env.CLOUDFLARE_EMAIL_ACCOUNT_ID) && runtimeNodeEnv !== "production") {
 							console.info(
@@ -1066,6 +1084,7 @@ export async function createAuth(
 						return { data: account };
 					},
 					after: async (account, context) => {
+						if (isSsoProviderId(account.providerId)) return;
 						const accountSummary = {
 							id: account.id,
 							userId: account.userId,
@@ -1107,6 +1126,7 @@ export async function createAuth(
 				},
 				update: {
 					after: async (account, context) => {
+						if (isSsoProviderId(account.providerId)) return;
 						const accountSummary = {
 							id: account.id,
 							userId: account.userId,

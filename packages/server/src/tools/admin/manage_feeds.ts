@@ -573,7 +573,7 @@ async function dryRunPreviewVisibilitySql(sql: DbClient, ctx: ToolContext): Prom
   const scope = { ...read.scope, principal: await resolveAutomationConnectionVisibilityUserId(ctx, sql) };
   return `EXISTS (
     SELECT 1 FROM (
-      SELECT f.connection_id, f.entity_ids, 'none' AS interaction_type, c.created_by
+      SELECT f.connection_id, f.entity_ids, 'none' AS interaction_type, NULL::jsonb AS metadata, c.created_by
       FROM public.feeds f JOIN public.connections c ON c.id = f.connection_id
       WHERE f.id = runs.feed_id
     ) item

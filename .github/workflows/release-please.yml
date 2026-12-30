@@ -194,8 +194,8 @@ jobs:
     if: needs.attest.outputs.ready == 'true'
     # Both completions for one commit can find the other green, and the hourly
     # backstop can overlap either, so writes run one at a time. The later run
-    # of a pair is a no-op: release-please leaves an unchanged PR alone, and
-    # the version check below skips a release that already exists. `queue:
+    # of a pair is a no-op: a release PR already on main's tip is left alone,
+    # and the version check below skips a release that already exists. `queue:
     # max` keeps every waiter; the default single pending slot would cancel an
     # earlier commit's run in favour of a later one.
     concurrency:
@@ -237,10 +237,40 @@ jobs:
           compare_status=$(gh api "repos/${REPOSITORY}/compare/${ATTESTED_SHA}...${current_sha}" --jq '.status')
           [ "$compare_status" = ahead ] || [ "$compare_status" = identical ] || { echo "::error::attested SHA is no longer reachable from main (${compare_status})"; exit 1; }
 
+      # release-please skips an unchanged PR only while the PR description is
+      # exactly the text it wrote. Review bots append to that description, so
+      # it pushed the same tree again for every main commit that went green
+      # (18 of 48 pushes across 29.2.0 and 29.3.0), and each push discarded
+      # the head's CI and review. Its output is generated from main's tip, so
+      # a pending release commit whose only parent is that tip is current.
+      # Inline rather than in release-provenance.mjs: this job checks out the
+      # attested commit, which can predate a new helper subcommand.
+      - name: Check whether the release PR is already on main's tip
+        id: release_pr
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tip=$(gh api "repos/${REPOSITORY}/git/ref/heads/main" --jq '.object.sha')
+          head=$(gh api "repos/${REPOSITORY}/pulls?state=open&base=main&head=${REPOSITORY%%/*}:release-please--branches--main" \
+            --jq '[.[] | select(any(.labels[]; .name == "autorelease: pending"))][0].head.sha // empty')
+          current=false
+          if [ -n "$head" ]; then
+            parents=$(gh api "repos/${REPOSITORY}/git/commits/${head}" --jq '[.parents[].sha] | join(" ")')
+            if [ "$parents" = "$tip" ]; then
+              current=true
+              echo "::notice::Release PR head ${head} is already built on main ${tip}; leaving it alone."
+            fi
+          fi
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+
       # The backstop only cuts a missed release; refreshing the release PR from
-      # an unattested main tip would add churn the event-driven runs avoid.
+      # an unattested main tip would add churn the event-driven runs avoid. A
+      # manual dispatch skips the check above, so it always refreshes.
       - name: Run Release Please against main
-        if: github.event_name != 'schedule'
+        if: github.event_name != 'schedule' && steps.release_pr.outputs.current != 'true'
         uses: googleapis/release-please-action@v5
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN }}

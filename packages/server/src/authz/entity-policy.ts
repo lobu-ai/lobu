@@ -52,8 +52,9 @@ import {
 	type PolicyCodeRequest,
 	type PolicyCodeResult,
 } from "./policy-code";
-import { parsePolicyConditions, policyConditionsKey, type StoredPolicyConditions } from "./policy-conditions";
+import { parsePolicyConditions, policyConditionsKey, readsTarget, type StoredPolicyConditions, TARGET_FIELD } from "./policy-conditions";
 import { parsePolicyToolPatterns, type PolicyHook } from "./policy-hooks";
+import { resolveCallTarget } from "../operations/review-target";
 import { resolveEntityCreator } from "../utils/resolve-entity-creator";
 import {
 	WRITE_ACTION_MANIFEST,
@@ -1377,7 +1378,7 @@ export async function upsertEntityApprovalPolicy(
 	const scope = policyScope({
 		...input,
 		condition: input.condition == null ? null : parsePolicyConditions(input.condition, "when", {
-			code: input.resourceClass === "connector_action" && (input.hook ?? "operation") === "operation",
+			onAction: input.resourceClass === "connector_action" && (input.hook ?? "operation") === "operation",
 		}),
 	});
 	const { note } = validatePolicyKindAndNote({ ...input, resourceClass: scope.resource_class });
@@ -1505,16 +1506,25 @@ export async function resolveConnectorPolicy(
 		listEntityApprovalPolicies(args.organizationId, "connector_action", args.sql),
 		args.skipCallerAllowlists ? [] : loadCallerActionAllowlists(args.organizationId, args.actor, args.appPrincipalId, args.sql),
 	]);
-	const evaluation = { ...args, policies, allowlists };
+	const usesCode = !!args.code && args.code.mode !== "replay" && policies.some(hasCodeCondition);
+	// Discovery has no input, so there a condition on the target is unknown like any other.
+	const target = args.input && args.connectionId !== null && (usesCode || policies.some((rule) => readsTarget(rule.condition)))
+		? await resolveCallTarget(args.sql ?? getDb(), args.operation.connector_key,
+			{ organizationId: args.organizationId, connectionId: args.connectionId,
+				inputSchema: args.operation.input_schema, input: args.input })
+		: null;
+	// The looked-up target always replaces one a caller wrote into its input.
+	const input = args.input && { ...args.input, [TARGET_FIELD]: target ?? undefined };
+	const evaluation = { ...args, input, policies, allowlists };
 	// Classify and code conditions first: which rules hold decides whether the audience matters.
 	const lookup = args.classify;
 	const code = args.code;
 	// A code condition's facts (its conversation is a query) are read only when
 	// deciding fresh and some rule has one.
-	const facts = code && code.mode !== "replay" && policies.some(hasCodeCondition) ? await code.facts() : null;
+	const facts = code && usesCode ? { ...(await code.facts()), target } : null;
 	const known = code ? knownCodeResult(code, facts) : null;
 	const answer = (): NonNullable<Parameters<typeof evaluateConnectorPolicy>[0]["classified"]> => {
-		const classified = lookup && classifiedFrom(lookup.results, args.input);
+		const classified = lookup && classifiedFrom(lookup.results, input);
 		return (rule, index, condition) =>
 			"code" in condition
 				? codeOutcome(known?.(rule, index, condition))
@@ -1548,7 +1558,7 @@ export async function resolveConnectorPolicy(
 			// A claim holds the run's lock: never run code under it. The caller evaluates outside and claims again.
 			if (wantedCode.length > 0 && code!.mode === "claim") code!.sendBack!();
 			const [classifiedResults, codeResults] = await Promise.all([
-				wanted.length > 0 ? classifyPolicyConditions(args.organizationId, wanted, args.input!) : [],
+				wanted.length > 0 ? classifyPolicyConditions(args.organizationId, wanted, input!) : [],
 				wantedCode.length > 0 ? code!.evaluate!(wantedCode, facts!) : [],
 			]);
 			lookup?.results.push(...classifiedResults);
