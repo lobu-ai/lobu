@@ -1,3 +1,55 @@
+diff --git a/dist/providers/openai-completions.js b/dist/providers/openai-completions.js
+index 3ec63be978f444f4e6adfbed08e801688508d0b3..87daac4001281c81d31fcae5f2d5dc3a4c1697c9 100644
+--- a/dist/providers/openai-completions.js
++++ b/dist/providers/openai-completions.js
+@@ -264,6 +264,10 @@ export const streamOpenAICompletions = (model, context, options) => {
+                             if (!block.name && toolCall.function?.name) {
+                                 block.name = toolCall.function.name;
+                             }
++                            // Gemini signs a tool call here and rejects the next request without it.
++                            if (toolCall.extra_content) {
++                                block.thoughtSignature = JSON.stringify({ extra_content: toolCall.extra_content });
++                            }
+                             let delta = "";
+                             if (toolCall.function?.arguments) {
+                                 delta = toolCall.function.arguments;
+@@ -674,25 +678,24 @@ export function convertMessages(model, context, compat) {
+             }
+             const toolCalls = msg.content.filter(isToolCallBlock);
+             if (toolCalls.length > 0) {
+-                assistantMsg.tool_calls = toolCalls.map((tc) => ({
++                const signatures = toolCalls.map((tc) => {
++                    try {
++                        return tc.thoughtSignature ? JSON.parse(tc.thoughtSignature) : null;
++                    }
++                    catch {
++                        return null;
++                    }
++                });
++                assistantMsg.tool_calls = toolCalls.map((tc, index) => ({
+                     id: tc.id,
+                     type: "function",
+                     function: {
+                         name: tc.name,
+                         arguments: JSON.stringify(tc.arguments),
+                     },
++                    ...(signatures[index]?.extra_content ? { extra_content: signatures[index].extra_content } : {}),
+                 }));
+-                const reasoningDetails = toolCalls
+-                    .filter((tc) => tc.thoughtSignature)
+-                    .map((tc) => {
+-                    try {
+-                        return JSON.parse(tc.thoughtSignature);
+-                    }
+-                    catch {
+-                        return null;
+-                    }
+-                })
+-                    .filter(Boolean);
++                const reasoningDetails = signatures.filter((signature) => signature && !signature.extra_content);
+                 if (reasoningDetails.length > 0) {
+                     assistantMsg.reasoning_details = reasoningDetails;
+                 }
 diff --git a/dist/utils/validation.js b/dist/utils/validation.js
 index 9ba1a5f5aecd015b01d1e88fdb62b8dcca176e52..98fbf01ac8a936748b04cffa556b90012d21c555 100644
 --- a/dist/utils/validation.js

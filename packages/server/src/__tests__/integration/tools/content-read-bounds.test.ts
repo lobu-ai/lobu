@@ -17,6 +17,7 @@ import {
   createTestOrganization,
   createTestUser,
   ownerToolContext,
+  settledArrival,
 } from '../../setup/test-fixtures';
 import { TestApiClient } from '../../setup/test-mcp-client';
 
@@ -103,7 +104,7 @@ describe('agent-facing content read bounds', () => {
         ${db.json({ body: 'p'.repeat(32 * 1024) })},
         ${db.json([{ text: 't'.repeat(32 * 1024) }])},
         NOW() - INTERVAL '1 second', 'operation', 'test.connector',
-        ${db.json(LARGE_CONTROL_METADATA)}, NOW(), 'approval', 'pending',
+        ${db.json(LARGE_CONTROL_METADATA)}, ${settledArrival()}, 'approval', 'pending',
         ${db.json(LARGE_CONTROL_SCHEMA)}, ${db.json(LARGE_CONTROL_INPUT)},
         ${db.json(LARGE_CONTROL_OUTPUT)}, ${run.id}
       )
@@ -120,7 +121,7 @@ describe('agent-facing content read bounds', () => {
         'content-bounds-exact', 'text', ${exactInputText},
         ${db.json({ body: 'p'.repeat(32 * 1024) })},
         ${db.json([{ text: 't'.repeat(32 * 1024) }])},
-        NOW(), 'content', 'test.connector', NOW()
+        NOW(), 'content', 'test.connector', ${settledArrival()}
       )
       RETURNING id
     `;
@@ -212,7 +213,7 @@ describe('agent-facing content read bounds', () => {
     })) as { automation_id: string };
     const result = (await owner.knowledge.read({
       automation_id: Number(created.automation_id),
-      since: 'today',
+      since: 'yesterday',
       until: 'today',
       limit: 50,
     })) as {
@@ -241,7 +242,7 @@ describe('agent-facing content read bounds', () => {
     })) as { automation_id: string };
     const defaultResult = (await owner.knowledge.read({
       automation_id: Number(defaultCreated.automation_id),
-      since: 'today',
+      since: 'yesterday',
       until: 'today',
       limit: 50,
     })) as { sources: Record<string, Array<Record<string, unknown>>> };
@@ -272,7 +273,7 @@ describe('agent-facing content read bounds', () => {
     })) as { automation_id: string };
     const customResult = (await owner.knowledge.read({
       automation_id: Number(customCreated.automation_id),
-      since: 'today',
+      since: 'yesterday',
       until: 'today',
       limit: 50,
     })) as {
@@ -302,7 +303,7 @@ describe('agent-facing content read bounds', () => {
     await expect(owner.knowledge.read({
       automation_id: Number(created.automation_id),
       content_ids: [hugeEventId],
-      since: 'today',
+      since: 'yesterday',
       until: 'today',
       limit: 50,
     })).rejects.toThrow(/Automation knowledge response cannot fit its byte budget/);
@@ -310,7 +311,7 @@ describe('agent-facing content read bounds', () => {
     const exact = (await owner.knowledge.read({
       automation_id: Number(created.automation_id),
       content_ids: [exactInputId],
-      since: 'today',
+      since: 'yesterday',
       until: 'today',
       limit: 50,
     })) as { sources: Record<string, Array<Record<string, unknown>>> };

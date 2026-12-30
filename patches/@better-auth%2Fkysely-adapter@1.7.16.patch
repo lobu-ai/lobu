@@ -1,5 +1,5 @@
 diff --git a/dist/index.mjs b/dist/index.mjs
-index dc6a67b8a7fb5d9f0958b3ed102b4ce31a75938b..d7dcd60957d9eadd2d1d7314f9a99f0f6f91d0f6 100644
+index e2d291817ae6babb9b35b48fb024040c46333f84..d7d0bc3935ecee0401fda3cfaf29ef1db6af0589 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
 @@ -238,7 +238,7 @@ async function getMssqlSchema(db) {

@@ -286,15 +286,21 @@ describe('event reads by id', () => {
     });
 
     it('shows the deletion record only to readers of the deleted event', async () => {
-      const targets = [await add({ connection_id: privateId }), await add({ entity_id: resourceId })];
+      const derived = await add({ metadata: {
+        _lobu_source_connections: { required: [sharedId, otherSharedId], unstamped: [sharedId, otherSharedId] },
+      } });
+      await getTestDb()`UPDATE connections SET visibility = 'private' WHERE id = ${otherSharedId}`;
+      const targets = [await add({ connection_id: privateId }), await add({ entity_id: resourceId }), derived];
       const { tombstone_ids: hidden } = await remove(targets, alice(), 'Mentions the signing bonus');
-      expect(hidden).toHaveLength(2);
+      expect(hidden).toHaveLength(3);
       for (const caller of [owner(), member()]) {
         expect(await read({ content_ids: hidden }, caller)).toEqual([]);
         expect(JSON.stringify(await read({ limit: 100 }, caller))).not.toContain('signing bonus');
       }
       const seen = (await read({ content_ids: hidden }, alice())).map((item) => Number(item.id));
       for (const id of [...targets, ...hidden]) expect(seen).toContain(id);
+      await getTestDb()`UPDATE connections SET visibility = 'org' WHERE id = ${otherSharedId}`;
+      expect((await readOne(hidden[2], member()))?.id).toBe(Number(hidden[2]));
 
       const shared = await remove([await add({ connection_id: sharedId, entity_id: openId })], member());
       expect((await readOne(shared.tombstone_ids[0], owner()))?.id).toBe(Number(shared.tombstone_ids[0]));

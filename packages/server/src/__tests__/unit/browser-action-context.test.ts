@@ -106,7 +106,7 @@ describe('SDK browser invocation', () => {
   };
 
   it('keeps one owner within the invocation and round-trips through stored metadata', () => {
-    const ctx = context({ sdkBrowserInvocation: invocation });
+    const ctx = context({ sdkInvocation: invocation });
     const first = deriveSdkBrowserActionContext(ctx);
     expect(first).not.toBeNull();
     expect(deriveSdkBrowserActionContext({ ...ctx })).toEqual(first);
@@ -121,11 +121,11 @@ describe('SDK browser invocation', () => {
   });
 
   it('isolates invocations, selected workspaces and users even with the same title', () => {
-    const ctx = context({ sdkBrowserInvocation: invocation });
+    const ctx = context({ sdkInvocation: invocation });
     const owner = deriveSdkBrowserActionContext(ctx)?.flow_id;
     for (const change of [
       {
-        sdkBrowserInvocation: {
+        sdkInvocation: {
           ...invocation,
           nonce: 'synthetic-invocation-b',
         },
@@ -142,11 +142,11 @@ describe('SDK browser invocation', () => {
   });
 
   it('normalizes and bounds Unicode subjects without changing ownership', () => {
-    const ctx = context({ sdkBrowserInvocation: invocation });
+    const ctx = context({ sdkInvocation: invocation });
     const original = deriveSdkBrowserActionContext(ctx)!;
     const changed = deriveSdkBrowserActionContext({
       ...ctx,
-      sdkBrowserInvocation: {
+      sdkInvocation: {
         ...invocation,
         title: ' A\nB\u0000 ' + '😀'.repeat(250),
       },
@@ -162,7 +162,7 @@ describe('SDK browser invocation', () => {
   it('uses a human subject for untitled calls and strips forged ownership', () => {
     const browser = deriveSdkBrowserActionContext(
       context({
-        sdkBrowserInvocation: { nonce: invocation.nonce, title: '' },
+        sdkInvocation: { nonce: invocation.nonce, title: '' },
       })
     )!;
     expect(browser.title).toMatch(
@@ -208,7 +208,7 @@ describe('SDK browser invocation', () => {
   ])('changes the subject without changing attributed ownership: %j', (attribution) => {
     const original = deriveBrowserActionContext(context(attribution))!;
     const titled = deriveBrowserActionContext(
-      context({ ...attribution, sdkBrowserInvocation: invocation })
+      context({ ...attribution, sdkInvocation: invocation })
     )!;
     expect(titled).toEqual({
       ...original,

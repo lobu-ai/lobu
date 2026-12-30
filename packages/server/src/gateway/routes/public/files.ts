@@ -77,7 +77,8 @@ export function createPublicFileRoutes(artifactStore: ArtifactStore): Hono {
     // RFC 6266 + emit a UTF-8 `filename*` so non-ASCII names render correctly
     // without letting a `"` break out and inject another header.
     const rawName = artifact.metadata.filename;
-    const fallbackName = rawName.replace(/[\r\n\\"]+/g, "_") || "download";
+    // Headers.set requires a byte string. Only the encoded filename* carries Unicode.
+    const fallbackName = rawName.replace(/(?:[^\x20-\x7E]|["\\])+/g, "_") || "download";
     const utf8Name = encodeURIComponent(rawName).replace(
       /['()*]/g,
       (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`

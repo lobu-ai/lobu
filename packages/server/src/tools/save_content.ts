@@ -520,11 +520,11 @@ async function saveContentImpl(
   if (parent && !parent.origin_id) {
     throw new ToolUserError(`Cannot reply to event ${args.parent_event_id}: source has no origin id`, 422);
   }
-  const access = inheritEventAccess(finalEntityIds, parent, predecessor);
+  const access = await inheritEventAccess(sql, ctx.organizationId, finalEntityIds, parent, predecessor);
 
   // Guidance is injected workspace-wide without a per-reader gate. A parent,
   // replacement, or explicit link must not turn restricted inputs into it.
-  if (isOrgGuidance && access.connectionId != null) {
+  if (isOrgGuidance && (access.connectionId != null || Object.keys(access.metadata).length)) {
     throw new ToolUserError('Workspace guidance cannot depend on a source connection.', 422, 'VALIDATION');
   }
   if (isOrgGuidance && access.entityIds.length > 0) {
@@ -569,6 +569,7 @@ async function saveContentImpl(
   // connector ingest out of any agent's private scope.
   const eventMetadata: Record<string, unknown> = {
     ...callerMetadata,
+    ...access.metadata,
     // Workspace edits mint a fresh origin_id. Carry the original forward
     // so document readers need no recursive lookup on each revision.
     ...(predecessor?.origin_id && (semanticType === 'content' || semanticType === 'note')

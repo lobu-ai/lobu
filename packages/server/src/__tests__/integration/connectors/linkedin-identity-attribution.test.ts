@@ -11,6 +11,7 @@ import {
 import { entityLinkMatchSql } from '../../../utils/content-search/entity-link';
 import { insertEvent } from '../../../utils/insert-event';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
+import { TestWorkspace } from '../../setup/test-mcp-client';
 import {
   addUserToOrganization,
   createTestConnection,
@@ -372,17 +373,17 @@ describe('LinkedIn direct_messages (real connector rules)', () => {
     await materializeDueFeeds({} as Env, sql);
     expect(await syncRuns()).toBe(0);
 
-    // Alex is already known from the home feed, by slug only.
+    // A company update identifies Alex by the same stable ID used in messages.
     await applyEventAttributions({
       connectorKey,
-      feedKey,
+      feedKey: 'company_updates',
       orgId: organization.id,
       items: [
         {
           origin_type: 'post',
           author_name: 'Alex Example',
           metadata: {
-            author: 'Alex Example',
+            author_member_id: 'ACoAASyntheticPeer',
             author_linkedin_slug: 'alex-example-synthetic',
           },
         },
@@ -421,7 +422,7 @@ describe('LinkedIn direct_messages (real connector rules)', () => {
         AND e.deleted_at IS NULL
       ORDER BY e.name
     `;
-    // Alex was found, not duplicated; nobody was minted for the sender "me".
+    // Both messages resolved Alex by member ID, including the one sent by "me".
     expect(people.map((person) => person.name)).toEqual(['Alex Example', 'Sam Sample']);
 
     const stored = async () =>
@@ -454,7 +455,6 @@ describe('LinkedIn direct_messages (real connector rules)', () => {
     );
     expect(await linkedTo(people[1].id)).toEqual([idOf(items[2].id)]);
 
-    // The member id the message carried now identifies the slug-only person.
     const alexIdentities = await sql<{ namespace: string; identifier: string }[]>`
       SELECT namespace, identifier FROM entity_identities
       WHERE entity_id = ${people[0].id} AND deleted_at IS NULL
@@ -476,5 +476,164 @@ describe('LinkedIn direct_messages (real connector rules)', () => {
     `;
     await materializeDueFeeds({} as Env, sql);
     expect(await syncRuns()).toBe(1);
+  });
+});
+
+/**
+ * The connections feed through the real ingestion path and connector rules.
+ */
+describe('LinkedIn connections (real connector rules)', () => {
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+    clearEntityLinkRulesCache();
+  });
+
+  it('updates the stable member, keeps linked history, and does not attribute a reused slug to its old owner', async () => {
+    const sql = getTestDb();
+    const workspace = await TestWorkspace.create({ name: 'LinkedIn Connections Org' });
+    const organization = workspace.org;
+    const human = workspace.withAuth({ tokenType: 'session' });
+    await sql`
+      INSERT INTO entity_types (organization_id, slug, name, created_at, updated_at)
+      VALUES
+        (${organization.id}, 'person', 'Person', current_timestamp, current_timestamp),
+        (${organization.id}, 'company', 'Company', current_timestamp, current_timestamp)
+    `;
+    await createTestConnectorDefinition({
+      key: connectorKey,
+      name: 'LinkedIn',
+      organization_id: organization.id,
+      feeds_schema: declaredFeedsSchema(new LinkedInConnector().definition),
+    });
+    clearEntityLinkRulesCache();
+    const connection = await createTestConnection({
+      organization_id: organization.id,
+      connector_key: connectorKey,
+      created_by: workspace.users.owner.id,
+      createDefaultFeed: false,
+    });
+    const [feed] = await sql<{ id: number }[]>`
+      INSERT INTO feeds (organization_id, connection_id, feed_key, status, schedule, next_run_at)
+      VALUES (${organization.id}, ${connection.id}, 'connections', 'active', NULL, NULL)
+      RETURNING id
+    `;
+    const slug = 'i%c5%9f%c4%b1l-%c3%b6rnek';
+    const homePost = await applyEventAttributions({
+      connectorKey,
+      feedKey,
+      orgId: organization.id,
+      items: [
+        {
+          origin_type: 'post',
+          author_name: 'Işıl Örnek',
+          metadata: { author: 'Işıl Örnek', author_linkedin_slug: slug },
+        },
+      ],
+    });
+    const companyPost = await applyEventAttributions({
+      connectorKey,
+      feedKey: 'company_updates',
+      orgId: organization.id,
+      items: [{
+        origin_type: 'post',
+        author_name: 'Işıl Örnek',
+        metadata: { author_member_id: 'ACoAASyntheticA' },
+      }],
+    });
+    const [slugOwner] = homePost.entityIdsByItem.get(0) ?? [];
+    const [memberOwner] = companyPost.entityIdsByItem.get(0) ?? [];
+    expect(slugOwner).toBeDefined();
+    expect(memberOwner).toBeDefined();
+    expect(slugOwner).not.toBe(memberOwner);
+    await human.entity_schema.createRelType({ slug: 'same_record', name: 'Same record', purpose: 'identity' });
+    // The fixture represents a pair whose ownership was independently verified.
+    await human.entities.link({ from_entity_id: slugOwner, to_entity_id: memberOwner, relationship_type_slug: 'same_record' });
+
+    const items = (headline: string) => [
+      {
+        id: 'li_connection_ACoAASyntheticA',
+        origin_type: 'connection',
+        title: 'Işıl Örnek',
+        payload_text: headline || 'Işıl Örnek',
+        occurred_at: '2023-11-14T22:13:20.000Z',
+        metadata: {
+          member_id: 'ACoAASyntheticA',
+          slug,
+          profile_url: `https://www.linkedin.com/in/${slug}`,
+          headline,
+          connected_at: '2023-11-14T22:13:20.000Z',
+        },
+      },
+      {
+        id: 'li_connection_ACoAASyntheticB',
+        origin_type: 'connection',
+        title: 'Sam Sample',
+        payload_text: 'Sam Sample',
+        occurred_at: '2023-11-13T22:13:20.000Z',
+        metadata: {
+          member_id: 'ACoAASyntheticB',
+          slug,
+          profile_url: `https://www.linkedin.com/in/${slug}`,
+          headline: 'A different member',
+          connected_at: '2023-11-13T22:13:20.000Z',
+        },
+      },
+    ];
+    const ingest = (headline: string) =>
+      ingestConnectorItems(
+        sql,
+        {
+          runId: null,
+          workerId: null,
+          organizationId: organization.id,
+          connectionId: connection.id,
+          connectorKey,
+          feedId: Number(feed.id),
+          feedKey: 'connections',
+          entityIds: [],
+          dryRun: false,
+        },
+        items(headline),
+        null,
+      );
+    const versions = async () =>
+      (
+        await sql<{ headline: string | null }[]>`
+          SELECT metadata->>'headline' AS headline FROM events
+          WHERE connection_id = ${connection.id} ORDER BY id
+        `
+      ).map((row) => row.headline);
+
+    await ingest('CTO at Example');
+    const person = async (id: number) => (await human.entities.get({ entity_id: id })).entity;
+    expect((await person(memberOwner)).metadata).toMatchObject({
+      linkedin_headline: 'CTO at Example',
+      linkedin_connected_at: '2023-11-14T22:13:20.000Z',
+    });
+    expect((await person(slugOwner)).metadata.linkedin_headline).toBeUndefined();
+    const directory = await human.entities.list({ entity_type: 'person' });
+    expect(directory.entities.map((row) => row.name).sort()).toEqual(['Işıl Örnek', 'Sam Sample']);
+    const sam = directory.entities.find((row) => row.name === 'Sam Sample')!;
+    expect(sam.metadata.linkedin_headline).toBe('A different member');
+    const linkedOrigins = async (entityId: number) => (await sql<{ origin_id: string }[]>`
+      SELECT f.origin_id FROM events f
+      WHERE f.connection_id = ${connection.id}
+        AND ${sql.unsafe(entityLinkMatchSql(`${entityId}::bigint`, 'f'))}
+      ORDER BY f.origin_id
+    `).map((row) => row.origin_id);
+    expect(await linkedOrigins(slugOwner)).toEqual(['li_connection_ACoAASyntheticA']);
+    expect(await linkedOrigins(memberOwner)).toEqual(['li_connection_ACoAASyntheticA']);
+    expect(await linkedOrigins(Number(sam.id))).toEqual(['li_connection_ACoAASyntheticB']);
+
+    await ingest('CTO at Example');
+    expect(await versions()).toHaveLength(2);
+
+    await ingest('Founder at Sample');
+    expect((await person(memberOwner)).metadata.linkedin_headline).toBe('Founder at Sample');
+    expect(await versions()).toEqual(['CTO at Example', 'A different member', 'Founder at Sample']);
+
+    // A removed headline must not leave the old employer on the record.
+    await ingest('');
+    expect((await person(memberOwner)).metadata.linkedin_headline).toBe('');
   });
 });

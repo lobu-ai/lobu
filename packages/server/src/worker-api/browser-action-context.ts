@@ -73,14 +73,14 @@ export function browserActionContextFromMetadata(
 }
 
 function browserTitle(ctx: ToolContext, fallback: string, suffix: string): string {
-  const subject = normalizeMcpConversationTitle(ctx.sdkBrowserInvocation?.title ?? '');
+  const subject = normalizeMcpConversationTitle(ctx.sdkInvocation?.title ?? '');
   return `${TITLE_HEAD}${subject || fallback} · ${suffix}`;
 }
 
 export function deriveSdkBrowserActionContext(ctx: ToolContext): BrowserActionContext | null {
-  if (!ctx.sdkBrowserInvocation || !ctx.userId || !ctx.isAuthenticated) return null;
+  if (!ctx.sdkInvocation || !ctx.userId || !ctx.isAuthenticated) return null;
   const digest = createHash('sha256')
-    .update(JSON.stringify([ctx.organizationId, ctx.userId, ctx.sdkBrowserInvocation.nonce]))
+    .update(JSON.stringify([ctx.organizationId, ctx.userId, ctx.sdkInvocation.nonce]))
     .digest('hex');
   return {
     flow_id: `sdk-${digest}`,

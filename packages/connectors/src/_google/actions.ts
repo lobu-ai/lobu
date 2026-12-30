@@ -25,7 +25,7 @@ import {
   type UploadMedia,
 } from './discovery';
 import { InputError, refusalResult } from '../action-refusal';
-import { classifyGoogleError, type GoogleError, googleToolErrorCode } from './errors';
+import { classifyGoogleError, type GoogleError, googleToolErrorCode, requestGoogle } from './errors';
 
 export interface GoogleApiPolicy {
   /**
@@ -173,8 +173,6 @@ export function compileGoogleActions(doc: DiscoveryDocument, policy: GoogleApiPo
   return compiled;
 }
 
-const MAX_RATE_LIMIT_ATTEMPTS = 3;
-
 export async function executeGoogleAction(
   compiled: CompiledGoogleApi,
   ctx: ActionContext,
@@ -191,27 +189,20 @@ export async function executeGoogleAction(
       ...(target.download === 'alt' ? { media: 'download' as const } : {}),
       ...(media === undefined ? {} : { upload: uploadMedia(media, target.method) }),
     });
-    for (let attempt = 1; ; attempt++) {
-      const response = await http.raw(request.url, {
+    const { response, error } = await requestGoogle(
+      http,
+      request.url,
+      {
         method: request.method,
         headers: request.headers,
         body: request.body,
         idempotent: action.kind === 'read',
-      });
-      if (response.ok) {
-        if (target.download) return await downloadResult(response, String(input.fileId ?? input.id ?? target.method.id));
-        return { success: true, output: jsonOutput(await response.text()) };
-      }
-
-      const error = classifyGoogleError(response.status, await response.text());
-      // The SDK throws after retrying 429/5xx. Google also reports per-user rate
-      // limits as 403 `rateLimitExceeded`, which only the body identifies.
-      if (response.status === 403 && error.code === 'rate_limited' && attempt < MAX_RATE_LIMIT_ATTEMPTS) {
-        await sleep(2 ** attempt * 500);
-        continue;
-      }
-      return actionFailure(target.method.id, error);
-    }
+      },
+      sleep
+    );
+    if (error) return actionFailure(target.method.id, error);
+    if (target.download) return await downloadResult(response, String(input.fileId ?? input.id ?? target.method.id));
+    return { success: true, output: jsonOutput(await response.text()) };
   } catch (error) {
     // The SDK client throws its HttpStatusError for 429/5xx once its own
     // retries are spent. Read the fields, not `instanceof`: the class reaches

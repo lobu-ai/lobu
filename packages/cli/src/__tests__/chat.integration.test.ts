@@ -1,4 +1,14 @@
-import { afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
+import * as fs from "node:fs/promises";
 import { join } from "node:path";
 
 let chatCommand: typeof import("../commands/chat").chatCommand;
@@ -11,6 +21,8 @@ const originalToken = process.env.LOBU_API_TOKEN;
 const exampleDir = join(import.meta.dir, "../../../../examples/personal-agent");
 
 let sentMessageId = "synthetic-platform-message";
+/** Stands in for the developer's own ~/.config/lobu/threads.json. */
+let savedThreads: string | undefined;
 
 function createSseResponse(
   events: Array<{ event: string; data: Record<string, unknown> }>
@@ -62,6 +74,20 @@ function captureTerminal(output: { stdout: string[]; stderr: string[] }): void {
 
 beforeAll(async () => {
   ({ chatCommand } = await import("../commands/chat"));
+});
+
+beforeEach(() => {
+  savedThreads = undefined;
+  const readFile = fs.readFile;
+  spyOn(fs, "readFile").mockImplementation((async (path, options) => {
+    if (!String(path).endsWith("threads.json")) return readFile(path, options);
+    if (savedThreads === undefined) throw new Error("ENOENT");
+    return savedThreads;
+  }) as typeof fs.readFile);
+  spyOn(fs, "mkdir").mockResolvedValue(undefined);
+  spyOn(fs, "writeFile").mockImplementation(async (_path, data) => {
+    savedThreads = String(data);
+  });
 });
 
 afterEach(() => {
@@ -169,6 +195,7 @@ describe("chatCommand example integration", () => {
     expect(createBodies).toEqual([
       {
         agentId: "personal-agent",
+        thread: expect.any(String),
         forceNew: true,
       },
     ]);
@@ -183,6 +210,48 @@ describe("chatCommand example integration", () => {
     expect(stderrText).toContain("Connect GitHub");
     expect(stderrText).toContain('"event":"question"');
     expect(stderrText).toContain('"event":"suggestion"');
+  });
+
+  test("--new opens an unused thread each time and --continue returns to the last one", async () => {
+    process.env.LOBU_API_TOKEN = "test-token";
+    captureTerminal({ stdout: [], stderr: [] });
+
+    const threads: unknown[] = [];
+    globalThis.fetch = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/events")) {
+          return createSseResponse([{ event: "complete", data: {} }]);
+        }
+        const body = JSON.parse(String(init?.body));
+        if (url.endsWith("/messages")) {
+          sentMessageId = body.messageId;
+          return Response.json({ success: true });
+        }
+        threads.push(body.thread);
+        // The real endpoint names no thread in its response.
+        return Response.json({ agentId: "session-1", token: "session-token" });
+      }
+    ) as unknown as typeof fetch;
+
+    const chat = (options: { new?: boolean; continue?: boolean }) =>
+      chatCommand(exampleDir, "hi", {
+        gateway: "http://gateway.test",
+        ...options,
+      });
+    await chat({ new: true });
+    await chat({ new: true });
+    await chat({ continue: true });
+    await chat({});
+    await chat({ continue: true });
+
+    const [first, second, resumed, plain, resumedAfterPlain] = threads;
+    expect(first).toBeString();
+    expect(second).toBeString();
+    expect(second).not.toBe(first);
+    expect(resumed).toBe(second);
+    expect(plain).toBeUndefined();
+    expect(resumedAfterPlain).toBeUndefined();
   });
 
   test("prints structured file-uploaded events in platform mode", async () => {

@@ -69,7 +69,9 @@ export function boundedRead<T>(
   if (options.signal?.aborted) return Promise.reject(options.signal.reason);
   const transaction = sql.begin('read only', async (tx) => {
     options.signal?.throwIfAborted();
-    await tx.unsafe(`SET LOCAL statement_timeout = ${timeoutMs}`);
+    // No JIT: compiling one of our large statements can take seconds, far longer
+    // than running it, and Postgres decides on it from estimates that vary.
+    await tx.unsafe(`SET LOCAL statement_timeout = ${timeoutMs}; SET LOCAL jit = off`);
     if (options.fence) {
       // Transaction-local, so the settings and the role end with this
       // transaction on whichever pooled connection ran it.

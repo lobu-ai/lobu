@@ -94,7 +94,9 @@ describe('native capture over HTTP and Postgres', () => {
     app.route('/lobu', createRuntimeRoutes());
     app.post('/lobu/internal/unreviewed-mutation', authenticateWorker, (c) => { delivered(); return c.json({ ok: true }); });
     app.post('/embedded', async (c) => {
-      const response = await post(`/mcp/${org.slug}`, { body: await c.req.json(), headers: { ...c.req.header(), 'accept-encoding': 'identity' } });
+      // `post` sets the content type itself; a second copy would double its value.
+      const { 'content-type': _, ...headers } = c.req.header();
+      const response = await post(`/mcp/${org.slug}`, { body: await c.req.json(), headers: { ...headers, 'accept-encoding': 'identity' } });
       return new Response(await response.text(), { status: response.status, headers: response.headers });
     });
     proxy = new McpProxy({ getHttpServer: async (id: string) => ({ id, internal: id === 'internal', upstreamUrl: `${origin}/embedded` }) } as never, {});

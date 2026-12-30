@@ -3,6 +3,7 @@ import { getDb, type DbClient } from "../../db/client.js";
 import { CrossOrgTransferBlockedError, type AppInstallationStore } from "../../lobu/stores/app-installation-store.js";
 import { runtimeConnectionIdToSlug } from "../../lobu/stores/connections-projection.js";
 import { orgContext } from "../../lobu/stores/org-context.js";
+import { getWorkspaceRole } from "../../utils/organization-access.js";
 import { ClaimMoveBlockedError, type ClaimContinuation, type ClaimProvider } from "./connection-claim.js";
 import type { ConnectionSettings } from "./types.js";
 import { activateGoogleChatSpace, googleChatInstallApp, googleChatInstallationId } from "./platforms/gchat-installation.js";
@@ -50,8 +51,8 @@ export function googleChatClaimProvider(deps: {
       if (!pending.metadata.verified_added) return { status: "not_authorized" as const, code: "unverified_installation" };
       return { status: "authorized" as const, subjectName: pending.metadata.space_name };
     }
-    const [membership] = await sql`SELECT role FROM member WHERE "organizationId" = ${app.source.organizationId!} AND "userId" = ${userId}`;
-    const ownsSource = membership?.role === "owner" || membership?.role === "admin";
+    const sourceRole = await getWorkspaceRole(sql, app.source.organizationId!, userId);
+    const ownsSource = sourceRole === "owner" || sourceRole === "admin";
     // Hosted access is explicit; an ordinary message is not installation proof.
     if (!ownsSource && !((app.source.settings as ConnectionSettings).previewMode === true && pending.metadata.verified_added)) {
       return { status: "not_authorized" as const, code: "not_admin" };

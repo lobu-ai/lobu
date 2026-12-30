@@ -19,7 +19,7 @@
 
 import { type DeleteContentArgs, DeleteContentSchema } from '@lobu/core/contracts/tools/delete-knowledge';
 import { hasRequiredMcpScope } from '../auth/tool-access';
-import { requireReadableEvent } from '../authz/event-inheritance';
+import { inheritEventAccess, requireReadableEvent } from '../authz/event-inheritance';
 import { eventReadScopeFromToolContext, eventReadSqlLiteral } from '../authz/event-read-scope';
 import { getDb, pgBigintArray } from '../db/client';
 import type { Env } from '../index';
@@ -118,17 +118,18 @@ async function deleteContentImpl(
 
   const tombstoneIds: number[] = [];
   for (const targetId of targetIds) {
-    // insertEvent carries the connection over; keep the access resources too, so
-    // only readers of the target see the reason.
+    // Keep every source requirement, so only readers of the target see the reason.
     const target = await requireReadableEvent(sql, eventRead, targetId);
+    const access = await inheritEventAccess(sql, ctx.organizationId, [], undefined, target);
     const tombstone = await insertEvent({
-      entityIds: target.resources,
+      ...access,
       organizationId: ctx.organizationId,
       originId: `tomb_${crypto.randomUUID()}`,
       semanticType: TOMBSTONE_SEMANTIC_TYPE,
       payloadType: 'empty',
       content: null,
       metadata: {
+        ...access.metadata,
         tombstone: true,
         deleted_event_id: targetId,
         ...(args.reason ? { reason: args.reason } : {}),

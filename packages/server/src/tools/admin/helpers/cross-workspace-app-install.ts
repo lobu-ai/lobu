@@ -1,3 +1,4 @@
+import { openWorkspaces } from "../../../auth/sso/access";
 import { getDb } from "../../../db/client";
 import {
 	getOrgAppInstallationMethod,
@@ -79,7 +80,7 @@ export async function buildCrossWorkspaceAppInstallResult(params: {
 	// caller administers its workspace even if its connection was deleted; attach
 	// only a connection the caller could see when one still exists.
 	const sql = getDb();
-	const otherRows = (await sql`
+	const candidateRows = (await sql`
 		SELECT ai.id AS source_installation_id,
 		       o.id AS organization_id, o.slug AS organization_slug,
 		       o.name AS organization_name, c.id AS connection_id,
@@ -113,6 +114,8 @@ export async function buildCrossWorkspaceAppInstallResult(params: {
 		  AND (c.id IS NOT NULL OR m.role IN ('owner', 'admin'))
 		ORDER BY o.slug ASC, ai.id ASC
 	`) as unknown as CrossWorkspaceConnectionRow[];
+	const open = new Set(await openWorkspaces(userId, candidateRows.map((row) => row.organization_id)));
+	const otherRows = candidateRows.filter((row) => open.has(row.organization_id));
 	if (otherRows.length === 0) return setupContinuation;
 
 	// A malformed configured gateway URL must not turn setup guidance into a

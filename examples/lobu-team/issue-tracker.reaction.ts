@@ -12,7 +12,6 @@ export const HEALTH_SCOPE: Omit<HealthScope, "ownerUserId"> = {
   connection: "lobu-product-activity-db",
   workspaces: [
     "buremba",
-    "business-ontology-lab",
     "emre-lorena-home",
     "family-office",
     "funeral-business",
@@ -22,7 +21,6 @@ export const HEALTH_SCOPE: Omit<HealthScope, "ownerUserId"> = {
     "lobu-team",
     "market",
     "peaka-demo",
-    "ycombinator",
   ],
 };
 

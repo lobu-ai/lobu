@@ -363,8 +363,8 @@ describe("operation ledger under Auto policy", () => {
 			resourceClass: "connector_action", connectionId: checkConn.id, kind: "guardrail",
 			principalKind: "agent", principalId: agent.agentId, note: "Only echo values the user asked for", effects: { execute: "check" },
 		});
-		const execute = (value: string) => manageOperations({ action: "execute", connection_id: checkConn.id, operation_key: "echo", input: { value } }, {} as Env, agentCtx) as Promise<Record<string, unknown> & { run_id: number }>;
-		const confirm = (runId: number, as: ToolContext = agentCtx) => manageOperations({ action: "confirm", run_id: runId, statement: "The user asked for this value." }, {} as Env, as) as Promise<Record<string, unknown>>;
+		const execute = (value: string) => manageOperations({ action: "execute", connection_id: checkConn.id, operation_key: "echo", input: { value } }, {} as Env, { ...agentCtx, sdkInvocation: { nonce: "synthetic-execute", title: "Echo the value" } }) as Promise<Record<string, unknown> & { run_id: number }>;
+		const confirm = (runId: number, as: ToolContext = agentCtx) => manageOperations({ action: "confirm", run_id: runId, statement: "The user asked for this value." }, {} as Env, { ...as, sdkInvocation: { nonce: "synthetic-confirm", title: "Confirm the check" } }) as Promise<Record<string, unknown>>;
 
 		// The person running the same write is outside the agent's guardrail.
 		expect(await manageOperations({ action: "execute", connection_id: checkConn.id, operation_key: "echo", input: { value: "person" } }, {} as Env, ctx)).toMatchObject({ status: "completed" });
@@ -387,6 +387,8 @@ describe("operation ledger under Auto policy", () => {
 		expect(run.run_metadata.policy_check).toMatchObject({ statement: "The user asked for this value." });
 		const ledger = await operationLedger(orgId, held.run_id);
 		expect(ledger.map((row) => row.interaction_status)).toEqual(["approved", "completed"]);
+		// The card names the request that was held, not the call that confirmed it.
+		expect(ledger.map((row) => row.metadata.request_title)).toEqual(["Echo the value", "Echo the value"]);
 		expect(ledger[0].metadata.policy).toMatchObject({
 			check: { statement: "The user asked for this value." },
 			principal: { kind: "agent", id: agent.agentId, label: "Check fixture agent" },

@@ -834,7 +834,7 @@ async function getContentImpl(
       // "no match" from "the arm that would have matched did not run".
       const incompleteSearch = () =>
         new ToolUserError(
-          'Search retrieval was incomplete. Retry shortly.',
+          'Search retrieval was incomplete. Retry shortly. If it stays incomplete, search a shorter time range.',
           503,
           'UPSTREAM_UNAVAILABLE'
         );
@@ -1068,8 +1068,8 @@ async function getContentImpl(
       hints.push(`${total - (offset + contentItems.length)} more results available.`);
     }
     if (partialRecall) {
-      // The skipped substring scan is capped per statement, so a shorter
-      // window is what lets it finish when a plain retry stays partial.
+      // The substring scan is capped in time and rows, so a shorter window is
+      // what lets it finish when a plain retry stays partial.
       hints.push(
         'Search was partial: some matches may be missing. Retry this page before reading the next one; if it stays partial, narrow the time window with since/until or read the range in smaller intervals.'
       );

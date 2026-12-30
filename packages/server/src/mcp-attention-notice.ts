@@ -64,7 +64,7 @@ function claimCheck(ctx: ToolContext): boolean {
 async function countUnread(ctx: ToolContext, userId: string): Promise<number> {
   const sql = getDb();
   const { restrictions } = await eventReadScopeFromToolContext(sql, ctx);
-  const filter = unreadNotificationFilter(sql, userId, restrictions);
+  const filter = unreadNotificationFilter(sql, userId, { organizationId: ctx.organizationId, restrictions });
   const rows = await sql`
     SELECT 1
     FROM notification_targets t
