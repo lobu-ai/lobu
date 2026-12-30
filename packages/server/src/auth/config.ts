@@ -28,6 +28,8 @@ interface AuthConfig {
 	phone: boolean;
 	emailPassword: boolean;
 	passkey: boolean;
+	/** Lobu's iPhone app can offer Sign in with Apple. Not in `social`: the web page has no Apple button. */
+	appleApp: boolean;
 	// True iff this deployment runs in single-user mode (LOBU_SINGLE_USER=1).
 	// The SPA branches signup/sign-in copy on this — "Set up your local install"
 	// vs "Sign up for Lobu" — and skips affordances that don't apply.
@@ -665,6 +667,7 @@ export async function getAuthConfig(
 		phone,
 		emailPassword,
 		passkey,
+		appleApp: hasValue(env.APPLE_APP_BUNDLE_ID),
 		singleUserMode,
 		hasUser,
 	};

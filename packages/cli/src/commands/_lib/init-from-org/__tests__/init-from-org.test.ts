@@ -20,7 +20,9 @@ import {
   statSync,
 } from "node:fs";
 import { join } from "node:path";
+import type { RemoteAutomation } from "../../apply/client.js";
 import { loadDesiredStateFromConfig } from "../../apply/desired-state.js";
+import { computeDiff } from "../../apply/diff.js";
 import { initFromOrg } from "../bootstrap.js";
 
 const tempDirs: string[] = [];
@@ -157,6 +159,43 @@ function fullOrgRoutes(): Record<
           sources: [{ name: "content", query: "SELECT * FROM events" }],
           tags: ["sales", "health"],
           min_cooldown_seconds: 1800,
+        },
+        // No managed agent: an external client claims the windows.
+        {
+          slug: "external-triage",
+          name: "External triage",
+          managed_agent_id: null,
+          prompt: "Match new events to the candidates.",
+          triggers: [
+            {
+              kind: "schedule",
+              cron: "0 9 * * *",
+              timezone: "UTC",
+              execution: "window",
+              active_run: "coalesce",
+              skip_if_unchanged: true,
+            },
+          ],
+          sources: [
+            { name: "content", query: "SELECT id FROM events" },
+            {
+              name: "candidates",
+              query: "SELECT id FROM entities",
+              context: true,
+            },
+          ],
+          execution_config: { effort: "high", timeout_seconds: 900 },
+          delivery_target: { connection_id: 8, channel_id: "slack:C0123ABCD" },
+        },
+        {
+          slug: "laptop-notes",
+          name: "Laptop notes",
+          managed_agent_id: "sales",
+          prompt: "Summarize local notes.",
+          triggers: [],
+          device_worker_id: "8f7c1f0e-3a52-4b8e-9d5c-2f6a1b7c9e10",
+          agent_kind: "codex",
+          execution_config: { executor: { kind: "external" } },
         },
       ],
     }),
@@ -353,6 +392,9 @@ describe("lobu init --from-org", () => {
         'Automation "account-health" pins an older body of skill "account-brief"'
       );
       expect(printed).toContain("Exported 2 workspace skill(s) to skills/");
+      // Settings the config cannot carry are named, not dropped in silence.
+      expect(printed).toMatch(/"external-triage".*chat delivery channel/);
+      expect(printed).toMatch(/"laptop-notes".*paired device.*executor/);
     } finally {
       stdout.mockRestore();
     }
@@ -519,6 +561,37 @@ describe("lobu init --from-org", () => {
     expect(w?.tags).toEqual(["sales", "health"]);
     expect(w?.minCooldownSeconds).toBe(1800);
     expect(w?.reactionScript?.sourceCode).toContain("client.knowledge.save");
+
+    // Applying an untouched export changes nothing.
+    const { automations: remoteAutomations } = fullOrgRoutes()[
+      "automations?include_details"
+    ]?.({}) as { automations: RemoteAutomation[] };
+    const plan = computeDiff(state, {
+      agents: [],
+      agentSettings: new Map(),
+      entityTypes: [],
+      relationshipTypes: [],
+      automations: remoteAutomations,
+      connectorDefinitions: [],
+      authProfiles: [],
+      connections: [],
+      feedsByConnectionId: new Map(),
+      inferenceProviders: [],
+      views: [],
+    });
+    for (const slug of ["external-triage", "laptop-notes"]) {
+      const row = plan.rows.find(
+        (r) => r.kind === "automation" && r.id === slug
+      );
+      expect(row).toMatchObject({ verb: "noop" });
+    }
+    // Declared, so the settings also reach another workspace.
+    expect(
+      state.automations.find((a) => a.slug === "external-triage")
+    ).toMatchObject({
+      agent: null,
+      executionConfig: { effort: "high", timeout_seconds: 900 },
+    });
 
     // ── auth profiles ──────────────────────────────────────────────────────
     expect(state.connectors.authProfiles).toHaveLength(2);

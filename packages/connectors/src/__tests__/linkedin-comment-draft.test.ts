@@ -18,7 +18,16 @@ function commentPage(html: string) {
   const dom = new JSDOM(html, { url: postUrl, runScripts: "outside-only" });
   dom.window.HTMLElement.prototype.getBoundingClientRect = () =>
     ({ width: 100, height: 40 }) as any;
-  dom.window.setTimeout = ((fn: () => void) => {
+  let now = 0;
+  let loadsAt = Infinity;
+  let load = () => {};
+  dom.window.performance.now = () => now;
+  dom.window.setTimeout = ((fn: () => void, ms: number) => {
+    now += ms;
+    if (now >= loadsAt) {
+      loadsAt = Infinity;
+      load();
+    }
     fn();
     return 1;
   }) as any;
@@ -51,7 +60,12 @@ function commentPage(html: string) {
   };
   const prepare = (body: string) =>
     prepareLinkedInComment(browser, { postUrl, body, banner: false });
-  return { dom, commands, clicks, prepare };
+  /** LinkedIn shows the rest of the page once `ms` have passed. */
+  const loadsAfter = (ms: number, run: () => void) => {
+    loadsAt = ms;
+    load = run;
+  };
+  return { dom, commands, clicks, prepare, loadsAfter };
 }
 
 test("a queued comment never overwrites text the user already entered", async () => {
@@ -97,6 +111,20 @@ test("opens the comment composer, fills it, and never clicks Post", async () => 
     ).toBe("Great insight, thanks");
     expect(clicks).toEqual(["Comment"]);
     expect(commands).toEqual(["insertText"]);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test("never clicks Comment while a box it cannot use is already open", async () => {
+  // LinkedIn labels the box's own submit button "Comment" too.
+  const { dom, commands, clicks, prepare } = commentPage(
+    '<form><div contenteditable="true">An unsent comment</div><button>Comment</button></form>'
+  );
+  try {
+    await expect(prepare("Great insight, thanks")).rejects.toThrow();
+    expect(clicks).toEqual([]);
+    expect(commands).toEqual([]);
   } finally {
     dom.window.close();
   }
@@ -160,4 +188,30 @@ test("an unavailable DOM check cannot fall back to overwriting an unread editor"
     prepareLinkedInComment(browser, { postUrl, body: "A draft" })
   ).rejects.toThrow();
   expect(calls).not.toContain("type_ref");
+});
+
+test("waits for a slow post and never fills the messaging box beside it", async () => {
+  const { dom, clicks, prepare, loadsAfter } = commentPage(
+    '<div class="msg-form"><div id="dm" tabindex="0" role="textbox" contenteditable="true"></div></div><main></main>'
+  );
+  const { document } = dom.window;
+  loadsAfter(9000, () => {
+    document.querySelector("main")!.innerHTML = "<button>Comment</button>";
+    document.querySelector("button")!.addEventListener("click", () => {
+      document.querySelector("main")!.innerHTML =
+        '<div id="comment" tabindex="0" role="textbox" contenteditable="true"></div><button>Post</button>';
+    });
+  });
+  try {
+    expect(await prepare("A considered answer")).toMatchObject({
+      prepared: true,
+    });
+    expect(document.querySelector("#comment")!.textContent).toBe(
+      "A considered answer"
+    );
+    expect(document.querySelector("#dm")!.textContent).toBe("");
+    expect(clicks).toEqual(["Comment"]);
+  } finally {
+    dom.window.close();
+  }
 });

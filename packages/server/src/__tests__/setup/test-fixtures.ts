@@ -22,6 +22,9 @@ import { getConfiguredEmbeddingModel } from '../../utils/embeddings';
 import type { ToolContext } from '../../tools/registry';
 import { provisionMemberAndCoreIdentities } from '../../auth/subject-identities';
 import { listCatalogConnectorDefinitions } from '../../utils/connector-catalog';
+import { ensureRelationshipType, upsertEdges } from '../../utils/edge-writes';
+import { MANUAL_RELATIONSHIP_CLAIM_KEY } from '../../utils/relationship-claims';
+import { withAclEdgeWrite } from '../../utils/relationship-validation';
 import { getTestDb } from './test-db';
 
 const TEST_SYSTEM_ORG_ID = 'default';
@@ -437,6 +440,8 @@ export async function seedSystemEntityTypes(): Promise<void> {
 
 export async function createTestEntity(options: {
   name: string;
+  /** Set when the name has no Latin letters or digits: those all derive an empty slug. */
+  slug?: string;
   entity_type?: string;
   organization_id: string;
   parent_id?: number;
@@ -444,7 +449,7 @@ export async function createTestEntity(options: {
   created_by?: string;
 }): Promise<TestEntity> {
   const sql = getTestDb();
-  const slug = slugify(options.name);
+  const slug = options.slug ?? slugify(options.name);
   const metadata = options.domain ? { domain: options.domain } : {};
 
   // Resolve created_by: use provided user ID or find any existing user in the org
@@ -934,6 +939,15 @@ interface TestEvent {
   origin_id: string;
 }
 
+/**
+ * A `created_at` that an Automation window opened now is sure to reach. A window
+ * stops at the oldest open transaction, so a row stored after one that an earlier
+ * suite left open drops out of it. No test keeps a transaction open this long.
+ */
+export function settledArrival(): Date {
+  return new Date(Date.now() - 30 * 60_000);
+}
+
 export async function createTestEvent(options: {
   entity_id?: number;
   connection_id?: number;
@@ -948,8 +962,9 @@ export async function createTestEvent(options: {
    * When Lobu stored the row — the axis Automation windows run on.
    *
    * Defaults to `NOW()`, which the suite's collapsed arrival settle window
-   * (see `vitest.config.ts`) makes immediately claimable. Set it to simulate a
-   * late arrival, or to exercise the settle window itself.
+   * (see `vitest.config.ts`) makes claimable once no older transaction is open.
+   * Use {@link settledArrival} for a row the next window must hold. Set another
+   * time to simulate a late arrival, or to exercise the settle window itself.
    */
   created_at?: Date;
   origin_id?: string;
@@ -1230,4 +1245,47 @@ export async function linkChatIdentityInGraph(opts: {
     ON CONFLICT (organization_id, namespace, identifier, COALESCE(scope_key, '')) WHERE deleted_at IS NULL
     DO NOTHING
   `;
+}
+
+/** Deny one agent (every agent when `agentId` is null) reads of records of a type. */
+export async function denyAgentRecordRead(
+  organizationId: string, agentId: string | null, entityTypeSlug: string,
+): Promise<void> {
+  await upsertEntityApprovalPolicy(organizationId, {
+    resourceClass: 'entity', principalKind: 'agent', principalId: agentId, entityTypeSlug, effects: { read: 'deny' },
+  });
+}
+
+/** Make a user the verified member who holds a restricted `$resource`. */
+export async function grantTestResource(opts: {
+  organizationId: string;
+  userId: string;
+  resourceId: number;
+}): Promise<void> {
+  const sql = getTestDb();
+  // A second grant to the same user joins their existing member record.
+  const [known] = await sql<{ entity_id: number }>`
+    SELECT entity_id FROM entity_identities
+    WHERE organization_id = ${opts.organizationId} AND namespace = 'auth_user_id'
+      AND identifier = ${opts.userId} AND deleted_at IS NULL
+  `;
+  const memberId = known ? Number(known.entity_id) : (await createTestEntity({
+    name: `Resource holder ${opts.userId}`, entity_type: '$member', organization_id: opts.organizationId, created_by: opts.userId,
+  })).id;
+  if (!known) await sql`
+    INSERT INTO entity_identities (organization_id, entity_id, namespace, identifier, source_connector)
+    VALUES (${opts.organizationId}, ${memberId}, 'auth_user_id', ${opts.userId}, 'auth:signup')
+  `;
+  const relationshipTypeId = await ensureRelationshipType({
+    organizationId: opts.organizationId, slug: 'member_of', name: 'Member of',
+    description: 'Access resource membership', purpose: 'authorization',
+  });
+  await withAclEdgeWrite(sql, (tx) =>
+    upsertEdges({
+      db: tx, organizationId: opts.organizationId, relationshipTypeId,
+      pairs: [{ fromEntityId: memberId, toEntityId: opts.resourceId }],
+      source: 'manual', confidence: 1, createdBy: opts.userId,
+      claimKey: MANUAL_RELATIONSHIP_CLAIM_KEY, onConflict: 'ignore',
+    })
+  );
 }

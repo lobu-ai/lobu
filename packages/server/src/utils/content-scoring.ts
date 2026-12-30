@@ -72,9 +72,8 @@ interface NormalizedScoreFilters {
   resource_id?: string;
   interaction_status?: 'pending' | 'approved' | 'rejected' | 'completed' | 'failed';
   /**
-   * Exclude workspace-identity audit events (`metadata.category='workspace'`),
-   * which carry member emails / invitation details. Set for anonymous
-   * public-workspace readers so they never retrieve them.
+   * Set below owner/admin: hide member and invitation audit rows and
+   * changes to private connections (`workspaceHistoryVisibilitySql`).
    */
   exclude_workspace_audit?: boolean;
   /**
@@ -289,11 +288,6 @@ async function buildFilterConditionsAndJoins(
     filterConditions.push(`f.interaction_status = $${paramIndex++}`);
   }
 
-  if (filters?.exclude_workspace_audit) {
-    filterConditions.push(
-      `NOT (f.metadata ? '_lobu_workspace_audit')`
-    );
-  }
   if (filters?.exclude_operational_trail) {
     filterConditions.push(operationalTrailExclusionSql('f'));
   }
@@ -341,6 +335,7 @@ async function buildFilterConditionsAndJoins(
         organizationId: filters.visibility_scope.organizationId,
         userId: filters.visibility_scope.userId,
         personalMemoryPrincipal: filters.visibility_scope.personalMemoryPrincipal,
+        excludeWorkspaceAudit: filters.exclude_workspace_audit,
         baseParamIndex: paramIndex,
       },
       'f'

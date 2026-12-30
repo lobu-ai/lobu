@@ -5,6 +5,12 @@ export const LINKEDIN_HOME_URL = "https://www.linkedin.com/feed/foryou/";
 /** LinkedIn origins a scrape window or action tab is allowed to touch. */
 export const LINKEDIN_ALLOWED_ORIGINS = ["linkedin.com", "*.linkedin.com"];
 
+export const linkedInScratchTab = (url: string) => ({
+  url,
+  wait_for_load: true,
+  allowed_origins: LINKEDIN_ALLOWED_ORIGINS,
+});
+
 /** A landed path that means the paired Chrome is signed out. */
 export const LINKEDIN_LOGGED_OUT_WHEN = {
   pathRegex: "/(login|authwall|uas/login|checkpoint|signup)\\b",

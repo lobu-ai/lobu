@@ -33,25 +33,16 @@ import {
   type ManageAutomationsProposal,
   type ManageAutomationsResult,
 } from '@lobu/core/contracts/tools/manage-automations';
-import { resolveActingPrincipal, resolveWritePolicyDecision } from '../../authz/entity-policy';
+import { type ActingPrincipal, resolveActingPrincipal, resolveWritePolicyDecision } from '../../authz/entity-policy';
 import { createDbClientFromEnv, getDb, withSessionAdvisoryLock } from '../../db/client';
 import type { Env } from '../../index';
-import {
-  currentMcpActivityAttribution,
-  currentMcpActivityEventMetadata,
-} from '../../lobu/stores/mcp-client-conversations';
-import { resolveActionOrigin } from '../../notifications/action-origin';
-import { notifyActionApprovalNeeded } from '../../notifications/triggers';
-import { resolveApprovalChatOrigin } from './approval-delivery';
-import { insertEvent } from '../../utils/insert-event';
+import { holdInternalApproval, resolveApprovalDelivery } from './hold-internal-approval';
 import {
   ApprovalKind,
   approvalContext,
   highApprovalImpact,
   normalApprovalImpact,
 } from '../../utils/approval-context';
-import logger from '../../utils/logger';
-import { buildResourcePermalink } from '../../utils/url-builder';
 import { parsePositiveIntegerId, ToolUserError } from '../../utils/errors';
 import {
   requireOrgReadAccess,
@@ -60,10 +51,8 @@ import {
   requireWriteAccess,
 } from '../../utils/organization-access';
 import { assertAutomationInstructions } from '../../automations/triggers';
-import { resolveRunInitiator } from '../initiator';
 import type { ToolContext } from '../registry';
 import { withValidatedArgs } from '../validate-args';
-import { getOrgUrlContext } from '../view-urls';
 import { defineFlatActionTool, flatAction } from './action-tool';
 import { skillConfigReadAllowed, skillConfigReadAllowedFor } from '../../authz/skill-config-access';
 import { requireAutomationAccess, resolveAutomationSkillNames } from './manage_automations/shared';
@@ -89,11 +78,11 @@ import {
 } from './manage_automations/feedback';
 import { handleGetComponentReference } from './manage_automations/reference';
 import { handleList } from './manage_automations/list';
+import { assertAutomationEditFields } from './manage_automations/edit-fields';
 import {
   assertAutomationConfigVersionsUnchanged,
   readAutomationConfigVersions,
 } from './manage_automations/config-state';
-import { eventClientId } from '../../auth/event-client-id';
 
 export {
   ListAutomationsResultSchema,
@@ -148,14 +137,7 @@ async function manageAutomationsImpl(
 
   const pgSql = createDbClientFromEnv(env);
 
-  // Field-level `update` validation runs before any access check or write-gate
-  // so the human-immediate and agent-approval paths reject identically (a
-  // version-owned / no-op update can never queue or apply). See
-  // {@link assertAutomationUpdateArgs} for the version-owned / entity_ids / status
-  // rationale.
-  if (args.action === 'update') {
-    assertAutomationUpdateArgs(args);
-  }
+  assertAutomationEditFields(args);
 
   // Validate organization access based on action type
   if (args.action === 'create') {
@@ -539,63 +521,6 @@ const AUTOMATION_APPROVAL_ROUTING_KEYS = new Set(['action']);
 const AUTOMATION_APPROVAL_CLEARED = '(cleared)';
 
 /**
- * Fields `handleUpdate` actually patches — mirrors its `updatedFields.push`
- * list and the UPDATE SET clause in crud.ts exactly. Version-owned fields
- * (name/description/prompt/sources), `entity_ids` (create_from_version-only)
- * are intentionally ABSENT: `handleUpdate` writes
- * none of them, so an `update` carrying any used to pass validation and return
- * success with `updated_fields: []` — a silent no-op the caller believed
- * applied. {@link assertAutomationUpdateArgs} rejects them up front (before the
- * write-gate), so neither the human-immediate nor the agent-approval path can
- * queue or apply a version-owned change via `update`.
- */
-const VERSION_OWNED_AUTOMATION_FIELDS = ['name', 'description', 'prompt', 'sources'] as const;
-
-const AUTOMATION_PATCHABLE_FIELDS = [
-  'execution_config',
-  // schedule/timezone are projections of triggers (resolveAutomationTriggerWrite);
-  // patch them only via triggers, not as direct writable fields.
-  'triggers',
-  'managed_agent_id',
-  'tags',
-  'device_worker_id',
-  'agent_kind',
-  'delivery_target',
-  'min_cooldown_seconds',
-] as const;
-
-/**
- * Validate `update` args before any access check or write-gate. Both the
- * human-immediate and the agent-approval paths flow through `manageAutomationsImpl`,
- * so calling this there makes a version-owned / no-op `update` reject
- * identically and never reach `handleUpdate` (which would otherwise return a
- * silent `updated_fields: []`).
- */
-function assertAutomationUpdateArgs(args: ManageAutomationsArgs): void {
-  if (args.automation_id == null) {
-    throw new ToolUserError('automation_id is required for update action');
-  }
-  const present = (keys: readonly string[]): string[] =>
-    keys.filter((k) => args[k as keyof ManageAutomationsArgs] !== undefined);
-  const versionOwned = present(VERSION_OWNED_AUTOMATION_FIELDS);
-  if (versionOwned.length > 0) {
-    throw new ToolUserError(
-      `update cannot change version-owned field(s) ${versionOwned.map((f) => `'${f}'`).join(', ')} — use action: 'create_version' to publish a new Automation version (name/description/prompt/sources inherit from the current version when omitted, and the persisted name cascades on set_as_current).`
-    );
-  }
-  if (args.entity_ids !== undefined) {
-    throw new ToolUserError(
-      "update cannot change entity_ids — entity targeting is set at create / create_from_version. To re-target per entity, clone a version with action: 'create_from_version'."
-    );
-  }
-  if (present(AUTOMATION_PATCHABLE_FIELDS).length === 0) {
-    throw new ToolUserError(
-      "update changes runtime config only (e.g. triggers, managed_agent_id, tags, execution_config) and needs at least one such field. It cannot change status — an Automation is retired via action: 'delete' (→ archived); name/description/prompt/sources are version-owned (action: 'create_version')."
-    );
-  }
-}
-
-/**
  * Flat automation mutation fields for the events-tab ActionApprovalCard fallback.
  * Includes every proposed arg that is present (including explicit `null`
  * clears); only `action` is omitted (shown in the title). Absent fields
@@ -705,12 +630,13 @@ function buildAutomationApprovalInputSchema(fields: Record<string, unknown>): Re
  * {@link applyManageAutomationsProposal}.
  *
  * `acting` is the principal resolved at gate time (same seam as the foreign-
- * owner check) and is persisted on the proposal so apply can re-validate.
+ * owner check) and is persisted on the proposal so apply can re-validate, and
+ * on the run so operations.cancel recognizes the proposer.
  */
 async function queueAutomationWriteForApproval(
   args: ManageAutomationsArgs,
   ctx: ToolContext,
-  acting: { actingAgentId: string | null; actingAutomationId: string | null }
+  acting: { actingAgentId: string | null; actingAutomationId: string | null; principal: ActingPrincipal }
 ): Promise<ManageAutomationsResult> {
   const proposal = buildAutomationProposal(args, acting);
   if (args.action !== 'create' && args.action !== 'create_from_version') {
@@ -745,102 +671,39 @@ async function queueAutomationWriteForApproval(
     throw new ToolUserError(`Automation "${args.automation_id}" not found`, 404);
   }
 
-  const sql = getDb();
-  const initiatorColumns = resolveRunInitiator(ctx);
   const label = automationActionLabel(args);
   // Flat display fields for the events-tab fallback card (ActionApprovalCard
   // only renders input when interactionInputSchema is present). Keep the
   // nested proposal in metadata for the apply path / history replay.
   const displayInput = pickAutomationApprovalDisplayFields(args);
   const inputSchema = buildAutomationApprovalInputSchema(displayInput);
-  // Atomic: the pending run and its approval card commit together. If the card
-  // INSERT fails, the run must not exist — otherwise the proposal is durably
-  // pending but the events-only approval surface shows nothing (the #2033
-  // divergence, same as the connector queue path).
-  const { runId, eventId } = await sql.begin(async (tx) => {
-    const inserted = await tx`
-      INSERT INTO runs (
-        organization_id, run_type, action_key, action_input,
-        created_by_user_id, initiator_kind, initiator_ref,
-        approval_status, status, created_at
-      ) VALUES (
-        ${ctx.organizationId}, 'internal', ${MANAGE_AUTOMATIONS_ACTION_KEY},
-        ${tx.json(proposal as unknown as Record<string, unknown>)},
-        ${initiatorColumns.createdByUserId},
-        ${initiatorColumns.initiatorKind},
-        ${tx.json(initiatorColumns.initiatorRef)},
-        'pending', 'pending', current_timestamp
-      )
-      RETURNING id
-    `;
-    const runId = Number((inserted[0] as { id: unknown }).id);
-
-    const event = await insertEvent(
-      {
-        entityIds: args.entity_id != null ? [args.entity_id] : [],
-        organizationId: ctx.organizationId,
-        originId: `run_${runId}_pending`,
-        title: `${label} — pending approval`,
-        content: `Builder requested: ${label}`,
-        semanticType: 'operation',
-        runId,
-        interactionType: 'approval',
-        interactionStatus: 'pending',
-        interactionInputSchema: inputSchema,
-        interactionInput: displayInput,
-        metadata: {
-          ...approvalContext(
-            ApprovalKind.Automation,
-            args.action === 'delete'
-              ? highApprovalImpact('This archives the Automation and stops future runs.')
-              : normalApprovalImpact()
-          ),
-          tool: 'manage_automations',
-          action_key: MANAGE_AUTOMATIONS_ACTION_KEY,
-          action: args.action,
-          resourceKind: InteractionResourceKind.Automation,
-          automation_id: args.automation_id ?? null,
-          proposal,
-          current: current ?? null,
-          initiator: {
-            kind: initiatorColumns.initiatorKind,
-            ...initiatorColumns.initiatorRef,
-          },
-          status: 'pending_approval',
-          input_schema: inputSchema,
-          action_input: displayInput,
-          ...currentMcpActivityEventMetadata(ctx),
-        },
-        authorName: ctx.clientId ?? 'agent',
-        clientId: eventClientId(ctx),
-      },
-      { sql: tx },
-    );
-    return { runId, eventId: Number(event.id) };
-  });
-
-  const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
-  // The approval run is the review subject, including creation before an
-  // Automation exists. Event cards and peek reuse the same native review.
-  const approvalUrl = buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl);
-
-  // At most one chat destination — see resolveApprovalChatOrigin.
-  const chatOrigin = await resolveApprovalChatOrigin(ctx);
-  const actionOrigin = await resolveActionOrigin(ctx);
-  notifyActionApprovalNeeded({
-    orgId: ctx.organizationId,
-    runId,
+  const delivery = await resolveApprovalDelivery(ctx);
+  const { runId, eventId } = await getDb().begin((tx) => holdInternalApproval(tx, ctx, {
     actionKey: MANAGE_AUTOMATIONS_ACTION_KEY,
-    connectionName: label,
-    eventId,
-    approvalUrl,
-    connectionId: chatOrigin.connectionId,
-    channelId: chatOrigin.channelId,
-    teamId: chatOrigin.teamId,
-    requesterUserId: ctx.userId ?? null,
-    mcpActivity: currentMcpActivityAttribution(ctx),
-    actionOrigin,
-  }).catch((error) => logger.error(error, 'Failed to send manage_automations approval notification'));
+    proposal,
+    proposer: acting.principal,
+    label,
+    content: `Builder requested: ${label}`,
+    entityIds: args.entity_id != null ? [args.entity_id] : [],
+    input: displayInput,
+    inputSchema,
+    context: approvalContext(
+      ApprovalKind.Automation,
+      args.action === 'delete'
+        ? highApprovalImpact('This archives the Automation and stops future runs.')
+        : normalApprovalImpact()
+    ),
+    metadata: {
+      action: args.action,
+      resourceKind: InteractionResourceKind.Automation,
+      automation_id: args.automation_id ?? null,
+      proposal,
+      current: current ?? null,
+      input_schema: inputSchema,
+      action_input: displayInput,
+    },
+    delivery,
+  }));
 
   return {
     action: args.action as
@@ -1105,6 +968,7 @@ async function gateAutomationWrite(
     return queueAutomationWriteForApproval(args, ctx, {
       actingAgentId,
       actingAutomationId,
+      principal: actor,
     });
   }
   throw new ToolUserError(

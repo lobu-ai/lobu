@@ -7,8 +7,11 @@
  */
 
 import {
+  extractSubdomainOrg,
   getConfiguredPublicOrigin,
   getConfiguredSubdomainZone,
+  getSubdomainZone,
+  RESERVED_SUBDOMAINS,
 } from '../../utils/public-origin';
 import { resolveBaseUrl, safeParseUrl } from '../base-url';
 import { DEFAULT_SCOPES_STRING, getMcpConnectionScopes } from './scopes';
@@ -154,6 +157,30 @@ export function getMcpResourceForRequest(requestUrl: string): string | null {
   return canonicalizeMcpResource(
     `${request.origin}${request.pathname}`,
     requestUrl
+  );
+}
+
+/**
+ * Whether `boundResource` is the bare `/mcp` of the host this request calls at
+ * `/mcp/{workspace}`. The caller must also check the token's grant.
+ *
+ * The bare endpoint already reaches every granted workspace, so accepting its
+ * token on a granted workspace's URL adds no access. Clients set up with a
+ * workspace URL can still end up authorizing `/mcp`; refusing their token makes
+ * them refresh and retry forever. `/mcp` on a workspace subdomain is that
+ * workspace's endpoint, not a bare one.
+ */
+export function isBareResourceOfWorkspaceRequest(
+  boundResource: string | null | undefined,
+  requestUrl: string
+): boolean {
+  const requested = getMcpResourceForRequest(requestUrl);
+  if (!requested) return false;
+  const { origin, hostname, pathname } = new URL(requested);
+  return (
+    pathname !== '/mcp' &&
+    boundResource === `${origin}/mcp` &&
+    extractSubdomainOrg(hostname, getSubdomainZone(), RESERVED_SUBDOMAINS) === null
   );
 }
 

@@ -7,6 +7,7 @@
 import { EVENT_RECALL_IDENTITY_NAMESPACES } from '@lobu/connector-sdk/identity-namespaces';
 import { type DbClient, pgTextArray } from '../../db/client';
 import { identityMemberIdsSql, identityMembersCteBody } from '../entity-identity';
+import { approvalNoticeExclusionSql } from './sql-fragments';
 import { CONNECTOR_RECALL_NAMESPACES } from '../../identity/connector-identity-modules';
 import {
   IDENTITY_SCOPE_BY_NAMESPACE_METADATA_KEY,
@@ -116,7 +117,8 @@ export function entityLinkMatchSql(paramRef: string, alias = 'f', eventSource = 
 function directEntityLinkBranch(membersSql: string, orgSql: string, eventSource = 'events'): string {
   return `SELECT e2.id FROM ${eventSource} e2
     WHERE e2.entity_ids && ${membersSql}
-      AND e2.organization_id || '' = ${orgSql}`;
+      AND e2.organization_id || '' = ${orgSql}
+      AND ${approvalNoticeExclusionSql('e2')}`;
 }
 
 /**

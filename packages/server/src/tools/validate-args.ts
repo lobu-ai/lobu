@@ -382,12 +382,58 @@ const VALIDATED_BRAND = Symbol.for('lobu.validated-tool-handler');
 // module boundary; the SDK preflight marker itself remains module-private.
 const VALIDATE_ARGS = Symbol.for('lobu.validated-tool-args');
 
+const ARGS_SCHEMA = Symbol.for('lobu.validated-tool-schema');
+
 export type ArgsValidator = (args: unknown) => unknown;
 
 export function getArgsValidator(handler: unknown): ArgsValidator | undefined {
   return typeof handler === 'function'
     ? (handler as unknown as Record<symbol, ArgsValidator | undefined>)[VALIDATE_ARGS]
     : undefined;
+}
+
+export interface InputFields {
+  properties: Record<string, TSchema>;
+  required: readonly string[];
+}
+
+/** Which fields of a flat, every-action schema one action reads. */
+export interface ActionFields<Field extends string = string> {
+  required: readonly Field[];
+  optional: readonly Field[];
+}
+
+/**
+ * The fields a caller may pass to a validated handler, without the `action`
+ * discriminator. `action` selects a union schema's variant. A flat schema covers
+ * every action, so naming one there also needs that action's `fields`.
+ */
+export function getInputFields(
+  handler: unknown,
+  action?: string,
+  fields?: ActionFields
+): InputFields | undefined {
+  const schema =
+    typeof handler === 'function'
+      ? (handler as unknown as Record<symbol, TSchema | undefined>)[ARGS_SCHEMA]
+      : undefined;
+  if (!schema) return undefined;
+  const variant = unionVariants(schema)?.find((candidate) => actionOf(candidate) === action);
+  if (action !== undefined && !variant && !fields) return undefined;
+  const source = (variant ?? schema) as TSchema & Partial<InputFields>;
+  const names = fields
+    ? [...fields.required, ...fields.optional]
+    : advertisedArgNames(source).filter((name) => name !== 'action');
+  const required = fields?.required ?? source.required ?? [];
+  return {
+    properties: Object.fromEntries(
+      names.flatMap((name) => {
+        const property = source.properties?.[name];
+        return property ? [[name, property]] : [];
+      })
+    ),
+    required: required.filter((name) => names.includes(name)),
+  };
 }
 
 interface BrandedHandler {
@@ -423,6 +469,10 @@ export function withValidatedArgs<A, R extends unknown[], T>(
     handler(validate(args), ...rest);
   Object.defineProperty(wrapped, VALIDATE_ARGS, {
     value: validate,
+    enumerable: false,
+  });
+  Object.defineProperty(wrapped, ARGS_SCHEMA, {
+    value: schema,
     enumerable: false,
   });
   (wrapped as BrandedHandler)[VALIDATED_BRAND] = toolName;

@@ -13,13 +13,6 @@ export async function fillRedditComment(input, kit) {
     [...root.querySelectorAll(selector)].find(
       (element) => element.getAttribute(name) === value
     );
-  async function waitFor(read, ms) {
-    for (let waited = 0; ; waited += 100) {
-      const found = read();
-      if (found || waited >= ms) return found;
-      await sleep(100);
-    }
-  }
   // Each box names the post it belongs to, and a reply box the comment too.
   const composer = () =>
     [...document.querySelectorAll("comment-composer-host")].find(
@@ -27,47 +20,53 @@ export async function fillRedditComment(input, kit) {
         host.getAttribute("post-id") === postId &&
         host.getAttribute("parent-id") === commentId
     );
-  const openEditor = () => {
-    const editor = composer()?.querySelector(
-      'shreddit-composer [contenteditable="true"]'
-    );
-    return visible(editor) ? editor : null;
-  };
+  const openEditor = () =>
+    [
+      composer()?.querySelector('shreddit-composer [contenteditable="true"]'),
+      composer()
+        ?.querySelector("shreddit-simple-composer")
+        ?.shadowRoot?.querySelector("[contenteditable]"),
+    ].find(visible);
+  // Reddit's phone layout has a plain box around its editor, with the text in
+  // `value`.
+  const phoneBox = (editor) => editor.getRootNode().host;
   // One paragraph element per line; innerText would add layout breaks.
   const read = (editor) =>
+    phoneBox(editor)?.value ??
     [...editor.children].map((line) => line.textContent).join("\n");
 
-  let opener;
-  if (commentId) {
-    const comment = await waitFor(
-      () => byAttribute(document, "shreddit-comment", "thingid", commentId),
-      15000
-    );
-    if (!comment)
-      kit.fail("The comment to reply to is not on the page; it may be deleted");
-    opener = () =>
-      byAttribute(
-        comment,
-        "shreddit-comment-action-row",
-        "comment-id",
-        commentId
-      )?.querySelector('[slot="comment-reply"] button');
-  } else {
-    opener = () =>
-      composer()?.querySelector('[data-testid="trigger-button"]');
-  }
-  await waitFor(() => openEditor() || visible(opener()), 15000);
+  const comment = () =>
+    byAttribute(document, "shreddit-comment", "thingid", commentId);
+  const opener = () =>
+    commentId
+      ? byAttribute(
+          comment() ?? document.createElement("div"),
+          "shreddit-comment-action-row",
+          "comment-id",
+          commentId
+        )?.querySelector('[slot="comment-reply"] button')
+      : composer()?.querySelector('[data-testid="trigger-button"]');
+  // Reddit loads a comment's Reply button only while its tab is in front. All
+  // waits together stay well inside the browser's 80 seconds for this program.
+  await kit.waitFor(() => openEditor() || visible(opener()), 15000, 45000);
   let editor = openEditor();
   // Reddit ignores the control until it finishes loading, so try again.
   for (let attempt = 0; !editor && attempt < 3 && opener(); attempt++) {
-    // The thread's box opens on focus and ignores a click; Reply is a button.
+    // Reply is a button. The thread's box opens on a focus event, which Chrome
+    // withholds while the side panel has focus, so call the box's own focus().
     if (commentId) opener().click();
-    else opener().focus();
-    editor = await waitFor(openEditor, 4000);
+    else composer().focus();
+    editor = await kit.waitFor(openEditor, 4000);
   }
   if (!editor)
     kit.fail(
-      "The comment box is not available; the thread may be locked, or this account may not be able to comment here"
+      opener()
+        ? "The comment box did not open"
+        : document.hidden
+          ? "Reddit loads the comment box only while its tab is in front; recreate the draft and stay on the tab until it is filled"
+          : commentId && !comment()
+            ? "The comment to reply to is not on the page; it may be deleted"
+            : "There is no comment box; the thread may be locked, or this account may not be able to comment here"
     );
 
   // Reddit restores an unsent comment just after the box opens.
@@ -76,18 +75,10 @@ export async function fillRedditComment(input, kit) {
     if (read(editor) !== body)
       kit.fail("The comment box already has text in it; nothing was changed");
   } else {
-    // Pasting keeps line breaks, which typed insertion drops in this editor.
-    const clipboardData = new DataTransfer();
-    clipboardData.setData("text/plain", body);
-    editor.focus();
-    editor.dispatchEvent(
-      new ClipboardEvent("paste", {
-        clipboardData,
-        bubbles: true,
-        cancelable: true,
-      })
-    );
-    await waitFor(() => read(editor) === body, 3000);
+    // The phone box ignores a paste event, and keeps typed line breaks.
+    if (phoneBox(editor)) kit.insertDraftText(editor, body);
+    else kit.pasteDraftText(editor, body);
+    await kit.waitFor(() => read(editor) === body, 3000);
   }
   editor.scrollIntoView({ block: "center" });
   return { prepared: true, submitted: false, staged_text: read(editor) };

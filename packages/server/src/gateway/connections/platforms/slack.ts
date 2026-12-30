@@ -7,7 +7,6 @@
  */
 
 import { createLogger } from "@lobu/core";
-import { deleteSlackInstall } from "../../../lobu/stores/slack-installations.js";
 import { stripPlatformPrefix } from "../../channels/bound-channels.js";
 import type { IFileHandler } from "../../platform/file-handler.js";
 import { SlackInstructionProvider } from "../slack-instruction-provider.js";
@@ -195,10 +194,16 @@ function slackSenderIsSameTenant(connection: PlatformConnection, rawMessage: unk
 }
 
 export const slackPlatform: ChatPlatformDescriptor = {
-  revokeManagedConnection: (connection, deps, opts) => deleteSlackInstall(
-    deps.getAppInstallationStore(), deps.getSecretStore(), connection.id,
-    { skipConnectionTombstone: opts?.skipTombstone },
-  ),
+  revokeManagedConnection: async (connection, deps, opts) => {
+    // Call-time for the reason given at the ACL import above: the install store
+    // refreshes approval cards through the notification service, which reads
+    // this registry. A static import fails registry-import-order.test.ts.
+    const { deleteSlackInstall } = await import("../../../lobu/stores/slack-installations.js");
+    return deleteSlackInstall(
+      deps.getAppInstallationStore(), deps.getSecretStore(), connection.id,
+      { skipConnectionTombstone: opts?.skipTombstone },
+    );
+  },
   requiredConfigKeys: ["botToken", "signingSecret"],
 
   // Keep the SDK lazy-loaded per platform, with Slack-owned error normalization.

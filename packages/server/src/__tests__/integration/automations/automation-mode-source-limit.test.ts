@@ -29,6 +29,7 @@ import {
 	createTestEvent,
 	createTestOrganization,
 	createTestUser,
+	settledArrival,
 } from "../../setup/test-fixtures";
 import { TestApiClient } from "../../setup/test-mcp-client";
 
@@ -98,10 +99,9 @@ describe("automation-mode limit bounds every SQL-backed source", () => {
 				connection_id: connection.id,
 				feed_id: feedId,
 				content: `${label} row ${i}`,
-				// Distinct timestamps so keyset ordering is deterministic. Kept within
-				// seconds of now so the `since: 'today'` window can't lose rows across
-				// a midnight boundary.
+				// Distinct timestamps so keyset ordering is deterministic.
 				occurred_at: new Date(Date.now() - i * 1000),
+				created_at: settledArrival(),
 			});
 		}
 		return feedId;
@@ -122,7 +122,7 @@ describe("automation-mode limit bounds every SQL-backed source", () => {
 
 		const result = (await owner.knowledge.read({
 			automation_id: created.automation_id,
-			since: "today",
+			since: "yesterday",
 			until: "today",
 			limit: PAGE_LIMIT,
 		})) as {
@@ -184,7 +184,7 @@ describe("automation-mode limit bounds every SQL-backed source", () => {
 
 		const result = (await owner.knowledge.read({
 			automation_id: created.automation_id,
-			since: "today",
+			since: "yesterday",
 			until: "today",
 			limit: PAGE_LIMIT,
 		})) as {
@@ -216,7 +216,7 @@ describe("automation-mode limit bounds every SQL-backed source", () => {
 		const roomy = ROWS_PER_FEED + 1;
 		const result = (await owner.knowledge.read({
 			automation_id: created.automation_id,
-			since: "today",
+			since: "yesterday",
 			until: "today",
 			limit: roomy,
 		})) as {

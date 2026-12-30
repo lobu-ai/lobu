@@ -4,6 +4,7 @@
  */
 
 import { pgTextArray } from '../../db/client';
+import { approvalNoticeExclusionSql } from './sql-fragments';
 
 export function buildEntityTypesFilterClause(options: {
   entity_types?: string[];
@@ -23,7 +24,7 @@ export function buildEntityTypesFilterClause(options: {
       FROM entities e
       JOIN entity_types et ON et.id = e.entity_type_id
       WHERE e.organization_id = ${orgParam} AND et.slug = ANY(${typesParam})
-    )`;
+    ) AND ${approvalNoticeExclusionSql('f')}`;
 
   return {
     sql: ` AND ${predicate}`,

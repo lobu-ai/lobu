@@ -22,3 +22,19 @@ export function markShuttingDown(): void {
 export function isShuttingDown(): boolean {
   return shuttingDown;
 }
+
+/**
+ * Fires once, when the listener stops accepting connections: after the
+ * readiness drain, so a client whose event stream ends reconnects to a server
+ * that is still serving. A separate signal from `isShuttingDown`, which flips
+ * while this process may still be the one a reconnect would reach.
+ */
+const eventStreamsEnd = new AbortController();
+
+export function endEventStreams(): void {
+  eventStreamsEnd.abort();
+}
+
+export function eventStreamsEndSignal(): AbortSignal {
+  return eventStreamsEnd.signal;
+}

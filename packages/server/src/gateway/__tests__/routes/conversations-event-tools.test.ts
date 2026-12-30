@@ -92,6 +92,13 @@ describe("active-conversation event tools", () => {
       channelKey: "gchat:spaces/AAAA",
       conversationId: "gchat:spaces/AAAA:dm",
       threadId: "dm",
+      // No verified member behind this turn: only what the organization shares.
+      audience: {
+        userId: null,
+        agentId: "personal-agent",
+        automationId: null,
+        teamId: null,
+      },
     });
   });
 

@@ -4,8 +4,8 @@
  * buildAnalyzedByAutomationClause, buildProducedByAutomationClause.
  */
 
-import { compileConnectionFkVisibility } from '../../authz/connection-visibility';
-import { type EntityReadRestrictions, eventReadPolicySql } from '../../authz/entity-read-policy';
+import { compileConnectionFkVisibility, workspaceHistoryVisibilitySql } from '../../authz/connection-visibility';
+import { type EntityReadRestrictions, eventReadPolicySql, feedbackReadSql } from '../../authz/entity-read-policy';
 import { compileResourceVisibility } from '../../authz/resource-visibility';
 import type { AuthzScope } from '../../authz/scope';
 import { validateNumericId } from '../sql-validation';
@@ -15,8 +15,7 @@ import { validateNumericId } from '../sql-validation';
  * `tableAlias` (see {@link eventReadPolicySql}): an event linked to a record the
  * caller may not read is withheld. Humans resolve to no restrictions, which
  * compiles to nothing. `predicate(alias)` compiles the same check for another
- * events alias against the same bound parameter, for joins that read other
- * events (a result row's thread parent and root).
+ * events alias against the same bound parameter, for the thread walk.
  *
  * Every content read takes the restrictions as a required input, so a new read
  * path cannot skip them by omission; a missing value throws.
@@ -167,6 +166,8 @@ export function buildConnectionVisibilityClause(
     organizationId?: string;
     userId?: string | null;
     personalMemoryPrincipal?: string | null;
+    /** Below owner/admin: also apply {@link workspaceHistoryVisibilitySql}. */
+    excludeWorkspaceAudit?: boolean;
     baseParamIndex: number;
   },
   tableAlias: string = 'f'
@@ -188,8 +189,12 @@ export function buildConnectionVisibilityClause(
     options.baseParamIndex + conn.params.length,
     tableAlias,
   );
+  const history = options.excludeWorkspaceAudit
+    ? ` AND ${workspaceHistoryVisibilitySql(tableAlias, `$${options.baseParamIndex}::text`, `$${options.baseParamIndex + 1}::text`)}`
+    : '';
+  const feedback = feedbackReadSql(tableAlias, `$${options.baseParamIndex + 1}::text`);
   return {
-    sql: `${conn.sql} ${resource.sql}`,
+    sql: `${conn.sql} ${resource.sql}${history} AND ${feedback}`,
     params: [...conn.params, ...resource.params],
   };
 }

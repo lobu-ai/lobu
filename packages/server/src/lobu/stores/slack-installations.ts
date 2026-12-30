@@ -17,6 +17,7 @@ import {
   softDeleteChatConnectionProjection,
   upsertChatConnectionProjection,
 } from "./connections-projection.js";
+import { queueExpiredApprovalCardRefresh } from "../../notifications/service.js";
 import { orgContext } from "./org-context.js";
 import { lockLiveOrganization, WorkspaceDeletedError } from "../../workspace/deletion-state.js";
 
@@ -365,13 +366,13 @@ export async function upsertSlackInstallByTeam(
       updatedAt: slackRow.updatedAt,
     };
     const db = getDb();
-    await db.begin(async (tx: typeof db) => {
+    const expired = await db.begin(async (tx: typeof db) => {
       if (!(await lockLiveOrganization(tx, organizationId))) throw new WorkspaceDeletedError();
       // preserveAgentId: an install/reinstall (re)persists tokens + config but
       // carries NO agent-routing intent — the fallback `agent_id` is set by an
       // admin via manage_connections update. Without the flag, this upsert
       // would clobber the configured fallback to NULL on every reinstall.
-      await upsertChatConnectionProjection(
+      return upsertChatConnectionProjection(
         tx,
         (v) => db.json(v),
         projection,
@@ -380,6 +381,7 @@ export async function upsertSlackInstallByTeam(
         { preserveAgentId: true }
       );
     });
+    queueExpiredApprovalCardRefresh(expired);
 
     return slackRow;
   });
@@ -735,7 +737,9 @@ export async function deleteSlackInstall(
   // read-fallback only covers a MISS). Slug-scoped: slackinst- ids are unique.
   if (!opts?.skipConnectionTombstone) {
     const sql = getDb();
-    await sql.begin((tx) => softDeleteChatConnectionProjection(tx, orgId, id));
+    queueExpiredApprovalCardRefresh(
+      await sql.begin((tx) => softDeleteChatConnectionProjection(tx, orgId, id))
+    );
   }
   const purge = () =>
     deleteSecretsByPrefix(secretStore, `installations/${id}/`);

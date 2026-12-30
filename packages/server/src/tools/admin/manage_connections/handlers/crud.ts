@@ -57,6 +57,7 @@ import { feedWebhookDrivenSql } from "../../../../connectors/feed-health-semanti
 import {
   getAuthProfileById,
   getAuthProfileBySlug,
+  browserSessionIsUsable,
   getBrowserSessionReadiness,
 } from "../../../../utils/auth-profiles";
 import { DEVICE_ONLINE_WINDOW_SECONDS } from "../../../../utils/device-liveness";
@@ -98,6 +99,7 @@ import { ToolUserError, withFailureCode } from '../../../../utils/errors';
 import { CONNECT_TOKEN_EXPIRED_ERROR } from "../../../../utils/connect-tokens";
 import { OAUTH_ACCOUNT_BINDING_ERROR, oauthAccountOwnershipError } from '../../../../authz/oauth-account-ownership';
 import { compileConnectionRowVisibility } from "../../../../authz/connection-visibility";
+import { eventReadScopeFromToolContext, managedEventCountSqlLiteral } from "../../../../authz/event-read-scope";
 import { authzScopeFromToolContext } from "../../../../authz/scope";
 import { resolveUsernames } from "../../../../utils/resolve-usernames";
 import {
@@ -579,6 +581,10 @@ export async function handleGet(
 ): Promise<ManageConnectionsResult> {
   const sql = getDb();
   const { organizationId } = ctx;
+  const isAdmin = await resolveCallerIsAdmin(sql, ctx);
+  const countable = sql.unsafe(
+    managedEventCountSqlLiteral(await eventReadScopeFromToolContext(sql, ctx), "e", isAdmin)
+  );
 
   let query = sql`
     SELECT c.*,
@@ -608,7 +614,7 @@ export async function handleGet(
               AND NOT (dw.id IS NOT NULL AND dw.last_seen_at > now() - make_interval(secs => ${DEVICE_ONLINE_WINDOW_SECONDS}))
              THEN 'offline'
            END AS device_status,
-           (SELECT COUNT(*) FROM current_event_records e WHERE e.connection_id = c.id)::int AS event_count,
+           (SELECT COUNT(*) FROM current_event_records e WHERE e.connection_id = c.id ${countable})::int AS event_count,
            -- feed_count = TOTAL live feeds (drives the feeds rail, channels
            -- included). data_feed_count excludes streaming channels so the DATA
            -- facet stays off for a pure-chat connection (mirrors list).
@@ -646,7 +652,7 @@ export async function handleGet(
       AND c.deleted_at IS NULL
   `;
 
-  if (!(await resolveCallerIsAdmin(sql, ctx))) {
+  if (!isAdmin) {
     query = sql`${query} ${sql.unsafe(compileConnectionRowVisibility(authzScopeFromToolContext(ctx), "c"))}`;
   }
 
@@ -1438,6 +1444,7 @@ export async function handleCreate(
     summary: `Connection "${displayName}" created`,
     extra: { connector_key: args.connector_key, slug: inserted[0].slug },
     createdBy: ctx.userId ?? null,
+    hasStateChangeEvent: true,
   });
 
 
@@ -2152,11 +2159,23 @@ export async function handleUpdate(
         return { denial: withFailureCode({ error: 'You can only manage OAuth account profiles you created, on your own connections. Ask the account owner to reconnect.' }, "PERMISSION") };
       }
       if (authSelection.pendingLiveBrowser || nextAuthProfileId !== lockedRows[0].auth_profile_id) {
-        const retained = await tx`SELECT id FROM auth_profiles
+        const [retained] = await tx`SELECT connector_key, created_by, auth_data->>'account_id' AS account_id FROM auth_profiles
           WHERE id = ${lockedRows[0].auth_profile_id} AND organization_id = ${organizationId}
             AND profile_kind = 'browser_session' AND auth_data->>'mode' = 'live'`;
-        if (retained.length) {
-          return { denial: withFailureCode({ error: 'A live browser account cannot be replaced on an existing connection. Create a separate connection to preserve the original source identity.' }, "VALIDATION") };
+        // Another browser may take over the connection only when it is verified as
+        // signed in to the same account, so the connection's source identity,
+        // history and feeds still describe one login. The lock holds that
+        // verification until this write commits.
+        const [sameAccount] = retained?.account_id && nextAuthProfileId
+          ? await tx`SELECT id, auth_data FROM auth_profiles
+              WHERE id = ${nextAuthProfileId} AND organization_id = ${organizationId}
+                AND connector_key = ${retained.connector_key} AND created_by = ${retained.created_by}
+                AND profile_kind = 'browser_session' AND auth_data->>'mode' = 'live'
+                AND status = 'active' AND auth_data->>'account_id' = ${retained.account_id}
+              FOR UPDATE`
+          : [];
+        if (retained && !(sameAccount && browserSessionIsUsable(sameAccount.auth_data, retained.connector_key))) {
+          return { denial: withFailureCode({ error: 'A live browser account cannot be replaced on an existing connection, except by the same account verified in another browser. Create a separate connection to verify that browser and preserve the original source identity.' }, "VALIDATION") };
         }
       }
       if (hasAppAuthProfileArg && !callerIsAdmin && args.app_auth_profile_slug === null && lockedRows[0].app_auth_profile_id !== null) {
@@ -2602,8 +2621,25 @@ export async function handleDelete(
       connectionId: args.connection_id,
     });
 
-    await insertToolConfigChange(ctx, { resourceKind: "connection", resourceId: args.connection_id, op: "deleted", summary: `Connection '${tombstoned[0].display_name ?? tombstoned[0].slug ?? args.connection_id}' deleted`, before: beforeRows[0] as Record<string, unknown>, state: null }, tx);
-		return { tombstoned, expiredApprovalRunIds };
+    const affectedFeeds = await tx<{ entity_id: number | string | null }>`
+      SELECT DISTINCT unnest(entity_ids) AS entity_id
+      FROM feeds
+      WHERE connection_id = ${args.connection_id}
+        AND entity_ids IS NOT NULL
+        AND deleted_at IS NULL
+    `;
+    const entityIds = affectedFeeds
+      .map((row) => Number(row.entity_id))
+      .filter((value) => Number.isFinite(value));
+    const connectionFields = {
+      connection_id: args.connection_id,
+      connector_key: tombstoned[0].connector_key,
+      slug: tombstoned[0].slug,
+      display_name: tombstoned[0].display_name,
+    };
+
+    await insertToolConfigChange(ctx, { resourceKind: "connection", resourceId: args.connection_id, op: "deleted", summary: `Connection '${tombstoned[0].display_name ?? tombstoned[0].slug ?? args.connection_id}' deleted`, before: beforeRows[0] as Record<string, unknown>, state: null, entityIds, matchFields: connectionFields }, tx);
+		return { tombstoned, expiredApprovalRunIds, entityIds, connectionFields };
   });
   if (deleted === null) {
     return withFailureCode({ error: CONNECTION_ALREADY_DELETED_ERROR }, "NOT_FOUND");
@@ -2614,33 +2650,17 @@ export async function handleDelete(
 		deleted.expiredApprovalRunIds,
 	);
 	const conn = deleted.tombstoned[0];
-  const affectedFeeds = await sql`
-    SELECT DISTINCT unnest(entity_ids) AS entity_id
-    FROM feeds
-    WHERE connection_id = ${args.connection_id}
-      AND entity_ids IS NOT NULL
-      AND deleted_at IS NULL
-  `;
-  const entityIds = affectedFeeds
-    .map((row: { entity_id: number | string | null }) => Number(row.entity_id))
-    .filter((value) => Number.isFinite(value));
 	const connName =
 		conn.display_name || conn.connector_key || args.connection_id;
 	// Record change event in knowledge for audit trail
   recordChangeEvent({
-    entityIds: entityIds.map(Number),
+    entityIds: deleted.entityIds,
     organizationId,
     subject: 'connection',
     op: 'deleted',
     title: `Connection deleted: ${connName}`,
     content: `Connection "${connName}" (id: ${args.connection_id}, connector: ${conn.connector_key}) was deleted.`,
-    metadata: {
-			action: "connection_deleted",
-      connection_id: args.connection_id,
-      connector_key: conn.connector_key,
-      slug: conn.slug,
-      display_name: conn.display_name,
-    },
+    metadata: { action: "connection_deleted", ...deleted.connectionFields },
     createdBy: ctx.userId ?? null,
     clientId: eventClientId(ctx),
   });
@@ -2652,6 +2672,7 @@ export async function handleDelete(
     summary: `Connection "${connName}" deleted`,
     extra: { connector_key: conn.connector_key, slug: conn.slug },
     createdBy: ctx.userId ?? null,
+    hasStateChangeEvent: true,
   });
 
 

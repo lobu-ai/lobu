@@ -61,6 +61,7 @@ export interface Env {
   GOOGLE_CLIENT_SECRET?: string; // Google OAuth client secret
   APPLE_CLIENT_ID?: string; // Apple OAuth client ID
   APPLE_CLIENT_SECRET?: string; // Apple OAuth client secret
+  APPLE_APP_BUNDLE_ID?: string; // Lobu's iPhone app, whose Sign in with Apple tokens are accepted
 
   // Transactional email (Cloudflare Email Sending)
   CLOUDFLARE_EMAIL_ACCOUNT_ID?: string; // Cloudflare account ID that owns the sending domain

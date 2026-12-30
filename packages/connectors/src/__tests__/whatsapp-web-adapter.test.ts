@@ -262,15 +262,15 @@ describe("whatsAppWebAdapterProgram send_message", () => {
     expect(sent).toEqual([]);
   });
 
-  it("does not try a draft fallback after the account changes", async () => {
+  it("does not report a draft as saved after the account changes", async () => {
     let account = "15550000001@c.us";
     let calls = 0;
     const chat = { id: { _serialized: account } };
     const modules: Record<string, any> = {
       WAWebUserPrefsMeUser: { getMaybeMePnUser: () => account },
       WAWebCollections: { Chat: { _models: [chat] }, Msg: { _models: [] } },
-      WAWebChatDraftUtils: {
-        setDraft: async () => {
+      WAWebUpdateDraftMessageChatAction: {
+        updateDraftMessageChat: async () => {
           calls++;
           account = "15550000002@c.us";
           throw new Error("uncertain provider result");
@@ -291,6 +291,65 @@ describe("whatsAppWebAdapterProgram send_message", () => {
     });
     expect(result.ok).toBe(false);
     expect(calls).toBe(1);
+  });
+
+  function installDraftAdapter(updateDraftMessageChat?: unknown) {
+    const account = "15550000001@c.us";
+    const chat: Record<string, any> = { id: { _serialized: account } };
+    const modules: Record<string, any> = {
+      WAWebUserPrefsMeUser: { getMaybeMePnUser: () => account },
+      WAWebCollections: { Chat: { _models: [chat] }, Msg: { _models: [] } },
+      ...(updateDraftMessageChat
+        ? { WAWebUpdateDraftMessageChatAction: { updateDraftMessageChat } }
+        : {}),
+    };
+    const globals: Record<string, any> = {};
+    new Function(
+      "globalThis",
+      "window",
+      `${WHATSAPP_ADAPTER_INSTALL};`,
+    )(globals, { require: (name: string) => modules[name] });
+    const draft = () =>
+      globals.__owlettoWhatsAppAdapterV1.invoke({
+        op: "draft_message",
+        adapter_version: WHATSAPP_ADAPTER_VERSION,
+        account_id: account,
+        input: { chat_jid: account, text: "synthetic draft" },
+      });
+    return { chat, draft };
+  }
+
+  it("saves a draft on the chat through WhatsApp's own action", async () => {
+    // The live build takes the chat's id, not its model, and keeps the draft
+    // as `{ text, timestamp }` on `chat.draftMessage`.
+    const calls: unknown[][] = [];
+    const { chat, draft } = installDraftAdapter(
+      async (id: unknown, value: unknown) => {
+        calls.push([id, value]);
+        chat.draftMessage = value;
+      },
+    );
+    expect(await draft()).toMatchObject({
+      ok: true,
+      drafted: true,
+      sent: false,
+      draft: { text: "synthetic draft", timestamp: expect.any(Number) },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[0]).toBe(chat.id);
+  });
+
+  it("fails when WhatsApp does not keep the draft", async () => {
+    const { draft } = installDraftAdapter(async () => {});
+    expect(await draft()).toMatchObject({ ok: false });
+  });
+
+  it("refuses to draft in a build without the draft action", async () => {
+    const { draft } = installDraftAdapter();
+    expect(await draft()).toMatchObject({
+      ok: false,
+      error: { state: "capability_unavailable" },
+    });
   });
 
   it("returns the id WhatsApp assigned, not one read off the ack", async () => {
@@ -423,7 +482,7 @@ describe("whatsAppWebAdapterProgram send_message", () => {
 });
 
 describe("whatsAppWebAdapterProgram connection readiness", () => {
-  function install(socketModules: Record<string, unknown>) {
+  function install(socketModules: Record<string, unknown>, pathname = "/") {
     let now = 1_000;
     const modules: Record<string, unknown> = {
       WAWebCollections: { Chat: { _models: [{}] }, Msg: { _models: [] } },
@@ -438,12 +497,14 @@ describe("whatsAppWebAdapterProgram connection readiness", () => {
       "window",
       "document",
       "Date",
+      "location",
       `${WHATSAPP_ADAPTER_INSTALL};`,
     )(
       globals,
       { require: (name: string) => modules[name] ?? null },
       { querySelector: () => null },
       { now: () => now },
+      { origin: "https://web.whatsapp.com", pathname },
     );
     const invoke = (op = "probe") =>
       globals.__owlettoWhatsAppAdapterV1.invoke({
@@ -515,18 +576,55 @@ describe("whatsAppWebAdapterProgram connection readiness", () => {
       "window",
       "document",
       "Date",
+      "location",
       `return ${expression};`,
     )(
       globals,
       { require: (name: string) => modules[name] ?? null },
       { querySelector: () => (signedIn ? null : {}) },
       { now: () => now },
+      { origin: "https://web.whatsapp.com", pathname: "/" },
     );
     expect(await probe()).toEqual({ ready: false, state: "hydrating", reason: "stores_settling" });
     now += 501;
     expect(await probe()).toEqual({ ready: true, state: "ready" });
     signedIn = false;
     expect(await probe()).toEqual({ ready: false, state: "logged_out", reason: "qr_code_visible" });
+  });
+
+  // WhatsApp Web sends a signed-out visitor to /login/, a page that loads
+  // neither the message stores nor, until "Continue to WhatsApp Web" is
+  // pressed, a QR code.
+  it("reports the sign-in page as signed out before any QR code or store loads", async () => {
+    const page = install({ WAWebCollections: null }, "/login/");
+    expect(await page.settle()).toMatchObject({
+      ok: false,
+      error: { state: "logged_out", reason: "login_page" },
+    });
+  });
+
+  // On a phone the signed-out page loads the stores but shows no QR code.
+  it("reports an unpaired page without a QR code as signed out, but only once WhatsApp says so", async () => {
+    const signedOut = (state: string) =>
+      install({
+        WAWebUserPrefsMeUser: { getMaybeMePnUser: () => null },
+        WAWebSocketModel: { Socket: { state, stream: "DISCONNECTED" } },
+      }).settle();
+    expect(await signedOut("UNPAIRED")).toMatchObject({
+      ok: false,
+      error: { state: "logged_out", reason: "device_unpaired" },
+    });
+    expect(await signedOut("UNLAUNCHED")).toMatchObject({
+      ok: false,
+      error: { state: "hydrating", reason: "authenticated_self_identity_unavailable" },
+    });
+  });
+
+  it("keeps waiting for the stores on a page that is not the sign-in page", async () => {
+    expect(await install({ WAWebCollections: null }).settle()).toMatchObject({
+      ok: false,
+      error: { state: "hydrating", reason: "collections_unavailable" },
+    });
   });
 
   it("does not claim readiness when connection modules disappear", async () => {
@@ -595,6 +693,7 @@ describe("whatsAppWebAdapterProgram message actions", () => {
     onEdit?: (...args: unknown[]) => unknown;
     onReact?: (...args: unknown[]) => unknown;
   }) {
+    const chat = { promises: {} as Record<string, unknown> };
     const message: any = {
       attributes: {
         id: { fromMe: true, id: "3EB0ACT", _serialized: "true_x@c.us_3EB0ACT" },
@@ -623,9 +722,20 @@ describe("whatsAppWebAdapterProgram message actions", () => {
       // Mirrors the live build: `WAWebChatSendMessages` resolves first and is
       // the one carrying `sendRevokeMsgs`.
       WAWebChatSendMessages: {
-        sendRevokeMsgs: () => {
-          message.attributes.isRevoked = true;
+        // `sendRevokeMsgs(chat, { type, list }, clearMedia)`. It reads
+        // `chat.promises` before anything else, so a list there throws.
+        sendRevokeMsgs: (
+          target: typeof chat,
+          messages: { type: string; list: any[] },
+          clearMedia: boolean,
+        ) => {
+          if (target.promises.sendRevokeMsgs) return;
+          if (messages.type !== "message" || clearMedia !== true) return;
+          for (const item of messages.list) item.attributes.isRevoked = true;
         },
+      },
+      WAWebFrontendMsgGetters: {
+        getChat: (item: unknown) => (item === message ? chat : null),
       },
     };
     const globals: Record<string, any> = {};
@@ -726,6 +836,23 @@ describe("whatsAppWebAdapterProgram message actions", () => {
     });
     expect(result.ok).toBe(false);
     expect(result.error.reason).toContain("revokable");
+  });
+
+  it("revokes through the message's chat", async () => {
+    const { adapter, message } = install({
+      capability: { canSenderRevokeMsg: () => true },
+    });
+    const result = await adapter.invoke({
+      op: "revoke_message",
+      adapter_version: V,
+      input: { message_id: "3EB0ACT" },
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      revoked: true,
+      message_id: "3EB0ACT",
+    });
+    expect(message.attributes.isRevoked).toBe(true);
   });
 
   it("confirms a reaction through hasReaction when no list exists", async () => {

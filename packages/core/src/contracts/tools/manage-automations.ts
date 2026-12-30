@@ -805,7 +805,8 @@ export const ManageAutomationsSchema = Type.Object(
     ),
     set_as_current: Type.Optional(
       Type.Boolean({
-        description: "[create_version] Set as current version (default: true)",
+        description:
+          "[create_version] Set as current version (default: true). With false, sources and triggers are refused: they apply only when the version becomes current.",
       })
     ),
     reactions_guidance: Type.Optional(

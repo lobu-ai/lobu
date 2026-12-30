@@ -53,9 +53,9 @@ import {
   waitForTargetExit,
   waitForTargetExitAfterTermination,
 } from './automation-process.js';
-import type { ExecutorClient } from './client.js';
+import type { LaneClient } from './client.js';
 import { WorkerHttpError } from './client.js';
-import { isRetriableDeliveryFailure } from './terminal-delivery.js';
+import { completeAutomationOnce } from './terminal-delivery.js';
 import { log } from './log.js';
 import {
   attachedInteractiveSession,
@@ -111,7 +111,7 @@ export interface AutomationExecutorConfig {
 
 /** Liveness and cancellation control for a device Automation run. */
 function monitorDeviceAgentRun(
-  client: ExecutorClient,
+  client: LaneClient,
   runId: number,
   cfg: AutomationExecutorConfig,
   label: string,
@@ -190,10 +190,6 @@ export const DEFAULT_DEVICE_AGENT_TIMEOUT_MS = 600_000;
 /** Cap on the CLI-output tail folded into `runs.error_message`. */
 const DETAIL_TAIL_CHARS = 500;
 const LOCAL_MAX_ROUNDS = 8;
-/** Backoff doubles from 2s, so retries span ~1 min, outlasting a heartbeat
- *  interval and a brief gateway outage. */
-const EXIT_REPORT_DELIVERY_ATTEMPTS = 6;
-const EXIT_REPORT_RETRY_DELAY_MS = 2000;
 const TRANSCRIPT_DELIVERY_ATTEMPTS = 3;
 const TRANSCRIPT_RETRY_DELAY_MS = 250;
 const TERMINAL_HEARTBEAT_GRACE_MS = 15_000;
@@ -740,7 +736,7 @@ export interface AutomationRunIo {
  * post the exit report and honour the server's `resume` decision.
  */
 export async function executeAutomationRun(
-  client: ExecutorClient,
+  client: LaneClient,
   job: PollResponse,
   cfg: AutomationExecutorConfig
 ): Promise<{ itemsCollected: number; error?: string }> {
@@ -1057,52 +1053,41 @@ export async function dispatchAutomationResumeLoop(
   return { itemsCollected: 0, error: message };
 }
 
-/** Post one exit report, re-sending on retriable failures. */
+/** Post one exit report; null when no answer to it could be read. */
 export async function deliverExitReport(
-  client: ExecutorClient,
+  client: LaneClient,
   runId: number,
   result: ExecutorResult,
   finalizeAttempt: number
 ): Promise<CompleteAutomationResponse | null> {
-  for (let attempt = 0; attempt < EXIT_REPORT_DELIVERY_ATTEMPTS; attempt++) {
-    try {
-      return await client.completeAutomation(runId, {
-        worker_id: client.id,
-        output: result.output,
-        error: result.error ?? undefined,
-        duration_ms: result.durationMs,
-        exit_code: result.exitCode,
-        exit_signal: result.exitSignal,
-        exit_reason: result.exitReason,
-        error_code: result.errorCode,
-        finalize_attempt: finalizeAttempt,
-      });
-    } catch (err) {
-      const retriable = isRetriableDeliveryFailure(err);
-      log.debug(
-        `[executor] Automation run=${runId} exit report delivery failed ` +
-          `(try ${attempt + 1}/${EXIT_REPORT_DELIVERY_ATTEMPTS}, retriable=${retriable ? 'yes' : 'no'}): ` +
-          (err instanceof Error ? err.message : String(err))
-      );
-      if (!retriable) return null;
-      if (attempt + 1 < EXIT_REPORT_DELIVERY_ATTEMPTS) {
-        await sleep(EXIT_REPORT_RETRY_DELAY_MS * 2 ** attempt);
-      }
-    }
+  try {
+    return await completeAutomationOnce(client, runId, {
+      worker_id: client.id,
+      output: result.output,
+      error: result.error ?? undefined,
+      duration_ms: result.durationMs,
+      exit_code: result.exitCode,
+      exit_signal: result.exitSignal,
+      exit_reason: result.exitReason,
+      error_code: result.errorCode,
+      finalize_attempt: finalizeAttempt,
+    });
+  } catch (err) {
+    log.debug(`[executor] Automation run=${runId} exit report undelivered:`, err);
+    return null;
   }
-  return null;
 }
 
 /** Best-effort: tell the server this run failed locally so it does not sit
  * `running` forever. */
 async function completeAutomationWithError(
-  client: ExecutorClient,
+  client: LaneClient,
   runId: number,
   error: string,
   exitReason: WorkerExitReason
 ): Promise<void> {
   try {
-    await client.completeAutomation(runId, {
+    await completeAutomationOnce(client, runId, {
       worker_id: client.id,
       output: '',
       error,

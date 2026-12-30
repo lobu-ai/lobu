@@ -922,22 +922,18 @@ async function handleDeleteAuthProfile(
         AND app_auth_profile_id = ${existing.id}
     `;
 
-    const deletedRows = await tx`
-      DELETE FROM auth_profiles
-      WHERE organization_id = ${ctx.organizationId}
-        AND id = ${existing.id}
-      RETURNING id
-    `;
-    if (deletedRows.length > 0) {
-  await recordAuthProfileConfigChange(ctx, {
-    resourceId: args.auth_profile_slug,
-    op: 'deleted',
-    summary: `Auth profile '${existing.display_name ?? args.auth_profile_slug}' deleted`,
-    state: null,
-    before: serializeAuthProfile(lockRows[0] as typeof existing),
-  }, tx);
+    const locked = lockRows[0] as typeof existing;
+    const removed = await deleteAuthProfile(ctx.organizationId, locked.slug, tx);
+    if (removed) {
+      await recordAuthProfileConfigChange(ctx, {
+        resourceId: args.auth_profile_slug,
+        op: 'deleted',
+        summary: `Auth profile '${existing.display_name ?? args.auth_profile_slug}' deleted`,
+        state: null,
+        before: serializeAuthProfile(locked),
+      }, tx);
     }
-    return deletedRows.length > 0 ? deletedRows[0] : null;
+    return removed;
   });
   if (!deleted) {
     return { error: `Failed to delete auth profile '${args.auth_profile_slug}'` };

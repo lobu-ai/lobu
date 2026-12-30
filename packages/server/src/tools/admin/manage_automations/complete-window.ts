@@ -28,6 +28,7 @@ import { promoteAutomationEntityOutput } from '../../../utils/promote-keyed-enti
 import type { DeferredMutation } from '../../../authz/entity-mutation-gate';
 import { insertEvent } from '../../../utils/insert-event';
 import { isUniqueViolation } from '../../../utils/pg-errors';
+import { inheritEventAccess, loadRunSourceAccess } from '../../../authz/event-inheritance';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { validateStableKeyComponents } from '../../../utils/stable-keys';
 import { deriveAutomationExtractionSchema } from '../../../utils/automation-extraction-schema';
@@ -121,7 +122,10 @@ export async function handleCompleteWindow(
   captured?: true;
 }> {
   const sql = getDb();
-  const provenanceClientId = args.client_id ?? ctx.clientId ?? null;
+  // Provenance comes from the authenticated caller when there is one; a
+  // caller-supplied label is only a fallback for callers with no clientId and
+  // run_metadata.client_id must never smuggle an unverified client identity.
+  const provenanceClientId = ctx.clientId ?? args.client_id ?? null;
   const explicitProvenanceModel =
     typeof args.model === 'string' && args.model.trim() ? args.model : null;
   const provenanceMetadata: Record<string, unknown> =
@@ -135,6 +139,7 @@ export async function handleCompleteWindow(
   delete provenanceMetadata.preparation_sources;
   delete provenanceMetadata.preparation_task_run_id;
   delete provenanceMetadata.preparation_started_at;
+  delete provenanceMetadata.client_id;
   if (provenanceClientId) provenanceMetadata.client_id = provenanceClientId;
   // The run row is the identity; never duplicate its id inside run_metadata.
   delete provenanceMetadata.automation_run_id;
@@ -675,6 +680,10 @@ export async function handleCompleteWindow(
     // The content this window_token actually granted. Promotion (8.5) validates
     // agent-supplied content references against it.
     const validContentIds = new Set(batchContentIds);
+    // All declared event rows and the change set quote the same window.
+    const sourceAccess = Object.keys(outputs ?? {}).length
+      ? await loadRunSourceAccess(tx, automationOrgId, [...validContentIds], requiredSources.map(source => source.feed_id))
+      : undefined;
 
     // ============================================
     // STEP 8.5: Persist declared entity and event outputs atomically with the run.
@@ -730,6 +739,7 @@ export async function handleCompleteWindow(
           runId,
           boundEntityIds,
           validContentIds,
+          sourceAccess,
           occurredAt: producedAt,
           createdBy: automationCreatedBy,
         });
@@ -784,12 +794,17 @@ export async function handleCompleteWindow(
       const existingChangeSet = await findChangeSet();
       if (existingChangeSet.length === 0) {
         try {
+          // The digest quotes this event. Protect its stored copy as well.
+          const access = await inheritEventAccess(
+            tx, automationOrgId, entityChanges.map(c => c.entityId).filter(id => id > 0),
+            undefined, undefined, sourceAccess,
+          );
           const changeSet = await tx.savepoint((sp) =>
             insertEvent(
               {
                 // A denial can carry no entity (a refused CREATE never got an
                 // id), so the timeline links only the rows that exist.
-                entityIds: entityChanges.map((c) => c.entityId).filter((id) => id > 0),
+                ...access,
                 organizationId: automationOrgId,
                 originId: `run_${runId}_changeset`,
                 title: `Automation applied ${createdCount} new + ${updatedCount} updated${deniedSuffix}`,
@@ -801,6 +816,7 @@ export async function handleCompleteWindow(
                 automationId: Number(automationId),
                 automationVersionId: resolvedVersionId,
                 metadata: {
+                  ...access.metadata,
                   _lobu_idempotency_key: changeSetIdempotencyKey,
                   kind: 'automation_change_set',
                   automation_id: Number(automationId),

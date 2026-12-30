@@ -19,11 +19,13 @@ import { Dialect, ast, parse as parseSql } from '@polyglot-sql/sdk';
 import { type DbClient, pgTextArray } from '../db/client';
 import { asReadTimeout, boundedQuery, readQueryFailureMessage } from './bounded-read';
 import { QUERY_SQL_STATEMENT_TIMEOUT_MS } from './content-read-bounds';
+import { approvalNoticeExclusionSql } from './content-search/sql-fragments';
 import { ToolUserError } from './errors';
 import logger from './logger';
 import {
   compileConnectionFkVisibility,
   compileConnectionRowVisibility,
+  workspaceHistoryVisibilitySql,
 } from '../authz/connection-visibility';
 import { compileChannelMessagesVisibility } from '../authz/channel-messages-visibility';
 import { compileResourceVisibility } from '../authz/resource-visibility';
@@ -33,6 +35,7 @@ import {
   type EntityReadRestrictions,
   entityReadPolicySql,
   eventReadPolicySql,
+  feedbackReadSql,
   linkedEntitiesReadPolicySql,
 } from '../authz/entity-read-policy';
 import {
@@ -460,10 +463,8 @@ export function validateAndScopeQuery(
     userId?: string | null;
   personalMemoryPrincipal?: string | null;
     /**
-     * Exclude workspace-identity audit events (metadata.category='workspace')
-     * from the events and event_classifications CTEs. These rows record
-     * member/invitation lifecycle and are owner/admin-only; ordinary members
-     * running query_sql / client.query must not surface them.
+     * Set below owner/admin: hide the rows of `workspaceHistoryVisibilitySql`
+     * from the events and event_classifications CTEs.
      */
     excludeWorkspaceAudit?: boolean;
     /**
@@ -792,10 +793,9 @@ export function buildScopedQuery(
     ? 'public.events' : 'public.current_event_records';
   const eventReadPredicate = (alias: string): string => {
     let predicate = '';
-    // Workspace-identity audit rows are owner/admin-only; ordinary members
-    // running raw SQL must not surface them.
+    // Ordinary members running raw SQL must not surface owner/admin-only history.
     if (options?.excludeWorkspaceAudit) {
-      predicate += ` AND NOT (${alias}.metadata ? '_lobu_workspace_audit')`;
+      predicate += ` AND ${workspaceHistoryVisibilitySql(alias, orgP, bindPrincipal())}`;
     }
 
     // Entity scoping: filter events to the automation's entities
@@ -805,7 +805,7 @@ export function buildScopedQuery(
         params.push(id);
         return `$${idx}`;
       });
-      predicate += ` AND ${alias}.entity_ids && ARRAY[${placeholders.join(',')}]::bigint[]`;
+      predicate += ` AND ${alias}.entity_ids && ARRAY[${placeholders.join(',')}]::bigint[] AND ${approvalNoticeExclusionSql(alias)}`;
     }
 
     // Stable version at the exclusive window end. Later successors must not
@@ -838,6 +838,7 @@ export function buildScopedQuery(
     predicate += eventConnVisibility(alias);
     predicate += eventResourceVisibility(alias);
     predicate += readPolicy((target) => eventReadPolicySql(readRestrictions, alias, target));
+    predicate += ` AND ${feedbackReadSql(alias, bindPrincipal())}`;
 
     return predicate;
   };

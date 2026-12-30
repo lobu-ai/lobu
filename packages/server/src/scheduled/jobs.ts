@@ -68,7 +68,7 @@ import {
 import { runOperationAdmissionRetryTask } from '../tools/admin/manage_operations/handlers/approvals';
 import { embedBackfillCron, triggerEmbedBackfill } from './trigger-embed-backfill';
 import { logInstallTelemetryNotice, sendInstallPing } from '../telemetry/install-ping';
-import { runMemberClaimDriftCheck } from './member-claim-drift';
+import { runMemberClaimRepair } from './member-claim-drift';
 import { runReapStaleDeviceWorkers } from './reap-stale-device-workers';
 import { runReapExpiredPendingInstalls } from './reap-expired-pending-installs';
 import { sweepEndedOAuthTokens } from './sweep-ended-oauth-tokens';
@@ -413,15 +413,18 @@ function registerMaintenanceTasks(
     { cron: '*/15 * * * *' },
   );
 
-  // Read-only detector for members whose trusted $member claim is missing or
-  // blocked by another live claim. Cron dispatch is single-claimant per tick.
+  // Re-provisions members whose trusted $member claim was lost, and names the
+  // ones it must leave to a person. Cron dispatch is single-claimant per tick.
   scheduler.register(
     'member-claim-drift',
     async () => {
-      const result = await runMemberClaimDriftCheck();
-      if (result.missingClaim > 0 || result.poisonClaim > 0) {
+      const { repaired, unrepaired } = await runMemberClaimRepair();
+      if (repaired > 0) {
+        logger.info({ repaired }, '[task] member-claim-drift repaired $member claims');
+      }
+      if (unrepaired.length > 0) {
         logger.error(
-          { ...result },
+          { unrepaired },
           '[task] member-claim-drift found members without a resolvable $member claim',
         );
       }

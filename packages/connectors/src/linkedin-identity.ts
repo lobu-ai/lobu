@@ -13,9 +13,9 @@ import type { ConnectorIdentityModule } from "./connector-identity-module.js";
 /** Connector-owned identity namespaces (not SDK-global). */
 export const LINKEDIN_IDENTITY = {
 	/**
-	 * Canonical `/in/<vanity>` profile slug. It is mutable, so it remains an
-	 * equal-weight identity rather than a primary identity. It is recall-indexed
-	 * because the personalized feed exposes no immutable member id for authors.
+	 * Canonical `/in/<vanity>` profile slug. It is mutable and secondary to the
+	 * member ID when both are present. It is recall-indexed because the
+	 * personalized feed exposes no immutable member ID for authors.
 	 */
 	SLUG: "linkedin_slug",
 	/** Immutable member id from `urn:li:fsd_profile:<id>`. */

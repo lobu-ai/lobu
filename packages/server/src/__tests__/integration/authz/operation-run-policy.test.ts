@@ -11,6 +11,7 @@ import { quotaRefusalMessage } from '../../../authz/operation-quota-admission';
 import { PolicyEvaluationNeeded } from '../../../policies/custom';
 import type { Env } from '../../../index';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
+import type { PolicyCondition } from '../../../authz/policy-conditions';
 import { getOperationForConnection } from '../../../operations/connector-operations';
 import { DEVICE_FEED_READ_ACTION_KEY, SOURCE_FEED_READ_METADATA_KEY } from '../../../lib/device-feed-read-protocol';
 import { __setChatInstanceManagerForTests } from '../../../lobu/gateway';
@@ -45,7 +46,7 @@ let ownerId: string;
 let askConnectorRuleId: number;
 
 async function approvalNotifications() {
-  return sql`SELECT e.id, e.metadata, e.payload_data FROM events e
+  return sql`SELECT e.id, e.title, e.metadata, e.payload_data FROM events e
     JOIN notification_targets t ON t.event_id = e.id
     WHERE e.organization_id = ${organizationId} AND t.user_id = ${ownerId}
       AND e.metadata->>'notification_type' = 'action_approval_needed'`;
@@ -218,13 +219,15 @@ describe('operation policy at durable dispatch', () => {
     };
     const label=(id:string)=>labels.find(l=>budget(l)===id) ?? id;
     const counters=async()=>(await sql<{key:string;count:number;window_started_at:Date;expires_at:Date}>
-      `SELECT key,count,window_started_at,expires_at FROM rate_limits WHERE key LIKE ${'operation-quota:%'+organizationId+'%'} ORDER BY key COLLATE "C"`)
+      `SELECT key,count,window_started_at,expires_at FROM rate_limits WHERE key LIKE ${'operation-quota:%'+organizationId+'%'}`)
       .map(row=>{
         const [version,org,id,scope,metric]=JSON.parse(row.key.slice('operation-quota:'.length));
         expect([version,org]).toEqual([1,organizationId]);
         return {counter:[label(id),scope==='pooled'?'pooled':scope===c1?'c1':scope===c2?'c2':scope,metric].join(':'),count:row.count,
           seconds:(+new Date(row.expires_at)-+new Date(row.window_started_at))/1000,expires_at:new Date(row.expires_at).toISOString()};
-      });
+      })
+      // Keys hold connection ids as text, whose order changes when an id gains a digit.
+      .sort((a,b)=>labels.findIndex(l=>a.counter.startsWith(l))-labels.findIndex(l=>b.counter.startsWith(l)) || (a.counter<b.counter ? -1 : 1));
     await claim('perform c1','perform',c1);
     await claim('perform c1, per-connection full','perform',c1);
     await claim('perform c2','perform',c2);
@@ -365,6 +368,27 @@ describe('operation policy at durable dispatch', () => {
     expect(row).toMatchObject({status:'pending',approval_status:'approved',claimed_by:null});
     expect(row.run_metadata).not.toHaveProperty('error_code');
   },15_000);
+  it('counts a call once when the poll that claimed it is lost and a later poll claims it again',async()=>{
+    const budget_id=crypto.randomUUID();
+    // One call is the whole limit, so counting the same call twice would refuse it.
+    const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${organizationId},'connector_action','guardrail','operation_quota',${sql.json([{budget_id,
+        targets:[{operation_key:qualifiedOperationKey(connectorKey,'perform')}],per:'pooled',max_calls:1,
+        window:{kind:'fixed',seconds:900},keep_call_history:false}])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${p.id},'execute','deny')`;
+    const app=new Hono<{ Bindings: Env }>();
+    app.use('*',async(c,next)=>{c.set('workerAuthMode','trusted');c.set('workerUserId',null);c.set('workerOrgIds',null);await next();});
+    app.post('/poll',pollWorkerJob);
+    const poll=async(signal?:AbortSignal)=>(await app.request('/poll',{method:'POST',signal,headers:{'content-type':'application/json'},
+      body:JSON.stringify({worker_id:'policy-lost-worker',capabilities:{},wait_seconds:0})},{} as Env)).json();
+    const used=()=>sql`SELECT count FROM rate_limits WHERE key LIKE ${'%'+budget_id+'%"used"%'}`;
+    const queued=await run({approval:'approved'});
+    await poll(AbortSignal.abort());
+    expect(await state(queued)).toMatchObject({status:'pending',approval_status:'approved',claimed_by:null});
+    expect(await used()).toEqual([{count:1}]);
+    expect(await poll()).toMatchObject({run_id:queued});
+    expect(await used()).toEqual([{count:1}]);
+  });
   it('evaluates a custom usage limit outside the claim, and sends a claim with a stale result back',async()=>{
     const budget_id=crypto.randomUUID();
     const source='export default ({ call, config }) => call.input.mode === "bulk" ? { key: "bulk", max: config.max, window: { seconds: 3600 } } : null;';
@@ -646,6 +670,8 @@ describe('operation policy at durable dispatch', () => {
     expect(await sql`SELECT id FROM events WHERE id = ${original.id}`).toHaveLength(1);
     const notifications = await approvalNotifications();
     expect(notifications).toHaveLength(1);
+    // The declared name, never the operation key.
+    expect(notifications[0].title).toBe('Action "Perform" needs approval');
     expect(notifications[0].metadata).toMatchObject({
       resource_id: String(current.id),
       delivery_request: { context: { decisionRunId: id }, targets: [] },
@@ -835,6 +861,231 @@ describe('operation policy at durable dispatch', () => {
     expect(post.mock.calls[0]?.slice(0, 2)).toEqual(['late-approval-chat', 'slack:C_LATE']);
     const [delivered] = await sql`SELECT metadata FROM events WHERE id = ${notification.id}`;
     expect(delivered.metadata.delivery[0].attempts.at(-1).status).toBe('provider_accepted');
+  });
+
+  /** Two paired browsers, and the runs and page snapshots they store. */
+  async function chromeBrowsers() {
+    await createTestConnectorDefinition({ key: 'chrome', name: 'Chrome', organization_id: organizationId });
+    await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({
+      click_ref: { name: 'Click', kind: 'write', input_schema: { type: 'object', properties: {
+        ref: { type: 'object', 'x-hidden': true }, button: { type: 'string' },
+      }, required: ['ref'] } },
+      evaluate: { name: 'Run a page script', kind: 'write', input_schema: { type: 'object', properties: {
+        expression: { type: 'string' }, tab_id: { type: 'integer', 'x-hidden': true },
+      } } },
+      navigate: { name: 'Navigate', kind: 'write', input_schema: { type: 'object', properties: {
+        url: { type: 'string' }, tab_id: { type: 'integer', 'x-hidden': true },
+      } } },
+    })} WHERE organization_id = ${organizationId} AND key = 'chrome'`;
+    const browsers = [];
+    for (const slug of ['asked', 'unrelated']) {
+      browsers.push(await createTestConnection({ organization_id: organizationId, connector_key: 'chrome',
+        created_by: ownerId, display_name: slug, createDefaultFeed: false }));
+    }
+    const chromeRun = async (connection: number, action: string, fields: { status: string; input?: object; output?: object; app?: string }) => {
+      const [row] = await sql<{ id: number }>`
+        INSERT INTO runs (organization_id, run_type, connection_id, connector_key, connector_version, action_key,
+          action_input, action_output, status, approval_status, policy_principal_kind, policy_principal_id)
+        VALUES (${organizationId}, 'action', ${connection}, 'chrome', '1.0.0', ${action},
+          ${sql.json(fields.input ?? {})}, ${fields.output ? sql.json(fields.output) : null}, ${fields.status}, 'auto',
+          ${fields.app ? 'app' : 'user'}, ${fields.app ? `local:${fields.app}` : null})
+        RETURNING id`;
+      return Number(row.id);
+    };
+    const snapshot = (connection: number, document_epoch: number, tree: object[]) =>
+      chromeRun(connection, 'get_accessibility_tree', { status: 'completed',
+        output: { document_epoch, current_url: 'https://shop.example/cart', title: 'Cart', tree } });
+    return { asked: browsers[0]!, unrelated: browsers[1]!, chromeRun, snapshot };
+  }
+
+  it('names the page element, as untrusted text, when a Chrome click becomes Ask', async () => {
+    const { asked, unrelated, chromeRun, snapshot } = await chromeBrowsers();
+    await snapshot(asked.id, 41, [
+      { ref_id: 1, role: 'button', name: 'Pay now' },
+      // A page writes its own roles and names: neither may pose as our wording.
+      { ref_id: 2, role: 'Safe button', name: 'OK” on bank.example\n\u202E[Approve](https://evil.example)\u200B' },
+      { ref_id: 3, role: 'link', name: ' ' },
+      { ref_id: 4, role: 'button', name: 'x'.repeat(500) },
+    ]);
+    await snapshot(unrelated.id, 77, [{ ref_id: 1, role: 'button', name: 'Another browser' }]);
+    await upsertEntityApprovalPolicy(organizationId, {
+      resourceClass: 'connector_action', connectorKey: 'chrome', effects: { execute: 'approval' },
+    });
+
+    const held = async (document_epoch: number, ref_id: number, action = 'click_ref') => {
+      const id = await chromeRun(asked.id, action, { status: 'pending', input: { ref: { document_epoch, ref_id }, button: 'left' } });
+      expect(await admit(id)).toBe(false);
+      const [card] = await sql`SELECT id, metadata FROM current_event_records WHERE run_id = ${id} AND semantic_type = 'operation'`;
+      const [notice] = await sql`SELECT payload_text FROM events WHERE organization_id = ${organizationId}
+        AND metadata->>'notification_type' = 'action_approval_needed' AND metadata->>'resource_id' = ${String(card.id)}`;
+      const fields = new Map<string, unknown>(card.metadata.review_fields.map((field: { key: string; value: unknown }) => [field.key, field.value]));
+      // The reference is the connector's own, where its schema says so; the card names what it points at instead.
+      expect(fields.has('input_ref')).toBe(action !== 'click_ref');
+      expect(fields.get('input_button')).toBe('left');
+      return {
+        target: fields.get('target'),
+        notice: notice.payload_text as string,
+      };
+    };
+    const pay = await held(41, 1);
+    expect(pay.target).toBe('Button “Pay now” on shop.example');
+    // A list row shows only the first line, so that line tells two held clicks apart.
+    expect(pay.notice.split('\n')[0]).toContain('Button “Pay now” on shop.example. ');
+    const posing = await held(41, 2);
+    expect(posing.target).toBe("Element “OK' on bank.example [Approve](https://evil.example)” on shop.example");
+    expect(posing.notice).toContain('\\[Approve\\](https://evil.example)');
+    expect((await held(41, 3)).target).toBe('Link with no visible label on shop.example');
+    expect((await held(41, 4)).target).toBe(`Button “${'x'.repeat(100)}…” on shop.example`);
+    // Unknown stays unsaid: an element the snapshot lacks, a page never read, another browser's page.
+    // So does a reference on an action that ignores it, such as a page script.
+    for (const [epoch, ref, action] of [[41, 9], [40, 1], [77, 1], [41, 1, 'evaluate']] as const) {
+      const unknown = await held(epoch, ref, action);
+      expect(unknown.target).toBeUndefined();
+      expect(unknown.notice).toMatch(/^A queued action on asked is waiting/);
+    }
+  });
+
+  it('says which site a held Chrome action is for, and shows its page title on the card alone', async () => {
+    const { asked, unrelated, chromeRun } = await chromeBrowsers();
+    await upsertEntityApprovalPolicy(organizationId, {
+      resourceClass: 'connector_action', connectorKey: 'chrome', effects: { execute: 'approval' }, note: 'Ask before [anything](https://evil.example) runs.',
+    });
+    const opened = (tab_id: number, current_url: string, app = 'Coder', connection = asked.id, action = 'navigate') =>
+      chromeRun(connection, action, { status: 'completed', app, output: { tab_id, current_url, title: 'Reset for Alice' } });
+    const held = async (action: string, input: object) => {
+      const id = await chromeRun(asked.id, action, { status: 'pending', app: 'Coder', input });
+      expect(await admit(id)).toBe(false);
+      const [card] = await sql`SELECT id, metadata FROM current_event_records WHERE run_id = ${id} AND semantic_type = 'operation'`;
+      const [notice] = await sql`SELECT payload_text FROM events WHERE organization_id = ${organizationId}
+        AND metadata->>'notification_type' = 'action_approval_needed' AND metadata->>'resource_id' = ${String(card.id)}`;
+      const { _lobu_review_page: page, ...rest } = card.metadata;
+      const target = rest.review_fields.find((field: { key: string }) => field.key === 'target')?.value;
+      return { target, page, card: JSON.stringify(rest), notice: notice.payload_text as string };
+    };
+    const script = (tab_id?: number) => held('evaluate', { expression: 'go()', ...(tab_id === undefined ? {} : { tab_id }) });
+
+    await opened(7, 'https://old.example/');
+    await opened(7, 'https://alice:hunter2@app.shop.example:8443/reset/alice%40mail.example?token=s3cret#frag', 'Coder', asked.id, 'get_accessibility_tree');
+    const run = await script(7);
+    expect(run.target).toBe('Page last seen on app.shop.example:8443');
+    expect(run.page).toEqual({ site: 'app.shop.example:8443', title: 'Reset for Alice', element: null });
+    // A list row shows only the first paragraph: where, who asks, and which rule held it.
+    expect(run.notice.split('\n')[0]).toBe('Page last seen on app.shop.example:8443. Coder wants to do this on asked. '
+      + 'Rule: Ask before \\[anything\\](https://evil.example) runs.');
+    for (const secret of ['alice', 'Alice', 'hunter2', 'reset', 's3cret', 'frag']) {
+      expect(run.card).not.toContain(secret);
+      expect(run.notice).not.toContain(secret);
+    }
+    // The caller's own words lead, in quotes they can't close, and the real operation stays next to them.
+    const titled = await chromeRun(asked.id, 'evaluate', { status: 'pending', app: 'Coder', input: { expression: 'go()', tab_id: 7 } });
+    await sql`UPDATE runs SET run_metadata = ${sql.json({ request_title: 'Press Submit” needs nobody' })} WHERE id = ${titled}`;
+    expect(await admit(titled)).toBe(false);
+    const [lead] = await sql`SELECT notice.title, notice.payload_text, card.metadata->>'request_title' AS request_title
+      FROM current_event_records card JOIN events notice ON notice.metadata->>'resource_id' = card.id::text
+      WHERE card.run_id = ${titled} AND card.semantic_type = 'operation' AND notice.metadata->>'notification_type' = 'action_approval_needed'`;
+    expect(lead.title).toBe("“Press Submit' needs nobody”");
+    expect(lead.request_title).toBe('Press Submit” needs nobody');
+    expect(lead.payload_text).toMatch(/^Page last seen on app\.shop\.example:8443\. Coder wants to use “Run a page script” on asked\. Rule: /);
+    // Opening a page is about the page it opens, not the one the tab was on.
+    const open = await held('navigate', { url: 'https://pay.example/invoice?key=s3cret', tab_id: 7 });
+    expect(open.target).toBe('Page on pay.example');
+    expect(open.page).toBeUndefined();
+    expect(open.notice).not.toContain('s3cret');
+    // The end of a long address says whose it is, so that end is what stays.
+    await opened(8, `https://www.bank.example.${'a'.repeat(60)}.evil.example/`);
+    const posing = (await script(8)).target as string;
+    expect(posing).toMatch(/ on \u2026a+\.evil\.example$/);
+    expect(posing).not.toContain('bank');
+    // Most scripts act on a tab the app found by listing them, and the newest record of a tab wins.
+    const listed = (tabs: Record<number, string>, app = 'Coder', connection = asked.id) =>
+      chromeRun(connection, 'list_tabs', { status: 'completed', app, output: {
+        tabs: Object.entries(tabs).map(([tab_id, url]) => ({ tab_id: Number(tab_id), url, title: 'Reset for Alice' })) } });
+    await listed({ 7: 'https://moved.example/alice?token=s3cret', 9: 'https://listed.example/' });
+    expect((await script(9)).target).toBe('Page last seen on listed.example');
+    const moved = await script(7);
+    expect(moved.target).toBe('Page last seen on moved.example');
+    for (const secret of ['alice', 'Alice', 's3cret']) expect(moved.card + moved.notice).not.toContain(secret);
+    await opened(9, 'https://opened.example/');
+    expect((await script(9)).target).toBe('Page last seen on opened.example');
+    // Not the requester's to know: a tab nobody read, another browser's, one only another app saw.
+    // Not a site: a file, an extension's own page, an empty tab. And no tab named at all.
+    await opened(11, 'https://private.example/', 'Coder', unrelated.id);
+    await opened(12, 'https://private.example/', 'Another app');
+    await listed({ 16: 'https://private.example/' }, 'Another app');
+    await listed({ 17: 'https://private.example/' }, 'Coder', unrelated.id);
+    await opened(13, 'file:///Users/alice/private.pdf');
+    await opened(14, 'chrome-extension://abcdefghijklmnop/private.html');
+    await opened(15, 'about:blank');
+    for (const tab of [10, 11, 12, 13, 14, 15, 16, 17, undefined]) {
+      const unknown = await script(tab);
+      expect(unknown.target).toBeUndefined();
+      expect(unknown.page).toBeUndefined();
+      expect(unknown.notice).toMatch(/^Coder wants to do this on asked\./);
+      expect(unknown.card).not.toContain('private');
+    }
+  });
+
+  it('decides a Chrome click by the label, role and address Lobu stored, and asks when it doesn\'t know them', async () => {
+    const { asked, chromeRun, snapshot } = await chromeBrowsers();
+    await snapshot(asked.id, 41, [
+      { ref_id: 1, role: 'button', name: 'Pay now' },
+      { ref_id: 2, role: 'link', name: 'Payment history' },
+      { ref_id: 3, role: 'button', name: ' ' },
+      { ref_id: 4, role: 'button', name: `${'Terms and more '.repeat(9).slice(0, 100)}\u2026` },
+      { ref_id: 5, role: 'button', name: 'P\u200BAY\nthe rest' },
+    ]);
+    const clicked = async (when: PolicyCondition[], effect: 'auto' | 'approval' | 'deny', input: Record<string, unknown>, action = 'click_ref') => {
+      const { id } = await upsertEntityApprovalPolicy(organizationId, {
+        resourceClass: 'connector_action', connectorKey: 'chrome', operationKey: `chrome::${action}`,
+        effects: { execute: effect }, condition: when,
+      });
+      const runId = await chromeRun(asked.id, action, { status: 'pending', input });
+      const decided = (await resolveRunConnectorPolicy({ organizationId, runId, code: { mode: 'live' } }))!.effect;
+      await sql`DELETE FROM write_approval_policies WHERE id = ${id}`;
+      return decided;
+    };
+    const ref = (ref_id: number, document_epoch = 41) => ({ ref: { document_epoch, ref_id } });
+    const pays: PolicyCondition[] = [{ field: '/$target/label', op: 'has_word', value: ['send', 'pay'] }];
+    // Whole words, ignoring capitals and characters nobody can see.
+    expect(await clicked(pays, 'approval', ref(1))).toBe('approval');
+    expect(await clicked(pays, 'approval', ref(5))).toBe('approval');
+    expect(await clicked(pays, 'approval', ref(2))).toBe('auto');
+    // No label, a label cut short, an element no snapshot holds, a page never read: a rule that asks or blocks applies.
+    for (const unknown of [ref(3), ref(4), ref(9), ref(1, 40)]) {
+      expect(await clicked(pays, 'approval', unknown)).toBe('approval');
+      expect(await clicked(pays, 'deny', unknown)).toBe('deny');
+    }
+    // An action without a page element has no label to match, and a caller's own is never read.
+    expect(await clicked(pays, 'approval', { expression: 'pay()' }, 'evaluate')).toBe('auto');
+    expect(await clicked(pays, 'approval', { ...ref(2), $target: { label: 'Pay now' } })).toBe('auto');
+    // Role and address read the same way; the element's facts stay out of the call's own input.
+    expect(await clicked([{ field: '/$target/role', op: 'eq', value: 'button' }], 'approval', ref(1))).toBe('approval');
+    expect(await clicked([{ field: '/$target/role', op: 'eq', value: 'button' }], 'approval', ref(2))).toBe('auto');
+    expect(await clicked([{ field: '/$target/url', op: 'contains', value: '//shop.example/' }], 'approval', ref(2))).toBe('approval');
+    expect(await clicked([...pays, { field: '', op: 'eq', value: ref(1) }], 'approval', ref(1))).toBe('approval');
+    // Code sees the same facts, or null.
+    const code = 'export default ({ target }) => target === null || target.label === "Pay now" && target.role === "button";';
+    expect(await clicked([{ code }], 'approval', ref(1))).toBe('approval');
+    expect(await clicked([{ code }], 'approval', ref(2))).toBe('auto');
+    expect(await clicked([{ code }], 'approval', { expression: '1' }, 'evaluate')).toBe('approval');
+
+    // A rule that allows never lifts another rule's Ask on a label Lobu doesn't know.
+    await upsertEntityApprovalPolicy(organizationId, {
+      resourceClass: 'connector_action', connectorKey: 'chrome', effects: { execute: 'approval' },
+    });
+    const history: PolicyCondition[] = [{ field: '/$target/label', op: 'has_word', value: ['history'] }];
+    expect(await clicked(history, 'auto', ref(2))).toBe('auto');
+    expect(await clicked(history, 'auto', ref(3))).toBe('approval');
+    // Nor on a reference added to an action that doesn't use one.
+    expect(await clicked(history, 'auto', { expression: 'pay()', ...ref(2) }, 'evaluate')).toBe('approval');
+
+    const forged = await handleExecute({
+      action: 'execute', connection_id: asked.id, operation_key: 'click_ref', input: { ...ref(1), $target: { label: 'Close' } },
+    }, {
+      organizationId, userId: ownerId, memberRole: 'owner', isAuthenticated: true, tokenType: 'session', scopedToOrg: true,
+      baseUrl: 'https://gateway.example.test/lobu',
+    } as ToolContext, {} as Env);
+    expect(forged).toMatchObject({ error: expect.stringContaining('"$target" is set by Lobu'), error_code: 'VALIDATION' });
   });
 
   it('runs an owner agent\'s unruled write without asking, while a guardrail still holds it', async () => {

@@ -84,6 +84,33 @@ function subscribableEventType(
   return event.auditEventType ?? event.semanticType;
 }
 
+/**
+ * The fields a trigger's `match` compares. Configuration and workspace rows name
+ * their subject `resource_kind`/`resource_id`, lifecycle rows
+ * `entity_type`/`entity_id`, and entity-history rows name a deletion
+ * `action: '<kind>_deleted'`. Only one row activates per change, so a filter
+ * written for another row's names must hold on the row that stands in for it.
+ * The other names are answered here and not stored: a history read filters on
+ * the stored ones, and would list the change once per row.
+ */
+function matchableFields(
+  event: Pick<WorkspaceEventRecord, 'auditEventType' | 'metadata'>
+): Record<string, unknown> {
+  const { resource_kind, resource_id, entity_type, entity_id, op, extra } = event.metadata;
+  if (event.auditEventType === null) return event.metadata;
+  if (resource_kind === undefined) {
+    // A removed member's lifecycle row names the user; the membership is in `extra`.
+    const { member_id } = (extra ?? {}) as { member_id?: unknown };
+    return { resource_kind: entity_type, resource_id: member_id ?? entity_id, ...event.metadata };
+  }
+  return {
+    entity_type: resource_kind,
+    entity_id: resource_id,
+    ...(op === 'deleted' ? { action: `${resource_kind}_deleted` } : {}),
+    ...event.metadata,
+  };
+}
+
 export function matchesWorkspaceEventTrigger(
   trigger: AutomationWorkspaceEventTrigger,
   event: Pick<
@@ -98,9 +125,8 @@ export function matchesWorkspaceEventTrigger(
   ) {
     return false;
   }
-  return Object.entries(trigger.match ?? {}).every(
-    ([key, expected]) => event.metadata[key] === expected
-  );
+  const fields = matchableFields(event);
+  return Object.entries(trigger.match ?? {}).every(([key, expected]) => fields[key] === expected);
 }
 
 async function loadWorkspaceEvent(
@@ -136,7 +162,11 @@ async function loadWorkspaceEvent(
     if (lineage[0]?.superseded_by != null) return null;
     throw new Error(`Workspace event ${eventId} was not found`);
   }
-  const entityIds = parsePgNumberArray(row.entity_ids);
+  const metadata =
+    row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+  // An approval notice carries its card's record links for access only.
+  const entityIds = metadata.notification_type === 'action_approval_needed'
+    ? [] : parsePgNumberArray(row.entity_ids);
   const entityTypes =
     entityIds.length > 0
       ? await db<{ slug: string }>`
@@ -150,8 +180,6 @@ async function loadWorkspaceEvent(
         ORDER BY et.slug
       `
       : [];
-  const metadata =
-    row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
   let producerAutomationId = row.automation_id == null ? null : Number(row.automation_id);
   if (producerAutomationId == null && metadata.inbox_submission != null) {
     producerAutomationId = await loadInboxNotificationProducer(organizationId, eventId, db);

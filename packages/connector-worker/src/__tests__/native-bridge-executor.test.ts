@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { executeNativeBridgeRun } from '../daemon/native-bridge/executor';
 
+// The production delivery budget compressed: the same six attempts, 1ms apart.
+const FAST = { deadlineMs: 1_200, backoffMs: 1 };
+
 const item = (id: string) => ({
   id,
   payload_text: id,
@@ -123,14 +126,14 @@ describe('native bridge run forwarding', () => {
       run_type: 'action',
       action_key: 'open',
       action_input: {},
-    } as never);
+    } as never, undefined, FAST);
 
-    // The execution succeeded; its success terminal was selected but both
-    // delivery attempts failed. The outcome is immutable: no failed payload
+    // The execution succeeded; its success terminal was selected but every
+    // delivery attempt failed. The outcome is immutable: no failed payload
     // may be emitted (that would finalize an executed action as failed, drop
     // its output, and encourage duplicate execution).
     expect(result.error).toBeDefined();
-    expect(client.calls.completeAction).toHaveLength(2);
+    expect(client.calls.completeAction).toHaveLength(6);
     for (const call of client.calls.completeAction) {
       expect(call).toEqual(expect.objectContaining({ run_id: 10, status: 'success' }));
       expect(call).not.toHaveProperty('error_message');
@@ -157,7 +160,7 @@ describe('native bridge run forwarding', () => {
       run_type: 'action',
       action_key: 'open',
       action_input: {},
-    } as never);
+    } as never, undefined, FAST);
 
     expect(result).toEqual({ itemsCollected: 0 });
     expect(completionAttempts).toBe(2);
@@ -226,7 +229,7 @@ describe('native bridge run forwarding', () => {
       run_id: 13,
       run_type: 'sync',
       connector_key: 'apple.files',
-    } as never);
+    } as never, undefined, FAST);
 
     expect(result.error).toBe('bridge exploded');
     expect(completionAttempts).toBe(2);
@@ -255,7 +258,7 @@ describe('native bridge run forwarding', () => {
       run_id: 14,
       run_type: 'auth',
       connector_key: 'apple.files',
-    } as never);
+    } as never, undefined, FAST);
 
     expect(result.error).toBe('app EOF');
     expect(completionAttempts).toBe(2);

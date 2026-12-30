@@ -316,6 +316,13 @@ describe('operational trail > public-read exclusion', () => {
         },
       })
     ).id;
+    const feedConnection = await createTestConnection({
+      organization_id: org.id, connector_key: 'warehouse', createDefaultFeed: false,
+    });
+    const [pausedFeed] = await sql<{ id: number }[]>`
+      INSERT INTO feeds (organization_id, connection_id, feed_key, status)
+      VALUES (${org.id}, ${feedConnection.id}, 'listings', 'paused') RETURNING id
+    `;
     const feedAutoPauseId = (
       await createTestEvent({
         organization_id: org.id,
@@ -323,7 +330,7 @@ describe('operational trail > public-read exclusion', () => {
         content: 'warehouse listings feed auto-paused',
         semantic_type: 'change',
         origin_type: 'feed_updated',
-        metadata: { category: 'lifecycle', entity_type: 'feed', op: 'updated' },
+        metadata: { category: 'lifecycle', entity_type: 'feed', op: 'updated', entity_id: String(pausedFeed.id) },
       })
     ).id;
     trailIds.push(deploymentReceiptId, unstampedEditId);
@@ -494,7 +501,7 @@ describe('operational trail > public-read exclusion', () => {
     }
   });
 
-  it('applies the boundary to connected parent and root context in list and search SQL', async () => {
+  it('applies the boundary to connected parent and root context in list and search reads', async () => {
     await createTestConnectorDefinition({ key: 'context-test', name: 'Context test' });
     const connection = await createTestConnection({
       organization_id: org.id,
@@ -525,33 +532,26 @@ describe('operational trail > public-read exclusion', () => {
     await sql`UPDATE events SET origin_parent_id = ${root.origin_id} WHERE id = ${reply.id}`;
     await sql`UPDATE events SET origin_parent_id = ${reply.origin_id} WHERE id = ${descendant.id}`;
 
-    for (const query of [null, 'threadcontext']) {
-      const options = {
-        read_restrictions: [],
-        organization_id: org.id,
-        connection_ids: [connection.id],
-        semantic_type: 'note',
-        sort_by: 'date' as const,
-        sort_order: 'desc' as const,
-        limit: 100,
-      };
-      const member = await searchContentByText(query, options);
+    for (const query of [undefined, 'threadcontext']) {
+      const read = (ctx: ToolContext, limit = 100) =>
+        getContent({
+          query,
+          connection_ids: [connection.id],
+          semantic_type: 'note',
+          sort_by: 'date',
+          sort_order: 'desc',
+          limit,
+        } as never, {} as Env, ctx);
+      const member = await read(memberCtx());
       expect(member.content.find((item) => item.id === reply.id)!.parent_context).toMatchObject({
         title: 'Threadcontext private change',
         text_content: 'Threadcontext private edited value',
       });
-      const outside = await searchContentByText(query, {
-        ...options,
-        exclude_operational_trail: true,
-      });
+      const outside = await read(anonymousCtx());
       expect(outside.content.find((item) => item.id === reply.id)!.parent_context).toBeNull();
       expect(outside.content.find((item) => item.id === descendant.id)!.root_context).toBeNull();
       expect(JSON.stringify(outside.content)).not.toContain('Threadcontext private');
-      const page = await searchContentByText(query, {
-        ...options,
-        exclude_operational_trail: true,
-        limit: 1,
-      });
+      const page = await read(anonymousCtx(), 1);
       expect(page.content[0].id).toBe(descendant.id);
       expect(page.content[0].parent_context).toMatchObject({ title: 'Threadcontext public reply' });
       expect(page.content[0].root_context).toMatchObject({ title: 'Threadcontext public reply' });

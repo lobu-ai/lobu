@@ -5,7 +5,7 @@ import { getMetricsText } from '../../../gateway/metrics/prometheus';
 import type { Env } from '../../../index';
 import { reapStaleRuns } from '../../../scheduled/check-stalled-executions';
 import { triggerEmbedBackfill } from '../../../scheduled/trigger-embed-backfill';
-import { insertEvent } from '../../../utils/insert-event';
+import { insertConnectionlessAuditEvent, insertEvent } from '../../../utils/insert-event';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   createTestConnection,
@@ -530,6 +530,63 @@ describe('embed backfill drains continuously through the worker lane', () => {
     // A blank payload with a real title is embeddable: the worker embeds the
     // title. So is text made of letters that escape sequences spell.
     expect([...run.eventIds].sort((a, b) => a - b)).toEqual([titled!.id, letters!.id].sort((a, b) => a - b));
+  });
+
+  it('indexes knowledge but not the run bookkeeping that recall hides', async () => {
+    const event = async (
+      input: Pick<Parameters<typeof insertEvent>[0], 'semanticType' | 'interactionType' | 'interactionStatus' | 'metadata'>
+    ) =>
+      (
+        await insertEvent({
+          entityIds: [],
+          organizationId: orgA,
+          originId: crypto.randomUUID(),
+          title: 'Genentech renewal',
+          content: 'Genentech renewal risk is high.',
+          ...input,
+        })
+      ).id;
+    const knowledge = [
+      await event({ semanticType: 'note' }),
+      // A `change` row that the platform change log did not write.
+      await event({ semanticType: 'change' }),
+      // The event-type stamp alone does not make a row bookkeeping.
+      await event({ semanticType: 'note', metadata: { _lobu_event_type: 'entity.updated' } }),
+    ];
+    // An operation card, a notification, an Automation receipt, a change-log row.
+    await event({ semanticType: 'operation', interactionType: 'approval', interactionStatus: 'completed' });
+    await event({ semanticType: 'summary', metadata: { notification_type: 'action_approval_needed' } });
+    await event({ semanticType: 'change_set' });
+    await insertConnectionlessAuditEvent(
+      {
+        entityIds: [],
+        organizationId: orgA,
+        originId: crypto.randomUUID(),
+        title: 'Entity updated: Genentech',
+        content: 'Entity "Genentech" fields updated: band',
+        semanticType: 'change',
+      },
+      { subject: 'entity', op: 'updated' }
+    );
+    const queued = async () =>
+      (
+        (await getTestDb()`
+          SELECT event_id::int AS id FROM event_embedding_outbox WHERE organization_id = ${orgA} ORDER BY event_id
+        `) as unknown as Array<{ id: number }>
+      ).map((row) => row.id);
+
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    const run = await claimRun();
+    expect([...run.eventIds].sort((a, b) => a - b)).toEqual(knowledge);
+    // The bookkeeping rows leave the queue instead of being checked every tick.
+    expect(await queued()).toEqual(knowledge);
+    await completeRun(run);
+    expect(await queued()).toEqual([]);
+
+    // A model change walks history again and must leave the same rows out.
+    process.env.EMBEDDINGS_MODEL = 'Xenova/other-model';
+    await triggerEmbedBackfill({} as Env);
+    expect(await queued()).toEqual(knowledge);
   });
 
   it('holds back a long blank event: a run that embeds nothing queues no other', async () => {

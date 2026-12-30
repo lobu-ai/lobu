@@ -44,6 +44,7 @@ import { TestApiClient, TestWorkspace } from "../../setup/test-mcp-client.js";
 
 const CONNECTION_ID = "gchat-poll-connection";
 const SPACE_NAME = "spaces/AAAA-poll";
+const SHARED_AUDIENCE = { userId: null, agentId: "gchat-poll-reducer", automationId: null, teamId: null };
 const MESSAGE_NAME = `${SPACE_NAME}/messages/poll-card`;
 
 function cardClick(params: {
@@ -465,6 +466,7 @@ describe("Google Chat declared event action adapter", () => {
 				channelKey: `gchat:${SPACE_NAME}`,
 				conversationId: `gchat:${SPACE_NAME}:${threadId}`,
 				threadId,
+				audience: SHARED_AUDIENCE,
 			}),
 			presentStoredEventToConversation({
 				organizationId: workspace.org.id,
@@ -475,6 +477,7 @@ describe("Google Chat declared event action adapter", () => {
 				channelKey: `gchat:${SPACE_NAME}`,
 				conversationId: `gchat:${SPACE_NAME}:${threadId}`,
 				threadId,
+				audience: SHARED_AUDIENCE,
 			}),
 		]);
 		expect(presentations).toEqual([
@@ -494,6 +497,7 @@ describe("Google Chat declared event action adapter", () => {
 				channelKey: `gchat:${SPACE_NAME}`,
 				conversationId: `gchat:${SPACE_NAME}:thread-two`,
 				threadId: "thread-two",
+				audience: SHARED_AUDIENCE,
 			}),
 		).toMatchObject({
 			ok: true,
@@ -509,6 +513,7 @@ describe("Google Chat declared event action adapter", () => {
 				channelKey: `gchat:${SPACE_NAME}/secondary`,
 				conversationId: `gchat:${SPACE_NAME}/secondary:${threadId}`,
 				threadId,
+				audience: SHARED_AUDIENCE,
 			}),
 		).toMatchObject({
 			ok: true,
@@ -524,6 +529,7 @@ describe("Google Chat declared event action adapter", () => {
 				channelKey: `gchat:${SPACE_NAME}`,
 				conversationId: `gchat:${SPACE_NAME}:${threadId}`,
 				threadId,
+				audience: SHARED_AUDIENCE,
 			}),
 		).toMatchObject({ ok: true, messageId: MESSAGE_NAME });
 		expect(postToConversation).toHaveBeenCalledTimes(3);

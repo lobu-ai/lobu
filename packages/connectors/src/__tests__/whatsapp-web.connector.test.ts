@@ -1000,9 +1000,9 @@ describe("actions", () => {
       },
       "TypeError: synthetic page failure",
     ],
-  ])("surfaces %s as an action error, not a throw", async (_, revoke_message, error) => {
+  ])("lets %s through for the runtime to classify", async (_, revoke_message, error) => {
     const { dispatcher } = makeDispatcher({ probe: READY, revoke_message });
-    const result = await connector.execute({
+    const result = connector.execute({
       actionKey: "revoke_message",
       input: { message_id: "3EB0" },
       credentials: null,
@@ -1010,8 +1010,7 @@ describe("actions", () => {
       config: {},
       browser: dispatcher,
     } as never);
-    expect(result.success).toBe(false);
-    expect(result.error).toContain(error);
+    await expect(result).rejects.toThrow(error);
   });
 
   it.each([

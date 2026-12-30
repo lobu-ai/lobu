@@ -15,18 +15,13 @@ let parseBrowserTimelineResponse: any;
 let parseBrowserTimelinePage: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let extractTweetsFromInstructions: any;
+let X_HOME_INTERCEPT_PATTERN: string;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let finalizeSyncResult: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let finalizeLikedTweetsResult: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let finalizeDmSyncResult: any;
-// biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
-let buildHomeFeedTweets: any;
-// biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
-let parseUsernameFromStatusPath: any;
-// biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
-let isHomeFeedNoise: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let parseBrowserDmResponse: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
@@ -49,7 +44,6 @@ let readGraphqlCursor: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let replaceGraphqlCursor: any;
 let xGraphqlInterceptPattern: typeof import("../x").xGraphqlInterceptPattern;
-let guardXReplyDispatch: typeof import("../x").guardXReplyDispatch;
 
 beforeAll(async () => {
 	const mod = await import("../x");
@@ -58,12 +52,10 @@ beforeAll(async () => {
 	parseBrowserTimelinePage = mod.parseBrowserTimelinePage;
 	parseBrowserDmResponse = mod.parseBrowserDmResponse;
 	extractTweetsFromInstructions = mod.extractTweetsFromInstructions;
+	X_HOME_INTERCEPT_PATTERN = mod.X_HOME_INTERCEPT_PATTERN;
 	finalizeSyncResult = mod.finalizeSyncResult;
 	finalizeLikedTweetsResult = mod.finalizeLikedTweetsResult;
 	finalizeDmSyncResult = mod.finalizeDmSyncResult;
-	buildHomeFeedTweets = mod.buildHomeFeedTweets;
-	parseUsernameFromStatusPath = mod.parseUsernameFromStatusPath;
-	isHomeFeedNoise = mod.isHomeFeedNoise;
 	XConnector = mod.default;
 	normalizeXPostUrl = mod.normalizeXPostUrl;
 	assertXPageOpen = mod.assertXPageOpen;
@@ -74,10 +66,22 @@ beforeAll(async () => {
 	readGraphqlCursor = mod.readGraphqlCursor;
 	replaceGraphqlCursor = mod.replaceGraphqlCursor;
 	xGraphqlInterceptPattern = mod.xGraphqlInterceptPattern;
-	guardXReplyDispatch = mod.guardXReplyDispatch;
 });
 
 describe("X GraphQL response matching", () => {
+	test("the home timeline is captured from the desktop and the phone web app", () => {
+		const pattern = new RegExp(X_HOME_INTERCEPT_PATTERN);
+		for (const url of [
+			"https://x.com/i/api/graphql/synthetic-hash/HomeLatestTimeline?variables={}",
+			"https://api.x.com/graphql/synthetic-hash/HomeTimeline",
+		]) {
+			expect(url).toMatch(pattern);
+		}
+		expect("https://api.x.com/graphql/synthetic-hash/Likes").not.toMatch(
+			pattern,
+		);
+	});
+
 	for (const operation of [
 		"Search",
 		"UserTweets",
@@ -825,53 +829,6 @@ describe("finalizeLikedTweetsResult", () => {
 		);
 		expect(result.checkpoint.likes_backfill_status).toBe("complete");
 		expect(result.checkpoint.likes_backfill_completed_at).toBe(completedAt);
-	});
-});
-
-describe("parseUsernameFromStatusPath", () => {
-	test("extracts handle from a status permalink", () => {
-		expect(parseUsernameFromStatusPath("/alice/status/100")).toBe("alice");
-		expect(parseUsernameFromStatusPath("https://x.com/bob/status/200")).toBe(
-			"bob",
-		);
-		expect(parseUsernameFromStatusPath("")).toBe("");
-	});
-});
-
-describe("isHomeFeedNoise", () => {
-	test("drops empty, short, and promoted rows", () => {
-		expect(isHomeFeedNoise("")).toBe(true);
-		expect(isHomeFeedNoise("hi")).toBe(true);
-		expect(
-			isHomeFeedNoise("Promoted · buy this thing now with extra words"),
-		).toBe(true);
-		expect(
-			isHomeFeedNoise("A genuine tweet with enough body to pass the filter"),
-		).toBe(false);
-	});
-});
-
-describe("buildHomeFeedTweets", () => {
-	test("maps cs_scrape rows to tweets with ids and usernames", () => {
-		const tweets = buildHomeFeedTweets([
-			{
-				id: "100",
-				body: "hello from the home timeline",
-				status_path: "/alice/status/100",
-				published_at: "2026-06-30T18:41:53.000Z",
-			},
-			{
-				id: "101",
-				body: "Promoted · skip me",
-				status_path: "/ad/status/101",
-			},
-		]);
-		expect(tweets).toHaveLength(1);
-		expect(tweets[0]).toMatchObject({
-			id: "100",
-			text: "hello from the home timeline",
-			username: "alice",
-		});
 	});
 });
 
@@ -2210,85 +2167,80 @@ describe("finalizeDmSyncResult", () => {
 	});
 });
 
+/** One home timeline entry as x.com/home's GraphQL response carries it. */
+function homeEntry(
+	result: Record<string, unknown>,
+	entryId = `tweet-${result.rest_id}`,
+) {
+	return {
+		entryId,
+		content: { itemContent: { tweet_results: { result } } },
+	};
+}
+
+/** Dispatcher whose x.com/home page loads one captured timeline response. */
+function homeTimelineBrowser(
+	entries: unknown[],
+	timelineKey: "home" | "home_timeline" = "home",
+	instructions: unknown[] = [{ entries }],
+) {
+	const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
+	return {
+		calls,
+		dispatch: async (action: string, input: Record<string, unknown>) => {
+			calls.push({ action, input });
+			return {
+				tab_id: 1,
+				result: {
+					responses: [
+						{
+							url: "https://x.com/i/api/graphql/synthetic-hash/HomeLatestTimeline?variables=%7B%7D",
+							body: JSON.stringify({
+								data: {
+										[timelineKey]: {
+										home_timeline_urt: { instructions },
+									},
+								},
+							}),
+						},
+					],
+				},
+			};
+		},
+	};
+}
+
+function syncHomeFeed(
+	browser: { dispatch: unknown },
+	config: Record<string, unknown> = {},
+) {
+	return runSync(new XConnector(), {
+		feedKey: "home_feed",
+		config,
+		checkpoint: {},
+		browser,
+	});
+}
+
+const HOME_AUTHOR = {
+	core: {
+		user_results: {
+			result: {
+				rest_id: "9001",
+				core: { screen_name: "alice", name: "Alice Example" },
+				avatar: {
+					image_url: "https://pbs.twimg.com/profile_images/1/synthetic.jpg",
+				},
+			},
+		},
+	},
+};
+
 describe("XConnector home_feed", () => {
 	test("declares a home_feed feed with no required search fields", () => {
 		const def = new XConnector().definition;
 		expect(def.feeds.home_feed).toBeDefined();
 		expect(def.feeds.home_feed.configSchema.required).toBeUndefined();
-	});
-
-	test("syncHomeFeed dispatches cs_scrape and maps rows to events", async () => {
-		const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
-		const dispatcher = {
-			dispatch: async (action: string, input: Record<string, unknown>) => {
-				calls.push({ action, input });
-				return {
-					tab_id: 1,
-					cs_scrape: true,
-					result: {
-						loggedIn: true,
-						rows: [
-							{
-								id: "111",
-								body: "first tweet on my timeline",
-								avatar_url:
-									"https://pbs.twimg.com/profile_images/111/synthetic_x96.jpg",
-								status_path: "/alice/status/111",
-								published_at: "2026-06-30T12:00:00.000Z",
-							},
-							{
-								id: "222",
-								body: "second tweet on my timeline",
-								status_path: "/bob/status/222",
-								published_at: "2026-06-30T11:00:00.000Z",
-							},
-						],
-					},
-				};
-			},
-		};
-
-		const connector = new XConnector();
-		const ctx = {
-			feedKey: "home_feed",
-			config: { max_scrolls: 4 },
-			checkpoint: {},
-			browser: dispatcher,
-		};
-		const res = await runSync(connector, ctx);
-
-		expect(calls).toHaveLength(1);
-		expect(calls[0].action).toBe("navigate");
-		expect(calls[0].input.cs_scrape).toBe(true);
-		expect(calls[0].input.persistent).toBe(false);
-		expect(calls[0].input.focus).toBe(false);
-		expect(calls[0].input.url).toBe("https://x.com/home");
-		expect(
-			(calls[0].input.scrape_config as { scroll: { max: number } }).scroll.max,
-		).toBe(4);
-
-		expect(res.events).toHaveLength(2);
-		expect(res.events[0].origin_id).toBe("111");
-		expect(res.events[1].origin_id).toBe("222");
-		// An avatar the tab rendered is kept; a lazy, unrendered one is omitted.
-		expect(res.events[0].metadata.author_avatar_url).toBe(
-			"https://pbs.twimg.com/profile_images/111/synthetic_x96.jpg",
-		);
-		expect(res.events[1].metadata).not.toHaveProperty("author_avatar_url");
-		expect(res.metadata.backend).toBe("extension-cs-scrape");
-		// Default: timeline authors stay link-only.
-		for (const event of res.events) {
-			expect(event.metadata.create_authors).toBe(false);
-		}
-
-		const optedIn = await runSync(new XConnector(), {
-			...ctx,
-			config: { max_scrolls: 4, create_authors: true },
-		});
-		expect(optedIn.events).toHaveLength(2);
-		for (const event of optedIn.events) {
-			expect(event.metadata.create_authors).toBe(true);
-		}
 	});
 
 	test("home_feed creates timeline authors only when create_authors is on", () => {
@@ -2321,46 +2273,6 @@ describe("XConnector home_feed", () => {
 		}
 	});
 
-	test("throws a clear error when not logged into X", async () => {
-		const dispatcher = {
-			dispatch: async () => ({ result: { loggedIn: false, rows: [] } }),
-		};
-		const connector = new XConnector();
-		const ctx = {
-			feedKey: "home_feed",
-			config: {},
-			checkpoint: {},
-			browser: dispatcher,
-		};
-		await expect(runSync(connector, ctx)).rejects.toThrow(/Not logged into X/);
-	});
-
-	// The cs_scrape result prod recorded while X had the account locked: the
-	// page still counted as signed in and the run "succeeded" with 0 posts.
-	test("fails on X's account check instead of syncing an empty timeline", async () => {
-		const dispatcher = {
-			dispatch: async () => ({
-				tab_id: 1,
-				cs_scrape: true,
-				result: {
-					host: "x.com",
-					rows: [],
-					count: 0,
-					loggedIn: true,
-					landedUrl: "https://x.com/account/access",
-				},
-			}),
-		};
-		await expect(
-			runSync(new XConnector(), {
-				feedKey: "home_feed",
-				config: {},
-				checkpoint: {},
-				browser: dispatcher,
-			}),
-		).rejects.toThrow(/x\.com\/account\/access/);
-	});
-
 	test("home_feed configSchema accepts min_scrolls + max_scrolls", () => {
 		const props = new XConnector().definition.feeds.home_feed.configSchema
 			.properties as Record<string, { type?: string }>;
@@ -2374,217 +2286,604 @@ describe("XConnector home_feed", () => {
 		expect(props.use_existing_tab).toBeUndefined();
 	});
 
-	test("old feed config cannot re-enable unattended user-tab mutation", async () => {
-		const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
-		const dispatcher = {
-			dispatch: async (action: string, input: Record<string, unknown>) => {
-				calls.push({ action, input });
-				return {
-					tab_id: 1,
-					cs_scrape: true,
-					result: {
-						loggedIn: true,
-						rows: [
+	test("reads posts from a home timeline larger than the default capture limit", async () => {
+		const browser = homeTimelineBrowser([
+			homeEntry({
+				...tweetResult("111", "alice", "a home timeline post"),
+				...HOME_AUTHOR,
+				padding: "x".repeat(1150000),
+			}),
+		]);
+
+		const res = await syncHomeFeed(browser);
+		expect(res.events.map((event) => event.origin_id)).toEqual(["111"]);
+	});
+
+	test("reads counts, author and media from the page's own timeline response", async () => {
+		const browser = homeTimelineBrowser([
+			homeEntry({
+				...tweetResult("111", "alice", "a post with a photo https://t.co/pic", {
+					display_text_range: [0, 19],
+					favorite_count: 1234,
+					retweet_count: 56,
+					reply_count: 7,
+					quote_count: 3,
+					extended_entities: {
+						media: [
 							{
-								id: "111",
-								body: "first tweet on my timeline",
-								status_path: "/alice/status/111",
-								published_at: "2026-06-30T12:00:00.000Z",
+								type: "photo",
+								media_url_https: "https://pbs.twimg.com/media/synthetic.jpg",
 							},
 						],
 					},
-				};
-			},
-		};
+				}),
+				...HOME_AUTHOR,
+			}),
+		]);
+		const res = await syncHomeFeed(browser);
 
-		const connector = new XConnector();
-		const res = await runSync(connector, {
-			feedKey: "home_feed",
-			config: { max_scrolls: 4, use_existing_tab: true },
-			checkpoint: {},
-			browser: dispatcher,
-		});
-
-		expect(calls).toHaveLength(1);
-		expect(calls[0].input.existing_tab_match).toBeUndefined();
+		expect(browser.calls).toHaveLength(1);
+		expect(browser.calls[0].input.url).toBe("https://x.com/home");
 		expect(res.events).toHaveLength(1);
-		expect(res.metadata.backend).toBe("extension-cs-scrape");
-	});
-
-	test("without use_existing_tab no existing_tab_match is sent and backend stays extension-cs-scrape", async () => {
-		const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
-		const dispatcher = {
-			dispatch: async (action: string, input: Record<string, unknown>) => {
-				calls.push({ action, input });
-				return {
-					tab_id: 1,
-					cs_scrape: true,
-					result: {
-						loggedIn: true,
-						rows: [
-							{
-								id: "111",
-								body: "first tweet on my timeline",
-								status_path: "/alice/status/111",
-								published_at: "2026-06-30T12:00:00.000Z",
-							},
-						],
-					},
-				};
+		expect(res.events[0]).toMatchObject({
+			origin_id: "111",
+			origin_type: "tweet",
+			payload_text: "a post with a photo",
+			author_name: "@alice",
+			attachments: [
+				{ kind: "image", url: "https://pbs.twimg.com/media/synthetic.jpg" },
+			],
+			metadata: {
+				upvotes: 1234,
+				retweet_count: 56,
+				reply_count: 7,
+				quote_count: 3,
+				author_name: "Alice Example",
+				author_avatar_url:
+					"https://pbs.twimg.com/profile_images/1/synthetic.jpg",
+				create_authors: false,
 			},
-		};
-
-		const connector = new XConnector();
-		const res = await runSync(connector, {
-			feedKey: "home_feed",
-			config: { max_scrolls: 4 },
-			checkpoint: {},
-			browser: dispatcher,
 		});
-
-		expect(calls).toHaveLength(1);
-		expect(calls[0].input.existing_tab_match).toBeUndefined();
-		expect(res.metadata.backend).toBe("extension-cs-scrape");
 	});
 
-	test("min_scrolls/max_scrolls pick a scroll budget in range each run", async () => {
-		const scrollMaxes: number[] = [];
-		const dispatcher = {
-			dispatch: async (_action: string, input: Record<string, unknown>) => {
-				scrollMaxes.push(
-					(input.scrape_config as { scroll: { max: number } }).scroll.max,
-				);
-				return {
-					tab_id: 1,
-					cs_scrape: true,
-					result: { loggedIn: true, rows: [] },
+	for (const timelineKey of ["home", "home_timeline"] as const) {
+		test(`reads phone posts and conversations from data.${timelineKey}`, async () => {
+			const browser = homeTimelineBrowser(
+				[
+					{
+						entry_id: "tweet-111",
+						content: {
+							content: {
+								tweet_results: {
+									result: {
+										__typename: "Tweet",
+										rest_id: "111",
+										...HOME_AUTHOR,
+										legacy: { conversation_id_str: "100", lang: "en" },
+										counts: {
+											favorite_count: 1234,
+											retweet_count: 56,
+											reply_count: 7,
+											quote_count: 3,
+										},
+										details: {
+											full_text:
+												"a phone post https://t.co/abc https://t.co/pic",
+											display_text_range: [0, 46],
+											created_at_ms: Date.UTC(2025, 5, 4, 12),
+										},
+										url_entities: [
+											{
+												url: "https://t.co/abc",
+												expanded_url: "https://example.com/a",
+											},
+										],
+										media_entities2: [
+											{
+												indices: [30, 46],
+												type: "photo",
+												media_url_https:
+													"https://pbs.twimg.com/media/synthetic.jpg",
+											},
+										],
+										quoted_tweet_results: {
+											result: { __typename: "Tweet", rest_id: "50" },
+										},
+									},
+								},
+							},
+						},
+					},
+					{
+						entry_id: "home-conversation-112",
+						content: {
+							items: [
+								{
+									entry_id: "tweet-112",
+									item: {
+										content: {
+											tweet_results: {
+												result: {
+													__typename: "Tweet",
+													rest_id: "112",
+													...HOME_AUTHOR,
+													legacy: { conversation_id_str: "112" },
+													details: {
+														full_text: "conversation root",
+														created_at_ms: Date.UTC(2025, 5, 4, 12),
+													},
+												},
+											},
+										},
+									},
+								},
+								{
+									entry_id: "tweet-113",
+									item: {
+										content: {
+											tweet_results: {
+												result: {
+													__typename: "Tweet",
+													rest_id: "113",
+													...HOME_AUTHOR,
+													legacy: { conversation_id_str: "112" },
+													details: {
+														full_text: "conversation reply",
+														created_at_ms: Date.UTC(2025, 5, 4, 12),
+													},
+													reply_to_results: { rest_id: "112" },
+												},
+											},
+										},
+									},
+								},
+							],
+						},
+					},
+					{
+						entry_id: "promoted-tweet-114",
+						content: {
+							content: {
+								tweet_results: {
+									result: tweetResult("114", "brand", "a promoted post"),
+								},
+							},
+						},
+					},
+				],
+				timelineKey,
+			);
+			const res = await syncHomeFeed(browser);
+
+			expect(res.events).toHaveLength(3);
+			expect(res.events[0]).toMatchObject({
+				origin_id: "111",
+				payload_text: "a phone post https://example.com/a",
+				occurred_at: new Date("2025-06-04T12:00:00.000Z"),
+				attachments: [
+					{ kind: "image", url: "https://pbs.twimg.com/media/synthetic.jpg" },
+				],
+				metadata: {
+					upvotes: 1234,
+					retweet_count: 56,
+					reply_count: 7,
+					quote_count: 3,
+					is_quote: true,
+					quoted_tweet_id: "50",
+					conversation_id: "100",
+				},
+			});
+			expect(res.events.slice(1)).toMatchObject([
+				{ origin_id: "112", payload_text: "conversation root" },
+				{
+					origin_id: "113",
+					origin_parent_id: "112",
+					payload_text: "conversation reply",
+					metadata: { is_reply: true, conversation_id: "112" },
+				},
+			]);
+		});
+	}
+
+	for (const timelineKey of ["home", "home_timeline"] as const) {
+		test(`reads added module items, pinned and replacement entries from data.${timelineKey}`, async () => {
+			const phoneEntry = (id: string, replyTo?: string) => {
+				const result = {
+					__typename: "Tweet",
+					rest_id: id,
+					...HOME_AUTHOR,
+					legacy: { conversation_id_str: replyTo ?? id },
+					details: {
+						full_text: `phone post ${id}`,
+						created_at_ms: Date.UTC(2025, 5, 4, 12),
+					},
+					...(replyTo ? { reply_to_results: { rest_id: replyTo } } : {}),
 				};
+				return {
+					entry_id: `tweet-${id}`,
+					content: { content: { tweet_results: { result } } },
+				};
+			};
+			const moduleItem = (id: string) => {
+				const entry = phoneEntry(id, "110");
+				return { entry_id: entry.entry_id, item: entry.content };
+			};
+			const res = await syncHomeFeed(
+				homeTimelineBrowser([], timelineKey, [
+					{ __typename: "TimelineShowAlert" },
+					{
+						__typename: "TimelineAddToModule",
+						module_entry_id: "home-conversation-110",
+						module_items: [moduleItem("111"), moduleItem("112")],
+					},
+					{
+						__typename: "TimelineAddToModule",
+						moduleItems: [moduleItem("113")],
+					},
+					{ __typename: "TimelinePinEntry", entry: phoneEntry("114") },
+					{
+						__typename: "TimelineReplaceEntry",
+						entry_id_to_replace: "tweet-115",
+						entry: phoneEntry("115"),
+					},
+					{
+						__typename: "TimelinePinEntry",
+						entry: {
+							...phoneEntry("116"),
+							entry_id: "promoted-tweet-116",
+						},
+					},
+				]),
+			);
+			expect(res.events).toMatchObject([
+				...(["111", "112", "113"] as const).map((id) => ({
+					origin_id: id,
+					origin_parent_id: "110",
+					payload_text: `phone post ${id}`,
+					metadata: { is_reply: true, conversation_id: "110" },
+				})),
+				{ origin_id: "114", payload_text: "phone post 114" },
+				{ origin_id: "115", payload_text: "phone post 115" },
+			]);
+		});
+	}
+
+	test("keeps the replacement when X updates an entry in the same response", async () => {
+		const res = await syncHomeFeed(
+			homeTimelineBrowser([], "home", [
+				{
+					entries: [
+						homeEntry(tweetResult("111", "alice", "text before the edit")),
+						homeEntry(tweetResult("112", "bob", "an untouched post")),
+					],
+				},
+				{
+					type: "TimelineReplaceEntry",
+					entry_id_to_replace: "tweet-111",
+					entry: homeEntry(tweetResult("111", "alice", "text after the edit")),
+				},
+			]),
+		);
+		expect(res.events.map((event: any) => event.payload_text)).toEqual([
+			"text after the edit",
+			"an untouched post",
+		]);
+	});
+
+	test("normalizes phone repost references for shared parsing and home origins", async () => {
+		const original = {
+			__typename: "Tweet",
+			rest_id: "50",
+			...HOME_AUTHOR,
+			legacy: { conversation_id_str: "50" },
+			details: {
+				full_text: "the original phone post in full",
+				created_at_ms: Date.UTC(2025, 5, 4, 12),
 			},
 		};
-		const connector = new XConnector();
+		const repost = {
+			__typename: "Tweet",
+			rest_id: "111",
+			core: {
+				user_results: {
+					result: { rest_id: "9002", core: { screen_name: "bob" } },
+				},
+			},
+			legacy: {
+				retweeted_status_results: {
+					result: { __typename: "TweetWithVisibilityResults", tweet: original },
+				},
+			},
+			details: {
+				full_text: "RT @alice: the original phone po…",
+				created_at_ms: Date.UTC(2025, 5, 4, 12),
+			},
+		};
+		const entry = homeEntry(repost);
+		for (const instructions of [
+			[{ entries: [entry] }],
+			[
+				{
+					moduleItems: [
+						{ item: { content: { tweet_results: { result: repost } } } },
+					],
+				},
+			],
+		]) {
+			expect(extractTweetsFromInstructions(instructions)).toMatchObject([
+				{ id: "111", username: "bob", isRetweet: true, repostedTweetId: "50" },
+			]);
+		}
+		const res = await syncHomeFeed(homeTimelineBrowser([entry]));
+		expect(res.events).toHaveLength(1);
+		expect(res.events[0]).toMatchObject({
+			origin_id: "50",
+			payload_text: "the original phone post in full",
+			author_name: "@alice",
+			metadata: { author_id: "9001", conversation_id: "50" },
+		});
+	});
+
+	test("omits a count X did not send and keeps a real zero", async () => {
+		const res = await syncHomeFeed(
+			homeTimelineBrowser([
+				homeEntry(
+					tweetResult("111", "alice", "a post with no like count", {
+						favorite_count: undefined,
+						reply_count: 0,
+					}),
+				),
+			]),
+		);
+		const [event] = res.events;
+		expect(event.metadata).toMatchObject({ reply_count: 0, retweet_count: 1 });
+		expect(event.metadata).not.toHaveProperty("upvotes");
+		expect(event.metadata).not.toHaveProperty("score");
+		expect(event).not.toHaveProperty("score");
+	});
+
+	test("shows the text X displays: links expanded, mentions and entities resolved", async () => {
+		const reply = tweetResult(
+			"111",
+			"alice",
+			"@bob 🎉 cats &amp; dogs https://t.co/abc https://t.co/pic",
+			{
+				display_text_range: [5, 56],
+				in_reply_to_status_id_str: "100",
+				entities: {
+					media: [{ indices: [40, 56], type: "photo" }],
+					urls: [
+						{ url: "https://t.co/abc", expanded_url: "https://example.com/a" },
+					],
+				},
+			},
+		);
+		const long = {
+			...tweetResult("112", "alice", "the start of a long post…"),
+			note_tweet: {
+				note_tweet_results: {
+					result: {
+						text: "the start of a long post and its end https://t.co/xyz",
+						entity_set: {
+							urls: [
+								{
+									url: "https://t.co/xyz",
+									expanded_url: "https://example.com/b",
+								},
+							],
+						},
+					},
+				},
+			},
+		};
+		const res = await syncHomeFeed(
+			homeTimelineBrowser([homeEntry(reply), homeEntry(long)]),
+		);
+		expect(res.events.map((event: any) => event.payload_text)).toEqual([
+			"🎉 cats & dogs https://example.com/a",
+			"the start of a long post and its end https://example.com/b",
+		]);
+		// The feed declares one event kind, so a reply stays a tweet.
+		expect(res.events[0]).toMatchObject({
+			origin_type: "tweet",
+			origin_parent_id: "100",
+			metadata: { is_reply: true },
+		});
+	});
+
+	test("keeps a repost as the original post and drops ads and empty posts", async () => {
+		const original = {
+			...tweetResult("50", "alice", "the original post in full"),
+			...HOME_AUTHOR,
+		};
+		const res = await syncHomeFeed(
+			homeTimelineBrowser([
+				homeEntry(
+					tweetResult("111", "bob", "RT @alice: the original po…", {
+						retweeted_status_result: { result: original },
+					}),
+				),
+				homeEntry(
+					tweetResult("222", "ad", "buy this thing now"),
+					"promoted-tweet-222",
+				),
+				homeEntry(
+					tweetResult("333", "carol", "https://t.co/pic", {
+						display_text_range: [0, 0],
+					}),
+				),
+				...["", "hey"].flatMap((caption, i) =>
+					[true, false].map((hasDisplayRange, j) => {
+						const prefix = caption ? `${caption} ` : "";
+						const text = `${prefix}https://t.co/pic`;
+						return homeEntry({
+							rest_id: String(400 + i * 2 + j),
+							...HOME_AUTHOR,
+							details: {
+								full_text: text,
+								created_at_ms: Date.UTC(2025, 5, 4, 12),
+								...(hasDisplayRange
+									? { display_text_range: [0, text.length] }
+									: {}),
+							},
+							media_entities2: [
+								{
+									indices: [prefix.length, text.length],
+									type: "photo",
+									media_url_https:
+										"https://pbs.twimg.com/media/synthetic.jpg",
+								},
+							],
+						});
+					}),
+				),
+			]),
+		);
+		expect(res.events).toHaveLength(1);
+		expect(res.events[0]).toMatchObject({
+			origin_id: "50",
+			payload_text: "the original post in full",
+			author_name: "@alice",
+		});
+	});
+
+	test("create_authors is stamped on every post when turned on", async () => {
+		const res = await syncHomeFeed(
+			homeTimelineBrowser([
+				homeEntry(tweetResult("111", "alice", "first synthetic post")),
+				homeEntry(tweetResult("222", "bob", "second synthetic post")),
+			]),
+			{ create_authors: true },
+		);
+		expect(
+			res.events.map((event: any) => event.metadata.create_authors),
+		).toEqual([true, true]);
+	});
+
+	test("the scroll budget bounds how many posts a run keeps", async () => {
+		const entries = Array.from({ length: 34 }, (_, i) =>
+			homeEntry(tweetResult(String(500 + i), "alice", `synthetic post ${i}`)),
+		);
+		const fixed = await syncHomeFeed(homeTimelineBrowser(entries), {
+			max_scrolls: 7,
+		});
+		expect(fixed.events.map((event: any) => event.origin_id)).toEqual(
+			entries.slice(0, 7).map((entry) => entry.entryId.replace("tweet-", "")),
+		);
+
 		const realRandom = Math.random;
-		// Force mid-range pick: min + floor(0.5 * (max-min+1)) = 8 + floor(2.5) = 10
+		// Mid-range pick: min + floor(0.5 * (max - min + 1)) = 8 + floor(2.5) = 10
 		Math.random = () => 0.5;
 		try {
-			await runSync(connector, {
-				feedKey: "home_feed",
-				config: { min_scrolls: 8, max_scrolls: 12 },
-				checkpoint: {},
-				browser: dispatcher,
+			const ranged = await syncHomeFeed(homeTimelineBrowser(entries), {
+				min_scrolls: 8,
+				max_scrolls: 12,
 			});
+			expect(ranged.events).toHaveLength(10);
 		} finally {
 			Math.random = realRandom;
 		}
-		expect(scrollMaxes).toEqual([10]);
 	});
 
-	test("omitting min_scrolls keeps a fixed max_scrolls budget", async () => {
-		const scrollMaxes: number[] = [];
-		const dispatcher = {
-			dispatch: async (_action: string, input: Record<string, unknown>) => {
-				scrollMaxes.push(
-					(input.scrape_config as { scroll: { max: number } }).scroll.max,
-				);
-				return {
-					tab_id: 1,
-					cs_scrape: true,
-					result: { loggedIn: true, rows: [] },
-				};
-			},
-		};
-		const connector = new XConnector();
-		await runSync(connector, {
-			feedKey: "home_feed",
-			config: { max_scrolls: 7 },
-			checkpoint: {},
-			browser: dispatcher,
-		});
-		expect(scrollMaxes).toEqual([7]);
+	test("fails when the page sent no timeline instead of reporting an empty one", async () => {
+		await expect(
+			syncHomeFeed({ dispatch: async () => ({ result: { responses: [] } }) }),
+		).rejects.toThrow(/home timeline/i);
 	});
 });
 
 // ── prepare_reply ───────────────────────────────────────────────
 //
-// X ignores ?text= on every intent/compose URL, so typing into the composer is
-// the only handoff that exists. These tests pin the two properties that matter:
-// the draft lands verbatim, and nothing ever submits it.
+// X ignores ?text= on every intent/compose URL, so filling the reply box is the
+// only handoff that exists. These tests pin the two properties that matter: the
+// draft lands verbatim, and nothing ever submits it.
 
-/** A dispatcher that plays back a healthy x.com post page. */
-function stagingDispatcher(
-	overrides: {
-		composerName?: string;
-		stagedText?: string;
-		currentUrl?: string;
-		submitEnabled?: boolean;
-		typedOutcome?: "confirmed" | "no_change" | "unverifiable";
-		/** The composer sits below the fold, so only an offscreen snapshot lists it. */
-		composerOffscreen?: boolean;
-		a11ySnapshots?: readonly [
-			{ refId: number; documentEpoch: number },
-			...Array<{ refId: number; documentEpoch: number }>,
-		];
+const POST_ID = "2083959735481716957";
+const blocks = (text: string) =>
+	`<div data-contents="true">${text
+		.split("\n")
+		.map((line) => `<div data-block="true"><span>${line || "<br>"}</span></div>`)
+		.join("")}</div>`;
+const emptyBox = blocks("");
+/** X's reply composer: the text box, attachments beside it, then Reply. */
+const composerHtml = (box = emptyBox, media = "", button = "tweetButtonInline") =>
+	`<div><div><div data-testid="tweetTextarea_0" contenteditable="true" tabindex="0">${box}</div></div>${media}<button data-testid="${button}" aria-disabled="true">Reply</button></div>`;
+
+/**
+ * An X post behind a page activation, opened from the side panel: evaluate runs
+ * in it, and pasting fills the box with a block per line, as X's editor does.
+ */
+function postPage(
+	html = composerHtml(),
+	{
+		path = `/someone/status/${POST_ID}`,
+		currentUrl = `https://x.com${path}`,
+		accepts = (text: string) => text,
+		allowsReply = true,
 	} = {},
 ) {
+	const dom = new JSDOM(html, {
+		url: `https://x.com${path}`,
+		runScripts: "outside-only",
+	});
+	const { window } = dom;
+	const { document } = window;
+	const pastes: string[] = [];
+	const clicks: string[] = [];
 	const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
-	let typedText = "";
-	let treeReadCount = 0;
-	const dispatcher = {
+	window.HTMLElement.prototype.scrollIntoView = () => {};
+	let now = 0;
+	const timers: Array<{ at: number; run: () => void }> = [];
+	window.performance.now = () => now;
+	window.setTimeout = ((fn: () => void, ms: number) => {
+		now += ms;
+		for (const timer of timers.splice(0)) {
+			if (timer.at <= now) timer.run();
+			else timers.push(timer);
+		}
+		queueMicrotask(fn);
+		return 1;
+	}) as any;
+	window.eval(`
+		globalThis.DataTransfer = class { setData(_, v) { this.v = v } getData() { return this.v } };
+		globalThis.ClipboardEvent = class extends Event {
+			constructor(type, init) { super(type, init); this.clipboardData = init.clipboardData }
+		};`);
+	document.addEventListener("click", (event: Event) =>
+		clicks.push((event.target as HTMLElement).textContent ?? ""),
+	);
+	document.addEventListener("paste", (event: any) => {
+		const text = event.clipboardData.getData("text/plain");
+		pastes.push(text);
+		event.target.innerHTML = blocks(accepts(text));
+		if (allowsReply)
+			document.querySelector("button")!.removeAttribute("aria-disabled");
+	});
+	const browser = {
 		dispatch: async (action: string, input: Record<string, unknown>) => {
 			calls.push({ action, input });
-			switch (action) {
-				case "navigate":
-					return {
-						tab_id: 42,
-						current_url: overrides.currentUrl ?? (input.url as string),
-					};
-				case "wait_for_selector":
-					return { found: true };
-				case "get_accessibility_tree": {
-					const snapshots =
-						overrides.a11ySnapshots ??
-						([{ refId: 36, documentEpoch: 3 }] as const);
-					const snapshot =
-						snapshots[Math.min(treeReadCount, snapshots.length - 1)];
-					treeReadCount += 1;
-					// Like the extension's interactive filter: a node outside the
-					// viewport is left out unless include_offscreen asks for it.
-					const listsComposer =
-						!overrides.composerOffscreen || input.include_offscreen === true;
-					return {
-						document_epoch: snapshot.documentEpoch,
-						tree: [
-							{ ref_id: 29, role: "button", name: "5 Replies. Reply" },
-							...(listsComposer
-								? [
-										{
-											ref_id: snapshot.refId,
-											role: "textbox",
-											name: overrides.composerName ?? "Post text",
-										},
-									]
-								: []),
-						],
-					};
-				}
-				case "type_ref":
-					typedText = input.text as string;
-					return { typed: typedText.length, outcome: overrides.typedOutcome ?? "confirmed" };
-				case "evaluate":
-					return {
-						value: {
-							composers: 1,
-							staged_text: overrides.stagedText ?? typedText,
-							holds_draft: typedText !== "",
-							submit_enabled: overrides.submitEnabled ?? true,
-						},
-					};
-				default:
-					return { ok: true };
-			}
+			if (action === "navigate") return { tab_id: 42, current_url: currentUrl };
+			if (action !== "evaluate") throw new Error(`unexpected ${action}`);
+			return { value: await window.eval(String(input.expression)) };
 		},
 	};
-	return { dispatcher, calls };
+	return {
+		document,
+		browser,
+		calls,
+		pastes,
+		clicks,
+		box: () => document.querySelector('[data-testid="tweetTextarea_0"]')!,
+		/** Change the page once `ms` have passed. */
+		after: (ms: number, run: () => void) => timers.push({ at: ms, run }),
+	};
 }
+
+const stageReply = (
+	browser: { dispatch: (action: string, input: Record<string, unknown>) => Promise<any> },
+	body = "hi",
+	extra: Record<string, unknown> = { banner: false },
+) => prepareXReply(browser, { tweetUrl: POST_ID, body, ...extra });
 
 describe("normalizeXPostUrl", () => {
 	test("accepts a bare numeric tweet id (the origin_id on X events)", () => {
@@ -2681,555 +2980,147 @@ describe("prepare_reply action contract", () => {
 });
 
 describe("prepareXReply", () => {
-	test("stages the draft verbatim and never submits", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
-		const body =
-			"nintendo didn't lose because they had principles — they bet on cartridges";
+	const draft = "First line, with a link https://example.com\n\nSecond paragraph";
 
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body,
+	test.each(["tweetButtonInline", "tweetButton"])(
+		"fills the empty reply box line for line and never submits (%s)",
+		async (button) => {
+			const { browser, box, clicks, pastes } = postPage(composerHtml(emptyBox, "", button));
+			const result = await stageReply(browser, draft);
+			expect(result).toMatchObject({
+				prepared: true,
+				submitted: false,
+				submit_blocked: false,
+				staged_text: draft,
+				tweet_url: `https://x.com/i/web/status/${POST_ID}`,
+			});
+			// Opening the same draft again must not paste it twice.
+			expect((await stageReply(browser, draft)).prepared).toBe(true);
+			expect(pastes).toEqual([draft]);
+			expect(box().querySelectorAll("[data-block]")).toHaveLength(3);
+			expect(clicks).toEqual([]);
+		},
+	);
+
+	test("waits for a reply box that loads late", async () => {
+		const { browser, document, after } = postPage("<main></main>");
+		after(9000, () => {
+			document.querySelector("main")!.innerHTML = composerHtml();
 		});
+		expect((await stageReply(browser)).staged_text).toBe("hi");
+	});
 
-		expect(result.prepared).toBe(true);
-		expect(result.submitted).toBe(false);
-		expect(result.staged_text).toBe(body);
-		expect(result.tweet_url).toBe(
-			"https://x.com/i/web/status/2083959735481716957",
+	// Never overwrite or append to what the user (or an earlier run) left in X,
+	// and never guess between two boxes. X keeps attached media beside the text
+	// box, so a photo-only draft leaves the box itself empty.
+	test.each([
+		{ name: "text", html: composerHtml(blocks("my own half-written reply")), error: /already contains a draft/ },
+		{ name: "an embedded image", html: composerHtml('<img src="https://example.com/a.jpg" alt="">'), error: /already contains a draft/ },
+		{
+			name: "attached media",
+			html: composerHtml(emptyBox, '<div data-testid="attachments"></div>'),
+			error: /already contains a draft/,
+		},
+		{ name: "a second composer", html: composerHtml() + composerHtml(), error: /Another composer is open/ },
+		{ name: "no Reply button", html: composerHtml(emptyBox, "", "other"), error: /There is no reply box/ },
+	])("leaves the page alone when it holds $name", async ({ html, error }) => {
+		const { browser, document, pastes } = postPage(html);
+		const before = document.body.innerHTML;
+		const failure: Error = await stageReply(browser).then(
+			() => expect.unreachable(),
+			(thrown) => thrown,
 		);
+		expect(failure.message).toMatch(error);
+		// Run errors are kept: the user's own draft must not be copied into one.
+		expect(failure.message).not.toContain("half-written");
+		expect(pastes).toEqual([]);
+		expect(document.body.innerHTML).toStartWith(before);
+	});
 
-		const typed = calls.find((c) => c.action === "type_ref");
-		expect(typed?.input.text).toBe(body);
-		expect(typed?.input.ref).toEqual({ ref_id: 36, document_epoch: 3 });
-		// Omitting clear_first clears the box, which would destroy a user draft,
-		// and require_empty has the extension refuse a box that is not empty.
-		expect(typed?.input.clear_first).toBe(false);
-		expect(typed?.input.require_empty).toBe(true);
+	test("refuses a draft X restores when the box takes focus", async () => {
+		const { browser, box, pastes } = postPage();
+		box().addEventListener("focus", () => {
+			box().innerHTML = blocks("restored draft");
+		});
+		await expect(stageReply(browser)).rejects.toThrow(/already contains a draft/);
+		expect(pastes).toEqual([]);
+		expect(box().textContent).toBe("restored draft");
+	});
 
-		// The only click is the one that focuses the composer.
-		const clicks = calls.filter((c) => c.action === "click_ref");
-		expect(clicks).toHaveLength(1);
-		expect(clicks[0].input.ref).toEqual({ ref_id: 36, document_epoch: 3 });
-		// The guard token is stripped before reaching the extension.
-		expect(clicks[0].input.allowed_click).toBeUndefined();
-		// The composer click is origin-guarded like every other dispatch here —
-		// X is an SPA and can navigate away between the wait and the click.
-		expect(clicks[0].input.allowed_origins).toEqual([
-			"x.com",
-			"*.x.com",
-			"twitter.com",
-			"*.twitter.com",
-		]);
+	test("refuses when the tab shows a different post by then", async () => {
+		const { browser, pastes } = postPage(composerHtml(), {
+			path: "/someone/status/2083959735481716000",
+		});
+		await expect(stageReply(browser)).rejects.toThrow(/moved to another page/);
+		expect(pastes).toEqual([]);
 	});
 
 	// X normalizes the composer content, so an NFD draft reads back as NFC. That
 	// is the same text, not a staging failure.
 	test("accepts a draft that X re-composes to NFC", async () => {
-		const body = "cafe\u0301 chess \u1E9B\u0323";
-		const { dispatcher } = stagingDispatcher({
-			stagedText: body.normalize("NFC"),
+		const { browser } = postPage(composerHtml(), {
+			accepts: (text) => text.normalize("NFC"),
 		});
-
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body,
-		});
-
+		const result = await stageReply(browser, "cafe\u0301 chess \u1E9B\u0323");
 		expect(result.prepared).toBe(true);
-		expect(result.submitted).toBe(false);
 	});
 
-	// The draft rule: never overwrite or append to what the user (or an earlier
-	// run) left in the reply box. The page's own read decides, before focusing.
-	// X renders attached media beside the text box, in the same composer as the
-	// toolbar, so a photo-only draft leaves the box itself empty.
-	const emptyBox =
-		'<div data-contents="true"><div data-block="true"><span><br data-text="true"></span></div></div>';
-	/** X's reply composer: the text box, attachments beside it, then the toolbar. */
-	const composerHtml = (
-		box: string,
-		{ media = "", obscured = false }: { media?: string; obscured?: boolean } = {},
-	) =>
-		`<div><div><div data-testid="tweetTextarea_0" contenteditable="true" role="textbox" aria-label="Post text"${obscured ? " data-obscured" : ""}>${box}</div></div>${media}<div data-testid="toolBar"><button data-testid="tweetButtonInline">Reply</button></div></div>`;
-	/**
-	 * A page the whole flow runs against: evaluate runs in it, the snapshot lists
-	 * its textboxes (data-obscured stands in for the extension's hit test), and
-	 * type_ref writes into the element its ref names, so typing into a box the
-	 * reads never checked shows up.
-	 */
-	function composerPage(html: string) {
-		const dom = new JSDOM(html, { runScripts: "outside-only" });
-		const page = dom.window;
-		Object.defineProperty(page.HTMLElement.prototype, "innerText", {
-			get() {
-				return this.textContent;
-			},
+	test("fails loudly when X keeps only part of the draft", async () => {
+		const { browser } = postPage(composerHtml(), {
+			accepts: (text) => text.slice(0, 9),
 		});
-		const { dispatcher, calls } = stagingDispatcher();
-		const reads: Array<Record<string, unknown>> = [];
-		const refs = new Map<number, Element>();
-		let epoch = 0;
-		const hostError = (message: string, code: string) =>
-			Object.assign(new Error(message), { code });
-		const browser = {
-			dispatch: async (action: string, input: Record<string, unknown>) => {
-				if (action === "evaluate") {
-					calls.push({ action, input });
-					const value = await page.eval(String(input.expression));
-					reads.push(value);
-					return { value };
-				}
-				if (action === "get_accessibility_tree") {
-					calls.push({ action, input });
-					epoch += 1;
-					refs.clear();
-					const tree = [...page.document.querySelectorAll('[role="textbox"]')].map(
-						(el, index) => {
-							refs.set(index + 1, el);
-							return {
-								ref_id: index + 1,
-								role: "textbox",
-								name: el.getAttribute("aria-label") ?? "",
-								...(el.hasAttribute("data-obscured") ? { obscured: true } : {}),
-							};
-						},
-					);
-					return { document_epoch: epoch, tree };
-				}
-				if (action === "type_ref") {
-					calls.push({ action, input });
-					const ref = input.ref as { ref_id: number; document_epoch: number };
-					const field = ref.document_epoch === epoch ? refs.get(ref.ref_id) : undefined;
-					if (!field) throw hostError("type_ref: stale ref", "STALE_REF");
-					// Like the extension: require_empty needs an explicit
-					// clear_first: false and refuses a box holding text or media;
-					// clear_first (default true) replaces the box.
-					if (input.require_empty === true) {
-						if (input.clear_first !== false)
-							throw hostError("type_ref: 'require_empty' needs 'clear_first': false", "VALIDATION");
-						if (
-							field.textContent?.trim() ||
-							field.querySelector("img, video, audio, [contenteditable=false]")
-						)
-							throw hostError(
-								"type_ref: the field already holds content (require_empty); nothing was typed",
-								"FIELD_NOT_EMPTY",
-							);
-					}
-					field.textContent =
-						input.clear_first === false
-							? `${field.textContent}${input.text}`
-							: String(input.text);
-					return { typed: String(input.text).length, outcome: "confirmed" };
-				}
-				return dispatcher.dispatch(action, input);
-			},
-		};
-		const boxes = () => [...page.document.querySelectorAll('[data-testid="tweetTextarea_0"]')];
-		return { page, calls, reads, boxes, browser };
-	}
-	const stageReply = (browser: {
-		dispatch: (action: string, input: Record<string, unknown>) => Promise<unknown>;
-	}) =>
-		prepareXReply(browser, {
-			tweetUrl: "2083959735481716957",
-			body: "hi",
-			banner: false,
-		});
-	const touchedComposer = (calls: Array<{ action: string }>) =>
-		calls.filter((c) => c.action === "click_ref" || c.action === "type_ref");
-	test.each([
-		{ box: "<span>my own half-written reply</span>", media: "", prepares: false },
-		{ box: '<img src="https://pbs.twimg.com/media/synthetic.jpg" alt="">', media: "", prepares: false },
-		{
-			box: emptyBox,
-			media:
-				'<div data-testid="attachments"><img src="https://pbs.twimg.com/media/synthetic.jpg" alt=""></div>',
-			prepares: false,
-		},
-		{ box: emptyBox, media: "", prepares: true },
-	])("reads the reply composer before typing: $box $media", async ({
-		box,
-		media,
-		prepares,
-	}) => {
-		const { page, calls, reads, boxes, browser } = composerPage(composerHtml(box, { media }));
-		try {
-			if (prepares) {
-				expect((await stageReply(browser)).staged_text).toBe("hi");
-				expect(boxes()[0].textContent).toBe("hi");
-			} else {
-				await expect(stageReply(browser)).rejects.toThrow(
-					/The reply composer already contains a draft/,
-				);
-				expect(touchedComposer(calls)).toEqual([]);
-				expect(boxes()[0].innerHTML).toBe(box);
-				// Browser action results are kept with the run: a refusal must not
-				// carry off the draft the user left in X.
-				expect(reads.some((read) => "staged_text" in read)).toBe(false);
-			}
-		} finally {
-			page.close();
-		}
-	});
-
-	// X's compose dialog over a reply box leaves two composer boxes in the
-	// page. No read can say which one a ref types into, so nothing is typed.
-	test("refuses while another composer is open over the reply box", async () => {
-		const { page, calls, boxes, browser } = composerPage(
-			composerHtml(emptyBox, { obscured: true }) + composerHtml(emptyBox),
-		);
-		try {
-			await expect(stageReply(browser)).rejects.toThrow(/holds 2 composers/);
-			expect(touchedComposer(calls)).toEqual([]);
-			expect(boxes().map((box) => box.innerHTML)).toEqual([emptyBox, emptyBox]);
-		} finally {
-			page.close();
-		}
-	});
-
-	// A covered "Post text" box (the extension's hit test) is not a candidate:
-	// the ref goes to the one box a user could reach, the one the reads checked.
-	test("types into the reachable composer, never a covered one", async () => {
-		const { page, boxes, browser } = composerPage(
-			`<div contenteditable="true" role="textbox" aria-label="Post text" data-obscured></div>${composerHtml(emptyBox)}`,
-		);
-		try {
-			await stageReply(browser);
-			expect(page.document.querySelector("[data-obscured]")?.textContent).toBe("");
-			expect(boxes()[0].textContent).toBe("hi");
-		} finally {
-			page.close();
-		}
-	});
-
-	// Attachments sit beside the box, in the composer holding the toolbar.
-	// Without that composer the draft cannot be read, so it is not empty.
-	test("refuses when the composer around the box cannot be found", async () => {
-		const { page, calls, browser } = composerPage(
-			`<div data-testid="tweetTextarea_0" contenteditable="true" role="textbox" aria-label="Post text">${emptyBox}</div>`,
-		);
-		try {
-			await expect(stageReply(browser)).rejects.toThrow(/could not read the reply composer/);
-			expect(touchedComposer(calls)).toEqual([]);
-		} finally {
-			page.close();
-		}
-	});
-
-	// The read above runs before the composer is focused. A draft X restores
-	// when the box takes focus (or the user typing) is caught by the read after
-	// the click, and require_empty refuses text that lands later still.
-	test("refuses a draft that appears between the read and the typing", async () => {
-		const { page, boxes, calls, browser } = composerPage(composerHtml(emptyBox));
-		try {
-			const attempt = prepareXReply(
-				{
-					dispatch: async (action, input) => {
-						if (action === "click_ref")
-							boxes()[0].innerHTML = "<span>typed meanwhile</span>";
-						return browser.dispatch(action, input);
-					},
-				},
-				{ tweetUrl: "2083959735481716957", body: "hi", banner: false },
-			);
-			await expect(attempt).rejects.toThrow(
-				/The reply composer already contains a draft/,
-			);
-			expect(boxes()[0].textContent).toBe("typed meanwhile");
-			expect(calls.some((c) => c.action === "type_ref")).toBe(false);
-		} finally {
-			page.close();
-		}
-	});
-
-	// Enter / Cmd+Enter submits a reply, so no key press leaves this flow, and
-	// the only click allowed is the one that focuses the composer.
-	test.each([
-		{ action: "press_key", input: { key: "Enter" }, error: /blocked press_key/ },
-		{
-			action: "click_ref",
-			input: { ref: { ref_id: 29, document_epoch: 3 } },
-			error: /blocked click_ref/,
-		},
-	])("the dispatch guard refuses $action before it reaches the browser", async ({
-		action,
-		input,
-		error,
-	}) => {
-		const { dispatcher, calls } = stagingDispatcher();
 		await expect(
-			guardXReplyDispatch(dispatcher).dispatch(action, { tab_id: 42, ...input }),
-		).rejects.toThrow(error);
-		expect(calls).toEqual([]);
-	});
-
-	test("errors instead of typing when no textbox is on the page", async () => {
-		const { dispatcher } = stagingDispatcher();
-		await expect(
-			prepareXReply(
-				{
-					dispatch: async (action, input) => {
-						if (action === "get_accessibility_tree") {
-							return { document_epoch: 1, tree: [] };
-						}
-						return dispatcher.dispatch(action, input);
-					},
-				},
-				{ tweetUrl: "2083959735481716957", body: "hi" },
-			),
-		).rejects.toThrow(/could not locate the reply composer/);
-	});
-
-	// X re-renders the timeline in place, so a ref captured before a render can
-	// go stale between get_accessibility_tree and click_ref. The action must
-	// re-extract and retry the click once instead of failing on a transient race.
-	// The host's STALE_REF code decides; the message is only a rendering of it
-	// (here the host's fallback when a step names no message).
-	const staleRef = (message: string) =>
-		Object.assign(new Error(message), { code: "STALE_REF" });
-	test("retries once when the composer click hits a stale a11y ref", async () => {
-		const { dispatcher, calls } = stagingDispatcher({
-			a11ySnapshots: [
-				{ refId: 36, documentEpoch: 3 },
-				{ refId: 47, documentEpoch: 4 },
-			],
-		});
-		let clickAttempts = 0;
-		const result = await prepareXReply(
-			{
-				dispatch: async (action, input) => {
-					if (action === "click_ref") {
-						clickAttempts += 1;
-						if (clickAttempts === 1) {
-							throw staleRef("Chrome action 'click_ref' failed");
-						}
-					}
-					return dispatcher.dispatch(action, input);
-				},
-			},
-			{ tweetUrl: "2083959735481716957", body: "hi" },
-		);
-
-		expect(result.prepared).toBe(true);
-		expect(clickAttempts).toBe(2);
-		const trees = calls.filter((c) => c.action === "get_accessibility_tree");
-		expect(trees).toHaveLength(2);
-		const clicks = calls.filter((c) => c.action === "click_ref");
-		expect(clicks).toHaveLength(1);
-		const typed = calls.find((c) => c.action === "type_ref");
-		expect(typed?.input.ref).toEqual({ ref_id: 47, document_epoch: 4 });
-	});
-
-	test("retries the focus and type once when typing hits a stale a11y ref", async () => {
-		const { dispatcher, calls } = stagingDispatcher({
-			a11ySnapshots: [
-				{ refId: 36, documentEpoch: 3 },
-				{ refId: 47, documentEpoch: 4 },
-			],
-		});
-		let typeAttempts = 0;
-		const result = await prepareXReply(
-			{
-				dispatch: async (action, input) => {
-					if (action === "type_ref") {
-						typeAttempts += 1;
-						if (typeAttempts === 1) {
-							throw staleRef("type_ref: stale ref (epoch 3)");
-						}
-					}
-					return dispatcher.dispatch(action, input);
-				},
-			},
-			{ tweetUrl: "2083959735481716957", body: "hi" },
-		);
-
-		expect(result.prepared).toBe(true);
-		expect(typeAttempts).toBe(2);
-		expect(
-			calls.filter((c) => c.action === "get_accessibility_tree"),
-		).toHaveLength(2);
-		expect(calls.filter((c) => c.action === "click_ref")).toHaveLength(2);
-		const typed = calls.find((c) => c.action === "type_ref");
-		expect(typed?.input.ref).toEqual({ ref_id: 47, document_epoch: 4 });
-	});
-
-	test("fails when the composer click stays stale across the retry", async () => {
-		const { dispatcher } = stagingDispatcher();
-		await expect(
-			prepareXReply(
-				{
-					dispatch: async (action, input) => {
-						if (action === "click_ref") {
-							throw staleRef("click_ref: stale ref (epoch 3)");
-						}
-						return dispatcher.dispatch(action, input);
-					},
-				},
-				{ tweetUrl: "2083959735481716957", body: "hi" },
-			),
-		).rejects.toThrow(/stale ref/);
-	});
-
-	// Only the box X names "Post text" is the composer. Anything else, a submit
-	// control or the same box in another UI language, refuses rather than
-	// falling back to whichever textbox comes first.
-	test.each(["Reply", "Gönderi metni"])(
-		"refuses a textbox named %s instead of guessing",
-		async (composerName) => {
-			const { dispatcher, calls } = stagingDispatcher({ composerName });
-			await expect(
-				prepareXReply(dispatcher, {
-					tweetUrl: "2083959735481716957",
-					body: "hi",
-				}),
-			).rejects.toThrow(/could not locate the reply composer/);
-			expect(
-				calls.filter((c) => c.action === "click_ref" || c.action === "type_ref"),
-			).toEqual([]);
-		},
-	);
-
-	test("fails when the composer does not take the text", async () => {
-		const { dispatcher } = stagingDispatcher({ typedOutcome: "no_change" });
-		await expect(
-			prepareXReply(dispatcher, {
-				tweetUrl: "2083959735481716957",
-				body: "hi",
-			}),
-		).rejects.toThrow(/did not take the text/);
-	});
-
-	test("fails loudly when the composer content does not match the draft", async () => {
-		const { dispatcher } = stagingDispatcher({ stagedText: "half a dr" });
-		await expect(
-			prepareXReply(dispatcher, {
-				tweetUrl: "2083959735481716957",
-				body: "half a draft that got truncated",
-			}),
+			stageReply(browser, "half a draft that got truncated"),
 		).rejects.toThrow(/does not match the draft/);
 	});
 
-	// X counts a URL as 23 characters however long it really is, and NFC-
-	// normalizes first. A raw code-unit cap here would refuse to stage drafts X
-	// accepts, so there is deliberately no pre-flight length check.
-	test("stages a URL-bearing draft that exceeds 280 code units", async () => {
-		const { dispatcher } = stagingDispatcher();
-		const url = `https://example.com/${"path/".repeat(60)}`;
-		const body = `worth a read ${url}`;
-		expect(body.length).toBeGreaterThan(280);
+	// X counts a URL as 23 characters however long it really is. A code-unit cap
+	// here would refuse drafts X accepts, so X's own Reply button decides.
+	test("leaves the length rule to X", async () => {
+		const long = `worth a read https://example.com/${"path/".repeat(60)}`;
+		expect((await stageReply(postPage().browser, long)).submit_blocked).toBe(false);
 
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body,
-		});
-
-		expect(result.prepared).toBe(true);
-		expect(result.staged_text).toBe(body);
-		expect(result.submit_blocked).toBe(false);
-	});
-
-	test("stages a CJK draft rather than guessing at weighted length", async () => {
-		const { dispatcher } = stagingDispatcher();
-		// 200 CJK characters weigh 400 to X but are only 200 code units — the
-		// mirror image of the URL case, and equally not ours to adjudicate.
-		const body = "検".repeat(200);
-
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body,
-		});
-
-		expect(result.prepared).toBe(true);
-		expect(result.staged_text).toBe(body);
-	});
-
-	test("reports X's own refusal via submit_blocked instead of guessing", async () => {
-		const { dispatcher } = stagingDispatcher({ submitEnabled: false });
-
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body: "a draft X will not accept as written",
-		});
-
-		// Still staged — the human is looking at the tab and can trim it there.
-		expect(result.prepared).toBe(true);
-		expect(result.submit_blocked).toBe(true);
-		expect(result.message).toMatch(/Reply disabled/);
+		const refused = await stageReply(
+			postPage(composerHtml(), { allowsReply: false }).browser,
+			"a draft X will not accept as written",
+		);
+		// Still staged: the human is looking at the tab and can trim it there.
+		expect(refused).toMatchObject({ prepared: true, submit_blocked: true });
+		expect(refused.message).toMatch(/Reply disabled/);
 	});
 
 	test("still rejects an empty body without touching the browser", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
-		await expect(
-			prepareXReply(dispatcher, {
-				tweetUrl: "2083959735481716957",
-				body: "   ",
-			}),
-		).rejects.toThrow(/must be non-empty/);
+		const { browser, calls } = postPage();
+		await expect(stageReply(browser, "   ")).rejects.toThrow(/must be non-empty/);
 		expect(calls).toHaveLength(0);
 	});
 
-	// The a11y walker keeps only in-viewport nodes by default, and one image in
-	// the post is enough to push X's reply composer past the fold (measured:
-	// innerHeight 779, composer top 830). The extraction would then find no
-	// textbox and the run would die claiming the composer does not exist, on a
-	// page that plainly has one.
-	test("finds a reply composer below the fold", async () => {
-		const { dispatcher } = stagingDispatcher({ composerOffscreen: true });
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body: "hi",
-		});
-		expect(result.prepared).toBe(true);
-	});
-
-	test("reports the auth wall instead of typing into a logged-out page", async () => {
-		const { dispatcher, calls } = stagingDispatcher({
+	test("reports the auth wall instead of filling a logged-out page", async () => {
+		const { browser, pastes } = postPage(composerHtml(), {
 			currentUrl: "https://x.com/i/flow/login",
 		});
-		const result = await new XConnector().execute({
-			actionKey: "prepare_reply",
-			input: { tweet_id: "2083959735481716957", body: "hi" },
-			credentials: null,
-			config: {},
-			browser: dispatcher,
+		await expect(
+			new XConnector().execute({
+				actionKey: "prepare_reply",
+				input: { tweet_id: POST_ID, body: "hi" },
+				credentials: null,
+				config: {},
+				browser,
+			}),
+		).rejects.toMatchObject({
+			message: expect.stringMatching(/Not logged into X/),
+			code: "AUTH_MISSING",
 		});
-		expect(result).toMatchObject({
-			success: false,
-			error: expect.stringMatching(/Not logged into X/),
-			error_code: "AUTH_MISSING",
-		});
-		expect(calls.some((call) => call.action === "click_ref")).toBe(false);
+		expect(pastes).toEqual([]);
 	});
-});
 
-describe("prepare_reply page activation", () => {
 	test("requires the exact user-opened page instead of selecting a browser", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
-
-		await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body: "staged only after I visit the post",
-		});
-
+		const { browser, calls } = postPage();
+		await stageReply(browser);
 		const navigate = calls.find((call) => call.action === "navigate");
 		expect(navigate?.input.require_page_activation).toBe(true);
 		expect(navigate?.input).not.toHaveProperty("open_in_new_tab");
 		expect(navigate?.input).not.toHaveProperty("target_browser_connection_id");
-	});
-
-	test("never leaks the internal allowed_click guard token to the extension", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
-
-		await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body: "check the click payload",
-		});
-
-		const click = calls.find((c) => c.action === "click_ref");
-		expect(click).toBeDefined();
-		// allowed_click is the internal guard token and must still be stripped.
-		expect(click?.input).not.toHaveProperty("allowed_click");
 	});
 });
 
@@ -3238,7 +3129,7 @@ describe("prepare_reply page activation", () => {
 // injects this banner; X did not.
 describe("prepare_reply handoff banner", () => {
 	test("injects the reason above the composer", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
+		const { browser: dispatcher, calls } = postPage();
 
 		const result = await prepareXReply(dispatcher, {
 			tweetUrl: "2083959735481716957",
@@ -3260,7 +3151,7 @@ describe("prepare_reply handoff banner", () => {
 	});
 
 	test("banner:false suppresses injection entirely", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
+		const { browser: dispatcher, calls } = postPage();
 
 		const result = await prepareXReply(dispatcher, {
 			tweetUrl: "2083959735481716957",
@@ -3278,7 +3169,7 @@ describe("prepare_reply handoff banner", () => {
 	});
 
 	test("a failed banner never fails the staged draft", async () => {
-		const { dispatcher } = stagingDispatcher();
+		const { browser: dispatcher } = postPage();
 		const inner = dispatcher.dispatch;
 		dispatcher.dispatch = async (
 			action: string,

@@ -60,11 +60,24 @@ export const INTERNAL_OPS_EXCLUSION_SQL = internalOpsExclusionSql('f');
 // `interaction_type` is NOT NULL: compare the bare column so the planner uses
 // its statistics. Wrapped in COALESCE it estimated a few hundred matching rows
 // and nested-looped the anti-join (64s for a 300k-event public list read).
-function runArtifactExclusionSql(alias: string): string {
+function stampedRunArtifactExclusionSql(alias: string): string {
   return `${alias}.interaction_type = 'none'
            AND ${alias}.semantic_type IS DISTINCT FROM 'change_set'
-           AND jsonb_typeof(${alias}.metadata->'notification_type') IS DISTINCT FROM 'string'
+           AND jsonb_typeof(${alias}.metadata->'notification_type') IS DISTINCT FROM 'string'`;
+}
+
+function runArtifactExclusionSql(alias: string): string {
+  return `${stampedRunArtifactExclusionSql(alias)}
            AND NOT EXISTS (SELECT 1 FROM notification_targets nt WHERE nt.event_id = ${alias}.id)`;
+}
+
+/**
+ * Leaves approval notices out of a read by record. A notice carries its card's
+ * record links so that the card's read blocks cover it too; the card itself is
+ * the record's entry. Other notifications (a digest) keep their place there.
+ */
+export function approvalNoticeExclusionSql(alias: string): string {
+  return `${alias}.metadata->>'notification_type' IS DISTINCT FROM 'action_approval_needed'`;
 }
 
 /**
@@ -123,34 +136,19 @@ export const RECALL_BOOKKEEPING_EXCLUSION_SQL = `(${runArtifactExclusionSql('f')
            AND ${changeLogExclusionSql('f')}
            AND ${capturedInputSql} IS NOT TRUE)`;
 
-const CONTEXT_CASE_SQL = `
-        CASE
-          WHEN f.origin_parent_id IS NOT NULL
-            AND p.id IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM result_set rs2 JOIN current_event_records f2 ON rs2.id = f2.id WHERE f2.origin_id = f.origin_parent_id)
-          THEN jsonb_build_object(
-            'author_name', p.author_name,
-            'title', p.title,
-            'text_content', LEFT(p.payload_text, 200),
-            'occurred_at', p.occurred_at,
-            'source_url', p.source_url,
-            'score', p.score
-          )
-          ELSE NULL
-        END as parent_context,
-        CASE
-          WHEN tm.depth > 0
-            AND root.id IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM result_set rs2 JOIN current_event_records f2 ON rs2.id = f2.id WHERE f2.origin_id = tm.root_origin_id)
-          THEN jsonb_build_object(
-            'author_name', root.author_name,
-            'title', root.title,
-            'occurred_at', root.occurred_at,
-            'source_url', root.source_url,
-            'score', root.score
-          )
-          ELSE NULL
-        END as root_context`;
+/**
+ * The rows of {@link RECALL_BOOKKEEPING_EXCLUSION_SQL} that never get a vector.
+ * Recall drops them after the distance index has returned them, so their
+ * vectors only add work to every workspace's search. An explicit semantic_type
+ * read still finds them by their words.
+ *
+ * Only what the row itself carries counts: `notification_targets` rows come and
+ * go after the event is written, and captured typing stays searchable history.
+ */
+export function unindexedBookkeepingExclusionSql(alias: string): string {
+  return `(${stampedRunArtifactExclusionSql(alias)}
+           AND ${changeLogExclusionSql(alias)})`;
+}
 
 const FINAL_JOINS_SQL = `
       LEFT JOIN connections c ON c.id = f.connection_id
@@ -162,39 +160,6 @@ const FINAL_JOINS_SQL = `
 const FINAL_JOINS_WITH_CLASSIFICATIONS_SQL = `${FINAL_JOINS_SQL}
       LEFT JOIN latest_classifications lc_all ON lc_all.event_id = f.id
       LEFT JOIN classify_facet fcl_all ON lc_all.classifier_id = fcl_all.id`;
-
-// A result row's parent and root are other events: the caller's read policy
-// applies to them exactly as to the row, so a withheld one contributes nothing.
-function parentRootJoinsSql(
-  readPolicy: (alias: string) => string,
-  excludeOperationalTrail: boolean
-): string {
-  return `
-      LEFT JOIN LATERAL (
-        SELECT p.id, p.author_name, p.title, p.payload_text, p.occurred_at, p.source_url, p.score
-        FROM current_event_records p
-        WHERE f.connection_id IS NOT NULL
-          AND f.origin_parent_id IS NOT NULL
-          AND p.connection_id = f.connection_id
-          AND p.origin_id = f.origin_parent_id
-          AND ${readPolicy('p')}
-          ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('p')}` : ''}
-        ORDER BY p.occurred_at DESC NULLS LAST, p.id DESC
-        LIMIT 1
-      ) p ON true
-      LEFT JOIN LATERAL (
-        SELECT root.id, root.author_name, root.title, root.occurred_at, root.source_url, root.score
-        FROM current_event_records root
-        WHERE f.connection_id IS NOT NULL
-          AND tm.depth > 0
-          AND root.connection_id = f.connection_id
-          AND root.origin_id = tm.root_origin_id
-          AND ${readPolicy('root')}
-          ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('root')}` : ''}
-        ORDER BY root.occurred_at DESC NULLS LAST, root.id DESC
-        LIMIT 1
-      ) root ON true`;
-}
 
 const BASE_COLUMNS_SQL = `f.id, f.entity_ids, f.connection_id, f.feed_id, f.feed_key, f.automation_id, fd.display_name as feed_name, ${automationNameColumn('f')} as automation_name, ${boundedPayloadTextSql('f')}, f.title, f.author_name, f.source_url, f.occurred_at, f.semantic_type,
           f.connector_key as platform, f.origin_id, f.origin_parent_id, f.score, f.metadata, f.payload_type, ${boundedJsonSql('f', 'payload_data')}, ${boundedJsonSql('f', 'payload_template')}, ${boundedAttachmentsSql('f')}, f.origin_type,
@@ -210,9 +175,6 @@ export function buildFinalSelect(opts: {
   withClassifications: boolean;
   extraColumns?: string;
   orderBy: string;
-  /** The caller's event read policy for an alias (`buildEventReadPolicyClause().predicate`). */
-  readPolicy: (alias: string) => string;
-  excludeOperationalTrail?: boolean;
   keepEmptyPageTotal?: boolean;
 }): string {
   const classificationCol = opts.withClassifications
@@ -227,10 +189,9 @@ export function buildFinalSelect(opts: {
         f.created_at,
         COALESCE(tm.root_origin_id, f.origin_id, CAST(f.id AS VARCHAR)) as root_origin_id,
         tm.depth,
-${CONTEXT_CASE_SQL}
+        tm.depth > 0 AS has_thread_root
       FROM result_set rs
       ${opts.keepEmptyPageTotal ? 'LEFT JOIN' : 'JOIN'} current_event_records f ON f.id = rs.id${joins}
-${parentRootJoinsSql(opts.readPolicy, opts.excludeOperationalTrail ?? false)}
       ORDER BY ${opts.orderBy}`;
 }
 

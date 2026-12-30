@@ -363,8 +363,8 @@ describe("operation ledger under Auto policy", () => {
 			resourceClass: "connector_action", connectionId: checkConn.id, kind: "guardrail",
 			principalKind: "agent", principalId: agent.agentId, note: "Only echo values the user asked for", effects: { execute: "check" },
 		});
-		const execute = (value: string) => manageOperations({ action: "execute", connection_id: checkConn.id, operation_key: "echo", input: { value } }, {} as Env, agentCtx) as Promise<Record<string, unknown> & { run_id: number }>;
-		const confirm = (runId: number, as: ToolContext = agentCtx) => manageOperations({ action: "confirm", run_id: runId, statement: "The user asked for this value." }, {} as Env, as) as Promise<Record<string, unknown>>;
+		const execute = (value: string) => manageOperations({ action: "execute", connection_id: checkConn.id, operation_key: "echo", input: { value } }, {} as Env, { ...agentCtx, sdkInvocation: { nonce: "synthetic-execute", title: "Echo the value" } }) as Promise<Record<string, unknown> & { run_id: number }>;
+		const confirm = (runId: number, as: ToolContext = agentCtx) => manageOperations({ action: "confirm", run_id: runId, statement: "The user asked for this value." }, {} as Env, { ...as, sdkInvocation: { nonce: "synthetic-confirm", title: "Confirm the check" } }) as Promise<Record<string, unknown>>;
 
 		// The person running the same write is outside the agent's guardrail.
 		expect(await manageOperations({ action: "execute", connection_id: checkConn.id, operation_key: "echo", input: { value: "person" } }, {} as Env, ctx)).toMatchObject({ status: "completed" });
@@ -387,6 +387,8 @@ describe("operation ledger under Auto policy", () => {
 		expect(run.run_metadata.policy_check).toMatchObject({ statement: "The user asked for this value." });
 		const ledger = await operationLedger(orgId, held.run_id);
 		expect(ledger.map((row) => row.interaction_status)).toEqual(["approved", "completed"]);
+		// The card names the request that was held, not the call that confirmed it.
+		expect(ledger.map((row) => row.metadata.request_title)).toEqual(["Echo the value", "Echo the value"]);
 		expect(ledger[0].metadata.policy).toMatchObject({
 			check: { statement: "The user asked for this value." },
 			principal: { kind: "agent", id: agent.agentId, label: "Check fixture agent" },
@@ -771,9 +773,7 @@ describe("operation ledger under Auto policy", () => {
 		expect(beforeReap[0].interaction_status).toBe("approved");
 		expect(beforeReap[0].superseded_by).toBeNull();
 
-		// Expire the run's authoritative claim horizon. `approval_status` stays 'auto',
-		// which is what keeps it inside the bulk sweep — the approval lane is
-		// excluded from it by predicate.
+		// Expire the run's authoritative claim horizon.
 		await sql`
 			UPDATE runs
 			SET created_at = NOW() - INTERVAL '2 hours',
@@ -782,6 +782,30 @@ describe("operation ledger under Auto policy", () => {
 			    last_heartbeat_at = NULL
 			WHERE id = ${runId}
 		`;
+
+		// While the card cannot be written the run stays open too, so the next
+		// sweep settles both instead of leaving a finished run with an open card.
+		await sql.unsafe(`
+			CREATE FUNCTION test_fail_reap_card() RETURNS trigger AS $fn$
+			BEGIN
+				IF NEW.run_id = ${runId} THEN RAISE EXCEPTION 'simulated card write failure'; END IF;
+				RETURN NEW;
+			END;
+			$fn$ LANGUAGE plpgsql;
+			CREATE TRIGGER test_fail_reap_card_trg BEFORE INSERT ON events
+				FOR EACH ROW EXECUTE FUNCTION test_fail_reap_card();
+		`);
+		try {
+			await reapStaleRuns();
+		} finally {
+			await sql.unsafe(`
+				DROP TRIGGER test_fail_reap_card_trg ON events;
+				DROP FUNCTION test_fail_reap_card();
+			`);
+		}
+		const [heldRun] = await sql`SELECT status FROM runs WHERE id = ${runId}`;
+		expect(heldRun.status).toBe("pending");
+		expect(await operationLedger(orgId, runId)).toHaveLength(1);
 
 		const result = await reapStaleRuns();
 		expect(result.acquired).toBe(true);

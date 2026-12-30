@@ -402,6 +402,21 @@ describe('automation event trigger matching', () => {
     ).toBe(false);
   });
 
+  test("a lifecycle row answers filters written for the workspace row's names", () => {
+    const matches = (match: Record<string, string>) =>
+      matchesWorkspaceEventTrigger(
+        { kind: 'event', source: 'workspace', event_types: ['member.created'], match },
+        {
+          semanticType: 'change',
+          auditEventType: 'member.created',
+          entityTypeSlugs: [],
+          metadata: { category: 'lifecycle', entity_type: 'member', entity_id: 'member-1', op: 'created' },
+        }
+      );
+    expect(matches({ resource_kind: 'member', resource_id: 'member-1' })).toBe(true);
+    expect(matches({ resource_id: 'member-2' })).toBe(false);
+  });
+
   test('defaults workspace-event analysis to coalesced windows', () => {
     expect(
       normalizeAutomationTriggers([

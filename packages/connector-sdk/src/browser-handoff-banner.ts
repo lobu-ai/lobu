@@ -123,7 +123,8 @@ export function buildInjectHandoffBannerExpression(
 
   if (FOOTER) {
     const foot = document.createElement('div');
-    foot.style.cssText = 'color:#64748b;margin:4px 0 0;font-size:12px';
+    foot.style.cssText =
+      'color:#64748b;margin:4px 0 0;font-size:12px;white-space:pre-wrap;max-height:40vh;overflow:auto';
     foot.textContent = FOOTER;
     body.appendChild(foot);
   }

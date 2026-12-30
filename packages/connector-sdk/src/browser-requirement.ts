@@ -16,7 +16,7 @@ export interface ConnectorBrowserRequirement {
   /** Connector-owned, read-only self-identity probe. Never reads source content. */
   accountProbe?: {
     url: string;
-    /** Page expression returning { accountId, displayName? }, or null when signed out. */
+    /** Page expression returning { accountId, displayName? }, or null when signed out. Report a page that has not loaded as a loading_failure interruption, never as null. */
     expression: string;
   };
   /**

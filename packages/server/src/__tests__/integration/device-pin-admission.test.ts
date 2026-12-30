@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { describeError } from '@lobu/core';
+import { describeError, initTracing, shutdownTracing } from '@lobu/core';
+import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-node';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../index';
 import { upsertEntityApprovalPolicy } from '../../authz/entity-policy';
 import { createConnectorOperationRun, createSyncRun } from '../../runs/queue-service';
 import { scriptFailureTelemetry } from '../../sandbox/run-script';
 import { manageOperations } from '../../tools/admin/manage_operations';
+import { type AuthContext, executeTool } from '../../tools/execute';
 import '../../tools/registry';
 import { runSdkScript } from '../../tools/sdk_run';
 import type { DeviceWaitActivity, ToolContext } from '../../tools/registry';
@@ -41,6 +43,11 @@ function manifest(version = '1.0.0', name = 'Admission test browser'): DeviceCon
       echo: {
         name: 'Echo',
         kind: 'read',
+        input_schema: { type: 'object', properties: {} },
+      },
+      submit: {
+        name: 'Submit',
+        kind: 'write',
         input_schema: { type: 'object', properties: {} },
       },
     },
@@ -161,6 +168,22 @@ async function pollDevice(device: { workerId: string }, advertised: DeviceConnec
   });
   expect(response.status).toBe(200);
   return response.json() as Promise<{ run_id?: number }>;
+}
+
+/** The issue occurrences logged for failed operation runs while `work` ran. */
+async function recordedOperationFailures(work: () => Promise<unknown>) {
+  const write = vi.spyOn(process.stdout, 'write');
+  try {
+    await work();
+    return write.mock.calls
+      .map(([line]) => String(line))
+      .join('')
+      .split('\n')
+      .filter((line) => line.includes('"operation_failure"'))
+      .map((line) => JSON.parse(line.slice(line.indexOf('{'))));
+  } finally {
+    write.mockRestore();
+  }
 }
 
 describe('manifest-backed device pin admission', () => {
@@ -285,7 +308,8 @@ describe('manifest-backed device pin admission', () => {
   // connection the caller has not finished setting up as the caller's fault.
   // Both dependency refusals share a code, so the message is what tells the
   // caller whether to wake the device or update it: an asleep device that
-  // serves the selected artifact must not read as a missing manifest.
+  // serves the selected artifact must not read as a missing manifest. Being
+  // asleep is also not a defect, so it alone is not an issue occurrence.
   it.each([
     { refusal: 'an unpinned browser connection', code: 'PRECONDITION_FAILED', kind: 'user' },
     { refusal: 'a device missing the required permission', code: 'PRECONDITION_FAILED', kind: 'user' },
@@ -338,8 +362,6 @@ describe('manifest-backed device pin admission', () => {
       write.mockRestore();
     }
 
-    // The refusal is the run's issue occurrence, logged once under its typed
-    // code; replays hand back that fingerprint without logging it again.
     const [run] = await sql`SELECT id, error_message FROM runs WHERE connection_id = ${fixture.connection.id} AND run_type = 'action'`;
     if (manifestMissing !== undefined) {
       expect(run.error_message === DEVICE_CONNECTOR_MANIFEST_UNAVAILABLE).toBe(manifestMissing);
@@ -348,10 +370,97 @@ describe('manifest-backed device pin admission', () => {
       .split('\n')
       .filter((line) => line.includes('"operation_failure"'))
       .map((line) => JSON.parse(line.slice(line.indexOf('{'))));
+    if (refusal.startsWith('an offline device')) {
+      expect(recorded).toEqual([]);
+      expect(replay).toMatchObject({ status: 'failed' });
+      expect(replay).not.toHaveProperty('failure_fingerprint');
+      return;
+    }
+    // Any other refusal is the run's issue occurrence, logged once under its
+    // typed code; replays hand back that fingerprint without logging it again.
     expect(recorded).toEqual([
       expect.objectContaining({ run_id: Number(run.id), error_code: code, error_kind: kind }),
     ]);
     expect(replay).toMatchObject({ status: 'failed', failure_fingerprint: recorded[0].error_fingerprint });
+  });
+
+  // Nothing ran, so a write must not be reported as one that may have changed
+  // its target, and the agent needs both halves of the way out: which device
+  // to wake, and a new key, because the refused one replays the refusal.
+  it.each([
+    { device: 'browser', background: false, selected: manifest() },
+    { device: 'browser', background: true, selected: manifest() },
+    {
+      device: 'Mac', background: true,
+      selected: { ...manifest(), key: 'local.test_admission', required_capability: 'local_directory', runtime: { platforms: ['macos'] } },
+    },
+  ])('reports a write refused by an offline $device as not started (background=$background)', async ({ background, selected }) => {
+    const fixture = await seedFixture(selected, selected);
+    const sql = getTestDb();
+    const setLastSeen = (age: string) => sql`
+      UPDATE device_workers SET last_seen_at = NOW() - ${age}::interval WHERE id = ${fixture.device.id}::uuid`;
+    const submit = (idempotencyKey: string) => manageOperations(
+      { action: 'execute', connection_id: fixture.connection.id, operation_key: 'submit', input: {}, idempotency_key: idempotencyKey, background },
+      {} as Env,
+      fixture.ctx,
+    ) as Promise<{ run_id: number; status: string; next_action: string }>;
+    const deviceUrl = `/connectors/device/${fixture.device.id}`;
+
+    await setLastSeen('1 hour');
+    let refused!: Awaited<ReturnType<typeof submit>>;
+    let replayed!: Awaited<ReturnType<typeof submit>>;
+    expect(await recordedOperationFailures(async () => {
+      refused = await submit('offline-write');
+      replayed = await submit('offline-write');
+    })).toEqual([]);
+
+    expect(refused).toMatchObject({
+      status: 'failed',
+      error_code: 'UPSTREAM_UNAVAILABLE',
+      fix: { action: 'wake_device', who: 'you', url: expect.stringContaining(deviceUrl) },
+    });
+    expect(refused).not.toHaveProperty('failure_fingerprint');
+    expect(refused.next_action).toContain('did not start');
+    expect(refused.next_action).toContain(deviceUrl);
+    expect(refused.next_action).toContain('new idempotency_key');
+    expect(refused.next_action).not.toContain('current state');
+    expect(replayed).toEqual(refused);
+
+    // Once the device is back there is nothing left to wake: the same key still
+    // replays the refusal, and a new one runs.
+    await setLastSeen('0 seconds');
+    const awake = await submit('offline-write');
+    expect(awake).toMatchObject({ status: 'failed', run_id: refused.run_id });
+    expect(awake).not.toHaveProperty('fix');
+    expect(awake.next_action).toContain('new idempotency_key');
+    const [pending] = await sql`SELECT id FROM runs WHERE connection_id = ${fixture.connection.id} AND status = 'pending'`;
+    expect(pending).toBeUndefined();
+    expect((await queueOperation(fixture, 'after-wake')).status).toBe('pending');
+  });
+
+  // Agents execute operations from scripts, and an error on the script's tool
+  // span is an issue occurrence too.
+  it.each([
+    { refusal: 'an offline device', advertised: manifest(), occurrence: false },
+    { refusal: 'a missing manifest', advertised: manifest('0.9.0'), occurrence: true },
+  ])('counts a run_sdk script stopped by $refusal as an issue only when someone must fix it', async ({ advertised, occurrence }) => {
+    const fixture = await seedFixture(advertised);
+    await getTestDb()`UPDATE device_workers SET last_seen_at = NOW() - INTERVAL '1 hour' WHERE id = ${fixture.device.id}::uuid`;
+    const exporter = new InMemorySpanExporter();
+    await shutdownTracing();
+    initTracing({ serviceName: 'device-admission-test', spanProcessors: [new SimpleSpanProcessor(exporter)] });
+    try {
+      const result = await executeTool('run_sdk', {
+        script: `export default async (_ctx, client) => client.operations.execute({
+          connection_id: ${fixture.connection.id}, operation_key: 'submit', input: {},
+        });`,
+      }, {} as Env, fixture.ctx as unknown as AuthContext) as { success: boolean; error?: { code?: string } };
+      expect(result).toMatchObject({ success: false, error: { code: 'UPSTREAM_UNAVAILABLE' } });
+      const occurrences = exporter.getFinishedSpans().filter((span) => span.attributes['error.fingerprint'] !== undefined);
+      expect(occurrences.map((span) => span.name)).toEqual(occurrence ? [`operation ${KEY}.submit`] : []);
+    } finally {
+      await shutdownTracing();
+    }
   });
 
   it('records a background admission refusal under the fingerprint it returns', async () => {
@@ -361,7 +470,7 @@ describe('manifest-backed device pin admission', () => {
     let result: Awaited<ReturnType<typeof manageOperations>>;
     try {
       result = await manageOperations(
-        { action: 'execute', connection_id: fixture.connection.id, operation_key: 'echo', input: {}, background: true },
+        { action: 'execute', connection_id: fixture.connection.id, operation_key: 'submit', input: {}, background: true },
         {} as Env,
         fixture.ctx,
       );
@@ -373,7 +482,9 @@ describe('manifest-backed device pin admission', () => {
       .split('\n')
       .filter((line) => line.includes('"operation_failure"'))
       .map((line) => JSON.parse(line.slice(line.indexOf('{'))));
-    expect(result).toMatchObject({ status: 'failed' });
+    // Refused before it started, so there is no write to check for.
+    expect(result).toMatchObject({ status: 'failed', next_action: expect.stringContaining('did not start') });
+    expect((result as { next_action: string }).next_action).not.toContain('current state');
     expect(recorded).toEqual([
       expect.objectContaining({
         run_id: (result as { run_id: number }).run_id,

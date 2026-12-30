@@ -6393,7 +6393,7 @@ export type ManageAutomationsData = {
      */
     change_notes?: string;
     /**
-     * [create_version] Set as current version (default: true)
+     * [create_version] Set as current version (default: true). With false, sources and triggers are refused: they apply only when the version becomes current.
      */
     set_as_current?: boolean;
     /**

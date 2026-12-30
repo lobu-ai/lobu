@@ -187,7 +187,6 @@ export function appendStandardEventFilters(
     | 'agent_id'
     | 'client_id'
     | 'mcp_activity'
-    | 'exclude_workspace_audit'
     | 'exclude_operational_trail'
     | 'exclude_internal_ops'
     | 'exclude_recall_bookkeeping'
@@ -241,9 +240,6 @@ export function appendStandardEventFilters(
       : [filters.semantic_type];
     params.push(pgTextArray(types));
     conditions.push(buildSemanticTypeFilterSql(alias, `$${params.length}`));
-  }
-  if (filters.exclude_workspace_audit) {
-    conditions.push(`NOT (${alias}.metadata ? '_lobu_workspace_audit')`);
   }
   if (filters.exclude_operational_trail) {
     conditions.push(operationalTrailExclusionSql(alias));

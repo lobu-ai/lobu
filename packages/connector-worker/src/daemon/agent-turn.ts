@@ -28,6 +28,7 @@ import {
   TURN_TOOL_EVENT_QUEUE_MAX,
 } from '@lobu/core/contracts/worker/protocol';
 import { agentGuestBundle } from '../agent-turn/bundle.js';
+import { withPdfText } from '../agent-turn/pdf-text.js';
 import type { HeartbeatResponse } from '@lobu/core/contracts/worker/protocol';
 import type {
   AgentTurnEvent,
@@ -39,7 +40,7 @@ import type {
 } from '../agent-turn/types.js';
 import { selectExecutor } from '../executor/select.js';
 import type { ExecutorConfig } from './executor.js';
-import { type ExecutorClient, trimTrailingSlashes, WorkerHttpError } from './client.js';
+import { type LaneClient, trimTrailingSlashes, WorkerHttpError } from './client.js';
 import { log } from './log.js';
 import { completeAgentTurnOnce } from './terminal-delivery.js';
 
@@ -88,7 +89,7 @@ function ensureWorkerTracing(): void {
 }
 
 export async function executeAgentTurnRun(
-  client: ExecutorClient,
+  client: LaneClient,
   job: PollResponse,
   env: Record<string, string | undefined>,
   cfg: ExecutorConfig
@@ -148,7 +149,7 @@ interface AgentTurnExecutionResult {
 }
 
 async function runAgentTurn(
-  client: ExecutorClient,
+  client: LaneClient,
   job: PollResponse,
   env: Record<string, string | undefined>,
   cfg: ExecutorConfig
@@ -494,15 +495,19 @@ async function runAgentTurn(
           // Non-image attachments WITH their bytes, which the guest seeds into
           // the turn's `input/` directory. A file
           // whose bytes the gateway could not resolve arrives named but without
-          // `data`, and the guest tells the model it cannot open that one.
+          // `data`, and the guest tells the model it cannot open that one. A
+          // PDF also gets its text, which is what the file tools can read.
           ...(turn.message_files && turn.message_files.length > 0
             ? {
-                files: turn.message_files.map((file) => ({
-                  name: file.name,
-                  mimeType: file.mime_type,
-                  ...(file.size !== undefined ? { size: file.size } : {}),
-                  ...(file.data !== undefined ? { data: file.data } : {}),
-                })),
+                files: await withPdfText(
+                  turn.message_files.map((file) => ({
+                    name: file.name,
+                    mimeType: file.mime_type,
+                    ...(file.size !== undefined ? { size: file.size } : {}),
+                    ...(file.data !== undefined ? { data: file.data } : {}),
+                  })),
+                  cancel.signal
+                ),
               }
             : {}),
           // The agent's enabled skills, seeded as `.skills/<name>/SKILL.md`.

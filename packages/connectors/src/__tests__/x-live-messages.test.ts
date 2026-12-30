@@ -355,6 +355,7 @@ function read(dispatcher: unknown, extra: Record<string, unknown> = {}) {
 }
 
 // `run` stands for the operation run executing the send (ctx.run.id).
+/** Send, reading a thrown failure the way the runtime records it. */
 function send(
 	dispatcher: unknown,
 	{ run = "synthetic-run", ...input }: Record<string, unknown>,
@@ -367,7 +368,7 @@ function send(
 		credentials: null,
 		config: {},
 		browser: dispatcher,
-	});
+	}).catch((error: Error) => ({ success: false, error: error.message }));
 }
 
 describe("X live_messages contract", () => {

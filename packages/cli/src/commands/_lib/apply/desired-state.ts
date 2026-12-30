@@ -179,10 +179,10 @@ export interface DesiredAutomation {
 }
 
 /** Apply-internal trigger form; `connectionSlug` is resolved before mutation. */
-export type DesiredAutomationEventTrigger = AutomationEventTrigger & {
+type DesiredAutomationEventTrigger = AutomationEventTrigger & {
   connectionSlug?: string;
 };
-export type DesiredAutomationTrigger =
+type DesiredAutomationTrigger =
   | DesiredAutomationEventTrigger
   | AutomationWorkspaceEventTrigger
   | AutomationScheduleTrigger;
@@ -1394,8 +1394,11 @@ export async function loadProjectConfig(
   }
   const jiti = createJiti(
     pathToFileURL(configPath).href,
-    // Validation must not populate node_modules/.cache/jiti.
-    { alias, fsCache: false }
+    // Validation must not populate node_modules/.cache/jiti. `lobu run` loads
+    // the config again after each save, so a module kept in memory from the
+    // first load would re-apply the old config over the edit. This covers .ts
+    // and .js; Node still caches imported .json, .cjs and .mjs files.
+    { alias, fsCache: false, moduleCache: false }
   );
   let project: unknown;
   try {

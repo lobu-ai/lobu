@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import type { ContentItem, PollResponse, StreamBatch } from '../client.js';
-import type { WorkerClient } from '../client.js';
+import type { ContentItem, LaneClient, PollResponse, StreamBatch } from '../client.js';
 import { log } from '../log.js';
 import { NativeBridgeClient, type NativeBridgeRunResult } from './client.js';
+import {
+  completeActionOnce,
+  completeAuthOnce,
+  completeSyncOnce,
+  type DeliveryTiming,
+} from '../terminal-delivery.js';
 import { reportTerminalFailure } from '../terminal-failure.js';
 
 const FEED_READ_ACTION = '__lobu_feed_read';
@@ -10,10 +15,11 @@ const NATIVE_BRIDGE_HEARTBEAT_INTERVAL_MS = 30_000;
 export const NATIVE_BRIDGE_EXECUTION_TIMEOUT_MS = 600_000;
 
 export async function executeNativeBridgeRun(
-  client: WorkerClient,
+  client: LaneClient,
   bridge: NativeBridgeClient,
   job: PollResponse,
   timeoutMs = NATIVE_BRIDGE_EXECUTION_TIMEOUT_MS,
+  deliveryTiming?: DeliveryTiming,
 ): Promise<{ itemsCollected: number; error?: string }> {
   if (!job.run_id) throw new Error('native bridge run is missing run_id');
 
@@ -22,30 +28,8 @@ export async function executeNativeBridgeRun(
   let currentOperation: ReturnType<typeof nativeOperation> | undefined;
   let itemsCollected = 0;
   let checkpoint = asRecord(job.checkpoint);
-  let terminalDelivered = false;
-  let terminalReporter: (() => Promise<void>) | undefined;
-  let terminalAttempts = 0;
+  let terminalSelected = false;
   let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
-
-  const deliverTerminal = async (reporter: () => Promise<void>): Promise<void> => {
-    if (terminalDelivered) return;
-    terminalReporter ??= reporter;
-    let lastError: unknown;
-    while (terminalAttempts < 2) {
-      terminalAttempts += 1;
-      try {
-        await terminalReporter();
-        terminalDelivered = true;
-        return;
-      } catch (error) {
-        lastError = error;
-      }
-    }
-    if (lastError === undefined) {
-      throw new Error('native bridge terminal report attempts exhausted');
-    }
-    throw lastError instanceof Error ? lastError : new Error(String(lastError));
-  };
 
   const completeSync = async (result: NativeBridgeRunResult, errorMessage?: string) => {
     const payload = {
@@ -57,7 +41,8 @@ export async function executeNativeBridgeRun(
       ...(result.auth_update ? { auth_update: result.auth_update } : {}),
       ...(errorMessage ? { error_message: errorMessage } : {}),
     };
-    await deliverTerminal(() => client.complete(payload));
+    terminalSelected = true;
+    await completeSyncOnce(client, payload, deliveryTiming);
   };
   const completeAction = async (result: NativeBridgeRunResult, errorMessage?: string) => {
     const output = result.action_output ?? {};
@@ -67,7 +52,8 @@ export async function executeNativeBridgeRun(
       status: errorMessage ? ('failed' as const) : ('success' as const),
       ...(errorMessage ? { error_message: errorMessage } : { action_output: output }),
     };
-    await deliverTerminal(() => client.completeAction(payload));
+    terminalSelected = true;
+    await completeActionOnce(client, payload, deliveryTiming);
   };
   const completeAuth = async (result: NativeBridgeRunResult, errorMessage?: string) => {
     const payload = {
@@ -78,7 +64,8 @@ export async function executeNativeBridgeRun(
       ...(result.metadata ? { metadata: result.metadata } : {}),
       ...(errorMessage ? { error_message: errorMessage } : {}),
     };
-    await deliverTerminal(() => client.completeAuth(payload));
+    terminalSelected = true;
+    await completeAuthOnce(client, payload, deliveryTiming);
   };
 
   try {
@@ -128,14 +115,14 @@ export async function executeNativeBridgeRun(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.info(`[native-bridge] Run ${runId} failed:`, message);
-    if (terminalReporter !== undefined) {
+    if (terminalSelected) {
       // A success terminal was already selected but its delivery budget is
       // exhausted. Its outcome is immutable: never flip an executed run to
       // failed and drop its output — leave it for stale-run handling.
       log.info(`[native-bridge] Terminal report for run ${runId} failed:`, message);
     } else if (currentOperation === 'sync' || currentOperation === 'auth') {
       // No terminal was selected yet and the run is a sync/auth: keep its
-      // own completion, preserving the bounded retry and partial progress.
+      // own completion, preserving partial progress.
       const complete = currentOperation === 'sync' ? completeSync : completeAuth;
       try {
         await complete({}, message);

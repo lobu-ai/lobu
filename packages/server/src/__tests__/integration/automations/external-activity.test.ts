@@ -7,7 +7,7 @@ import { materializeDueAutomationRuns, dispatchPendingAutomationRuns, sweepStale
 import { handleListDue } from '../../../tools/admin/manage_automations/list-due';
 import { handleClaimNextWindow } from '../../../tools/admin/manage_automations/claim-next-window';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createAccountAccessToken, createTestAccessToken, createTestAgent, createTestEvent, createTestOAuthClient, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createAccountAccessToken, createTestAccessToken, createTestAgent, createTestEvent, createTestOAuthClient, createTestUser, seedOwnerContext, settledArrival } from '../../setup/test-fixtures';
 import { mcpRequest, mcpToolsCall } from '../../setup/test-helpers';
 import { createNotificationForUsers, markAsRead } from '../../../notifications/service';
 import * as workspaceGrants from '../../../auth/oauth/workspace-grants';
@@ -202,7 +202,7 @@ describe('external Automation activity', () => {
   it('counts a claimed external window whose source read fails', async () => {
     const id = await createExternal({ execution_config: null, managed_agent_id: null,
       sources: [{ name: 'broken', query: 'SELECT id, 1 / (id - id) AS value FROM events' }] });
-    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Source execution must fail', created_at: new Date(Date.now() - 5_000) });
+    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Source execution must fail', created_at: settledArrival() });
     await sql`UPDATE automations SET consecutive_scheduled_failures = 4 WHERE id = ${Number(id)}`;
     await expect(api.automations.claimNextWindow({ automation_id: id })).rejects.toThrow();
     const [run] = await sql`SELECT status FROM runs WHERE automation_id = ${Number(id)}`;
@@ -345,7 +345,7 @@ describe('external Automation activity', () => {
 
   it('hands out a window with new content, records its fingerprint, and skips the quiet window after it', async () => {
     const id = await createExternal({ triggers: SKIPPING_SCHEDULE, sources: CONTENT_SOURCE });
-    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Arrival inside the due window', created_at: new Date(Date.now() - 5_000) });
+    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Arrival inside the due window', created_at: settledArrival() });
     const claim = await api.automations.claimNextWindow({ automation_id: id });
     const [claimed] = await sql`SELECT status, approved_input FROM runs WHERE id = ${claim.run_id}`;
     expect(claimed.status).toBe('running');
@@ -392,7 +392,7 @@ describe('external Automation activity', () => {
 
   it('leaves a failed source inspection due with no run or checkpoint advance', async () => {
     const id = await createExternal({ triggers: SKIPPING_SCHEDULE, sources: [{ name: 'broken', query: 'SELECT id, 1 / (id - id) AS value FROM events' }] });
-    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Source execution must fail', created_at: new Date(Date.now() - 5_000) });
+    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Source execution must fail', created_at: settledArrival() });
     const [before] = await sql`SELECT next_window_start, next_run_at FROM automations WHERE id = ${Number(id)}`;
     await expect(api.automations.claimNextWindow({ automation_id: id })).rejects.toThrow();
     const [after] = await sql`SELECT next_window_start, next_run_at FROM automations WHERE id = ${Number(id)}`;
@@ -751,5 +751,27 @@ describe('external Automation activity', () => {
     const other = { ...ctx, agentId: 'synthetic-other-agent' };
     expect(await work(other)).toEqual([]);
     await expect(handleClaimNextWindow({ action: 'claim_next_window', automation_id: id } as never, ENV, other)).rejects.toThrow(/another agent/);
+  });
+
+  it('records authenticated client provenance instead of caller-supplied client_id or run_metadata.client_id', async () => {
+    const id = await createExternal();
+    const authenticated = { ...ctx, clientId: 'synthetic-authenticated-client' };
+    const claim = await handleClaimNextWindow({ action: 'claim_next_window', automation_id: id } as never, ENV, authenticated);
+    await handleCompleteWindow({ action: 'complete_window', automation_id: id, run_id: claim.run_id,
+      window_token: claim.context.window_token, extracted_data: { signals: [] },
+      client_id: 'synthetic-spoofed-client',
+      run_metadata: { client_id: 'synthetic-smuggled-client' } } as never, ENV, authenticated);
+    const [row] = await sql`SELECT run_metadata FROM runs WHERE id = ${claim.run_id}`;
+    expect(row.run_metadata.client_id).toBe('synthetic-authenticated-client');
+
+    // Without a clientId or explicit client_id, run_metadata.client_id must not smuggle provenance.
+    const id2 = await createExternal({ slug: 'synthetic-external-provenance-2' });
+    const sessionOnly = { ...ctx, clientId: null };
+    const claim2 = await handleClaimNextWindow({ action: 'claim_next_window', automation_id: id2 } as never, ENV, sessionOnly);
+    await handleCompleteWindow({ action: 'complete_window', automation_id: id2, run_id: claim2.run_id,
+      window_token: claim2.context.window_token, extracted_data: { signals: [] },
+      run_metadata: { client_id: 'synthetic-smuggled-client' } } as never, ENV, sessionOnly);
+    const [row2] = await sql`SELECT run_metadata FROM runs WHERE id = ${claim2.run_id}`;
+    expect(row2.run_metadata?.client_id).toBeUndefined();
   });
 });

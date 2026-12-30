@@ -33,6 +33,7 @@ import { assertDeploymentsNotPaused } from '../utils/deployment-pause';
 import { asReadTimeout } from '../utils/bounded-read';
 import { ToolNotRegisteredError, ToolUserError } from '../utils/errors';
 import { logToolCallFailure, toolErrorScope } from './tool-error-log';
+import { isFailedOperationStatus } from './result-failure';
 import { getConfiguredPublicOrigin } from '../utils/public-origin';
 import { enforcePublicReadLimit, getClientIP } from '../utils/rate-limiter';
 import { AccessDeniedError, bindGrantedWorkspace, enforceAdminToolAllowlist, enforceRoleScopeAccess, requireWorkspaceContext, scopeDenialMessage } from './access-control';
@@ -473,6 +474,10 @@ export async function executeTool(
             'lobu.failure_recorded_as': recorded.fingerprint,
             ...(recorded.runId !== undefined ? { 'lobu.run_id': recorded.runId } : {}),
           });
+        } else if ('offlineRefusal' in result.error && result.error.offlineRefusal === true) {
+          // The operation never started because its device is asleep, which is
+          // nobody's defect. Admission's log line keeps the count.
+          span?.setAttribute('lobu.operation_not_started', true);
         } else {
           const telemetry = scriptFailureTelemetry(result.error);
           recordError(span, telemetry.error, { scope, ...(telemetry.kind ? { kind: telemetry.kind } : {}) });
@@ -661,7 +666,10 @@ async function executeToolInSpan(
       durationMs: Date.now() - startTime,
       ctx: toolContext,
     });
-    const failed = isSoftErrorResult(result);
+    // A device/connector run that ended without a result reports it as
+    // `status: 'failed' | 'timeout'` with an `error_message`, not a top-level
+    // `error` string, so `isSoftErrorResult` alone counts it a success.
+    const failed = isSoftErrorResult(result) || isFailedOperationStatus(result);
     await recordWorkspaceActivityAudit({ ctx: toolContext, toolName, failed });
     await recordMcpConversationActivity({ ctx: toolContext, toolName, failed });
     for (const [organizationId, agentId] of workspacesActedIn(toolContext)) {

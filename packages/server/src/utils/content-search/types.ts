@@ -35,10 +35,8 @@ export interface ContentSearchOptions {
    */
   read_restrictions: EntityReadRestrictions;
   /**
-   * Exclude workspace-identity audit events (`metadata.category='workspace'`).
-   * These carry member emails / invitation details and are emitted for
-   * authenticated workspace activity; anonymous public-workspace readers must
-   * never retrieve them through the public read path.
+   * Set below owner/admin: hide member and invitation audit rows and
+   * changes to private connections (`workspaceHistoryVisibilitySql`).
    */
   exclude_workspace_audit?: boolean;
   /**
@@ -166,6 +164,13 @@ export interface ContentSearchOptions {
 
   /** The caller's lifetime. Its abort cancels the read's statements on Postgres. */
   signal?: AbortSignal;
+
+  /**
+   * When the request this search belongs to must be over, in epoch
+   * milliseconds. It shortens the bounded candidate search's own budget and
+   * caps the wait for the query embedding.
+   */
+  deadline_at?: number;
 }
 
 /**
@@ -219,23 +224,6 @@ export interface ContentSearchResult {
   // Thread metadata
   root_origin_id: string; // Thread root origin_id
   depth: number; // 0 = root, 1+ = nested
-  parent_context?: {
-    // Only if parent not in current results
-    author_name: string;
-    title: string | null;
-    text_content: string;
-    occurred_at: string;
-    source_url: string;
-    score: number;
-  } | null;
-  root_context?: {
-    // Only if root not in results AND depth > 0
-    author_name: string;
-    title: string;
-    occurred_at: string;
-    source_url: string;
-    score: number;
-  } | null;
   cursor_fetched_count?: number | null;
 }
 
@@ -255,7 +243,7 @@ export interface ContentSearchResponse {
   page: ContentSearchPageInfo;
   /** The query embedding could not be generated, so ranking was text-only. */
   query_embedding_unavailable?: true;
-  /** Substring candidate retrieval was skipped or timed out. */
+  /** Substring candidate retrieval was skipped, timed out or left older rows unread. */
   partial_recall?: true;
 }
 

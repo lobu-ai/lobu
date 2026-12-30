@@ -62,6 +62,7 @@ This design turns those steps into one task that an operator queues.
 
 1. **Request.**
    - The delete endpoint, still owner-only and still refusing personal workspaces (`isPersonalOrgDeletionBlocked`), records the request on `organization.metadata` (`deletion_requested_at`, `deletion_requested_by`). That is an existing text column storing JSON, so there is no schema change.
+   - A personal workspace closes only with its owner's account: `POST /api/auth/delete-user` (`auth/account-delete.ts`) sets `user.deletion_requested_at` and makes the same request for it. Erasing the account's own rows is a separate step, as it is for the workspace.
    - It writes the audit row, removes the saved credentials, stops the workspace's work and gives other workspaces their own copies of any public type they borrowed. All of it commits together, or the workspace stays live.
 2. **Hidden immediately.** A workspace with `deletion_requested_at` set is excluded from:
    - workspace listings;
@@ -131,6 +132,9 @@ failure like the 2026-10-15 500 is no longer silent.
   (`removeWorkspaceCredentials`): open sign-in links, everything stored on auth
   profiles, connector sign-ins in `account`, model provider sign-ins, and
   `agent_secrets` (which also holds chat bot tokens and connection secrets).
+  Company sign-in goes too (`deleteCompanySignIn`), with the sessions and tokens
+  its people had for the workspace, so another workspace can verify the same
+  email domain.
   Auth profiles stay as empty `revoked` rows, because deleting one would delete
   its runs. App installations become `suspended`, so the same GitHub or Slack
   account can be connected to another workspace. The bot token an unfinished

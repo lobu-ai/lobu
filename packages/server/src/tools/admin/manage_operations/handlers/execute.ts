@@ -35,7 +35,7 @@ import type { Env } from "../../../../index";
 import {
 	isDelegatedBrowserAffinityConnector,
 } from "../../../../utils/connector-execution-placement";
-import { currentMcpActivityAttribution, currentMcpActivityEventMetadata } from "../../../../lobu/stores/mcp-client-conversations";
+import { currentMcpActivityAttribution, currentMcpActivityEventMetadata, normalizeMcpConversationTitle } from "../../../../lobu/stores/mcp-client-conversations";
 import { callTool as callProxyTool } from "../../../../mcp-proxy/client";
 import { resolveActionOrigin } from "../../../../notifications/action-origin";
 import { type ActionApprovalNotificationContext, notifyActionApprovalNeeded } from "../../../../notifications/triggers";
@@ -57,9 +57,12 @@ import {
 	AUTO_APPROVED_CARD_STATUS,
 	autoOperationCardOriginId,
 	connectorApprovalMetadata,
+	REQUEST_TITLE_METADATA_KEY,
 	terminalizeInlineOperationRun,
 } from "../../../../operations/operation-run-card";
 import { ownerReviewAdapter, prepareOwnerReview, staleReview } from "../../../../operations/owner-review";
+import { publishReviewPicture, takeReviewPicture } from "../../../../operations/review-picture";
+import { describeReviewTarget, reviewInputSchema, reviewPictureRead } from "../../../../operations/review-target";
 import { executeHttpOperation } from "../../../../operations/execute-http-operation";
 import { prepareOperationFiles, resolveOperationFiles } from "../../../../operations/file-inputs";
 import { validateOperationInput } from "../../../../operations/input-validation";
@@ -80,7 +83,7 @@ import { isCloudMode } from "../../../../utils/cloud-mode";
 import { findBundledConnectorFile } from "../../../../utils/connector-catalog";
 import { resolveConnectorCodeForKey } from "../../../../utils/ensure-connector-installed";
 import { quotaRefusal, quotaRefusalMessage, readQuotaRefusal, type QuotaRefusal } from "../../../../authz/operation-quota-admission";
-import { ToolUserError, withFailureCode } from "../../../../utils/errors";
+import { ToolUserError, withFailureCode, withOfflineRefusal } from "../../../../utils/errors";
 import { OPERATION_TARGET_NOT_FOUND_ERROR } from "../../helpers/connection-helpers";
 import { resolveExecutionAuth } from "../../../../utils/execution-context";
 import {
@@ -790,7 +793,7 @@ async function pendingApprovalResult(
 		approval_url: approvalUrl,
 		status: "pending_approval",
 		message: pendingApprovalMessage(operationName, policy),
-		...(policy ? { policy } : {}),
+		...(policy ? { policy: requesterPolicyExplanation(policy) } : {}),
 	};
 }
 
@@ -845,6 +848,8 @@ export async function insertDispatchCard(
 		policy: ConnectorPolicyResult & { check?: { statement: string; confirmed_at: string } };
 		/** Who the policy decided for, so the card's rule buttons act for that caller. */
 		principal: ConnectorPolicyPrincipal;
+		/** The caller's own heading for the request, as its run stores it. */
+		requestTitle: string | null;
 		/** Set when the run was born failed. */
 		failedMessage: string | null;
 		/**
@@ -899,6 +904,7 @@ export async function insertDispatchCard(
 				status: bornFailed ? "failed" : AUTO_APPROVED_CARD_STATUS,
 				policy,
 				...(p.failedMessage ? { error_message: p.failedMessage } : {}),
+				...(p.requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: p.requestTitle } : {}),
 				connection_name: connection.display_name ?? connection.connector_key,
 				run_id: runId,
 				initiator: {
@@ -1048,7 +1054,7 @@ async function failedExecuteResult(
 	const pageUnrecognized = operation.backend_config.backend === "local_action" &&
 		operation.backend_config.browser === true &&
 		(output as { code?: unknown } | null)?.code === "page_unrecognized";
-	const recovery = recorded && !pageUnrecognized
+	const recovery = (recorded || notStarted) && !pageUnrecognized
 		? await failureRecovery(runId, connectorKey, ctx, errorCode, dependency?.reason, operation.backend === "local_action")
 		: {};
 	const failed: ManageOperationsResult = {
@@ -1073,12 +1079,15 @@ async function failedExecuteResult(
 			pageUnrecognized,
 			errorCode,
 			dependencyReason: dependency?.reason,
-			mayHaveChangedTarget: recorded && operation.kind === "write",
+			mayHaveChangedTarget: recorded && !notStarted && operation.kind === "write",
 			connectorKey,
 			...recovery,
 		}),
 		...reportedOutput(output),
 	};
+	// Busy usage-limit counters are also unrecorded and not started, but they are
+	// Lobu's own trouble, so the script tool still counts those.
+	if (notStarted && !recorded && errorCode === "UPSTREAM_UNAVAILABLE") withOfflineRefusal(failed);
 	return errorCode ? withFailureCode(failed, errorCode) : failed;
 }
 
@@ -1132,8 +1141,8 @@ export async function handleExecute(
 		},
 		"c",
 	);
-	const visibleRows = await sql.unsafe(
-		`SELECT 1
+	const visibleRows = await sql.unsafe<{ visibility: string }>(
+		`SELECT c.visibility
 		 FROM connections c
 		 WHERE c.organization_id = $1
 		   AND c.id = $2
@@ -1270,12 +1279,12 @@ export async function handleExecute(
 	const classify: PolicyClassifyLookup = { live: true, results: [] };
 	// Code conditions run here too, on the facts the run stores; its claim
 	// re-reads them and evaluates again only if they changed.
-	const code: PolicyCodeLookup = {
+	const codeLookup = (operationKey: string, input: Record<string, unknown>): PolicyCodeLookup => ({
 		mode: "live",
 		results: [],
 		facts: async () => ({
 			connector: connection.connector_key,
-			operation: operation.operation_key,
+			operation: operationKey,
 			connection_id: connection.id,
 			input,
 			caller: { kind: actor.kind, id: actor.id },
@@ -1283,21 +1292,28 @@ export async function handleExecute(
 			conversation: await readPolicyConversation(sql, ctx.organizationId, conversation),
 		}),
 		evaluate: (requests, facts) => evaluatePolicyCodeConditions(ctx.organizationId, requests, facts),
-	};
+	});
+	const code = codeLookup(operation.operation_key, input);
+	const policyFor = (
+		operation: OperationDescriptor,
+		input: Record<string, unknown>,
+		classify: PolicyClassifyLookup,
+		code: PolicyCodeLookup,
+	) => resolveConnectorPolicy({
+		organizationId: ctx.organizationId,
+		connectionId: connection.id,
+		operation,
+		actor,
+		appPrincipalId: ctx.appPrincipalId ?? null,
+		person,
+		input,
+		destination: { live: true, seen: [] },
+		classify,
+		code,
+		sql,
+	});
 	const [policy, principal] = await Promise.all([
-		resolveConnectorPolicy({
-			organizationId: ctx.organizationId,
-			connectionId: connection.id,
-			operation,
-			actor,
-			appPrincipalId: ctx.appPrincipalId ?? null,
-			person,
-			input,
-			destination: { live: true, seen: [] },
-			classify,
-			code,
-			sql,
-		}),
+		policyFor(operation, input, classify, code),
 		resolvePolicyPrincipal(sql, ctx.organizationId, actor),
 	]);
 	if (policy.effect === "deny") {
@@ -1345,7 +1361,11 @@ export async function handleExecute(
 	// Denied operations must not publish a copy of an adopted run artifact.
 	await preparedFiles.publishAdoptions();
 	const notificationContext: ActionApprovalNotificationContext = {
-		...await resolveApprovalChatOrigin(ctx),
+		// The card spells out the operation's input. For a private connection it
+		// stays out of a shared conversation and goes to the requester directly.
+		...(visibleRows[0].visibility === "org" || ctx.sourceContext?.chatAccess === "member"
+			? await resolveApprovalChatOrigin(ctx)
+			: {}),
 		requesterUserId: visibilityUserId ?? ctx.userId ?? null,
 		mcpActivity: currentMcpActivityAttribution(ctx),
 		actionOrigin: await resolveActionOrigin(ctx),
@@ -1355,16 +1375,22 @@ export async function handleExecute(
 	// (operations/operation-outcome-followup.ts).
 	const turnOrigin = await operationTurnOrigin(ctx);
 	const patPrincipalId = ctx.appPrincipalId?.startsWith("pat:") ? ctx.appPrincipalId : null;
-	runMetadata = {
-		...runMetadata,
+	const requestTitle = normalizeMcpConversationTitle(ctx.sdkInvocation?.title ?? "") || null;
+	// Who asks and what policy found out: a run's claim decides again from these alone.
+	const policyMetadata = (classify: PolicyClassifyLookup, code: PolicyCodeLookup) => ({
 		...(patPrincipalId ? { [POLICY_PAT_PRINCIPAL_METADATA_KEY]: patPrincipalId } : {}),
 		...(person ? { [POLICY_PERSON_METADATA_KEY]: true } : {}),
 		...(personId ? { [POLICY_PERSON_ID_METADATA_KEY]: personId } : {}),
 		...(conversation ? { [POLICY_CONVERSATION_METADATA_KEY]: conversation } : {}),
 		...(classify.results.length > 0 ? { [POLICY_CLASSIFY_METADATA_KEY]: classify.results } : {}),
 		...(code.results.length > 0 ? { [POLICY_CODE_METADATA_KEY]: latestPolicyCodeResults(code.results) } : {}),
-		approval_notification: notificationContext,
 		source_attribution: requestSourceAttribution(ctx),
+	});
+	runMetadata = {
+		...runMetadata,
+		...(requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: requestTitle } : {}),
+		...policyMetadata(classify, code),
+		approval_notification: notificationContext,
 		...(turnOrigin ? { turn_origin: turnOrigin } : {}),
 	};
 	if (connection.connector_manifest_backed && connection.device_platform === 'chrome-extension') {
@@ -1451,7 +1477,7 @@ export async function handleExecute(
 		const adapter = ownerReviewAdapter(connection.connector_key, operation.operation_key);
 		// A replay must still return its receipt if the provider is down. The
 		// queue transaction checks the key's principal and original input.
-		const replay = adapter && args.idempotency_key && (await sql`
+		const replay = args.idempotency_key && (await sql`
 			SELECT 1 FROM runs WHERE organization_id = ${ctx.organizationId}
 			  AND run_type = 'action' AND action_idempotency_key = ${args.idempotency_key}
 		`).length > 0;
@@ -1466,7 +1492,37 @@ export async function handleExecute(
 			type: "object",
 			properties: Object.fromEntries(Object.entries(review.fields).map(([key, value]) =>
 				[key, { type: "string", readOnly: true, "x-multiline": value.includes("\n") || value.length > 80 }])),
-		} : operation.input_schema ?? null;
+		} : reviewInputSchema(connection.connector_key, operation.input_schema) ?? null;
+		const target = await describeReviewTarget(sql, connection.connector_key, {
+			organizationId: ctx.organizationId,
+			connectionId: connection.id,
+			inputSchema: operation.input_schema,
+			input,
+		}, { principalKind: actor.kind, principalId: actor.id, userId: activation ? visibilityUserId : ctx.userId });
+		const pictureRead = replay || !executesOnDevice || deviceAccess !== "run" ? null : reviewPictureRead(connection.connector_key, target, input);
+		const pictureOperation = pictureRead
+			&& (await getOperationForConnection(ctx.organizationId, connection.id, pictureRead.operationKey))?.operation;
+		const pictureClassify: PolicyClassifyLookup = { live: true, results: [] };
+		const pictureCode = pictureRead && codeLookup(pictureRead.operationKey, pictureRead.input);
+		// A requester who may not take this picture without asking must not get one taken either.
+		const mayTakePicture = pictureCode && pictureOperation && !validateOperationInput(pictureOperation, pictureRead.input)
+			&& runsWithoutHold((await policyFor(pictureOperation, pictureRead.input, pictureClassify, pictureCode)).effect);
+		const picture = mayTakePicture
+			? await takeReviewPicture({
+				organizationId: ctx.organizationId,
+				connectionId: connection.id,
+				connectorKey: connection.connector_key,
+				operationKey: pictureOperation.operation_key,
+				operationInput: pictureRead.input,
+				requireCompiledCode: pictureOperation.backend === "local_action",
+				policyPrincipalKind: actor.kind,
+				policyPrincipalId: actor.id,
+				createdByUserId: ctx.userId,
+				automationId: ctx.actingAutomationId,
+				parentRunId: ctx.actingRunId,
+				runMetadata: policyMetadata(pictureClassify, pictureCode),
+			}, ctx.abortSignal)
+			: null;
 		const { ownerSlug: orgSlug, baseUrl } = await getOrgUrlContext(ctx);
 		// The run, approval card, inbox and delivery task commit together. All writes
 		// run on `tx`; insertEvent threads it via options.sql, and
@@ -1505,11 +1561,15 @@ export async function handleExecute(
 			if (adapter && !review) throw new ToolUserError(staleReview, 409, "VALIDATION");
 			const createdRunId = createdRun.runId;
 			const initiator = resolveRunInitiator(ctx);
+			const cardOriginId = `run_${createdRunId}_pending`;
 			const event = await insertEvent(
 				{
 				entityIds: cardEntityIds,
 				organizationId: ctx.organizationId,
-				originId: `run_${createdRunId}_pending`,
+				originId: cardOriginId,
+				attachments: await publishReviewPicture(picture, {
+					organizationId: ctx.organizationId, connectionId: args.connection_id, originId: cardOriginId,
+				}),
 				title: `${operation.name} — pending approval`,
 				content: `Agent requested operation: ${operation.name}`,
 				semanticType: "operation",
@@ -1533,8 +1593,10 @@ export async function handleExecute(
 						connection.display_name ?? connection.connector_key,
 						operation,
 						reviewInput,
+						target,
 					),
 					status: "pending_approval",
+					...(requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: requestTitle } : {}),
 					connection_name:
 						connection.display_name ?? connection.connector_key,
 					run_id: createdRunId,
@@ -1565,7 +1627,7 @@ export async function handleExecute(
 				runId: createdRunId,
 				actionKey: operation.operation_key,
 				connectionName: connection.display_name ?? connection.connector_key,
-				operation: { name: operation.name, input: reviewInput },
+				operation: { name: operation.name, input: reviewInput, target: target?.label ?? null, policy: policyExplanation, requestTitle },
 				exclusiveOwner: review?.owner,
 				eventId: Number(event.id),
 				approvalUrl,
@@ -1664,6 +1726,7 @@ export async function handleExecute(
 		await insertDispatchCard(tx, {
 			ctx, connection, operation, input, cardEntityIds, policy, principal,
 			runId: createdRunId,
+			requestTitle,
 			failedMessage: createdRun.status === "failed" ? createdRun.errorMessage ?? "" : null,
 			automationId: ctx.actingAutomationId ?? null,
 		});
@@ -1723,9 +1786,10 @@ export async function dispatchAdmittedRun(p: {
 		// and no terminal write to record it. Its creating transaction has
 		// committed, so this is where the refusal becomes its issue occurrence,
 		// under the fingerprint the result hands back. A keyed replay never gets
-		// here (it returns from the existing run), so it is recorded once.
+		// here (it returns from the existing run), so it is recorded once. A
+		// device that is only asleep is no issue; admission logged it instead.
 		if (claim.errorCode) {
-			recordOperationFailure({
+			if (claim.failure.issueRecorded) recordOperationFailure({
 				runId,
 				organizationId: ctx.organizationId,
 				connectorKey: connection.connector_key,

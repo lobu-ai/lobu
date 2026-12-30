@@ -38,6 +38,12 @@ function ownerCtx(workspace: TestWorkspace): ToolContext {
   };
 }
 
+const ownerRead = (workspace: TestWorkspace) => ({
+  scope: { organizationId: workspace.org.id, principal: workspace.users.owner.id },
+  restrictions: [],
+  excludeOperationalTrail: false,
+});
+
 async function seedAutomation(
   workspace: TestWorkspace,
   suffix: string,
@@ -162,7 +168,7 @@ describe('automation feedback contract', () => {
       { action: 'get_feedback', automation_id: automationId } as never, {} as never, ownerCtx(workspace)
     ) as { feedback: Array<{ id: number }> };
     expect(before.feedback.map((row) => row.id)).toEqual([Number(rejection.id), ...submitted.feedback_ids]);
-    expect(await getRecentFeedbackSummary(workspace.org.id, automationId)).toContain('keep severity high');
+    expect(await getRecentFeedbackSummary(ownerRead(workspace), automationId)).toContain('keep severity high');
 
     // Before December 8, retention cleared event provenance through this FK.
     // Dropping it in the migration could not restore those already-lost ids.
@@ -196,7 +202,7 @@ describe('automation feedback contract', () => {
     expect(after.feedback.find((row) => row.field_path === '$batch_reject')).toMatchObject({
       id: Number(rejection.id), note: 'keep severity high',
     });
-    const summary = await getRecentFeedbackSummary(workspace.org.id, automationId);
+    const summary = await getRecentFeedbackSummary(ownerRead(workspace), automationId);
     expect(summary).toContain('retained correction');
     expect(summary).toContain('keep severity high');
     const nextWindow = await workspace.owner.knowledge.read({
@@ -366,7 +372,7 @@ describe('automation feedback contract', () => {
     expect(got.feedback.map((f) => f.field_path).sort()).toEqual(['a', 'b']);
 
     // The prompt summary renders the latest-per-field corrections from events.
-    const summary = await getRecentFeedbackSummary(workspace.org.id, seeded.automationId);
+    const summary = await getRecentFeedbackSummary(ownerRead(workspace), seeded.automationId);
     expect(summary).toContain('"a" → "v"');
     expect(summary).toContain('drop "b"');
   });

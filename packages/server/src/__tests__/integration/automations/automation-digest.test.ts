@@ -46,6 +46,9 @@ import { __setChatInstanceManagerForTests } from "../../../lobu/gateway";
 import {
   createNotificationForUsers,
   deliverNotificationTask,
+  getUnreadCount,
+  listNotifications,
+  unreadNotificationFilter,
 } from "../../../notifications/service";
 import { createAutomationRun } from "../../../runs/queue-service";
 import { computePendingWindow } from "../../../utils/window-utils";
@@ -53,7 +56,9 @@ import { createTestAutomationSubscription } from "../../setup/automation-subscri
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
   createTestAgent,
+  createTestConnection,
   createTestEntity,
+  createTestEvent,
   insertChatConnectionRow,
 } from "../../setup/test-fixtures";
 import { TestApiClient, TestWorkspace } from "../../setup/test-mcp-client";
@@ -241,6 +246,92 @@ describe("automation material-change digest", () => {
     `;
     expect(notifications).toHaveLength(0);
     expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each(["private", "org"] as const)("withholds the digest when the initially %s input is private at delivery", async (visibility) => {
+    const ctx = await setupDigestAutomation();
+    const { sql, workspace, automationId } = ctx;
+    const organizationId = workspace.org.id;
+    const { owner, admin } = workspace.users;
+    const source = await createTestConnection({
+      organization_id: organizationId, connector_key: "fixture.documents",
+      visibility, created_by: owner.id, createDefaultFeed: false,
+    });
+    const input = await createTestEvent({
+      organization_id: organizationId, entity_id: ctx.parentEntityId,
+      connection_id: source.id, content: "App Crashes",
+    });
+    const posts: unknown[] = [];
+    __setChatInstanceManagerForTests({
+      postMessageToChannel: async (_bot, _channel, content) => {
+        posts.push(content);
+        return { messageId: "synthetic-post", threadId: "synthetic-thread" };
+      },
+    });
+    const runId = await queueRunningRun(ctx);
+    await ctx.api.automations.completeWindow({
+      automation_id: String(automationId), run_id: runId,
+      window_token: await readWindowToken(ctx, runId), extracted_data: MATERIAL_EXTRACTED_DATA,
+    });
+    expect(await sql`SELECT 1 FROM automation_run_events WHERE run_id = ${runId}
+      AND event_id = ${input.id}`).toHaveLength(1);
+    const [task] = await digestTasks(sql, runId);
+    const outcome = await runAutomationDigestTask(digestPayload(task), {} as Env, Number(task.id));
+    if (outcome.status !== "success") throw new Error("expected queued digest");
+    const eventId = outcome.eventId;
+    const inbox = async (userId: string) =>
+      (await listNotifications({ organizationId, userId })).notifications.map(row => Number(row.id));
+    if (visibility === "org") {
+      expect(await inbox(admin.id)).toContain(eventId);
+      await sql`UPDATE connections SET visibility = 'private' WHERE id = ${source.id}`;
+    }
+    await deliverNotificationTask({ organizationId, eventId });
+    expect.soft(posts).toEqual([]);
+    expect.soft(await inbox(owner.id)).toContain(eventId);
+    expect.soft(await inbox(admin.id)).not.toContain(eventId);
+    expect.soft(await getUnreadCount(organizationId, admin.id)).toBe(0);
+    const [changes] = await sql`SELECT id FROM events WHERE run_id = ${runId} AND semantic_type = 'change_set'`;
+    const read = await workspace.admin.knowledge.read({
+      content_ids: [eventId, Number(changes.id)],
+    }) as { content: { id: number }[] };
+    expect(read.content.map(row => Number(row.id))).toEqual([]);
+  });
+
+  it("works out a reader's access once per inbox read, not once per notification", async () => {
+    const { sql, workspace, automationId } = await setupDigestAutomation();
+    const organizationId = workspace.org.id;
+    const userId = workspace.users.owner.id;
+    const notices = 200;
+    await sql`
+      WITH notice AS (
+        INSERT INTO events (organization_id, automation_id, origin_id, title, payload_text, semantic_type, metadata, occurred_at, created_at)
+        SELECT ${organizationId}, ${automationId}, 'inbox-scale-' || n, 'Notice ' || n, 'Notice', 'notification',
+          '{"notification_type":"generic"}'::jsonb, NOW(), NOW()
+        FROM generate_series(1, ${notices}::int) n
+        RETURNING id
+      )
+      INSERT INTO notification_targets (event_id, user_id) SELECT id, ${userId} FROM notice
+    `;
+    expect(await getUnreadCount(organizationId, userId)).toBe(notices);
+
+    const filter = unreadNotificationFilter(sql, userId, { organizationId });
+    const [row] = await sql<{ "QUERY PLAN": unknown }>`
+      EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+      SELECT count(*) FROM notification_targets t JOIN events e ON e.id = t.event_id ${filter.join}
+      WHERE e.organization_id = ${organizationId} AND t.user_id = ${userId} AND ${filter.visible}
+    `;
+    type PlanNode = { "Relation Name"?: string; "Actual Loops": number; Plans?: PlanNode[] };
+    const raw = row["QUERY PLAN"];
+    const [{ Plan: root }] = (typeof raw === "string" ? JSON.parse(raw) : raw) as [{ Plan: PlanNode }];
+    // Only the restricted-resource sets read this table, so its scans show how
+    // often the reader's access was rebuilt.
+    const scans = (node: PlanNode): number[] => [
+      ...(node["Relation Name"] === "entity_types" ? [node["Actual Loops"]] : []),
+      ...(node.Plans ?? []).flatMap(scans),
+    ];
+    const loops = scans(root);
+    expect(loops.length).toBeGreaterThan(0);
+    expect(Math.max(...loops)).toBeLessThan(notices / 10);
   });
 
   it("a material-change run enqueues one digest, queues one notification, and posts once via delivery", async () => {

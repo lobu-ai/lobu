@@ -563,9 +563,9 @@ describe("TikTok actions", () => {
 
 	test("rejects invalid state and excessive media requests before dispatch", async () => {
 		const { dispatcher, calls } = browser(() => { throw new Error("must not dispatch"); });
-		expect((await action(dispatcher, "set_like", { liked: "true" })).success).toBe(false);
-		expect((await action(dispatcher, "inspect_post", { frame_times: [NaN] })).success).toBe(false);
-		expect((await action(dispatcher, "inspect_post", { photo_indices: [1.5] })).success).toBe(false);
+		expect((await action(dispatcher, "set_like", { liked: "true" })).error_code).toBe("VALIDATION");
+		expect((await action(dispatcher, "inspect_post", { frame_times: [NaN] })).error_code).toBe("VALIDATION");
+		expect((await action(dispatcher, "inspect_post", { photo_indices: [1.5] })).error_code).toBe("VALIDATION");
 		expect(calls).toHaveLength(0);
 	});
 
@@ -580,7 +580,7 @@ describe("TikTok actions", () => {
 	test("does not claim a successful like when the state reverts after reload", async () => {
 		const outputs = [{ item: post, liked: false }, { liked: true, changed: true }, { item: post, liked: false }];
 		const { dispatcher, calls } = browser(action => action === "navigate" ? { tab_id: 7 } : action === "evaluate" ? { value: outputs.shift() } : {});
-		expect(await action(dispatcher, "set_like", { liked: true })).toMatchObject({ success: false, error: "TikTok like state did not persist after reload" });
+		await expect(action(dispatcher, "set_like", { liked: true })).rejects.toThrow("TikTok like state did not persist after reload");
 		expect(calls.at(-1)?.action).toBe("close_tab");
 	});
 
@@ -618,7 +618,7 @@ describe("TikTok actions", () => {
 			if (action === "get_accessibility_tree") return { document_epoch: 1, tree: [{ role: "textbox", ref_id: 4 }, { role: "textbox", ref_id: 6 }] };
 			return {};
 		});
-		expect((await action(dispatcher, "prepare_comment", { body: "Example draft" })).success).toBe(false);
+		await expect(action(dispatcher, "prepare_comment", { body: "Example draft" })).rejects.toThrow("ambiguous");
 		expect(calls.some(call => call.action === "type_ref")).toBe(false);
 	});
 
@@ -651,6 +651,18 @@ describe("typed browser interruption transport", () => {
 		expect(await run(document, (fn: () => void) => { challenge = true; fn(); })).toMatchObject({
 			__lobu_browser_interruption: { reason: "challenge_required" },
 		});
+	});
+
+	test.each([
+		{ page: "automatic browser check", script: null, expected: { __lobu_browser_interruption: { reason: "loading_failure" } } },
+		{ page: "signed-out app", script: { textContent: '{"__DEFAULT_SCOPE__":{}}' }, expected: null },
+	])("the account probe tells an unloaded page from a signed-out one ($page)", async ({ script, expected }) => {
+		const document = { readyState: "complete",
+			querySelector: (selector: string) => selector === "#__UNIVERSAL_DATA_FOR_REHYDRATION__" ? script : null };
+		const expression = new TikTokConnector().definition.browser!.accountProbe!.expression;
+		const result = await new Function("document", "setTimeout", `return ${expression}`)(document, (fn: () => void) => fn());
+		if (expected) expect(result).toMatchObject(expected);
+		else expect(result).toBeNull();
 	});
 
 	test("keeps loading failure distinct from visible verification", async () => {

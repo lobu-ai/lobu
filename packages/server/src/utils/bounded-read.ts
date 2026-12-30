@@ -69,7 +69,9 @@ export function boundedRead<T>(
   if (options.signal?.aborted) return Promise.reject(options.signal.reason);
   const transaction = sql.begin('read only', async (tx) => {
     options.signal?.throwIfAborted();
-    await tx.unsafe(`SET LOCAL statement_timeout = ${timeoutMs}`);
+    // No JIT: compiling one of our large statements can take seconds, far longer
+    // than running it, and Postgres decides on it from estimates that vary.
+    await tx.unsafe(`SET LOCAL statement_timeout = ${timeoutMs}; SET LOCAL jit = off`);
     if (options.fence) {
       // Transaction-local, so the settings and the role end with this
       // transaction on whichever pooled connection ran it.
@@ -83,6 +85,30 @@ export function boundedRead<T>(
     return run(tx);
   });
   return raceAbort(transaction, options.signal);
+}
+
+/** Lets Postgres's own timeout reach us before we stop waiting for the read. */
+const STATEMENT_TIMEOUT_GRACE_MS = 100;
+
+/** The statement cap that stops a read just before `deadlineAt` (epoch milliseconds). */
+export function statementTimeoutUntil(deadlineAt: number): number {
+  return Math.max(1, Math.trunc(deadlineAt - Date.now()) - STATEMENT_TIMEOUT_GRACE_MS);
+}
+
+/**
+ * Bounds for a read that must be over by `deadlineAt`, counted from now. The
+ * signal carries the caller's abort and also covers what the statement cap
+ * cannot, such as waiting for a pool connection.
+ */
+export function readBoundsUntil(
+  deadlineAt: number,
+  caller?: AbortSignal
+): { signal: AbortSignal; statementTimeoutMs: number } {
+  const deadline = AbortSignal.timeout(Math.max(1, Math.trunc(deadlineAt - Date.now())));
+  return {
+    signal: caller ? AbortSignal.any([caller, deadline]) : deadline,
+    statementTimeoutMs: statementTimeoutUntil(deadlineAt),
+  };
 }
 
 /** One statement under `boundedRead`. */

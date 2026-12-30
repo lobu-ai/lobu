@@ -1,3 +1,4 @@
+import { sqlLiteral } from '../authz/connection-visibility';
 import { type DbClient, getDb } from '../db/client';
 import { DEVICE_QUERY_INLINE_KEY, DEVICE_QUERY_RESULT_KEY } from './device-query-contract';
 import { DEVICE_FEED_READ_SCRUB_GRACE_SECONDS } from './device-feed-read-protocol';
@@ -52,12 +53,13 @@ export async function consumeDeviceQueryResult(
 }
 
 export async function sweepAbandonedDeviceQueryResults(db: Pick<DbClient, 'unsafe'>): Promise<number> {
+  // A generic plan needs the literal metadata key to use idx_runs_transient_reads.
   const result = await db.unsafe(
     `UPDATE runs SET action_output = NULL
      WHERE run_type = 'action' AND status IN ('completed', 'failed', 'timeout', 'cancelled')
-       AND run_metadata->>$1 = 'true' AND action_output IS NOT NULL
-       AND COALESCE(completed_at, created_at) <= now() - ($2::int * interval '1 second')`,
-    [DEVICE_QUERY_RESULT_KEY, DEVICE_FEED_READ_SCRUB_GRACE_SECONDS],
+       AND run_metadata->>${sqlLiteral(DEVICE_QUERY_RESULT_KEY)} = 'true' AND action_output IS NOT NULL
+       AND COALESCE(completed_at, created_at) <= now() - ($1::int * interval '1 second')`,
+    [DEVICE_FEED_READ_SCRUB_GRACE_SECONDS],
   );
   return Number(result.count ?? 0);
 }

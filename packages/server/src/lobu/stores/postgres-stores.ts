@@ -8,6 +8,8 @@ import { createLogger } from "@lobu/core";
 import { resolveNewAgentProvisioningDefaults } from "../../auth/system-provider-resolution";
 import { type DbClient, getDb, pgTextArray, tsTime, tsTimeOrNull } from "../../db/client";
 import { withTransaction } from "../../db/transaction";
+import { queueExpiredApprovalCardRefresh } from "../../notifications/service";
+import type { ExpiredConnectionApprovals } from "../../operations/settle-connection-holds";
 import { recordLifecycleEvent } from "../../utils/insert-event";
 import {
 	chatTenantAdvisoryLockKey,
@@ -123,6 +125,10 @@ function isRedactedSecretValue(value: unknown): value is string {
 	return typeof value === "string" && value.startsWith("***");
 }
 
+/**
+ * A caller that passes its transaction also writes the agent's config event in
+ * it, and that event is the one that activates subscribed Automations.
+ */
 export function createPostgresAgentConfigStore(transaction?: DbClient): AgentConfigStore {
 	const store: AgentConfigStore = {
 		async getSettings(agentId) {
@@ -274,6 +280,7 @@ export function createPostgresAgentConfigStore(transaction?: DbClient): AgentCon
 				summary: inserted
 					? `Agent "${metadata.name}" created`
 					: `Agent "${metadata.name}" updated`,
+				hasStateChangeEvent: transaction !== undefined,
 			}, transaction);
 		},
 		async updateMetadata(agentId, updates) {
@@ -303,6 +310,7 @@ export function createPostgresAgentConfigStore(transaction?: DbClient): AgentCon
 				op: "updated",
 				entityId: agentId,
 				summary: `Agent "${rows[0].name ?? agentId}" updated`,
+				hasStateChangeEvent: transaction !== undefined,
 			}, transaction);
 		},
 		async deleteMetadata(agentId) {
@@ -320,6 +328,7 @@ export function createPostgresAgentConfigStore(transaction?: DbClient): AgentCon
 					op: "deleted",
 					entityId: agentId,
 					summary: `Agent "${rows[0].name ?? agentId}" deleted`,
+					hasStateChangeEvent: transaction !== undefined,
 				}, transaction);
 			}
 		},
@@ -377,11 +386,21 @@ function connectionRowToStored(row: Record<string, any>) {
 
 export function createPostgresAgentConnectionStore(
 	options: {
-    transaction?: DbClient;
 		/** Platforms whose transport is a connector connection (see the descriptor). */
 		connectorTransportPlatforms?: readonly string[];
-	} = {},
+	} & (
+		| { transaction?: undefined }
+		| {
+				transaction: DbClient;
+				/** The caller refreshes these approvals in chat once `transaction` commits. */
+				onApprovalsExpired: (expired: ExpiredConnectionApprovals[]) => void;
+		  }
+	) = {},
 ): AgentConnectionStore {
+	const approvalsExpired = (expired: ExpiredConnectionApprovals[]) =>
+		options.transaction
+			? options.onApprovalsExpired(expired)
+			: queueExpiredApprovalCardRefresh(expired);
 	const transportPlatforms = [...(options.connectorTransportPlatforms ?? [])];
 	const transportArray = pgTextArray(transportPlatforms);
 	function assertChatOwned(platform: string): void {
@@ -583,7 +602,7 @@ export function createPostgresAgentConnectionStore(
 						}
 
 						// `connections` is the sole source of truth — persist the chat projection.
-						await upsertChatConnectionProjection(
+						return upsertChatConnectionProjection(
 							tx,
 							(v) => sql.json(v),
 							{ ...connection, config: configToPersist },
@@ -592,8 +611,9 @@ export function createPostgresAgentConnectionStore(
 						);
 					});
       // A caller-owned transaction must be retried as a whole by its owner.
-      if (options.transaction) await persist();
-      else await withChatConnectionDeadlockRetry({ organizationId: orgId, slug }, persist);
+      approvalsExpired(options.transaction
+        ? await persist()
+        : await withChatConnectionDeadlockRetry({ organizationId: orgId, slug }, persist));
 		},
 		async updateConnection(connectionId, updates) {
 			const existing = await this.getConnection(connectionId);
@@ -608,8 +628,10 @@ export function createPostgresAgentConnectionStore(
 			const orgId = tryGetOrgId();
 			// `connections` is the sole source of truth — soft-delete (`deleted_at`)
 			// the chat projection (kept for audit; getConnection filters it out).
-			await withTransaction(options.transaction, (tx) =>
-				softDeleteChatConnectionProjection(tx, orgId, connectionId),
+			approvalsExpired(
+				await withTransaction(options.transaction, (tx) =>
+					softDeleteChatConnectionProjection(tx, orgId, connectionId),
+				),
 			);
 		},
 	};

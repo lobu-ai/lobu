@@ -25,6 +25,7 @@ import {
 	createTestOrganization,
 	createTestUser,
 } from "../../setup/test-fixtures";
+import { expectHeldWithItsNotification } from "../../setup/held-approval";
 import { cleanupTestDatabase } from "../../setup/test-db";
 import { mcpRequest, mcpToolsCall } from "../../setup/test-helpers";
 import { TestApiClient } from "../../setup/test-mcp-client";
@@ -733,6 +734,18 @@ describe("MCP entitySchema.createType approval", () => {
 			[{ status: string; approval_status: string }]
 		>`SELECT status, approval_status FROM runs WHERE id = ${pending.run_id}`;
 		expect(run).toEqual({ status: "pending", approval_status: "pending" });
+	});
+
+	it("holds a schema mutation only together with its approval notification", async () => {
+		await setCreatePolicy("approval");
+		const agent = await createTestAgent({ organizationId: org.id, ownerUserId: owner.id });
+		await expectHeldWithItsNotification(org.id, () =>
+			manageEntitySchema(
+				{ schema_type: "entity_type", action: "create", slug: "noticed-type", name: "Noticed type" },
+				{} as Env,
+				inProcessAgentCtx(agent.agentId),
+			),
+		);
 	});
 
 	it("rolls an immediate schema mutation back when its audit row fails", async () => {

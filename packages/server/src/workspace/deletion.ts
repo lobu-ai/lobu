@@ -10,6 +10,7 @@
  * `workspace/purge.ts`).
  */
 
+import { deleteCompanySignIn, lockWorkspace } from '../auth/sso/removal';
 import type { DbClient } from '../db/client';
 import type { ConfigActorSource } from '../utils/apply-context';
 import { insertWorkspaceChangeEventInTransaction } from '../utils/insert-event';
@@ -37,6 +38,11 @@ export async function requestWorkspaceDeletion(
   },
 ): Promise<{ alreadyRequested: boolean } | null> {
   return sql.begin(async (tx) => {
+    // Company sign-in goes first, because its locks must come before the
+    // stronger one below. This also ends its claim on the email domain, so
+    // another workspace can verify it.
+    await lockWorkspace(tx, params.organizationId);
+    await deleteCompanySignIn(tx, params.organizationId);
     const [org] = await tx<{
       id: string;
       name: string;

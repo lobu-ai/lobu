@@ -1,8 +1,7 @@
 import type { Context, Next } from "hono";
-import { getDb } from "../db/client.js";
 import { verifySettingsToken } from "../gateway/routes/public/settings-auth.js";
 import { mcpAuth } from "../auth/middleware.js";
-import { getOrgBySlug } from "../workspace/multi-tenant.js";
+import { getMembershipRole, getOrgBySlug } from "../workspace/multi-tenant.js";
 
 /**
  * Auth for the SSE invalidation stream (`GET /api/:orgSlug/events`).
@@ -26,14 +25,10 @@ export async function invalidationSseAuth(c: Context, next: Next) {
     if (session?.userId && orgSlug) {
       const org = await getOrgBySlug(orgSlug);
       if (org) {
-        const rows = await getDb()`
-          SELECT role FROM "member"
-          WHERE "organizationId" = ${org.id} AND "userId" = ${session.userId}
-          LIMIT 1
-        `;
-        if (rows.length > 0) {
+        const role = await getMembershipRole(org.id, session.userId);
+        if (role) {
           c.set("organizationId", org.id);
-          c.set("memberRole", rows[0].role as string);
+          c.set("memberRole", role);
           return next();
         }
       }

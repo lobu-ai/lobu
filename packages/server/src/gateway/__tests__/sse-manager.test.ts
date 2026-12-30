@@ -175,7 +175,10 @@ describe("SseManager", () => {
     const mgr = new SseManager();
     const published: Array<{ agentId: string; event: string }> = [];
     mgr.setPublisher({
-      event: (agentId, entry) => published.push({ agentId, event: entry.event }),
+      event: async (agentId, entry) => {
+        published.push({ agentId, event: entry.event });
+        return true;
+      },
       close: (agentId) => published.push({ agentId, event: "__close__" }),
     });
 
@@ -206,7 +209,7 @@ describe("SseManager", () => {
     const mgr = new SseManager();
     let closePublishes = 0;
     mgr.setPublisher({
-      event: () => undefined,
+      event: async () => true,
       close: () => {
         closePublishes += 1;
       },

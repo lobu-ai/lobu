@@ -547,6 +547,14 @@ describe("diagnostic credential scrubber", () => {
     expect(performance.now() - started).toBeLessThan(1000);
     expect(result[key]).toBe("kept");
   });
+  it("stays linear on a URL with a long inner run of punctuation", () => {
+    // Refused requests log the URL the caller sent, so its shape is theirs.
+    const url = `https://example.test/${")".repeat(200_000)}a`;
+    const started = performance.now();
+    const result = scrubDiagnosticValue({ url: `${url}).` }) as { url: string };
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(result.url).toBe(`${url}).`);
+  });
   it("redacts concatenated and provider-prefixed credential names", () => {
     // Separator-free compounds the suffix rules never see: bare credential
     // endings (`PGPASSWORD`, `authtoken`, `idtoken`) and a provider-prefixed

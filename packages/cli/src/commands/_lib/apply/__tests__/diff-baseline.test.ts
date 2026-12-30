@@ -1187,6 +1187,53 @@ describe("Automation three-way attribution", () => {
     expect(row?.verb).toBe("update");
   });
 
+  test("editing skills after an apply recorded them updates instead of blocking", () => {
+    const remote = emptyRemote();
+    remote.automations = [
+      remoteAutomation({
+        skills: [{ name: "triage", content: "Label every thread." }],
+      }) as any,
+    ];
+    const applied = buildState([]);
+    applied.automations = [desiredAutomation({ skills: ["triage"] }) as any];
+    // The baseline is read back from the stored deployment manifest.
+    const baseline = toBaseline(
+      JSON.parse(JSON.stringify(buildAttributionAndOwned(applied, remote)))
+    );
+
+    const edited = buildState([]);
+    edited.automations = [
+      desiredAutomation({ skills: ["triage", "escalate"] }) as any,
+    ];
+    const plan = computeDiff(edited, remote, { baseline });
+    expect(plan.counts.drift).toBe(0);
+    const row = plan.rows.find((r) => r.kind === "automation");
+    expect(row?.verb).toBe("update");
+    expect(row?.changedFields).toEqual(["skills"]);
+
+    // Someone else's edit still blocks.
+    remote.automations = [
+      remoteAutomation({
+        skills: [{ name: "summarize", content: "Summarize." }],
+      }) as any,
+    ];
+    expect(computeDiff(edited, remote, { baseline }).counts.drift).toBe(1);
+
+    // An unchanged Automation dropped from the config is still ours to prune.
+    remote.automations = [
+      remoteAutomation({
+        skills: [{ name: "triage", content: "Label every thread." }],
+      }) as any,
+    ];
+    const pruned = computeDiff(buildState([]), remote, {
+      baseline,
+      prune: true,
+    });
+    expect(pruned.rows.find((r) => r.kind === "automation")?.verb).toBe(
+      "delete"
+    );
+  });
+
   test("config-omitted sources on an Automation are unmanaged — never false-block re-apply", () => {
     // Config only declares prompt; remote carries UI-authored sources.
     // Updating prompt must converge, and the post-apply attribution must

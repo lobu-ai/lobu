@@ -55,6 +55,7 @@ import { parseAutomationRunConversationId } from "../permissions/automation-run-
 import type { AgentRuntimeSelection } from "../../lobu/stores/sandbox-store.js";
 import { LOBU_MEMORY_MCP_ID, type McpConfigService } from "../auth/mcp/config-service.js";
 import type { McpProxy } from "../auth/mcp/proxy.js";
+import { loadModelsDevProvider, modelsDevOutputLimit } from "../auth/models-dev.js";
 import type { AgentSettingsStore } from "../auth/settings/agent-settings-store.js";
 import type { ProviderCatalogService } from "../auth/provider-catalog.js";
 import type { ModelProviderModule } from "../modules/module-system.js";
@@ -735,6 +736,16 @@ async function resolveTurnProvider(
         "Provider model metadata unavailable; using registry defaults"
       );
     }
+  }
+  // Newer than the bundled registry, and its provider named no ceiling: take
+  // the public catalog's. Without one the guest falls back to 8192, which a
+  // reasoning model can spend before it writes a word of its reply.
+  if (!known && metadata.maxTokens === null) {
+    metadata.maxTokens =
+      modelsDevOutputLimit(
+        await loadModelsDevProvider(module.modelsDevId),
+        modelId
+      ) ?? null;
   }
   return {
     api: protocol.api,

@@ -1,5 +1,6 @@
 import { verifyWorkerToken } from "@lobu/core";
 import type { Context, Next } from "hono";
+import { noteBearerHolder } from "../../auth/sso/bearer.js";
 import { orgContext } from "../../lobu/stores/org-context.js";
 import {
   verifySettingsSession,
@@ -134,6 +135,7 @@ export function createApiAuthMiddleware(opts: {
       try {
         const userInfo = await opts.externalAuthClient.fetchUserInfo(token);
         if (userInfo?.sub) {
+          await noteBearerHolder(c.req.raw, token);
           return runWithContext(
             {
               via: "external_oauth",

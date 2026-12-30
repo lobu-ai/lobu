@@ -6,6 +6,7 @@
  * Organization scoping ensures data isolation.
  */
 
+import { createHash } from "node:crypto";
 import { deriveToolActorSource } from './apply-context';
 import { recordKey, recordKeyColumn } from '@lobu/core/contracts/entity-reference';
 import { isAssertedManualEdit, isManualUserEdit, type ManualEditRefusal, manualEditRefusal } from '../auth/direct-user-context';
@@ -15,6 +16,7 @@ import type { EntityIdentity } from '@lobu/core/contracts/tools/manage-entity';
 import { attachEntityIdentities, identityMemberExistsSql, identityMemberIdsSql, identityRootSql } from './entity-identity';
 import { type EntityReadRestrictions, entityReadPolicySql, entityReadRestrictions, filterEntityReadRows } from '../authz/entity-read-policy';
 import { PRIVATE_TARGET_SQL } from './relationship-claims';
+import { type EventReadScope, eventReadScopeFromToolContext, eventReadSql } from '../authz/event-read-scope';
 import { readableRelationshipSql } from '../authz/relationship-read-policy';
 import { ACL_RESOURCE_TYPE_SLUG, type EntityMetrics } from "@lobu/connector-sdk";
 import { classifyToolError, getErrorMessage, slugify } from "@lobu/core";
@@ -56,7 +58,6 @@ import {
 	entityLinkMatchSql,
 	STANDARD_IDENTITY_NAMESPACES,
 } from "./content-search";
-import { buildConnectionVisibilityClause } from "./content-search/visibility";
 import {
 	computeFieldMerge,
 	type FieldControl,
@@ -592,22 +593,84 @@ export function tryInsertEntityRow(params: {
 /** Total candidates, including the base, before using a caller's fallback. */
 const DERIVED_SLUG_ATTEMPTS = 20;
 
-interface DerivedSlugScope {
+type DerivedSlugScope = {
 	organizationId: string;
 	parentId: number | null;
-	baseSlug: string;
-	/**
-	 * A live holder is a duplicate for name-derived slugs, including a suffix
-	 * assigned after a tombstone. Return its slug for the unique index to reject.
-	 * `suffix` skips live holders when a cosmetic slug is not the row's identity.
-	 */
-	liveCollision: "reject" | "suffix";
+} & (
+	| {
+			/**
+			 * The name is the row's identity: a live namesake is a duplicate, including
+			 * one holding a suffix assigned after a tombstone. Its slug is returned for
+			 * the unique index to reject.
+			 */
+			liveCollision: "reject";
+			name: string;
+	  }
+	| {
+			/** A cosmetic slug: live holders are skipped like tombstones. */
+			liveCollision: "suffix";
+			baseSlug: string;
+	  }
+);
+
+/**
+ * What a name-derived slug would be if URLs could hold every script: `slugify`
+ * keeps only a-z and 0-9, so "Договор 5" and "Школа 5" both become "5", "Gül"
+ * and "Göl" both "g-l", and a name in Chinese becomes nothing at all. Two names
+ * are the same name when their keys match, whatever their slugs do.
+ */
+function nameKey(name: string): string {
+	const key = name
+		.normalize("NFC")
+		.toLowerCase()
+		.replace(/[^\p{L}\p{M}\p{N}]+/gu, "-")
+		.replace(/^-+|-+$/g, "");
+	return key || name.trim();
+}
+
+function numberedSlugs(stem: string): string[] {
+	return Array.from({ length: DERIVED_SLUG_ATTEMPTS }, (_, i) => (i === 0 ? stem : `${stem}-${i + 1}`));
+}
+
+/**
+ * Makes writers of one name, and of names that share its slug, take turns until
+ * they commit: namesakes can hold different slugs, which the unique index
+ * allows. Take it before any row lock, including those of lifecycle hooks: an
+ * update waiting here must not hold the type row a create needs, and a create
+ * waiting here must not hold the organization row an update needs.
+ */
+async function lockEntityName(tx: DbClient, organizationId: string, name: string): Promise<void> {
+	const lockKey = `entity-name:${organizationId}:${slugify(name) || nameKey(name)}`;
+	await tx`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+}
+
+/** The slugs a scope may take, best first, and every slug a namesake may hold. */
+function derivedSlugCandidates(scope: DerivedSlugScope): { candidates: string[]; family: string[] } {
+	if (scope.liveCollision === "suffix") {
+		const candidates = numberedSlugs(scope.baseSlug);
+		return { candidates, family: candidates };
+	}
+	const baseSlug = slugify(scope.name);
+	const key = nameKey(scope.name);
+	const shared = numberedSlugs(baseSlug);
+	if (key === baseSlug) return { candidates: shared, family: shared };
+	// `slugify` dropped letters, so other names share the base: past it, use
+	// slugs only this name produces.
+	const hash = createHash("sha256").update(key).digest("hex").slice(0, 8);
+	const own = numberedSlugs(`${baseSlug || "record"}-${hash}`);
+	return {
+		candidates: baseSlug ? [baseSlug, ...own] : own,
+		// A record can hold a numbered or empty slug it was given before names
+		// were compared.
+		family: [...shared, ...own],
+	};
 }
 
 /**
  * Find a free candidate or a live collision the caller must reject.
  * `entities_slug_parent_unique` includes tombstones, so derived slugs skip
- * them. Null when every readable candidate is taken and may be skipped.
+ * them, and skip a live record whose different name merely slugifies the same.
+ * Null when every readable candidate is taken and may be skipped.
  */
 async function pickDerivedSlug(
 	tx: DbClient,
@@ -615,27 +678,37 @@ async function pickDerivedSlug(
 	from: number,
 	excludeEntityId: number | null,
 ): Promise<{ slug: string; attempt: number } | null> {
-	for (let attempt = from; attempt <= DERIVED_SLUG_ATTEMPTS; attempt++) {
-		const slug = attempt === 1 ? scope.baseSlug : `${scope.baseSlug}-${attempt}`;
-		const holder = await tx<{ live: boolean }>`
-      SELECT (deleted_at IS NULL) AS live FROM entities
-      WHERE organization_id = ${scope.organizationId}
-        AND COALESCE(parent_id, 0) = ${scope.parentId ?? 0}
-        AND slug = ${slug}
-        AND id IS DISTINCT FROM ${excludeEntityId}
-    `;
-		if (holder.length === 0) return { slug, attempt };
-		if (holder[0].live && scope.liveCollision === "reject") {
-			return { slug, attempt };
-		}
+	const { candidates, family } = derivedSlugCandidates(scope);
+	const holders = await tx<{ slug: string; name: string; live: boolean }>`
+    SELECT slug, name, (deleted_at IS NULL) AS live FROM entities
+    WHERE organization_id = ${scope.organizationId}
+      AND COALESCE(parent_id, 0) = ${scope.parentId ?? 0}
+      AND slug = ANY(${pgTextArray(family)}::text[])
+      AND id IS DISTINCT FROM ${excludeEntityId}
+  `;
+	if (scope.liveCollision === "reject") {
+		const baseSlug = slugify(scope.name);
+		const key = nameKey(scope.name);
+		const duplicate = holders.find(
+			(holder) =>
+				holder.live &&
+				(slugify(holder.name) === baseSlug
+					? nameKey(holder.name) === key
+					: // Its own name does not lead here, so it was given this slug
+						// explicitly. That claims the address whatever it is called.
+						holder.slug === baseSlug),
+		);
+		if (duplicate) return { slug: duplicate.slug, attempt: from };
 	}
-	return null;
+	const taken = new Set(holders.map((holder) => holder.slug));
+	const free = candidates.findIndex((slug, i) => i >= from - 1 && !taken.has(slug));
+	return free === -1 ? null : { slug: candidates[free] as string, attempt: free + 1 };
 }
 
 /**
  * Insert an entity whose slug the platform derives (not one a caller chose),
  * skipping tombstones and, for cosmetic slugs, live holders. The probe is
- * advisory; the unique index stays the arbiter. Savepoints let cosmetic slugs
+ * advisory; the unique index stays the arbiter of one slug. Savepoints let cosmetic slugs
  * retry concurrent collisions without aborting the caller's transaction.
  * Once readable suffixes run out, `fallbackSlug` is the last attempt;
  * without one, it fails.
@@ -660,14 +733,14 @@ export async function insertEntityRowWithDerivedSlug(params: {
 			return await insertWithSlug(picked.slug);
 		} catch (err) {
 			if (!isUniqueViolation(err, "entities_slug_parent_unique")) throw err;
-			// A concurrent namesake must not create a second live entity.
+			// The slug belongs to a live namesake, or was just claimed explicitly.
 			if (scope.liveCollision === "reject") throw err;
 			from = picked.attempt + 1;
 		}
 	}
 	if (params.fallbackSlug) return insertWithSlug(params.fallbackSlug);
 	throw new Error(
-		`No free slug for '${scope.baseSlug}' after ${DERIVED_SLUG_ATTEMPTS} attempts`,
+		`No free slug for '${derivedSlugCandidates(scope).candidates[0]}' after ${DERIVED_SLUG_ATTEMPTS} attempts`,
 	);
 }
 
@@ -1064,6 +1137,7 @@ export async function createEntity(
 	let created: InsertedEntityRow & { entity_type: string };
 	try {
 		created = await withEntityWriteTransaction(sql, async (tx) => {
+			if (!data.slug) await lockEntityName(tx, data.organization_id as string, data.name);
 			let createData = data;
 			if (!opts?.skipHooks && opts?.hookContext) {
 				const hooks = getEntityHooks(createData.entity_type);
@@ -1135,7 +1209,7 @@ export async function createEntity(
 						scope: {
 							organizationId: createData.organization_id as string,
 							parentId: createData.parent_id || null,
-							baseSlug: slugify(createData.name),
+							name: createData.name,
 							liveCollision: "reject",
 						},
 						validate,
@@ -1205,9 +1279,6 @@ export async function updateEntity(
 
 	assertSlugIsNotViewMarker(data.slug);
 
-	// Generate new slug if provided or name is being updated
-	const newSlug = data.slug ?? (data.name ? slugify(data.name) : null);
-
 	const metadataUpdates = { ...data.metadata };
 	const hasMetadataUpdates = Object.keys(metadataUpdates).length > 0;
 	const affirmFields = Array.isArray(data.affirm_fields)
@@ -1268,6 +1339,9 @@ export async function updateEntity(
 	// approval path's postCommitEffects drain.
 	const postCommitEffects: Array<() => Promise<void>> = [];
 	const result = await withEntityWriteTransaction(sql, async (tx) => {
+		if (data.name && data.slug == null && !opts?.preserveSlug) {
+			await lockEntityName(tx, ctx.organizationId, data.name);
+		}
 		if (data.parent_id != null) await lockHierarchy(tx, entityId);
 		// Resolve the type before any lock: `beforeUpdate` exists so a hook can
 		// claim a coarser lock (e.g. the organization row) ahead of the entity
@@ -1539,7 +1613,7 @@ export async function updateEntity(
 		}
 		if (!opts?.preserveSlug && data.slug != null) {
 			rowPatch.slug = data.slug;
-		} else if (!opts?.preserveSlug && applyName && newSlug !== null) {
+		} else if (!opts?.preserveSlug && applyName && data.name) {
 			// A name-derived slug steps past tombstones, exactly as on create.
 			const parentId = applyParent ? data.parent_id ?? null : current[0].parent_id;
 			const picked = await pickDerivedSlug(
@@ -1547,13 +1621,14 @@ export async function updateEntity(
 				{
 					organizationId: current[0].organization_id as string,
 					parentId: parentId === null ? null : Number(parentId),
-					baseSlug: newSlug,
+					name: data.name,
 					liveCollision: "reject",
 				},
 				1,
 				entityId,
 			);
-			rowPatch.slug = picked?.slug ?? newSlug;
+			if (!picked) throw new ToolUserError("Entity already exists with this name or unique field", 400, "VALIDATION");
+			rowPatch.slug = picked.slug;
 		}
 		if (applyParent) rowPatch.parentId = data.parent_id ?? null;
 		if (hasMetadataUpdates && fieldMerge?.applied.length) rowPatch.metadata = mergedMetadata;
@@ -1821,51 +1896,15 @@ export async function getEntity(
   if (!ctx.organizationId) return null;
   const includeDeleted = opts?.includeDeleted ?? false;
 
-  // Operational counts always scope to the caller's org. When `e` is a
-  // public-catalog entity, totals reflect the caller's events/feeds/automations/
-  // children that reference it — never cross-tenant activity around the
-  // public row.
-  //
-  // Visibility branches checked here:
-  //   1. caller's own org (always readable)
-  //   2. public-catalog entity (anyone reads, except `$member`)
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: ctx.organizationId, userId: ctx.userId, personalMemoryPrincipal: ctx.personalMemoryPrincipal, baseParamIndex: 3,
-  }, 'ev');
-  const params: unknown[] = [ctx.organizationId, entityId, ...visibility.params];
+  // Readable: the caller's own org, or a public-catalog entity (except `$member`).
+  const params: unknown[] = [ctx.organizationId, entityId];
   const restrictions = opts?.readRestrictions ?? [];
   const readPredicate = entityReadPolicySql(restrictions, 'e', params);
   const parentReadPredicate = entityReadPolicySql(restrictions, 'pe', params);
-  const childReadPredicate = entityReadPolicySql(restrictions, 'c', params);
   const result = await sql.unsafe<CreatedEntity>(`
     SELECT
       e.id, e.organization_id, e.entity_type_id::int AS entity_type_id, et.slug AS entity_type, e.name, e.slug, pe.id AS parent_id, e.metadata, e.created_at,
-      pe.name as parent_name, pe.slug as parent_slug, pet.slug as parent_entity_type,
-      (
-        SELECT COUNT(*) FROM current_event_records ev
-        WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')}
-          AND ev.organization_id = $1 ${visibility.sql}
-      ) as total_content,
-      (
-        SELECT COUNT(DISTINCT c.connector_key)
-        FROM feeds f
-        JOIN connections c ON c.id = f.connection_id
-        WHERE f.organization_id = $1
-          AND f.deleted_at IS NULL
-          AND c.deleted_at IS NULL
-          AND ${feedLinkedToBusinessEntitySql('e.id', 'f', 'c', 'e.organization_id')}
-      ) as active_connections,
-      (
-        SELECT COUNT(*) FROM automations i
-        WHERE e.id = ANY(i.entity_ids)
-          AND i.organization_id = $1
-      ) as automations_count,
-      (
-        SELECT COUNT(*) FROM entities c
-        WHERE c.parent_id = e.id
-          AND c.organization_id = $1
-          AND c.deleted_at IS NULL AND ${childReadPredicate}
-      ) as children_count
+      pe.name as parent_name, pe.slug as parent_slug, pet.slug as parent_entity_type
     FROM entities e
     JOIN entity_types et ON et.id = e.entity_type_id
     LEFT JOIN entities pe ON e.parent_id = pe.id AND ${parentReadPredicate}
@@ -2465,8 +2504,7 @@ async function batchTotalContentCounts(
 	db: DbClient,
 	opts: {
 		organizationId: string;
-		userId: string | null;
-		personalMemoryPrincipal?: string | null;
+		eventRead: EventReadScope;
 		entityIds: number[];
 		/** Cancels the running statement and skips the rest. */
 		signal?: AbortSignal;
@@ -2536,10 +2574,7 @@ async function batchTotalContentCounts(
 	}));
 	const params: unknown[] = [opts.organizationId, JSON.stringify(page)];
 	const orgParam = "$1::text";
-	const visibility = buildConnectionVisibilityClause({
-		organizationId: opts.organizationId, userId: opts.userId, personalMemoryPrincipal: opts.personalMemoryPrincipal, baseParamIndex: params.length + 1,
-	}, 'e2');
-	params.push(...visibility.params);
+	const readable = eventReadSql(opts.eventRead, 'e2', params);
 	const probed = correlatedEntityLinkBranches('page', orgParam)
 		.map((branch) => `${branch} AND e2.superseded_by IS NULL`)
 		.join('\n      UNION\n      ');
@@ -2552,7 +2587,7 @@ async function batchTotalContentCounts(
 	const rows = await cancellable(db.unsafe<{ eid: number | string; cnt: number | string }>(
 		`SELECT page.eid, (SELECT COUNT(*) FROM (
       ${probed}
-    ) u JOIN events e2 ON e2.id = u.id WHERE true ${visibility.sql}) AS cnt
+    ) u JOIN events e2 ON e2.id = u.id WHERE true ${readable}) AS cnt
     FROM jsonb_to_recordset($2::text::jsonb) page(eid bigint, members bigint[], scopes jsonb)
     JOIN entities owner ON owner.id = page.eid AND owner.organization_id = ${orgParam}`,
 		params,
@@ -2756,10 +2791,8 @@ export async function listEntities(
   const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
 	const enrichParamCount = params.length;
 
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: ctx.organizationId, userId: ctx.userId, personalMemoryPrincipal: ctx.personalMemoryPrincipal, baseParamIndex: params.length + 1,
-  }, 'ev');
-  params.push(...visibility.params);
+  const eventRead: EventReadScope = { ...(await eventReadScopeFromToolContext(sql, ctx)), restrictions: readRestrictions };
+  const readable = eventReadSql(eventRead, 'ev', params);
 
   const plainSort = metadataSortField !== null || sortBy === 'name' || sortBy === 'created_at' || sortBy === 'domain';
 
@@ -2768,7 +2801,7 @@ export async function listEntities(
     JOIN entity_types et ON et.id = e.entity_type_id
     LEFT JOIN entities pe ON e.parent_id = pe.id AND ${parentReadPredicate}
     LEFT JOIN entity_types pet ON pet.id = pe.entity_type_id
-    ${plainSort ? '' : `LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM current_event_records ev WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')} AND ev.organization_id = e.organization_id ${visibility.sql}) tc ON true`}
+    ${plainSort ? '' : `LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM current_event_records ev WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')} AND ev.organization_id = e.organization_id ${readable}) tc ON true`}
     LEFT JOIN LATERAL (
       SELECT COUNT(DISTINCT c.connector_key) as cnt
       FROM feeds f
@@ -2835,8 +2868,7 @@ export async function listEntities(
         : Promise.resolve([] as CreatedEntity[]),
       batchTotalContentCounts(db, {
         organizationId: ctx.organizationId,
-        userId: ctx.userId ?? null,
-        personalMemoryPrincipal: ctx.personalMemoryPrincipal,
+        eventRead,
         entityIds: ids,
         signal: ctx.abortSignal,
       }),

@@ -1099,6 +1099,27 @@ export interface SyncContext<C = Record<string, unknown>, F = Record<string, unk
    * `ctx.checkpoint`.
    */
   commit: (events: EventEnvelope[], checkpoint: C | null) => Promise<void>;
+  /**
+   * Text of a file of at most 10 MiB, read in an isolate of its own on the
+   * worker. `mimeType` selects the reader; `application/pdf` is the only one
+   * so far. A call has 20 seconds and concurrent calls run one after another.
+   * `maxBytes` caps the text; 256 KiB is the default and the maximum. Rejects
+   * for a type that has no reader and for a file that is damaged,
+   * password-protected, too complex or too large, so catch it and carry on
+   * with the other items. Undefined on a worker that predates it.
+   */
+  extractText?: (
+    data: Uint8Array,
+    options: { mimeType: string; maxBytes?: number }
+  ) => Promise<{
+    /**
+     * Empty when the file holds no text, such as a scan, or, with `truncated`,
+     * when not even its first page fits in `maxBytes`.
+     */
+    text: string;
+    /** `maxBytes` left out the end of the file. */
+    truncated: boolean;
+  }>;
 }
 
 /**

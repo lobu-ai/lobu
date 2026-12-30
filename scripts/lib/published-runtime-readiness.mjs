@@ -38,6 +38,11 @@ export async function readRuntimeComponents(manifestPath) {
   return components.map(({ name, version }) => ({ name, version }));
 }
 
+/**
+ * Wait until every component can be downloaded. npm processes an upload after
+ * accepting it and serves the metadata before the package file, so a version
+ * the registry already lists can still fail to install.
+ */
 export async function waitForRuntimeComponents(
   components,
   {
@@ -69,9 +74,10 @@ export async function waitForRuntimeComponents(
           waitMs === 0
             ? 30_000
             : Math.max(1, Math.min(30_000, deadline - now()));
+        const signal = AbortSignal.timeout(Math.ceil(timeout));
         const response = await fetchImpl(
           `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`,
-          { signal: AbortSignal.timeout(Math.ceil(timeout)) }
+          { signal }
         );
         if (response.status === 404) {
           await response.body?.cancel();
@@ -92,6 +98,16 @@ export async function waitForRuntimeComponents(
         ) {
           throw new Error(
             `Invalid registry metadata for ${label}; not waiting for propagation`
+          );
+        }
+        const file = await fetchImpl(metadata.dist.tarball, {
+          method: "HEAD",
+          signal,
+        });
+        if (file.status === 404) return component;
+        if (!file.ok) {
+          throw new Error(
+            `Package file ${label} returned HTTP ${file.status}; not waiting for propagation`
           );
         }
         return null;
@@ -130,7 +146,7 @@ if (
       pollMs: Number(pollSeconds) * 1000,
     });
     console.log(
-      `Runtime registry metadata ready (${components.length} components)`
+      `Runtime packages downloadable (${components.length} components)`
     );
   } catch (error) {
     console.error(error.message);

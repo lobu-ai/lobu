@@ -6,6 +6,7 @@
  * cannot be weaker than the guards behind it.
  */
 
+import { canonicalizeHostname } from './egress-policy.js';
 import { isReservedIp, stripIpv6Brackets } from './ip-reachability.js';
 
 export function validatePublicUrl(url: string): void {
@@ -20,7 +21,7 @@ export function validatePublicUrl(url: string): void {
     throw new Error(`URL must use http: or https: protocol, got ${parsed.protocol}`);
   }
 
-  const hostname = parsed.hostname.toLowerCase();
+  const hostname = canonicalizeHostname(parsed.hostname);
 
   if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
     throw new Error(`URL must not point to localhost: ${hostname}`);
@@ -29,7 +30,7 @@ export function validatePublicUrl(url: string): void {
   // WHATWG URL keeps IPv6 literals bracketed and already folds the decimal,
   // octal, and hex spellings of an IPv4 into dotted-quad, so the shared
   // classifier sees a canonical literal. A non-IP hostname returns false here
-  // and is only checked by name — see the DNS caveat on this function.
+  // and is only checked by name.
   if (isReservedIp(stripIpv6Brackets(hostname))) {
     throw new Error(`URL must not point to a private/internal IP address: ${hostname}`);
   }

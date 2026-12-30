@@ -26,6 +26,7 @@
 import { type DbClient, pgTextArray } from '../db/client.js';
 import { getConnectionEnforcement, rowToChannelKey } from './acl-state.js';
 import { ownedChatConnectionsSelectSql } from './connection-visibility.js';
+import { memberClaimEntityIdSql } from './member-claim-predicate.js';
 import { CHANNEL_READ_IDENTITIES, channelReadIdentityFor } from './sources.js';
 
 /** A bound channel the gate decides on. Mirrors the fields `resolveBoundChannelRows`
@@ -61,25 +62,10 @@ export async function resolveRequesterMemberEntityId(
   userId: string | null,
 ): Promise<number | null> {
   if (!userId) return null;
-  const rows = await sql<{ entity_id: number }>`
-		SELECT e.id AS entity_id
-		FROM entity_identities ei
-		JOIN entities e
-		  ON e.id = ei.entity_id
-		 AND e.organization_id = ei.organization_id
-		 AND e.deleted_at IS NULL
-		JOIN entity_types et
-		  ON et.id = e.entity_type_id
-		 AND et.organization_id = e.organization_id
-		 AND et.slug = '$member'
-		WHERE ei.organization_id = ${organizationId}
-		  AND ei.namespace = 'auth_user_id'
-		  AND ei.identifier = ${userId}
-		  AND ei.scope_key IS NULL
-		  AND ei.deleted_at IS NULL
-		  AND ei.source_connector = 'auth:signup'
-		LIMIT 1
-	`;
+  const rows = await sql.unsafe<{ entity_id: number }>(memberClaimEntityIdSql('$1', '$2'), [
+    organizationId,
+    userId,
+  ]);
   return rows.length > 0 ? Number(rows[0].entity_id) : null;
 }
 

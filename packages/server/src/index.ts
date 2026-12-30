@@ -29,6 +29,7 @@ import {
 	type EntityApprovalPolicy,
 	listEntityApprovalPolicies,
 } from "./authz/entity-policy";
+import { eventReadScopeFromToolContext, eventReadSql } from "./authz/event-read-scope";
 import {
 	explainPermissionPolicy,
 	permissionPolicyCatalog,
@@ -138,6 +139,7 @@ import { isValidFrameAncestor } from "./utils/csp";
 import { getApplyContext } from "./utils/apply-context";
 import { errorMessage, ToolUserError } from "./utils/errors";
 import { insertWorkspaceChangeEventInTransaction } from "./utils/insert-event";
+import { extractAuthContext, toToolContext } from "./tools/execute";
 import { readMcpAppAsset, renderMcpAppTemplate } from "./utils/mcp-app-bundle";
 import { generateOpenAPISpec } from "./utils/openapi-generator";
 import {
@@ -369,6 +371,10 @@ async function serveStaticFile(
 }
 
 const app = new Hono<{ Bindings: Env }>();
+// Outermost, so every sign-in and token check below, the mounted gateway's
+// included, records the person it admitted (`auth/sso/access.ts`).
+app.use("/*", (_c, next) => withRequestPerson(next));
+
 app.use("/*", compress({ threshold: 1024 }));
 
 // Browser-origin validation is a security boundary for Streamable HTTP MCP.
@@ -781,9 +787,9 @@ app.use("/api/workers/*", async (c, next) => {
 				);
 			}
 			// User-scoped workers can only hit the endpoints needed to run a job
-			// end-to-end. Auth-artifact / embeddings / repair-thread endpoints are
-			// for server-side fleets and would leak across orgs without per-handler
-			// scoping (which we haven't added). Block them at the door.
+			// end-to-end. Embeddings / repair-thread endpoints are for server-side
+			// fleets and would leak across orgs without per-handler scoping (which
+			// we haven't added). Block them at the door.
 			const allowedPathsForUserWorker = new Set([
 				"/api/workers/poll",
 				"/api/workers/activate-page",
@@ -796,6 +802,13 @@ app.use("/api/workers/*", async (c, next) => {
 				// it claimed. Required for chrome-extension action tools to
 				// return their observation back to the gateway.
 				"/api/workers/complete-action",
+				// Sign-in runs (run_type='auth'): /poll hands a device the sign-in
+				// its own user started for a connector that runs on it. Each handler
+				// goes through authorizeRunForWorker, which admits only the
+				// device that claimed the run.
+				"/api/workers/emit-auth-artifact",
+				"/api/workers/poll-auth-signal",
+				"/api/workers/complete-auth",
 			]);
 			const requestPath = new URL(c.req.url).pathname;
 			// /api/workers/me/runs/<runId>/complete-automation — device-side Automation
@@ -847,9 +860,12 @@ app.use("/api/workers/*", async (c, next) => {
 			// personal org alone is a valid scope.
 			const boundOrgId = c.var.organizationId;
 			const personalOrg = await findExistingPersonalOrg(userId, getDb());
-			const orgIds = Array.from(
-				new Set(
-					[boundOrgId, personalOrg?.id].filter((id): id is string => !!id),
+			const orgIds = await openWorkspaces(
+				userId,
+				Array.from(
+					new Set(
+						[boundOrgId, personalOrg?.id].filter((id): id is string => !!id),
+					),
 				),
 			);
 			if (orgIds.length === 0) {
@@ -901,6 +917,7 @@ import { executeWorkerOperation } from "./worker-api/execute-operation";
 import { dispatchChromeAction } from "./worker-api/dispatch-chrome-action";
 import { stampSlackIdentityForUser } from "./auth/subject-identities";
 import { resolveSession, serveAuthRequest } from './auth/resolve-session';
+import { mayOpenWorkspace, openWorkspaces, withRequestPerson } from './auth/sso/access';
 import { organizationLiveSql } from './workspace/deletion-state';
 
 app.post("/api/workers/dispatch-chrome-action", dispatchChromeAction);
@@ -1011,7 +1028,9 @@ app.get("/api/organizations", async (c) => {
 	let userId: string | null = null;
 	try {
 		const auth = await createAuth(c.env);
-		const session = await resolveSession(auth, c.req.raw.headers);
+		const session = await resolveSession(auth, c.req.raw.headers, {
+			workspaceScoped: true,
+		});
 		userId = session?.session?.userId || null;
 	} catch {
 		// No session
@@ -1111,6 +1130,8 @@ async function handleContentDistribution(c: Context<{ Bindings: Env }>) {
 				? `AND f.connection_id IN (${connectionIds.map((_, i) => `$${i + 3}`).join(", ")})`
 				: "";
 		const params: unknown[] = [entityId, organizationId, ...connectionIds];
+		const eventRead = await eventReadScopeFromToolContext(sql, toToolContext(extractAuthContext(c)));
+		const readable = eventReadSql(eventRead, "f", params);
 
 		const platformSelect = groupByPlatform
 			? ", f.connector_key as platform"
@@ -1127,6 +1148,7 @@ async function handleContentDistribution(c: Context<{ Bindings: Env }>) {
       WHERE ${entityLinkMatchSql("$1::bigint", "f")}
         AND EXISTS (SELECT 1 FROM entities e WHERE e.id = $1 AND e.organization_id = $2)
         ${connectionFilter}
+        ${readable}
       GROUP BY TO_CHAR(DATE_TRUNC('day', COALESCE(f.occurred_at, f.created_at)), 'YYYY-MM-DD')${platformGroupBy}
       ORDER BY date ASC
     `,
@@ -1521,7 +1543,7 @@ async function resolveClaimSessionUser(
 ): Promise<string | null> {
 	try {
 		const auth = await createAuth(env);
-		const session = await resolveSession(auth, req.headers);
+		const session = await resolveSession(auth, req.headers, { workspaceScoped: true });
 		return session?.user?.id ?? null;
 	} catch {
 		return null;
@@ -1532,8 +1554,8 @@ async function resolveClaimSessionUser(
 // provider-agnostic, shared by every claim provider.
 function claimEngineDeps(): ClaimEngineDeps {
 	return {
-		resolveMemberOrgs: async (userId) =>
-			(await getDb()`
+		resolveMemberOrgs: async (userId) => {
+			const orgs = (await getDb()`
 				SELECT o.id, o.slug, o.name,
 					(o.metadata::jsonb)->>'personal_org_for_user_id' IS NOT NULL
 						AS "isPersonal"
@@ -1541,7 +1563,10 @@ function claimEngineDeps(): ClaimEngineDeps {
 				WHERE m."userId" = ${userId}
 					AND ${getDb().unsafe(organizationLiveSql("o"))}
 				ORDER BY "isPersonal", o.name
-			`) as ClaimEligibleOrg[],
+			`) as ClaimEligibleOrg[];
+			const open = new Set(await openWorkspaces(userId, orgs.map((org) => org.id)));
+			return orgs.filter((org) => open.has(org.id));
+		},
 		resolveOrgIfMember: async (userId, orgSlugOrId) => {
 			const rows = (await getDb()`
 				SELECT o.id
@@ -1551,7 +1576,7 @@ function claimEngineDeps(): ClaimEngineDeps {
 					AND ${getDb().unsafe(organizationLiveSql("o"))}
 				LIMIT 1
 			`) as Array<{ id: string }>;
-			return rows[0]?.id ?? null;
+			return rows[0] && (await mayOpenWorkspace(rows[0].id, userId)) ? rows[0].id : null;
 		},
 		resolveOrgSlug: async (organizationId) => {
 			const orgRows = (await getDb()`
@@ -1967,7 +1992,10 @@ app.get("*", async (c) => {
 						? await viteDev.transformIndexHtml(c.req.path, rendered)
 						: rendered,
 				);
-				c.header("Cache-Control", publicPageModel.cacheControl);
+				// Rendered into the same shell as `serveStaticFile` sends: it names
+				// this release's chunks, which the next deploy deletes. A cache that
+				// replays it breaks the page, and reloading replays it again.
+				c.header("Cache-Control", "no-store");
 				c.header("Vary", "Accept, Cookie");
 				return c.html(html, publicPageModel.status as 200 | 404);
 			}

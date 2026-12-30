@@ -13,6 +13,8 @@ import {
 	withChatConnectionDeadlockRetry,
 } from "../../lobu/stores/postgres-stores.js";
 import { orgContext } from "../../lobu/stores/org-context.js";
+import { queueExpiredApprovalCardRefresh } from "../../notifications/service.js";
+import type { ExpiredConnectionApprovals } from "../../operations/settle-connection-holds.js";
 import { restoreRedactedConfig } from "../../utils/connection-config-redaction.js";
 import { lockOrganizationForRelationshipClaims } from "../../utils/relationship-claims.js";
 import { isOrganizationLive, WorkspaceDeletedError } from "../../workspace/deletion-state.js";
@@ -60,7 +62,9 @@ export interface UpsertChatConnectionInput {
 export function createChatMutationPersistence(input: { organizationId: string; displayName?: string; status?: string; onPersist?: ChatConfigAudit }, manager = requireManager()): ChatMutationPersistence {
   const persist = async (connection: Parameters<ChatMutationPersistence['save']>[0], remove: boolean) => {
     const next = { ...connection, status: input.status === 'paused' ? 'stopped' as const : input.status === 'active' ? 'active' as const : connection.status, ...(input.status === 'active' ? { errorMessage: undefined } : {}) };
+    let expired: ExpiredConnectionApprovals[] = [];
     const transaction = () => orgContext.run({ organizationId: input.organizationId }, () => getDb().begin(async tx => {
+      expired = [];
       await lockOrganizationForRelationshipClaims(tx, input.organizationId);
       // Checking the credentials with the platform can outlast a workspace delete.
       if (!remove && !(await isOrganizationLive(tx, input.organizationId))) throw new WorkspaceDeletedError();
@@ -71,7 +75,7 @@ export function createChatMutationPersistence(input: { organizationId: string; d
       const rows = await tx`SELECT * FROM connections WHERE organization_id = ${input.organizationId} AND slug = ${slug} AND deleted_at IS NULL FOR UPDATE`;
       const before = (rows[0] as ChatConnectionRow | undefined) ?? null;
       const secretStore = new PostgresSecretStore(tx);
-      const store = createPostgresAgentConnectionStore({ transaction: tx, connectorTransportPlatforms: connectorTransportPlatforms() });
+      const store = createPostgresAgentConnectionStore({ transaction: tx, onApprovalsExpired: runs => expired.push(...runs), connectorTransportPlatforms: connectorTransportPlatforms() });
       if (remove) {
         if (!before) return;
         await deleteSecretsByPrefix(secretStore, `connections/${connection.id}/`);
@@ -88,6 +92,7 @@ export function createChatMutationPersistence(input: { organizationId: string; d
     }));
     if (remove) await transaction();
     else await withChatConnectionDeadlockRetry({ organizationId: input.organizationId, slug: runtimeConnectionIdToSlug(connection.id) }, transaction);
+    queueExpiredApprovalCardRefresh(expired);
     manager.invalidateConfigSecretCache(connection);
   };
   return { save: connection => persist(connection, false), compensateCreate: connection => persist(connection, true) };

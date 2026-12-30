@@ -92,12 +92,24 @@ describe("account security through Better Auth HTTP", () => {
 		expect((await browser.request("/get-session")).body.user.id).toBe(userId);
 	});
 
+	it("does not let anyone claim a phone number they have not verified", async () => {
+		const auth = await createAuth(getEnvFromProcess());
+		const phone = "+12025550123";
+		const claimant = new Browser(auth);
+		const account = { email: "claimant@example.test", password, name: "Claimant" };
+		expect((await claimant.request("/sign-up/email", { ...account, phoneNumber: phone })).response.status).toBe(400);
+		expect((await claimant.request("/sign-up/email", account)).response.status).toBe(200);
+		await claimant.request("/update-user", { phoneNumber: phone });
+		const holders = await getTestDb()`SELECT email FROM "user" WHERE "phoneNumber" = ${phone}`;
+		expect(holders).toEqual([]);
+	});
+
 	it("requires MFA after phone verification", async () => {
 		const { auth, userId, codes } = await enrolled();
 		const phone = "+12025550123";
 		const sql = getTestDb();
 		await sql`UPDATE "user" SET "phoneNumber" = ${phone}, "phoneNumberVerified" = true WHERE id = ${userId}`;
-		await (await auth.$context).internalAdapter.createVerificationValue({ identifier: phone, value: "654321:0", expiresAt: new Date(Date.now() + 60_000) });
+		await (await auth.$context).internalAdapter.createVerificationValue({ identifier: `phone-number-otp-${phone}`, value: "654321:0", expiresAt: new Date(Date.now() + 60_000) });
 		const browser = new Browser(auth);
 		const verified = await browser.request("/phone-number/verify", { phoneNumber: phone, code: "654321" });
 		expect(verified.body).toEqual({ twoFactorRedirect: true, twoFactorMethods: ["totp"] });

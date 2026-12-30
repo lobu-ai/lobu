@@ -22,7 +22,7 @@ For durable facts, ingest into `learning` entities or `save_memory` — not as f
 | Spotify | `spotify` | Recently played, playlists, top tracks |
 | WhatsApp | `whatsapp` | Messages (`whatsapp.web` through the paired browser) |
 | Gmail | `gmail` | The `threads` feed supports both indexed sync and direct source reads. Optional `config.query` scope; agents pass a per-feed `query` to `feeds.readMany` (Gmail merges it as search syntax). Default: unbounded mailbox |
-| X | `x` | `my_tweets`, `liked_tweets`, `bookmarks`, `direct_messages`, `home_feed` — OAuth when scopes allow, otherwise paired Owletto Chrome |
+| X | `x` | `my_tweets`, `liked_tweets`, `bookmarks`, `direct_messages`, `home_feed` — OAuth when scopes allow, otherwise paired Lobu Chrome |
 | YouTube | `youtube` | `liked_videos`, `playlists` (OAuth). **Watch history** is not in the YouTube API — use Google Takeout |
 | Chrome | `chrome`, `chrome-history`, `chrome-downloads`, `chrome-bookmarks` | Browsing + downloads |
 | Apple Photos / Calendar / Reminders / Screen Time | `apple-photos`, `calendar`, `reminders`, `apple-screen-time` | Device data |
@@ -97,7 +97,7 @@ Some exports also ship JSON under `history/` instead of HTML. Lobu has no Takeou
 - Ask an agent with shell access on your device to read `watch-history.html` and `save_memory` the parts worth keeping, **or**
 - Summarise key facts into **learning** entities / `save_memory` after you skim the export.
 
-**Partial live alternative:** `chrome.history` (Owletto Chrome + `history` permission) captures `youtube.com/watch?v=...` visits from the browser (~90-day backfill + live). Good for forward-looking web viewing; not a full account history.
+**Partial live alternative:** `chrome.history` (Lobu Chrome + `history` permission) captures `youtube.com/watch?v=...` visits from the browser (~90-day backfill + live). Good for forward-looking web viewing; not a full account history.
 
 | Source | Coverage |
 |--------|----------|
@@ -111,7 +111,7 @@ Some exports also ship JSON under `history/` instead of HTML. Lobu has no Takeou
 
 #### What the live connector covers (Chrome extension)
 
-The built-in `linkedin` connector (`packages/connectors/src/linkedin.ts`) scrapes via the **paired Owletto Chrome extension** — you must be signed into linkedin.com in that browser profile.
+The built-in `linkedin` connector (`packages/connectors/src/linkedin.ts`) scrapes via the **paired Lobu Chrome extension** — you must be signed into linkedin.com in that browser profile.
 
 | Feed | What you get | Requires |
 |------|----------------|----------|
@@ -121,7 +121,7 @@ The built-in `linkedin` connector (`packages/connectors/src/linkedin.ts`) scrape
 
 **Setup:**
 
-1. Pair Owletto for Chrome with your org’s worker.
+1. Pair Lobu for Chrome with your org’s worker.
 2. Sign in to LinkedIn in the extension’s Chrome profile.
 3. Dashboard → **Connections** → add connector `linkedin` (example connector from `lobu apply` / extended config).
 4. Add feed `home_feed` for your timeline; add `company_updates` / `jobs` only if you track specific company pages.
