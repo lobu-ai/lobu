@@ -487,6 +487,38 @@ describe('workspace policy on setup actions', () => {
     expect(await client.connections.create({ connector_key: CONNECTOR, config: { region: 'eu' } })).not.toHaveProperty('error');
   });
 
+  it('reads the credentials of a feed from the connector version it is pinned to', async () => {
+    const sql = getTestDb();
+    const feeds = (format?: string) => sql.json({
+      items: { key: 'items', name: 'Items', configSchema: { type: 'object', properties: { door_phrase: { type: 'string', ...(format && { format }) } } } },
+    });
+    await sql`UPDATE connector_definitions SET status = 'archived', version = '0.9.0', feeds_schema = ${feeds('password')}
+      WHERE organization_id = ${orgId} AND key = ${CONNECTOR}`;
+    await createTestConnectorDefinition({ organization_id: orgId, key: CONNECTOR, name: 'Policy demo' });
+    await sql`UPDATE connector_definitions SET feeds_schema = ${feeds()}
+      WHERE organization_id = ${orgId} AND key = ${CONNECTOR} AND status = 'active'`;
+    const id = await connection();
+    const [feed] = await sql`
+      INSERT INTO feeds (organization_id, connection_id, feed_key, status, pinned_version)
+      VALUES (${orgId}, ${id}, 'items', 'active', '0.9.0') RETURNING id`;
+    const update = () => sdk(agent).feeds.update({ feed_id: Number(feed.id), config: { door_phrase: 'open-sesame' } });
+
+    await rule('credential', { create: 'deny', update: 'deny' });
+    await expect(update()).rejects.toThrow('Policy denies');
+    await rule('credential', { create: 'auto', update: 'auto' });
+    await rule('connection', { create: 'approval', update: 'approval' });
+    await expect(update()).rejects.toThrow('carries a credential');
+    // The active version calls it plain text, so an unpinned feed may be held.
+    await sql`UPDATE feeds SET pinned_version = NULL WHERE id = ${feed.id}`;
+    expect(await update()).toMatchObject({ status: 'pending_approval' });
+
+    // A feed's password sent with the connection is refused too, never stored.
+    await sql`UPDATE connector_definitions SET feeds_schema = ${feeds('password')} WHERE organization_id = ${orgId} AND status = 'active'`;
+    await expect(sdk(agent).connections.create({ connector_key: CONNECTOR, config: { door_phrase: 'open-sesame' } }))
+      .rejects.toThrow('carries a credential');
+    expect(await heldRuns()).toHaveLength(1);
+  });
+
   it('needs the update rule to replace an installed connector', async () => {
     await rule('connector', { update: 'deny' });
     await expect(sdk(agent).connections.installConnector({ source_code: 'export default {}' })).rejects.toThrow('Policy denies');
@@ -570,10 +602,11 @@ describe('workspace policy on setup actions', () => {
 
   it('keeps a sign-in name, and the reason an approved change failed, from other members', async () => {
     await rule('credential', { create: 'approval' });
-    await rule('connection', { update: 'approval' });
+    await rule('connection', { create: 'approval', update: 'approval' });
     const signIn = (await sdk(agent).authProfiles.create({
       profile_kind: 'oauth_account', connector_key: CONNECTOR, slug: 'quiet-sign-in', display_name: 'Mine',
     })) as unknown as Pending;
+    const created = (await sdk(agent).connections.create({ connector_key: CONNECTOR, slug: 'quiet-mailbox' })) as unknown as Pending;
     const inbox = await connection({ visibility: 'private' });
     const rename = (await sdk(agent).connections.update({ connection_id: inbox, slug: 'quiet-slug' })) as Pending;
     await getTestDb()`UPDATE connections SET slug = 'quiet-slug' WHERE id = ${await connection()}`;
@@ -589,6 +622,8 @@ describe('workspace policy on setup actions', () => {
       ]);
     };
     expect(await read(member, signIn.run_id)).not.toContain('quiet-sign-in');
+    expect(await read(member, created.run_id)).not.toContain('quiet-mailbox');
+    expect(await read(owner, created.run_id)).toContain('quiet-mailbox');
     expect(await read(member, rename.run_id)).not.toContain('quiet-slug');
     expect(await read(owner, rename.run_id)).toContain("slug 'quiet-slug' already exists");
     const activity = (await sdk(owner).operations.listActivity({ include_notifications: false, aggregate: false })) as {

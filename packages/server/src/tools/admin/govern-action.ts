@@ -16,13 +16,13 @@ import {
   resolveActingPrincipal,
   resolveWritePolicyDecision,
 } from '../../authz/entity-policy';
+import { feedDefinitionSelection } from '../../connectors/feed-definition-selection';
 import { getDb } from '../../db/client';
 import { getScheduledJob } from '../../scheduled/scheduled-jobs-service';
 import {
   type ConnectorSecretKeys,
-  feedSecretKeyLookup,
-  loadConnectorSecretKeys,
-  loadFeedSecretKeys,
+  connectorSecretKeysFromSchemas,
+  feedSecretKeysFromSchema,
 } from '../../utils/connection-config-redaction';
 import { findBundledConnectorFile } from '../../utils/connector-catalog';
 import { ToolUserError } from '../../utils/errors';
@@ -218,31 +218,34 @@ async function carriesSecret(
   return declared === null || configs.some((config) => [...declared].some((key) => config[key] != null && config[key] !== REDACTED_SENTINEL));
 }
 
+/**
+ * The secret fields of the connector version the change is checked against: the
+ * one a feed is pinned to or its device runs, otherwise the active one. Every
+ * feed's fields count, because a connection's config can carry them too.
+ */
 async function declaredSecretKeys(
   organizationId: string,
   args: Record<string, unknown>
 ): Promise<ConnectorSecretKeys | null> {
-  let connectorKey = typeof args.connector_key === 'string' ? args.connector_key : null;
-  let feedKey = typeof args.feed_key === 'string' ? args.feed_key : null;
-  if (connectorKey === null) {
-    const sql = getDb();
-    const [row] = typeof args.feed_id === 'number'
-      ? await sql<{ connector_key: string; feed_key: string | null }>`
-          SELECT c.connector_key, f.feed_key FROM feeds f JOIN connections c ON c.id = f.connection_id
-          WHERE f.id = ${args.feed_id} AND f.organization_id = ${organizationId}`
-      : typeof args.connection_id === 'number'
-        ? await sql<{ connector_key: string; feed_key: string | null }>`
-            SELECT connector_key, NULL::text AS feed_key FROM connections
-            WHERE id = ${args.connection_id} AND organization_id = ${organizationId}`
-        : [];
-    connectorKey = row?.connector_key ?? null;
-    feedKey = feedKey ?? row?.feed_key ?? null;
-  }
-  if (connectorKey === null) return null;
-  const connector = (await loadConnectorSecretKeys(organizationId, [connectorKey])).get(connectorKey);
-  if (!connector) return null;
-  if (feedKey === null) return connector;
-  const feedRow = { connector_key: connectorKey, feed_key: feedKey };
-  const feed = (await loadFeedSecretKeys(organizationId, [feedRow])).get(feedSecretKeyLookup(feedRow));
-  return new Set([...connector, ...(feed ?? [])]);
+  type Contract = { options_schema: unknown; auth_schema: unknown; feeds_schema: Record<string, unknown> | null };
+  const sql = getDb();
+  const [contract] = typeof args.feed_id === 'number'
+    ? await sql<Contract>`
+        SELECT d.options_schema, d.auth_schema, d.feeds_schema
+        FROM feeds f JOIN connections c ON c.id = f.connection_id
+        JOIN LATERAL (${feedDefinitionSelection(sql)}) d ON true
+        WHERE f.id = ${args.feed_id} AND f.organization_id = ${organizationId}`
+    : await sql<Contract>`
+        SELECT options_schema, auth_schema, feeds_schema FROM connector_definitions
+        WHERE organization_id = ${organizationId} AND status = 'active' AND key = ${
+          typeof args.connection_id === 'number'
+            ? sql`(SELECT connector_key FROM connections WHERE id = ${args.connection_id} AND organization_id = ${organizationId})`
+            : typeof args.connector_key === 'string' ? args.connector_key : null
+        }
+        ORDER BY updated_at DESC LIMIT 1`;
+  if (!contract) return null;
+  return new Set([
+    ...connectorSecretKeysFromSchemas({ optionsSchema: contract.options_schema, authSchema: contract.auth_schema }),
+    ...Object.keys(contract.feeds_schema ?? {}).flatMap((key) => [...feedSecretKeysFromSchema(contract.feeds_schema, key)]),
+  ]);
 }

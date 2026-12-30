@@ -52,7 +52,8 @@ const NAMING_ARGS = ['slug', 'key', 'connector_key', 'name', 'id', 'schedule_id'
 
 /**
  * The thing a call names, as every member may read it on the card: a private
- * connection keeps its number, and a sign-in goes unnamed.
+ * connection keeps its number, and a sign-in or a connection still to be
+ * created, which may turn out private, goes by its connector.
  */
 async function describeTarget(organizationId: string, tool: string, args: Record<string, unknown>): Promise<string> {
   const connectionId = args.connection_id;
@@ -68,7 +69,7 @@ async function describeTarget(organizationId: string, tool: string, args: Record
     return name ? `"${name}"` : `#${feedId ?? connectionId}`;
   }
   for (const key of NAMING_ARGS) {
-    if (key === 'slug' && tool === 'manage_auth_profiles') continue;
+    if (key === 'slug' && (tool === 'manage_auth_profiles' || tool === 'manage_connections')) continue;
     const value = args[key];
     if (typeof value === 'string' && value) return `"${value.slice(0, 80)}"`;
     if (typeof value === 'number') return `#${value}`;
