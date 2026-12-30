@@ -183,8 +183,8 @@ describe('login upgrade links', () => {
       .toEqual([home.id, other.id].sort());
   });
 
-  it('lists all live workspaces when separate grants together exceed the per-grant workspace limit', async () => {
-    const { sql, home, other, owner, client, cookie } = await seedLogin();
+  it.each([false, true])('lists and disconnects all live workspaces when separate grants exceed the per-grant workspace limit (home-bound: %s)', async (homeBound) => {
+    const { sql, home, other, owner, client, token, cookie } = await seedLogin();
     const olderIds = [home.id];
     for (let i = 0; i < 49; i++) {
       const workspace = await createTestOrganization({ name: `Retained ${i}`, slug: `retained-${i}` });
@@ -192,11 +192,13 @@ describe('login upgrade links', () => {
       olderIds.push(workspace.id);
     }
     await sql`
-      UPDATE oauth_tokens SET granted_organization_ids = ${pgTextArray(olderIds)}::text[]
+      UPDATE oauth_tokens SET granted_organization_ids = ${pgTextArray(olderIds)}::text[],
+        organization_id = ${homeBound ? home.id : null}
       WHERE id = 'upgrade-access'
     `;
     await sql`
-      UPDATE oauth_tokens SET granted_organization_ids = ${pgTextArray([other.id])}::text[]
+      UPDATE oauth_tokens SET granted_organization_ids = ${pgTextArray([other.id])}::text[],
+        organization_id = ${homeBound ? other.id : null}
       WHERE id = 'upgrade-refresh'
     `;
     const view = await get(`/api/me/logins/${client.client_id}`, { cookie, env: MULTI });
@@ -204,6 +206,22 @@ describe('login upgrade links', () => {
     const body = await view.json();
     expect(body.workspaces.map((workspace: { id: string }) => workspace.id).sort())
       .toEqual([...olderIds, other.id].sort());
+
+    const remove = body.workspaces.map((workspace: { slug: string }) => workspace.slug);
+    const unconfirmed = await post(`/api/me/logins/${client.client_id}/access`, {
+      cookie, body: { remove }, env: MULTI,
+    });
+    expect(unconfirmed.status).toBe(409);
+    expect(await unconfirmed.json()).toMatchObject({ error: 'would_disconnect' });
+
+    const ended = await post(`/api/me/logins/${client.client_id}/access`, {
+      cookie, body: { remove, disconnect: true }, env: MULTI,
+    });
+    expect(ended.status).toBe(200);
+    expect(await ended.json()).toMatchObject({ level: null, workspaces: [], disconnected: true });
+    const tokens = await sql`SELECT revoked_at FROM oauth_tokens WHERE client_id = ${client.client_id}`;
+    expect(tokens.every((row) => row.revoked_at !== null)).toBe(true);
+    expect((await get('/oauth/userinfo', { token })).status).toBe(401);
   });
 
   it('links an ungranted workspace to the login page, and the grant reaches the same bearer and its refresh', async () => {

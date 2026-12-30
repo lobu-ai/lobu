@@ -59,7 +59,7 @@ function redirectHost(redirectUris: readonly string[]): string | null {
 /** A request's workspace list: absent is empty, anything malformed is null. */
 function workspaceList(value: unknown): string[] | null {
 	if (value === undefined || value === null) return [];
-	if (!Array.isArray(value) || value.length > MAX_GRANTED_ORGANIZATIONS) return null;
+	if (!Array.isArray(value)) return null;
 	const items = value.map((item) => (typeof item === "string" ? item.trim() : ""));
 	return items.every(Boolean) ? items : null;
 }
@@ -137,7 +137,11 @@ routes.post("/:clientId/access", mcpAuth, async (c) => {
 	const addInput = workspaceList(body?.add);
 	const removeInput = workspaceList(body?.remove);
 	if (!addInput || !removeInput) {
-		return invalid(`add and remove must be lists of at most ${MAX_GRANTED_ORGANIZATIONS} workspace slugs or ids.`);
+		return invalid("add and remove must be lists of workspace slugs or ids.");
+	}
+	// Removal can cover the union of separate grants; issuance limits only additions.
+	if (addInput.length > MAX_GRANTED_ORGANIZATIONS) {
+		return invalid(`add must be a list of at most ${MAX_GRANTED_ORGANIZATIONS} workspace slugs or ids.`);
 	}
 	const levelInput = body?.level ?? null;
 	if (levelInput !== null && !LEVELS.includes(levelInput as OAuthMcpLevel)) {
