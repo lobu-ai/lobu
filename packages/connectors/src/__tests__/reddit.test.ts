@@ -575,6 +575,188 @@ describe('RedditConnector runtime', () => {
     }
   );
 
+  // Shapes follow Reddit's listing JSON: `sr_detail` is the community, and every
+  // URL arrives with `&` escaped because the listings are read without raw_json.
+  async function syncPost(feedKey: string, data: Record<string, unknown>) {
+    const post = redditPost('pictured');
+    Object.assign(post.data, data);
+    const urls: URL[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      urls.push(new URL(input.toString()));
+      return listing([post]);
+    }) as typeof fetch;
+    const connector = new RedditConnector();
+    const validate = createAjv({ strict: false, allErrors: false, coerceTypes: true }).compile(
+      connector.definition.feeds[feedKey].eventKinds.post.metadataSchema
+    );
+    const result = await runSync(connector, {
+      ...syncOptions,
+      feedKey,
+      config: { subreddit: 'example', username: 'example-user', reply_posts_per_sync: 0 },
+      checkpoint: {},
+      commit: async (events) => {
+        for (const event of events) expect(validate(event.metadata)).toBe(true);
+      },
+    });
+    return { event: result.events[0], urls };
+  }
+
+  test.each(['home_feed', 'posts', 'user_activity'])(
+    'stores the community icon from the listing request itself in %s',
+    async (feedKey) => {
+      const { event, urls } = await syncPost(feedKey, {
+        sr_detail: {
+          community_icon:
+            'https://styles.redditmedia.com/t5_x/styles/communityIcon_x.png?width=256&amp;s=abc',
+          icon_img: 'https://b.thumbs.redditmedia.com/old.png',
+        },
+      });
+
+      expect(urls).toHaveLength(1);
+      expect(urls[0].searchParams.get('sr_detail')).toBe('1');
+      expect(urls[0].searchParams.has('raw_json')).toBe(false);
+      expect(event.metadata).toHaveProperty(
+        'subreddit_icon_url',
+        'https://styles.redditmedia.com/t5_x/styles/communityIcon_x.png?width=256&s=abc'
+      );
+      expect(event.metadata).not.toHaveProperty('author_avatar_url');
+    }
+  );
+
+  test('declares the community icon wherever a post is stored', () => {
+    const { feeds } = new RedditConnector().definition;
+    for (const feedKey of ['home_feed', 'posts', 'user_activity']) {
+      expect(feeds[feedKey].eventKinds.post.metadataSchema.properties.subreddit_icon_url).toEqual(
+        expect.objectContaining({ type: 'string', format: 'uri' })
+      );
+    }
+  });
+
+  test('uses the older icon when a community has no new one, and none when it has neither', async () => {
+    const older = await syncPost('home_feed', {
+      sr_detail: { community_icon: '', icon_img: 'https://b.thumbs.redditmedia.com/old.png' },
+    });
+    expect(older.event.metadata?.subreddit_icon_url).toBe(
+      'https://b.thumbs.redditmedia.com/old.png'
+    );
+
+    for (const sr_detail of [undefined, null, {}, { community_icon: '', icon_img: '' }]) {
+      const { event } = await syncPost('home_feed', { sr_detail });
+      expect(event.metadata).not.toHaveProperty('subreddit_icon_url');
+    }
+  });
+
+  test('decodes escaped picture URLs once and leaves the post text as Reddit sent it', async () => {
+    const { event } = await syncPost('home_feed', {
+      is_self: false,
+      selftext: 'a &amp; b',
+      thumbnail: 'https://external-preview.redd.it/t.jpg?width=140&amp;s=abc',
+      url: 'https://example.com/a?x=1&amp;y=%26amp;z',
+    });
+
+    expect(event.metadata).toMatchObject({
+      thumbnail: 'https://external-preview.redd.it/t.jpg?width=140&s=abc',
+      media_url: 'https://example.com/a?x=1&y=%26amp;z',
+    });
+    expect(event.payload_text).toBe('a &amp; b');
+  });
+
+  test('attaches gallery pictures in gallery order, skipping ones Reddit could not process', async () => {
+    const { event } = await syncPost('home_feed', {
+      is_self: false,
+      url: 'https://www.reddit.com/gallery/pictured',
+      gallery_data: {
+        items: [
+          { media_id: 'second' },
+          { media_id: 'broken' },
+          { media_id: 'moving' },
+          { media_id: 'gone' },
+          { media_id: 'first' },
+        ],
+      },
+      media_metadata: {
+        first: {
+          status: 'valid',
+          e: 'Image',
+          s: { u: 'https://preview.redd.it/first.jpg?width=10&amp;s=1', x: 10, y: 20 },
+        },
+        second: {
+          status: 'valid',
+          e: 'Image',
+          s: { u: 'https://preview.redd.it/second.jpg?width=30&amp;s=2', x: 30, y: 40 },
+        },
+        moving: {
+          status: 'valid',
+          e: 'AnimatedImage',
+          s: { gif: 'https://i.redd.it/moving.gif', mp4: 'https://preview.redd.it/m', x: 5, y: 6 },
+        },
+        broken: { status: 'failed' },
+      },
+    });
+
+    expect(event.attachments).toEqual([
+      {
+        kind: 'image',
+        url: 'https://preview.redd.it/second.jpg?width=30&s=2',
+        width: 30,
+        height: 40,
+      },
+      { kind: 'image', url: 'https://i.redd.it/moving.gif', width: 5, height: 6 },
+      {
+        kind: 'image',
+        url: 'https://preview.redd.it/first.jpg?width=10&s=1',
+        width: 10,
+        height: 20,
+      },
+    ]);
+  });
+
+  test('attaches the preview picture of a link, and the picture itself when it has no preview', async () => {
+    const link = await syncPost('home_feed', {
+      is_self: false,
+      url: 'https://example.com/article',
+      preview: {
+        images: [
+          {
+            source: {
+              url: 'https://external-preview.redd.it/a.jpg?auto=webp&amp;s=abc',
+              width: 1200,
+              height: 630,
+            },
+          },
+        ],
+      },
+    });
+    expect(link.event.attachments).toEqual([
+      {
+        kind: 'image',
+        url: 'https://external-preview.redd.it/a.jpg?auto=webp&s=abc',
+        width: 1200,
+        height: 630,
+      },
+    ]);
+
+    const picture = await syncPost('home_feed', {
+      is_self: false,
+      domain: 'i.redd.it',
+      url: 'https://i.redd.it/picture.jpeg',
+    });
+    expect(picture.event.attachments).toEqual([
+      { kind: 'image', url: 'https://i.redd.it/picture.jpeg' },
+    ]);
+  });
+
+  test.each([
+    ['no picture', {}],
+    ['an article without a preview', { is_self: false, url: 'https://example.com/article' }],
+    ['an unusable preview', { preview: { images: [{ source: { url: 'nope' } }] } }],
+    ['an adult post', { over_18: true, domain: 'i.redd.it', url: 'https://i.redd.it/a.jpg' }],
+    ['a spoiler', { spoiler: true, domain: 'i.redd.it', url: 'https://i.redd.it/a.jpg' }],
+  ])('attaches nothing for %s', async (_name, data) => {
+    const { event } = await syncPost('home_feed', data);
+    expect(event).not.toHaveProperty('attachments');
+  });
+
   // home_feed stores a bounded slice of each busy thread, each reply exactly as
   // the comments feed stores it (origin_parent_id = the post or the parent comment).
   function thread(

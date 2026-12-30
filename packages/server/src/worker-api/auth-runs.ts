@@ -15,6 +15,7 @@ import { getDb } from '../db/client';
 import type { Env } from '../index';
 import { errorMessage } from '../utils/errors';
 import { resolveSession } from '../auth/resolve-session';
+import { mayOpenWorkspace } from '../auth/sso/access';
 import { routeFailure } from '../diagnostics';
 
 /**
@@ -34,7 +35,7 @@ export async function getActiveAuthRun(c: Context<{ Bindings: Env }>) {
     }
 
     const auth = await createAuth(c.env, c.req.raw);
-    const session = await resolveSession(auth, c.req.raw.headers);
+    const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
     const userId = session?.user?.id;
     if (!userId) {
       return c.json({ error: 'Unauthorized' }, 401);
@@ -42,7 +43,7 @@ export async function getActiveAuthRun(c: Context<{ Bindings: Env }>) {
 
     const sql = getDb();
     const rows = (await sql`
-      SELECT r.id
+      SELECT r.id, r.organization_id
       FROM runs r
       JOIN connections c ON c.auth_profile_id = r.auth_profile_id
       WHERE c.id = ${connectionId}
@@ -51,9 +52,11 @@ export async function getActiveAuthRun(c: Context<{ Bindings: Env }>) {
         AND r.created_by_user_id = ${userId}
       ORDER BY r.created_at DESC
       LIMIT 1
-    `) as Array<{ id: number }>;
+    `) as Array<{ id: number; organization_id: string }>;
+    const run = rows[0];
+    const visible = run && (await mayOpenWorkspace(run.organization_id, userId));
 
-    return c.json({ run_id: rows[0]?.id ?? null });
+    return c.json({ run_id: visible ? run.id : null });
   } catch (err: unknown) {
     throw routeFailure(c, c.json({ error: errorMessage(err) }, 500), err);
   }
@@ -75,7 +78,7 @@ export async function getAuthRun(c: Context<{ Bindings: Env }>) {
     }
 
     const auth = await createAuth(c.env, c.req.raw);
-    const session = await resolveSession(auth, c.req.raw.headers);
+    const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
     const userId = session?.user?.id;
     if (!userId) {
       return c.json({ error: 'Unauthorized' }, 401);
@@ -124,7 +127,7 @@ export async function getAuthRun(c: Context<{ Bindings: Env }>) {
     // Auth run artifacts may contain sensitive credentials (QR pairing codes,
     // OTPs, OAuth callback URLs). Restrict visibility to the initiator only —
     // other org members must not see them.
-    if (run.created_by_user_id !== userId) {
+    if (run.created_by_user_id !== userId || !(await mayOpenWorkspace(run.organization_id, userId))) {
       return c.json({ error: 'Auth run not found' }, 404);
     }
 
@@ -173,7 +176,7 @@ export async function postAuthSignal(c: Context<{ Bindings: Env }>) {
     }
 
     const auth = await createAuth(c.env, c.req.raw);
-    const session = await resolveSession(auth, c.req.raw.headers);
+    const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
     const userId = session?.user?.id;
     if (!userId) {
       return c.json({ error: 'Unauthorized' }, 401);
@@ -196,7 +199,10 @@ export async function postAuthSignal(c: Context<{ Bindings: Env }>) {
       return c.json({ error: 'Auth run not found or not active' }, 404);
     }
 
-    if (ownerRows[0].created_by_user_id !== userId) {
+    if (
+      ownerRows[0].created_by_user_id !== userId ||
+      !(await mayOpenWorkspace(ownerRows[0].organization_id, userId))
+    ) {
       return c.json({ error: 'Auth run not found or not active' }, 404);
     }
 

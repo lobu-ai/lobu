@@ -134,12 +134,14 @@ function assertSingleConnectorWorkerIdentity(metafile, outfile) {
 await buildBundle('src/server.ts', 'dist/server-main.bundle.mjs');
 await buildBundle('src/server-entry.ts', 'dist/server.bundle.mjs');
 
-// Inlining the guest loader moves its import.meta.url here. Keep its
-// prebuilt guest beside the server graph, just as in connector-worker/dist.
-cpSync(
-  join(pkgDir, '..', 'connector-worker', 'dist', 'agent-turn', 'guest.bundle.js'),
-  join(pkgDir, 'dist', 'guest.bundle.js'),
-);
+// Inlining the guest loaders moves their import.meta.url here. Keep their
+// prebuilt guests beside the server graph, just as in connector-worker/dist.
+for (const guest of ['guest.bundle.js', 'pdf-text.bundle.js']) {
+  cpSync(
+    join(pkgDir, '..', 'connector-worker', 'dist', 'agent-turn', guest),
+    join(pkgDir, 'dist', guest),
+  );
+}
 
 const connectorsSrc = join(pkgDir, '..', 'connectors', 'src');
 const connectorsDest = join(pkgDir, 'dist', 'connectors');

@@ -2,7 +2,7 @@ import { OperationFixSchema, type OperationFix } from '@lobu/core/contracts/tool
 import { type Static, Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import type { TokenType } from './registry';
-import { getOrganizationSlug, getPublicWebUrl } from '../utils/url-builder';
+import { buildConnectedClientUrl, getOrganizationSlug, getPublicWebUrl } from '../utils/url-builder';
 import { isAdminOrOwnerRole } from './access-control';
 
 /**
@@ -83,7 +83,7 @@ export function loginGrantUrl(
   if (!origin) return null;
   const query = new URLSearchParams({ grant: '1' });
   if (level) query.set('level', level);
-  return `${origin}/${encodeURIComponent(workspace)}/agents/connected/${encodeURIComponent(ctx.clientId)}?${query}`;
+  return `${buildConnectedClientUrl(workspace, ctx.clientId, origin)}?${query}`;
 }
 
 /** The fix on an already-serialized error, when it is one. */

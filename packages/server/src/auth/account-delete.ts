@@ -42,15 +42,15 @@ async function soleOwnedWorkspaces(sql: DbClient, userId: string): Promise<strin
 export function accountDeletionPlugin(): BetterAuthPlugin {
 	return {
 		id: "account-deletion",
-		init() {
+		schema: { user: { fields: { deletionRequestedAt: {
+			type: "date", fieldName: "deletion_requested_at", required: false, input: false, returned: false,
+		} } } },
+		init({ internalAdapter }) {
 			return { options: { databaseHooks: { session: { create: { before: async (session, ctx) => {
-				const sql = getDb();
-				// Look for a deleted row, not a live one: a sign-up creates its user
-				// in a transaction this connection cannot see yet.
-				const deleted = await sql`
-					SELECT 1 FROM "user" u WHERE u.id = ${session.userId} AND NOT (${sql.unsafe(userLiveSql("u"))})
-				`;
-				if (deleted.length === 0) return;
+				// Through Better Auth's adapter: company sign-in creates the session in
+				// a transaction, which must not wait for a second connection.
+				const user = await internalAdapter.findUserById(session.userId) as { deletionRequestedAt?: Date | null } | null;
+				if (!user?.deletionRequestedAt) return;
 				// Social and email-link sign-ins are page loads, so show the reason there.
 				if (ctx?.method === "GET") {
 					throw ctx.redirect(`/auth/login?${new URLSearchParams({ error: DELETED.code, error_description: DELETED.message })}`);

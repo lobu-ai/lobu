@@ -140,6 +140,72 @@ describe('search_memory > exact-identifier entity match', () => {
     expect(recovered.matches).toEqual(direct.matches);
   });
 
+  it('finds an entity with a non-ASCII name mentioned in a question', async () => {
+    for (const [index, [name, question]] of [
+      ['Çağrı Yılmaz', 'Who introduced us to Çağrı Yılmaz last week?'],
+      ['ШКОЛА РАССВЕТ', 'When did we last meet ШКОЛА РАССВЕТ about the lease?'],
+      ['союз', 'Who knows СОЮЗ?'],
+      ['Işık Çınar', 'IŞIK ÇINAR'],
+      ['Ödeme', 'o\u0308deme'],
+    ].entries()) {
+      const entity = await createTestEntity({
+        name,
+        slug: `non-ascii-${index}`,
+        organization_id: orgId,
+      });
+      const result = await search(
+        { query: question, min_similarity: 1, include_content: false },
+        {} as Parameters<typeof search>[1],
+        ctxFor(orgId, userId)
+      );
+      expect.soft(result.matches.map((m) => m.id), question).toEqual([entity.id]);
+    }
+  });
+
+  it('finds a name stored with its accents as separate characters', async () => {
+    const name = 'Gülşen Öztürk'.normalize('NFD');
+    const entity = await createTestEntity({ name, slug: 'decomposed', organization_id: orgId });
+    for (const args of [
+      { query: name, fuzzy: false },
+      { query: 'GÜLŞEN ÖZTÜRK', fuzzy: false },
+      { query: 'Gülşen Öztürk', min_similarity: 1 },
+      { query: 'Öztürk', min_similarity: 1 },
+      { query: 'Who introduced us to Gülşen Öztürk last week?', min_similarity: 1 },
+      { query: `Who introduced us to ${name} last week?`, min_similarity: 1 },
+      // A typo, in the form the name is stored in.
+      { query: 'Gülşem Öztürk'.normalize('NFD'), min_similarity: 0.6 },
+    ]) {
+      const result = await search(
+        { ...args, include_content: false },
+        {} as Parameters<typeof search>[1],
+        ctxFor(orgId, userId)
+      );
+      expect.soft(result.matches.map((m) => m.id), JSON.stringify(args)).toEqual([entity.id]);
+    }
+  });
+
+  it('finds a name and an identifier that mix composed and separate accents, as typed', async () => {
+    const name = 'Café Andre\u0301';
+    const entity = await createTestEntity({ name, slug: 'mixed-accents', organization_id: orgId });
+    const email = 'jose\u0301.café@example.com';
+    await getDb()`
+      INSERT INTO entity_identities (organization_id, entity_id, namespace, identifier)
+      VALUES (${orgId}, ${entity.id}, 'email', ${email})`;
+    for (const args of [
+      { query: name, fuzzy: false },
+      { query: name, min_similarity: 1 },
+      { query: `Who introduced us to ${name} last week?`, min_similarity: 1 },
+      { query: email, fuzzy: false },
+    ]) {
+      const result = await search(
+        { ...args, include_content: false },
+        {} as Parameters<typeof search>[1],
+        ctxFor(orgId, userId)
+      );
+      expect.soft(result.matches.map((m) => m.id), JSON.stringify(args)).toEqual([entity.id]);
+    }
+  });
+
   it('bounds database round trips on a miss regardless of the number of fuzzy variants', async () => {
     const sql = getDb() as unknown as postgres.Sql;
     const countStatements = async (query: string) => {

@@ -26,6 +26,7 @@ import { upsertConnectorDefinitionRecords } from '../utils/connector-definition-
 import { ensureUniqueConnectionSlug, isConnectionSlugUniqueViolation } from '../utils/connections';
 import {
   clearDevicePinTombstoneIfPinned,
+  isDevicePinTombstone,
 } from '../utils/device-pin-tombstones';
 import {
   DEVICE_CONNECTOR_ARTIFACT_SQL,
@@ -72,6 +73,8 @@ interface ManifestFeed {
  *
  * The per-(user, connector) advisory lock serializes concurrent polls / multiple
  * devices so they don't race past the existence checks and create duplicates.
+ * It guards writes: a settled connector is answered without it, or every device
+ * of one user would poll in single file.
  * Best-effort: failures are logged but never surface to the poll response.
  *
  * Existing device pins are execution placement, not a freshness hint. Initial
@@ -117,6 +120,19 @@ async function ensureDeviceConnectorWired(
     return placed.length > 0;
   };
 
+  /** A feed (`f`) the failure policy paused; only an explicit resume restarts it. */
+  const failurePausedFeed = (db: typeof sql) =>
+    db`(f.status = 'paused' AND f.consecutive_failures >= ${feedBackoff.pauseThreshold})`;
+
+  /** Whether {@link initializePin} could change this connection. */
+  const pinNeedsWrite = (
+    connection: { device_worker_id: string | null; error_message: string | null },
+    matching: string[]
+  ): boolean =>
+    connection.device_worker_id == null
+      ? matching.length === 1
+      : matching.includes(connection.device_worker_id) &&
+        isDevicePinTombstone(connection.error_message);
   const initializePin = async (
     db: typeof sql,
     connectionId: number,
@@ -230,8 +246,10 @@ async function ensureDeviceConnectorWired(
     if (requiresBoundPath && source && await selectedArtifactMatches(sql, source)) {
       return claimAuthorization(source);
     }
-    // Fast path: definition + version + connection + EVERY declared feed active
-    // → nothing to repair or re-activate. The feed list comes from the bundled
+    // Fast path: definition + version + connection + EVERY declared feed settled
+    // → nothing to repair or re-activate. Settled means the wire path below would
+    // leave the feed as it is: active, paused by the failure policy, or any
+    // status in a team workspace. The feed list comes from the bundled
     // catalog source, not the installed DB row, so adding a new bundled feed
     // still heals existing installs after deploy.
     const existingReady = (await sql`
@@ -255,6 +273,8 @@ async function ensureDeviceConnectorWired(
         cd.runtime AS def_runtime,
         cd.default_connection_config AS def_default_config,
         c.config AS conn_config,
+        c.device_worker_id,
+        c.error_message,
         -- jsonb_agg, not array_agg: postgres.js (fetch_types:false) returns a
         -- text[] result column as the literal string "{a,b}", which would make
         -- the fast-path feed check below silently always miss. jsonb arrays are
@@ -262,7 +282,7 @@ async function ensureDeviceConnectorWired(
         COALESCE(
           jsonb_agg(f.feed_key) FILTER (WHERE f.id IS NOT NULL),
           '[]'::jsonb
-        ) AS active_feed_keys
+        ) AS settled_feed_keys
       FROM connector_definitions cd
       LEFT JOIN LATERAL (
         SELECT
@@ -292,8 +312,8 @@ async function ensureDeviceConnectorWired(
        ${connectionIdentity(sql, 'c')}
       LEFT JOIN feeds f
         ON f.connection_id = c.id
-       AND f.status = 'active'
        AND f.deleted_at IS NULL
+       AND ${teamPin ? sql`TRUE` : sql`(f.status = 'active' OR ${failurePausedFeed(sql)})`}
       WHERE cd.organization_id = ${organizationId}
         AND cd.key = ${connectorKey}
         AND cd.status = 'active'
@@ -327,7 +347,9 @@ async function ensureDeviceConnectorWired(
       def_runtime: unknown;
       def_default_config: unknown;
       conn_config: unknown;
-      active_feed_keys: string[] | null;
+      device_worker_id: string | null;
+      error_message: string | null;
+      settled_feed_keys: string[] | null;
     }>;
     // Device-manifest connectors carry their full metadata in-hand (`source`),
     // so a changed manifest MUST break the fast path or the org catalog is
@@ -361,7 +383,7 @@ async function ensureDeviceConnectorWired(
         canon(row.def_runtime) === canon(m.runtime)
       );
     };
-    const activeFeedKeys = new Set(existingReady[0]?.active_feed_keys ?? []);
+    const settledFeedKeys = new Set(existingReady[0]?.settled_feed_keys ?? []);
     const readyConnectionId = existingReady[0]?.connection_id;
     // A ready connection whose config is SQL NULL while the org definition
     // carries a default needs the default seeded — the fast path must not
@@ -390,8 +412,15 @@ async function ensureDeviceConnectorWired(
       // declaredFeedKeys=[]. Once the connection + definition are installed,
       // every subsequent poll has nothing to verify — fast-path out.
       (declaredFeedKeys.length === 0 ||
-        declaredFeedKeys.every((feedKey) => activeFeedKeys.has(feedKey)));
+        declaredFeedKeys.every((feedKey) => settledFeedKeys.has(feedKey)));
     if (ready) {
+      // The row above already matched this exact artifact, so with no pin to
+      // write the lock would only repeat that check. A newer manifest landing
+      // now cannot be downgraded by a poll that writes nothing, and the claim
+      // stays bound to the exact artifact this device advertises.
+      if (!pinNeedsWrite(existingReady[0], source?.advertiserDeviceIds ?? matchingDeviceIds)) {
+        return claimAuthorization(source ?? null);
+      }
       if (source) {
         return sql.begin(async (tx) => {
           if (!(await lockWire(tx))) return null;
@@ -665,15 +694,13 @@ async function ensureDeviceConnectorWired(
           // but never resume a feed the failure policy hard-paused
           // (`applyFeedSyncFailure` pauses when `consecutive_failures` reaches
           // `feedBackoff.pauseThreshold`, with `next_run_at=NULL`). That pause
-          // is deliberate: this wire path runs on every poll while the feed is
-          // paused, so re-arming retries a broken feed forever. Resume of a
-          // failure-paused feed stays an explicit `manage_feeds` update, which
-          // also resets `consecutive_failures`/`first_failure_at`. No
-          // manifest-change exception: a new extension version does not prove
+          // is deliberate: re-arming here would retry a broken feed forever.
+          // Resume of a failure-paused feed stays an explicit `manage_feeds`
+          // update, which also resets `consecutive_failures`/`first_failure_at`.
+          // No manifest-change exception: a new extension version does not prove
           // the failure is fixed.
-          const pauseThreshold = feedBackoff.pauseThreshold;
           await tx`
-            UPDATE feeds
+            UPDATE feeds f
             SET status = 'active',
                 next_run_at = ${
                   canSync
@@ -694,8 +721,8 @@ async function ensureDeviceConnectorWired(
                     : tx`NULL::timestamptz`
                 },
                 updated_at = current_timestamp
-            WHERE id = ${existingFeed[0].id}
-              AND NOT (status = 'paused' AND consecutive_failures >= ${pauseThreshold})
+            WHERE f.id = ${existingFeed[0].id}
+              AND NOT ${failurePausedFeed(tx)}
           `;
         } else {
           // The manifest's per-feed `name` when it declares one, and only the

@@ -48,6 +48,10 @@ import {
   waitForDeviceActionRunWithOptions,
 } from '../../tools/admin/device-action-wait';
 import { insertEvent } from '../../utils/insert-event';
+import {
+  notifyDeviceActionSettled,
+  subscribeDeviceActionSettled,
+} from '../../runs/device-action-wakeup';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import {
   createTestConnection,
@@ -1598,4 +1602,184 @@ describe('device action queued behind a busy device', () => {
     expect(out.error_message).not.toContain('is busy');
     expect((await runRow(queuedRunId)).status).toBe('timeout');
   });
+});
+
+async function waitForCallCount(
+  calls: string[],
+  count: number,
+  timeoutMs = 2000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (calls.length < count) {
+    if (Date.now() > deadline) {
+      throw new Error(`Expected ${count} wake hints, saw ${calls.length}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe('device action completion wake hints', () => {
+  const SLOW_FALLBACK_MS = 5000;
+  const WAKE_DEADLINE_MS = 1000;
+
+  beforeAll(async () => {
+    const ready = deferred<void>();
+    const unsubscribe = subscribeDeviceActionSettled(0, () => {}, () => ready.resolve());
+    await ready.promise;
+    unsubscribe();
+  });
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+  });
+
+  it('wakes the waiter from a completion hint instead of the next poll', async () => {
+    const org = await createTestOrganization();
+    await insertChromeConnector(org.id);
+    const connId = await insertChromeConnection(org.id);
+    const runId = await insertPendingActionRun(org.id, connId, {});
+    await claim(runId, WORKER_ID);
+    const claimed = deferred<void>();
+
+    const waiter = waitForDeviceActionRunWithOptions(runId, org.id, {
+      queueMs: 60_000,
+      postClaimMs: 95_000,
+      pollMs: SLOW_FALLBACK_MS,
+      onClaimed: () => claimed.resolve(),
+    });
+    await claimed.promise;
+    expect(await workerCompleteAction(runId, WORKER_ID, 'success', { hint: true })).toBe(true);
+    await notifyDeviceActionSettled(getTestDb(), runId);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const out = await Promise.race([
+      waiter,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('waiter did not wake from the completion hint')),
+          WAKE_DEADLINE_MS
+        );
+      }),
+    ]);
+    clearTimeout(timer);
+
+    expect(out).toEqual({ status: 'completed', output: { hint: true } });
+  }, 10_000);
+
+  it('still observes a terminal row when no completion hint arrives', async () => {
+    const org = await createTestOrganization();
+    await insertChromeConnector(org.id);
+    const connId = await insertChromeConnection(org.id);
+    const runId = await insertPendingActionRun(org.id, connId, {});
+    await claim(runId, WORKER_ID);
+    const claimed = deferred<void>();
+
+    const waiter = waitForDeviceActionRunWithOptions(runId, org.id, {
+      queueMs: 60_000,
+      postClaimMs: 95_000,
+      pollMs: 500,
+      onClaimed: () => claimed.resolve(),
+    });
+    await claimed.promise;
+    expect(await workerCompleteAction(runId, WORKER_ID, 'success', { lost: true })).toBe(true);
+    await expect(waiter).resolves.toEqual({
+      status: 'completed',
+      output: { lost: true },
+    });
+  }, 10_000);
+
+  it('drops a rolled-back completion hint and waits for the durable row', async () => {
+    const org = await createTestOrganization();
+    await insertChromeConnector(org.id);
+    const connId = await insertChromeConnection(org.id);
+    const runId = await insertPendingActionRun(org.id, connId, {});
+    await claim(runId, WORKER_ID);
+    const sql = getTestDb();
+
+    let wakeCount = 0;
+    const ready = deferred<void>();
+    const unsubscribe = subscribeDeviceActionSettled(
+      runId,
+      () => {
+        wakeCount += 1;
+      },
+      () => ready.resolve()
+    );
+    try {
+      await ready.promise;
+      await expect(
+        sql.begin(async (tx) => {
+          await tx`
+            UPDATE runs
+            SET status = 'completed',
+                completed_at = current_timestamp,
+                action_output = ${tx.json({ rolledBack: true })}
+            WHERE id = ${runId} AND status = 'running'
+          `;
+          await notifyDeviceActionSettled(tx, runId);
+          throw new Error('synthetic rollback');
+        })
+      ).rejects.toThrow('synthetic rollback');
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(wakeCount).toBe(0);
+      const [row] = await sql`SELECT status FROM runs WHERE id = ${runId}`;
+      expect(row.status).toBe('running');
+
+      const claimed = deferred<void>();
+      const waiter = waitForDeviceActionRunWithOptions(runId, org.id, {
+        queueMs: 60_000,
+        postClaimMs: 95_000,
+        pollMs: 500,
+        onClaimed: () => claimed.resolve(),
+      });
+      await claimed.promise;
+      expect(await workerCompleteAction(runId, WORKER_ID, 'success', { committed: true })).toBe(true);
+      await notifyDeviceActionSettled(sql, runId);
+      await expect(waiter).resolves.toEqual({
+        status: 'completed',
+        output: { committed: true },
+      });
+      expect(wakeCount).toBe(1);
+    } finally {
+      unsubscribe();
+    }
+  }, 10_000);
+
+  it('scopes hints to one run and removes callbacks on unsubscribe', async () => {
+    const calls: string[] = [];
+    const firstReady = deferred<void>();
+    const secondReady = deferred<void>();
+    const first = subscribeDeviceActionSettled(
+      9001,
+      () => {
+        calls.push('first');
+      },
+      () => firstReady.resolve()
+    );
+    const second = subscribeDeviceActionSettled(
+      9002,
+      () => {
+        calls.push('second');
+      },
+      () => secondReady.resolve()
+    );
+    try {
+      await Promise.all([firstReady.promise, secondReady.promise]);
+      const sql = getTestDb();
+      await notifyDeviceActionSettled(sql, 9001);
+      await waitForCallCount(calls, 1);
+      expect(calls).toEqual(['first']);
+
+      first();
+      first();
+      await notifyDeviceActionSettled(sql, 9001);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(calls).toEqual(['first']);
+
+      await notifyDeviceActionSettled(sql, 9002);
+      await waitForCallCount(calls, 2);
+      expect(calls).toEqual(['first', 'second']);
+    } finally {
+      first();
+      second();
+    }
+  }, 10_000);
 });

@@ -32,6 +32,7 @@ import { deviceManifestHash } from '../../worker-api/device-manifests';
 import { reconcileDeviceCapabilities } from '../../worker-api/device-reconcile';
 import { activatePageRun } from '../../worker-api/page-activation';
 import { materializeDueFeeds, type DueFeedClaimContext } from '../../scheduled/check-due-feeds';
+import { withoutWaitingForAutowireLock } from '../setup/autowire-lock';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import { createTestConnection, createTestConnectorDefinition, createWorkerBoundPat } from '../setup/test-fixtures';
 import { TestApiClient } from '../setup/test-mcp-client';
@@ -587,6 +588,9 @@ describe('device home workspace chosen at pairing', () => {
           expect(await team.connectionsOf(team.alice.userId)).toEqual([
             expect.objectContaining({ id: own.id, status: 'paused', error_message: null }),
           ]);
+          expect(await feedStatus()).toBe('paused');
+          // The pause is the user's own state, not something left to wire.
+          await withoutWaitingForAutowireLock(team.alice.userId, 'os.shell', team.aliceNewFeed);
           expect(await feedStatus()).toBe('paused');
         },
       ],

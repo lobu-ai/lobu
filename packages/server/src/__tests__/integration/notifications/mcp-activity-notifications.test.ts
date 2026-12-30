@@ -305,7 +305,7 @@ describe('MCP activity notification attribution', () => {
     );
     const titles = result.content.map((item) => item.title);
     expect(titles).toContain('Owned notification on an unlisted transport');
-    expect(titles).toContain('Action "run" needs approval');
+    expect(titles).toContain('Action "Legacy approval" needs approval');
     expect(titles).not.toContain('Other owner notification on a shared host id');
   });
 

@@ -33,3 +33,9 @@ export function isDeadlockDetected(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   return (error as { code?: string }).code === '40P01';
 }
+
+/** Check whether a caught error is a PG lock timeout (55P03), raised by `lock_timeout`. */
+export function isLockTimeout(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  return (error as { code?: string }).code === '55P03';
+}

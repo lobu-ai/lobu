@@ -158,6 +158,9 @@ export async function startEmbeddedBackend(): Promise<EmbeddedBackend> {
       password: 'postgres',
       port: candidate,
       persistent: false,
+      // As in `embeddedPgOptions`: without an encoding the C locale means
+      // SQL_ASCII, which splits every word at its first non-ASCII letter.
+      initdbFlags: ['--locale=C', '--encoding=UTF8'],
       // The parallel workers' pools together pass the default of 100.
       postgresFlags: [...postgresFlags, '-c', 'max_connections=500'],
       createPostgresUser: runningAsRoot,

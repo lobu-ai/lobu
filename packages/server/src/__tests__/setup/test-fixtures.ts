@@ -415,6 +415,8 @@ interface TestEntity {
 
 export async function createTestEntity(options: {
   name: string;
+  /** Set when the name has no Latin letters or digits: those all derive an empty slug. */
+  slug?: string;
   entity_type?: string;
   organization_id: string;
   parent_id?: number;
@@ -422,7 +424,7 @@ export async function createTestEntity(options: {
   created_by?: string;
 }): Promise<TestEntity> {
   const sql = getTestDb();
-  const slug = slugify(options.name);
+  const slug = options.slug ?? slugify(options.name);
   const metadata = options.domain ? { domain: options.domain } : {};
 
   // Resolve created_by: use provided user ID or find any existing user in the org
@@ -1254,12 +1256,18 @@ export async function grantTestResource(opts: {
   resourceId: number;
 }): Promise<void> {
   const sql = getTestDb();
-  const member = await createTestEntity({
-    name: 'Resource holder', entity_type: '$member', organization_id: opts.organizationId, created_by: opts.userId,
-  });
-  await sql`
+  // A second grant to the same user joins their existing member record.
+  const [known] = await sql<{ entity_id: number }>`
+    SELECT entity_id FROM entity_identities
+    WHERE organization_id = ${opts.organizationId} AND namespace = 'auth_user_id'
+      AND identifier = ${opts.userId} AND deleted_at IS NULL
+  `;
+  const memberId = known ? Number(known.entity_id) : (await createTestEntity({
+    name: `Resource holder ${opts.userId}`, entity_type: '$member', organization_id: opts.organizationId, created_by: opts.userId,
+  })).id;
+  if (!known) await sql`
     INSERT INTO entity_identities (organization_id, entity_id, namespace, identifier, source_connector)
-    VALUES (${opts.organizationId}, ${member.id}, 'auth_user_id', ${opts.userId}, 'auth:signup')
+    VALUES (${opts.organizationId}, ${memberId}, 'auth_user_id', ${opts.userId}, 'auth:signup')
   `;
   const relationshipTypeId = await ensureRelationshipType({
     organizationId: opts.organizationId, slug: 'member_of', name: 'Member of',
@@ -1268,7 +1276,7 @@ export async function grantTestResource(opts: {
   await withAclEdgeWrite(sql, (tx) =>
     upsertEdges({
       db: tx, organizationId: opts.organizationId, relationshipTypeId,
-      pairs: [{ fromEntityId: member.id, toEntityId: opts.resourceId }],
+      pairs: [{ fromEntityId: memberId, toEntityId: opts.resourceId }],
       source: 'manual', confidence: 1, createdBy: opts.userId,
       claimKey: MANUAL_RELATIONSHIP_CLAIM_KEY, onConflict: 'ignore',
     })

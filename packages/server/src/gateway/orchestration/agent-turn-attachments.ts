@@ -23,7 +23,7 @@
  */
 
 import { createLogger, getErrorMessage } from "@lobu/core";
-import { AGENT_TURN_BRIDGE_BYTES, AgentTurnPollPayloadSchema } from "@lobu/core/contracts/worker/protocol";
+import { AGENT_TURN_BRIDGE_BYTES, AGENT_TURN_PDF_TEXT_BYTES, AgentTurnPollPayloadSchema } from "@lobu/core/contracts/worker/protocol";
 import type { ArtifactStore } from "../files/artifact-store.js";
 
 const logger = createLogger("agent-turn-attachments");
@@ -333,7 +333,8 @@ function base64Length(rawBytes: number): number {
  * checked against each other and a test calls this.
  *
  * `historyHeadroom` is what must survive for the session journal and system
- * prompt once attachments are counted — the quantity a reader actually cares
+ * prompt once attachments and the text the worker extracts from them are
+ * counted — the quantity a reader actually cares
  * about, so it is returned rather than asserted against a magic number here.
  */
 export function turnEnvelopeBudget(): {
@@ -346,6 +347,6 @@ export function turnEnvelopeBudget(): {
   return {
     attachmentsBase64,
     bridge: AGENT_TURN_BRIDGE_BYTES,
-    historyHeadroom: AGENT_TURN_BRIDGE_BYTES - attachmentsBase64,
+    historyHeadroom: AGENT_TURN_BRIDGE_BYTES - attachmentsBase64 - AGENT_TURN_PDF_TEXT_BYTES,
   };
 }

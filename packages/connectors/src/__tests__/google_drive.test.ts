@@ -128,6 +128,10 @@ const contentBody = (text: string, status = 200): Route => (url) =>
     ? { status, text }
     : undefined;
 
+/** A refusal as Drive words it: a 403 whose meaning is in `reason`. */
+const driveError = (reason: string): string =>
+  JSON.stringify({ error: { code: 403, message: `Refused: ${reason}`, errors: [{ reason }] } });
+
 const fileGet = (file: Record<string, unknown>): Route => (url) =>
   url.pathname.includes('/files/') &&
   !url.pathname.endsWith('/export') &&
@@ -695,7 +699,8 @@ describe('GoogleDriveConnector sync content inlining', () => {
     ['image/svg+xml', true],
     ['application/rtf', true],
     ['application/x-javascript', true],
-    // Still excluded: a binary type must never be inlined as text.
+    // Still excluded: a binary type must never be inlined as text. A PDF's
+    // text needs a reader, which an older worker does not supply.
     ['application/pdf', false],
     ['image/png', false],
   ])('sync inlines %s as payload_text: %s', async (mimeType, inlined) => {
@@ -720,12 +725,12 @@ describe('GoogleDriveConnector sync content inlining', () => {
   });
 
   test('a failed content fetch degrades to metadata rather than failing the sync', async () => {
-    // One unreadable file must never take down a whole Drive sync.
+    // A file Drive will not hand over must never take down a whole Drive sync.
     const connector = new GoogleDriveConnector();
     const drive = fakeDrive([
       startToken('T'),
       filesList([{ files: [driveFile('a')] }]),
-      contentBody('nope', 500),
+      contentBody(driveError('cannotDownloadFile'), 403),
     ]);
     connector.client = () => drive.client;
 
@@ -830,6 +835,86 @@ describe('GoogleDriveConnector sync content inlining', () => {
   });
 });
 
+describe('GoogleDriveConnector PDF text', () => {
+  const pdfs = (n: number) =>
+    Array.from({ length: n }, (_, i) =>
+      driveFile(`pdf${i}`, { name: `${i}.pdf`, mimeType: 'application/pdf' })
+    );
+
+  /** Serves `files` the way Drive does: as many per page as the caller asked for. */
+  const pagedListing = (files: unknown[]): Route => (url) => {
+    if (!url.pathname.endsWith('/files')) return undefined;
+    const start = Number(url.searchParams.get('pageToken') ?? 0);
+    const end = start + Number(url.searchParams.get('pageSize'));
+    return {
+      body: { files: files.slice(start, end), ...(end < files.length ? { nextPageToken: String(end) } : {}) },
+    };
+  };
+
+  test('a Drive full of slow PDFs is stored across runs that each end before the host stops them', async () => {
+    const files = pdfs(45);
+    const stored: string[] = [];
+    let checkpoint: Record<string, unknown> | null = {};
+    let runs = 0;
+    for (let status = 'more'; status === 'more'; runs++) {
+      let clock = 0;
+      const connector = new GoogleDriveConnector();
+      connector.now = () => clock;
+      connector.client = () => fakeDrive([startToken('T'), pagedListing(files), contentBody('%PDF-')]).client;
+      const run = await runSync(connector, {
+        feedKey: 'files',
+        config: {},
+        credentials: { accessToken: 'tok' },
+        checkpoint,
+        // Every read uses all of its 20 seconds.
+        extractText: async () => {
+          clock += 20_000;
+          throw new Error('the PDF is too complex to read');
+        },
+      });
+      expect(clock).toBeLessThan(10 * 60 * 1000);
+      stored.push(...run.events.map((event) => event.origin_id));
+      checkpoint = run.checkpoint;
+      status = run.status;
+    }
+    expect(stored).toEqual(files.map((file) => file.id));
+    expect(runs).toBeGreaterThan(1);
+  });
+
+  test('a PDF that is only partly read says so', async () => {
+    const connector = new GoogleDriveConnector();
+    connector.client = () =>
+      fakeDrive([startToken('T'), filesList([{ files: pdfs(1) }]), contentBody('%PDF-')]).client;
+    const run = await runSync(connector, {
+      feedKey: 'files',
+      config: {},
+      credentials: { accessToken: 'tok' },
+      checkpoint: {},
+      extractText: async () => ({ text: 'first page', truncated: true }),
+    });
+    expect(run.events[0].payload_text).toBe('first page');
+    expect(run.events[0].metadata).toMatchObject({ content_included: true, content_truncated: true });
+  });
+
+  test('a PDF Drive refuses for now fails the run instead of replacing its stored text', async () => {
+    const connector = new GoogleDriveConnector();
+    connector.client = () =>
+      fakeDrive([startToken('T'), filesList([{ files: pdfs(1) }]), contentBody('{}', 503)]).client;
+    const commits: unknown[] = [];
+    await expect(
+      runSync(connector, {
+        feedKey: 'files',
+        config: {},
+        credentials: { accessToken: 'tok' },
+        checkpoint: {},
+        commit: async (events: unknown) => void commits.push(events),
+        extractText: async () => ({ text: 'unreachable', truncated: false }),
+      })
+    ).rejects.toMatchObject({ status: 503 });
+    expect(commits).toEqual([]);
+  });
+});
+
 describe('GoogleDriveConnector query construction', () => {
   test('excludes trashed files by default and merges a user query with AND', async () => {
     const connector = new GoogleDriveConnector();
@@ -914,127 +999,35 @@ describe('GoogleDriveConnector live read', () => {
   });
 });
 
-describe('GoogleDriveConnector view-churn guard', () => {
-  const HOUR = 3600 * 1000;
-  const iso = (ms: number) => new Date(ms).toISOString();
-
-  // Verified against the live API: opening or re-sharing a file puts it back
-  // in changes.list with its modifiedTime unchanged.
-  const viewOnly = async (content: Route) => {
-    const now = Date.now();
+describe('GoogleDriveConnector view-only changes', () => {
+  test('a file reported again without an edit keeps its text', async () => {
+    // Verified against the live API: opening a Doc bumps viewedByMeTime and
+    // version but leaves modifiedTime alone, so the file reappears in
+    // changes.list. The envelope supersedes the stored one, text included.
     const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      changesList([
-        {
-          changes: [
-            { fileId: 'viewed', file: driveFile('viewed', { modifiedTime: iso(now - 48 * HOUR) }) },
-          ],
-          newStartPageToken: 'T2',
-        },
-      ]),
-      content,
-    ]);
-    connector.client = () => drive.client;
-    return await runSync(connector, {
-      feedKey: 'files',
-      config: { include_content: true },
-      credentials: { accessToken: 'tok' },
-      checkpoint: { page_token: 'T1', last_sync_at: iso(now - HOUR) },
-    });
-  };
+    const viewed = driveFile('viewed', { modifiedTime: '2026-01-01T00:00:00Z' });
+    const sync = async (steps: Parameters<typeof fakeDrive>[0], checkpoint: object) => {
+      connector.client = () => fakeDrive([...steps, contentBody('Unique content')]).client;
+      return runSync(connector, {
+        feedKey: 'files',
+        config: { include_content: true },
+        credentials: { accessToken: 'tok' },
+        checkpoint,
+      });
+    };
 
-  test('a view-only change keeps the stored text', async () => {
-    // The event replaces the stored version, so it must carry the text again.
-    const result = await viewOnly(contentBody('stored text'));
+    const first = await sync([startToken('T1'), filesList([{ files: [viewed] }])], {});
+    const again = await sync(
+      [
+        changesList([
+          { changes: [{ fileId: 'viewed', file: viewed }], newStartPageToken: 'T2' },
+        ]),
+      ],
+      first.checkpoint
+    );
 
-    expect(result.events).toHaveLength(1);
-    expect(result.events[0].payload_text).toBe('stored text');
-    expect(result.events[0].metadata.content_included).toBe(true);
-  });
-
-  test('an unavailable export of an unchanged file leaves the stored version alone', async () => {
-    const result = await viewOnly(contentBody('upstream exploded', 503));
-
-    expect(result.events).toHaveLength(0);
-    expect(result.checkpoint.page_token).toBe('T2');
-  });
-
-  test('a rate-limited export fails the run without moving the cursor', async () => {
-    await expect(viewOnly(contentBody('slow down', 429))).rejects.toMatchObject({ status: 429 });
-  });
-
-  test('a genuine edit after the last sync DOES re-fetch content', async () => {
-    const now = Date.now();
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      changesList([
-        {
-          changes: [
-            { fileId: 'edited', file: driveFile('edited', { modifiedTime: iso(now) }) },
-          ],
-          newStartPageToken: 'T2',
-        },
-      ]),
-      contentBody('fresh content'),
-    ]);
-    connector.client = () => drive.client;
-
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { include_content: true },
-      credentials: { accessToken: 'tok' },
-      checkpoint: { page_token: 'T1', last_sync_at: iso(now - HOUR) },
-    });
-
-    expect(result.events[0].metadata.content_included).toBe(true);
-    expect(result.events[0].payload_text).toBe('fresh content');
-  });
-
-  test('clock skew inside the grace window still re-fetches', async () => {
-    // modifiedTime one minute before last_sync_at is inside the 5-minute grace,
-    // so it must NOT be treated as stale — skew must never lose an edit.
-    const now = Date.now();
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      changesList([
-        {
-          changes: [
-            { fileId: 'skew', file: driveFile('skew', { modifiedTime: iso(now - 60 * 1000) }) },
-          ],
-          newStartPageToken: 'T2',
-        },
-      ]),
-      contentBody('edge content'),
-    ]);
-    connector.client = () => drive.client;
-
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { include_content: true },
-      credentials: { accessToken: 'tok' },
-      checkpoint: { page_token: 'T1', last_sync_at: iso(now) },
-    });
-
-    expect(result.events[0].metadata.content_included).toBe(true);
-  });
-
-  test('a full sync has no last_sync_at and always fetches', async () => {
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      startToken('T'),
-      filesList([{ files: [driveFile('old', { modifiedTime: '2020-01-01T00:00:00Z' })] }]),
-      contentBody('bootstrap content'),
-    ]);
-    connector.client = () => drive.client;
-
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { include_content: true },
-      credentials: { accessToken: 'tok' },
-      checkpoint: {},
-    });
-
-    expect(result.events[0].metadata.content_included).toBe(true);
+    expect(first.events[0].payload_text).toBe('Unique content');
+    expect(again.events).toEqual(first.events);
   });
 });
 
@@ -1236,7 +1229,7 @@ describe('GoogleDriveConnector time budget', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { max_results: 2000, include_content: false },
-      checkpoint: { page_token: 'C1', last_sync_at: '2026-01-01T00:00:00.000Z' },
+      checkpoint: { page_token: 'C1' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1521,7 +1514,7 @@ describe('GoogleDriveConnector feed scope on the incremental axis', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { folder_id: 'FOLDER1', include_content: false },
-      checkpoint: { page_token: 'T1', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'T1' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1549,7 +1542,7 @@ describe('GoogleDriveConnector feed scope on the incremental axis', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { folder_id: 'FOLDER1', include_content: false },
-      checkpoint: { page_token: 'T1', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'T1' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1578,7 +1571,7 @@ describe('GoogleDriveConnector feed scope on the incremental axis', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { folder_id: 'FOLDER1', include_content: false },
-      checkpoint: { page_token: 'T1', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'T1' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1633,7 +1626,7 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { max_results: 3, include_content: false },
-      checkpoint: { page_token: 'START', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'START' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1644,27 +1637,7 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
     expect(drive.trace).not.toContain('startPageToken');
   });
 
-  test('a partial run does NOT advance last_sync_at', async () => {
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      changesList([{ changes: manyChanges('z', 4), nextPageToken: 'CHANGES-P2' }]),
-    ]);
-    connector.client = () => drive.client;
-
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { max_results: 3, include_content: false },
-      checkpoint: { page_token: 'START', last_sync_at: '2026-01-01T00:00:00Z' },
-      credentials: { accessToken: 'tok' },
-    });
-
-    // Advancing the stamp would make the view-churn guard treat the unread
-    // backlog as already-stored and silently skip its content next run.
-    expect(result.checkpoint.last_sync_at).toBe('2026-01-01T00:00:00Z');
-    expect(result.metadata?.changes_pending).toBe(true);
-  });
-
-  test('a drained change stream advances the stamp and clears the pending flag', async () => {
+  test('a drained change stream clears the pending flag', async () => {
     const connector = new GoogleDriveConnector();
     const drive = fakeDrive([
       changesList([{ changes: manyChanges('w', 2), newStartPageToken: 'FINAL' }]),
@@ -1674,16 +1647,15 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
     const result = await runSync(connector, {
       feedKey: 'files',
       config: { max_results: 100, include_content: false },
-      checkpoint: { page_token: 'START', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'START' },
       credentials: { accessToken: 'tok' },
     });
 
     expect(result.checkpoint.page_token).toBe('FINAL');
-    expect(result.checkpoint.last_sync_at).not.toBe('2026-01-01T00:00:00Z');
     expect(result.metadata?.changes_pending).toBeUndefined();
   });
 
-  test('a completed bootstrap keeps its stamp WITHOUT claiming changes are pending', async () => {
+  test('a completed bootstrap does not claim changes are pending', async () => {
     const connector = new GoogleDriveConnector();
     const drive = fakeDrive([
       startToken('TOK-1'),
@@ -1698,10 +1670,8 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
       credentials: { accessToken: 'tok' },
     });
 
-    // A bootstrap pins `last_sync_at` to the moment it began so the view-churn
-    // guard cannot skip edits made while it ran. That is a stamp decision, not
-    // a backlog: nothing is left unread, so the pending flag must stay off or
-    // an operator reads a finished feed as perpetually behind.
+    // Nothing is left unread, so the pending flag must stay off or an operator
+    // reads a finished feed as perpetually behind.
     expect(result.checkpoint.page_token).toBe('TOK-1');
     expect(result.metadata?.bootstrap_complete).toBe(true);
     expect(result.metadata?.changes_pending).toBeUndefined();
@@ -1717,7 +1687,7 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
     await runSync(connector, {
       feedKey: 'files',
       config: { max_results: 100, include_content: false },
-      checkpoint: { page_token: 'CHANGES-P2', last_sync_at: '2026-01-01T00:00:00Z' },
+      checkpoint: { page_token: 'CHANGES-P2' },
       credentials: { accessToken: 'tok' },
     });
 
@@ -1726,12 +1696,40 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
 });
 
 describe('GoogleDriveConnector content failure visibility', () => {
+  // Drive answers a rate limit or a quota with 403, like a permanent refusal.
+  // The status is what the run is classified by: throttled, or signed out.
+  test.each([
+    ['userRateLimitExceeded', 403, 429, 3],
+    ['quotaExceeded', 403, 429, 1],
+    ['downloadQuotaExceeded', 403, 429, 1],
+    ['authError', 401, 401, 1],
+  ])('a content read refused for now (%s) commits nothing, so the stored text stays', async (reason, sent, status, reads) => {
+    const connector = new GoogleDriveConnector();
+    const drive = fakeDrive([
+      changesList([
+        { changes: [{ fileId: 'a', file: driveFile('a') }], newStartPageToken: 'T2' },
+      ]),
+      contentBody(driveError(reason), sent),
+    ]);
+    connector.client = () => drive.client;
+
+    await expect(
+      runSync(connector, {
+        feedKey: 'files',
+        config: { include_content: true },
+        checkpoint: { page_token: 'T1' },
+        credentials: { accessToken: 'tok' },
+      })
+    ).rejects.toMatchObject({ name: 'HttpStatusError', status });
+    expect(drive.trace.filter((call) => call === 'media')).toHaveLength(reads);
+  });
+
   test('a failed export is recorded, not silently indistinguishable from no-text', async () => {
     const connector = new GoogleDriveConnector();
     const drive = fakeDrive([
       startToken('TOK'),
       filesList([{ files: [driveFile('doc', { mimeType: DOC_MIME, size: undefined })] }]),
-      contentBody('upstream exploded', 500),
+      contentBody(driveError('exportSizeLimitExceeded'), 403),
     ]);
     connector.client = () => drive.client;
 
@@ -1746,7 +1744,7 @@ describe('GoogleDriveConnector content failure visibility', () => {
     expect(meta.content_included).toBe(false);
     // A file that never changes again is never revisited, so without this the
     // miss is permanent AND invisible.
-    expect(meta.content_error).toContain('500');
+    expect(meta.content_error).toContain('exportSizeLimitExceeded');
   });
 
   test('a file with no text by design carries no content_error', async () => {
@@ -1767,59 +1765,6 @@ describe('GoogleDriveConnector content failure visibility', () => {
     const meta = result.events[0].metadata;
     expect(meta.content_included).toBe(false);
     expect(meta.content_error).toBeUndefined();
-  });
-});
-
-describe('GoogleDriveConnector bootstrap window', () => {
-  const manyFiles = (prefix: string, n: number) =>
-    Array.from({ length: n }, (_, i) => driveFile(`${prefix}${i}`));
-
-  test('every bootstrap slice carries the SAME start timestamp', async () => {
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      startToken('TOK-1'),
-      filesList([{ files: manyFiles('a', 5), nextPageToken: 'PAGE-2' }]),
-    ]);
-    connector.client = () => drive.client;
-
-    const pinned = '2026-01-01T00:00:00.000Z';
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { max_results: 3, include_content: false },
-      checkpoint: {
-        pending_page_token: 'TOK-1',
-        list_page_token: 'PAGE-EARLIER',
-        last_sync_at: pinned,
-      },
-      credentials: { accessToken: 'tok' },
-    });
-
-    // Advancing this per-slice would push the stamp past edits made while the
-    // bootstrap ran, and the view-churn guard would skip their content.
-    expect(result.checkpoint.last_sync_at).toBe(pinned);
-  });
-
-  test('a completed bootstrap keeps the start stamp, not the finish time', async () => {
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([filesList([{ files: manyFiles('b', 2) }])]);
-    connector.client = () => drive.client;
-
-    const pinned = '2026-01-01T00:00:00.000Z';
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { max_results: 10, include_content: false },
-      checkpoint: {
-        pending_page_token: 'TOK-1',
-        list_page_token: 'PAGE-2',
-        last_sync_at: pinned,
-      },
-      credentials: { accessToken: 'tok' },
-    });
-
-    expect(result.checkpoint.page_token).toBe('TOK-1');
-    // An edit made DURING the bootstrap is newer than this stamp, so the first
-    // incremental run re-fetches its content instead of trusting stale text.
-    expect(result.checkpoint.last_sync_at).toBe(pinned);
   });
 });
 

@@ -31,8 +31,7 @@
  *                    source reads only; does not import tweet events)
  *   - home_feed:        personalized x.com home timeline (extension only — the
  *                    API does not expose the algorithmic "For you" timeline;
- *                    read via content-script scrape because CDP network capture
- *                    blocks the feed from rendering, same as LinkedIn home_feed)
+ *                    read from the page's own timeline response)
  */
 
 import {
@@ -51,7 +50,6 @@ import {
 	type EventAttributionRule,
 	type EventAttributionTargetSpec,
 	type EventEnvelope,
-	extensionDomScrape,
 	extensionNetworkSync,
 	type FeedObserveContext,
 	type FeedReadContext,
@@ -160,10 +158,11 @@ interface XTweet {
 	authorDisplayName?: string;
 	/** Profile photo URL (pbs.twimg.com) as X rendered it for this tweet. */
 	authorAvatarUrl?: string;
-	likes: number;
-	retweets: number;
-	replies: number;
-	quotes: number;
+	/** Engagement counts. Absent when the source did not send one, never 0. */
+	likes?: number;
+	retweets?: number;
+	replies?: number;
+	quotes?: number;
 	publishedAt: Date;
 	isRetweet: boolean;
 	isReply: boolean;
@@ -267,6 +266,8 @@ const X_ALLOWED_ORIGINS = ["x.com", "*.x.com", "twitter.com", "*.twitter.com"];
 const X_LIKES_INTERCEPT_PATTERN = "/i/api/graphql/[^/]+/[^?]*Like";
 // Exactly the `Following` operation; `Followers` and `FollowersYouKnow` differ.
 const X_FOLLOWING_INTERCEPT_PATTERN = "/i/api/graphql/[^/]+/Following\\?";
+/** HomeTimeline (For you) or HomeLatestTimeline (Following), whichever tab is open. */
+export const X_HOME_INTERCEPT_PATTERN = "(?:/i/api|//api\\.x\\.com)/graphql/[^/]+/Home[A-Za-z]*Timeline";
 const X_RESPONSE_SHAPE_MAX_PATHS = 20;
 const X_RESPONSE_SHAPE_MAX_DEPTH = 6;
 const X_RESPONSE_SHAPE_MAX_SAMPLES = 3;
@@ -535,24 +536,6 @@ const X_DM_COUNTERPARTY_ATTRIBUTIONS: EventAttributionRule[] = [
 	},
 ];
 
-// ── Home-feed content-script scrape contract ────────────────────
-//
-// The personalized home timeline is the ONE feed that can't be read via
-// network capture: attaching the CDP debugger stops the feed from rendering,
-// so the GraphQL responses never arrive. Instead we drive the extension's
-// `cs_scrape` op (a content script, no debugger) with a declarative selector
-// config defined here.
-
-/** A row produced by the extension's cs_scrape from HOME_FEED_SCRAPE_CONFIG. */
-interface HomeFeedRow {
-	id?: string;
-	body?: string;
-	author?: string;
-	avatar_url?: string;
-	status_path?: string;
-	published_at?: string;
-}
-
 /** Where X holds a still-signed-in account it locked until a person completes its check. */
 const X_ACCOUNT_CHECK_PATH = "/account/access";
 
@@ -569,96 +552,6 @@ const X_AUTH_WALL_PATHS = [
 	"/i/flow/signup",
 	X_ACCOUNT_CHECK_PATH,
 ] as const;
-
-/**
- * Selectors for the virtualized x.com/home DOM. These live here, not in the
- * extension — the scrape engine is site-agnostic.
- */
-const HOME_FEED_SCRAPE_CONFIG = {
-	scroll: { max: 8, stall: 3, waitMs: 1500 },
-	loggedOutWhen: { pathRegex: `^(?:${X_AUTH_WALL_PATHS.join("|")})(?:/|$)` },
-	rowSelector: 'article[data-testid="tweet"]',
-	id: {
-		source: "field",
-		field: "status_path",
-		regex: "/status/(\\d+)",
-		group: 1,
-	},
-	requireFields: ["body", "status_path"],
-	fields: {
-		body: { selector: '[data-testid="tweetText"]', take: "text" },
-		author: {
-			selector: '[data-testid="User-Name"]',
-			take: "text",
-			firstLine: true,
-		},
-		// X only loads avatar images once the tab is visible, so a background
-		// scrape can leave this empty. It is optional and never gates a row.
-		avatar_url: {
-			selector: '[data-testid="Tweet-User-Avatar"] img',
-			take: "attr",
-			attr: "src",
-		},
-		status_path: {
-			selector: 'a[href*="/status/"]',
-			take: "attr",
-			attr: "href",
-		},
-		published_at: {
-			selector: "time[datetime]",
-			take: "attr",
-			attr: "datetime",
-		},
-	},
-} as const;
-
-/** Pull @handle from a status permalink like `/alice/status/123`. */
-export function parseUsernameFromStatusPath(statusPath: string): string {
-	if (!statusPath) return "";
-	const match = statusPath.match(/\/([^/]+)\/status\//);
-	return match?.[1] ?? "";
-}
-
-/**
- * The home feed mixes in ads and suggestion noise. Drop them before emitting.
- */
-export function isHomeFeedNoise(body: string): boolean {
-	if (!body || body.trim().length < 5) return true;
-	if (/^\s*Promoted\s*(?:·|$)/i.test(body)) return true;
-	return false;
-}
-
-/** Map cs_scrape home-feed rows to XTweet objects for finalizeSyncResult. */
-export function buildHomeFeedTweets(rows: HomeFeedRow[]): XTweet[] {
-	const seen = new Set<string>();
-	const tweets: XTweet[] = [];
-	for (const row of rows) {
-		if (!row?.id || !row.body || seen.has(row.id)) continue;
-		if (isHomeFeedNoise(row.body)) continue;
-		seen.add(row.id);
-		const username =
-			parseUsernameFromStatusPath(row.status_path ?? "") ||
-			(row.author ?? "").replace(/^@+/, "").trim();
-		const publishedAt = row.published_at
-			? new Date(row.published_at)
-			: new Date();
-		tweets.push({
-			id: row.id,
-			text: row.body,
-			username,
-			...(row.avatar_url ? { authorAvatarUrl: row.avatar_url } : {}),
-			likes: 0,
-			retweets: 0,
-			replies: 0,
-			quotes: 0,
-			publishedAt,
-			isRetweet: false,
-			isReply: false,
-			isQuote: false,
-		});
-	}
-	return tweets;
-}
 
 // ── Helpers ────────────────────────────────────────────────────
 
@@ -719,10 +612,10 @@ function buildApiTweet(
 		text: tweet.text,
 		username,
 		authorId,
-		likes: publicMetrics.like_count ?? 0,
-		retweets: publicMetrics.retweet_count ?? 0,
-		replies: publicMetrics.reply_count ?? 0,
-		quotes: publicMetrics.quote_count ?? 0,
+		likes: publicMetrics.like_count,
+		retweets: publicMetrics.retweet_count,
+		replies: publicMetrics.reply_count,
+		quotes: publicMetrics.quote_count,
 		publishedAt: new Date(tweet.created_at),
 		isRetweet: referenced.some((ref) => ref.type === "retweeted"),
 		isReply: Boolean(inReplyToId),
@@ -748,10 +641,35 @@ function parseApiListResponse(
 		.filter((tweet): tweet is XTweet => tweet !== null);
 }
 
+/**
+ * The tweet inside a `tweet_results.result`. X's phone web app sends the same
+ * tweet with its `legacy` fields split into `details`, `counts` and `*_entities`;
+ * those are put back so every reader below sees one shape.
+ */
 function unwrapGraphqlTweetResult(result: any): any {
-	return result?.__typename === "TweetWithVisibilityResults"
-		? result.tweet
-		: result;
+	const tweet =
+		result?.__typename === "TweetWithVisibilityResults"
+			? result.tweet
+			: result;
+	const details = tweet?.details;
+	if (!details) return tweet;
+	return {
+		...tweet,
+		quoted_status_result: tweet.quoted_tweet_results,
+		legacy: {
+			...tweet.legacy,
+			...tweet.counts,
+			retweeted_status_result:
+				tweet.legacy?.retweeted_status_result ??
+				tweet.legacy?.retweeted_status_results,
+			full_text: details.full_text,
+			display_text_range: details.display_text_range,
+			created_at: details.created_at_ms,
+			in_reply_to_status_id_str: tweet.reply_to_results?.rest_id,
+			is_quote_status: Boolean(tweet.quoted_tweet_results),
+			entities: { urls: tweet.url_entities, media: tweet.media_entities2 },
+		},
+	};
 }
 
 function graphqlReferencedTweetId(result: any): string | undefined {
@@ -914,10 +832,10 @@ function extractTweetFromGraphqlResult(result: any): XTweet | null {
 		authorId: author.id,
 		authorDisplayName: author.name,
 		authorAvatarUrl: author.avatarUrl,
-		likes: legacy.favorite_count ?? 0,
-		retweets: legacy.retweet_count ?? 0,
-		replies: legacy.reply_count ?? 0,
-		quotes: legacy.quote_count ?? 0,
+		likes: legacy.favorite_count,
+		retweets: legacy.retweet_count,
+		replies: legacy.reply_count,
+		quotes: legacy.quote_count,
 		publishedAt: new Date(legacy.created_at),
 		isRetweet: !!legacy.retweeted_status_result,
 		isReply: !!legacy.in_reply_to_status_id_str,
@@ -938,44 +856,129 @@ function extractTweetFromGraphqlResult(result: any): XTweet | null {
 	};
 }
 
+/** A post's text as x.com displays it, not the raw text with t.co links. */
+function displayedTweetText(node: any): string {
+	const note = node.note_tweet?.note_tweet_results?.result;
+	const legacy = node.legacy;
+	const entities = note ? note.entity_set : legacy.entities;
+	const characters = Array.from((note?.text ?? legacy.full_text) as string);
+	const media = [
+		entities?.media,
+		note ? undefined : legacy.extended_entities?.media,
+	].flatMap((rows) => (Array.isArray(rows) ? rows : []));
+	// Media can fall inside the display range. Blank its code points without
+	// shifting the indices used by the range, before decoding or expanding URLs.
+	for (const entity of media) {
+		const [start, end] = entity?.indices ?? [];
+		if (
+			Number.isInteger(start) &&
+			Number.isInteger(end) &&
+			start >= 0 &&
+			end > start
+		) {
+			characters.fill("", start, end);
+		}
+	}
+	const text = (
+		note ? characters : characters.slice(...(legacy.display_text_range ?? []))
+	).join("");
+	const urls = extractGraphqlUrls({ entities });
+	return urls
+		.reduce(
+			(out, { url, expanded_url }) => out.replaceAll(url, () => expanded_url ?? url),
+			text
+				.replaceAll("&lt;", "<")
+				.replaceAll("&gt;", ">")
+				.replaceAll("&amp;", "&"),
+		)
+		.trim();
+}
+
 /**
- * Iterate the `instructions[].entries[]` shape shared by x.com's GraphQL
+ * Extract one home timeline post. A repost is read as the original post, which
+ * is what the timeline shows and what keeps its `origin_id` the same however
+ * many accounts repost it.
+ */
+function extractHomeTweet(result: any): XTweet | null {
+	const node = unwrapGraphqlTweetResult(result);
+	const shown = unwrapGraphqlTweetResult(
+		node?.legacy?.retweeted_status_result?.result ?? node,
+	);
+	const tweet = extractTweetFromGraphqlResult(shown);
+	return tweet && { ...tweet, text: displayedTweetText(shown) };
+}
+
+/**
+ * Every entry of a timeline response in order. Desktop and phone instructions
+ * wrap entries in different containers, and a replacement takes the place of
+ * the entry it names.
+ */
+function timelineEntries(instructions: any[]): any[] {
+	const entries: any[] = [];
+	for (const instruction of instructions) {
+		const replacedId = instruction?.entry_id_to_replace;
+		const replaced = replacedId
+			? entries.findIndex(
+					(entry) => (entry?.entryId ?? entry?.entry_id) === replacedId,
+				)
+			: -1;
+		if (replaced >= 0 && instruction.entry) {
+			entries[replaced] = instruction.entry;
+			continue;
+		}
+		for (const rows of [
+			instruction?.entries,
+			instruction?.entry ? [instruction.entry] : [],
+			instruction?.moduleItems,
+			instruction?.module_items,
+		]) {
+			if (Array.isArray(rows)) entries.push(...rows);
+		}
+	}
+	return entries;
+}
+
+/**
+ * Iterate the instruction containers shared by x.com's GraphQL
  * timelines (search + home). Entries may be tweet items, conversation modules
  * (a root + its threaded replies), or cursors — we only want tweet items, and
  * recurse one level into module items. Promoted entries are dropped.
  */
-export function extractTweetsFromInstructions(instructions: any[]): XTweet[] {
+export function extractTweetsFromInstructions(
+	instructions: any[],
+	extractTweet = extractTweetFromGraphqlResult,
+): XTweet[] {
 	const tweets: XTweet[] = [];
 	if (!Array.isArray(instructions)) return tweets;
 
-	for (const instruction of instructions) {
-		const entries = instruction.entries ?? instruction.moduleItems ?? [];
-		for (const entry of entries) {
-			// Skip promoted entries by entryId prefix (promoted-tweet-…, promotedTweet-…).
-			const entryId: string = entry?.entryId ?? "";
-			if (/^promoted/i.test(entryId)) continue;
+	for (const entry of timelineEntries(instructions)) {
+		// Skip promoted entries by entryId prefix (promoted-tweet-…, promotedTweet-…).
+		const entryId: string = entry?.entryId ?? entry?.entry_id ?? "";
+		if (/^promoted/i.test(entryId)) continue;
 
-			// A single tweet item.
-			const itemResult =
-				entry?.content?.itemContent?.tweet_results?.result ??
-				entry?.item?.itemContent?.tweet_results?.result;
-			if (itemResult) {
-				const tweet = extractTweetFromGraphqlResult(itemResult);
+		// A single tweet item.
+		const itemResult =
+			entry?.content?.itemContent?.tweet_results?.result ??
+			entry?.content?.content?.tweet_results?.result ??
+			entry?.item?.itemContent?.tweet_results?.result ??
+			entry?.item?.content?.tweet_results?.result;
+		if (itemResult) {
+			const tweet = extractTweet(itemResult);
+			if (tweet && !tweet.promoted) tweets.push(tweet);
+			continue;
+		}
+
+		// A conversation module: a root tweet + threaded replies, each under
+		// its own `item.itemContent` (desktop) or `item.content` (phone).
+		const moduleItems = entry?.content?.items ?? entry?.items ?? [];
+		if (Array.isArray(moduleItems)) {
+			for (const modItem of moduleItems) {
+				const modResult =
+					modItem?.item?.itemContent?.tweet_results?.result ??
+					modItem?.item?.content?.tweet_results?.result ??
+					modItem?.itemContent?.tweet_results?.result;
+				const tweet = modResult && extractTweet(modResult);
 				if (tweet && !tweet.promoted) tweets.push(tweet);
-				continue;
-			}
-
-			// A conversation module: a root tweet + threaded replies, each under
-			// its own `item.itemContent.tweet_results.result`.
-			const moduleItems = entry?.content?.items ?? entry?.items ?? [];
-			if (Array.isArray(moduleItems)) {
-				for (const modItem of moduleItems) {
-					const modResult =
-						modItem?.item?.itemContent?.tweet_results?.result ??
-						modItem?.itemContent?.tweet_results?.result;
-					const tweet = modResult && extractTweetFromGraphqlResult(modResult);
-					if (tweet && !tweet.promoted) tweets.push(tweet);
-				}
 			}
 		}
 	}
@@ -1048,26 +1051,17 @@ function summarizeXResponseShape(json: unknown): string {
 
 export function extractBottomCursor(instructions: any[]): string | undefined {
 	if (!Array.isArray(instructions)) return undefined;
-	for (const instruction of instructions) {
-		const entries = [
-			...(Array.isArray(instruction?.entries) ? instruction.entries : []),
-			...(instruction?.entry ? [instruction.entry] : []),
-			...(Array.isArray(instruction?.moduleItems)
-				? instruction.moduleItems
-				: []),
-		];
-		for (const entry of entries) {
-			const content = entry?.content ?? entry?.item?.content ?? entry;
-			const cursorType = content?.cursorType ?? content?.cursor_type;
-			const value = content?.value ?? content?.cursorValue;
-			if (
-				typeof value === "string" &&
-				value.length > 0 &&
-				typeof cursorType === "string" &&
-				cursorType.toLowerCase() === "bottom"
-			) {
-				return value;
-			}
+	for (const entry of timelineEntries(instructions)) {
+		const content = entry?.content ?? entry?.item?.content ?? entry;
+		const cursorType = content?.cursorType ?? content?.cursor_type;
+		const value = content?.value ?? content?.cursorValue;
+		if (
+			typeof value === "string" &&
+			value.length > 0 &&
+			typeof cursorType === "string" &&
+			cursorType.toLowerCase() === "bottom"
+		) {
+			return value;
 		}
 	}
 	return undefined;
@@ -1264,9 +1258,11 @@ const TWEET_FIELDS =
 
 function tweetToEvent(tweet: XTweet, originType?: string): EventEnvelope {
 	const engagementData = {
-		reply_count: tweet.replies,
-		upvotes: tweet.likes,
-		score: tweet.retweets * 2 + tweet.likes,
+		...(tweet.replies !== undefined ? { reply_count: tweet.replies } : {}),
+		...(tweet.likes !== undefined ? { upvotes: tweet.likes } : {}),
+		...(tweet.likes !== undefined && tweet.retweets !== undefined
+			? { score: tweet.retweets * 2 + tweet.likes }
+			: {}),
 	};
 
 	return {
@@ -1276,13 +1272,17 @@ function tweetToEvent(tweet: XTweet, originType?: string): EventEnvelope {
 		author_name: tweet.username ? `@${tweet.username}` : undefined,
 		occurred_at: tweet.publishedAt,
 		origin_type: originType ?? (tweet.isReply ? "reply" : "tweet"),
-		score: calculateEngagementScore("x", engagementData),
+		...(engagementData.score !== undefined
+			? { score: calculateEngagementScore("x", engagementData) }
+			: {}),
 		source_url: `https://x.com/${tweet.username || "i"}/status/${tweet.id}`,
 		origin_parent_id: tweet.inReplyToId || undefined,
 		metadata: {
 			...engagementData,
-			retweet_count: tweet.retweets,
-			quote_count: tweet.quotes,
+			...(tweet.retweets !== undefined
+				? { retweet_count: tweet.retweets }
+				: {}),
+			...(tweet.quotes !== undefined ? { quote_count: tweet.quotes } : {}),
 			is_retweet: tweet.isRetweet,
 			is_reply: tweet.isReply,
 			is_quote: tweet.isQuote,
@@ -2998,48 +2998,65 @@ async function syncDirectMessagesViaExtension(
 	});
 }
 
+/** Shorter posts carry nothing to read, e.g. a photo without a caption. */
+const X_HOME_MIN_TEXT_LENGTH = 5;
+
 /**
- * Personalized home timeline via the extension's content-script scrape.
- * Network capture can't read it (the CDP debugger stops the feed rendering).
+ * Personalized home timeline, read from the timeline response x.com/home loads
+ * for itself. The rendered page is no source for this: X leaves avatars out of
+ * a background tab and never renders quote counts.
  */
-async function syncHomeFeedViaDomScrape(
+async function syncHomeFeedViaExtension(
 	ctx: SyncContext,
 	config: Record<string, unknown>,
 	checkpoint: XCheckpoint,
 ): Promise<XSyncPage> {
-	const maxScrolls = readScrollBudget(config, { defaultMax: 10, cap: 30 });
-	const {
-		items: rows,
-		loggedIn,
-		landedUrl,
-	} = await extensionDomScrape<HomeFeedRow>({
+	const maxPosts = readScrollBudget(config, { defaultMax: 10, cap: 30 });
+	let recognized = false;
+	const result = await extensionNetworkSync<XTweet>({
 		dispatcher: requireXBrowser(ctx),
-		url: "https://x.com/home",
 		config: {
-			...HOME_FEED_SCRAPE_CONFIG,
-			scroll: { ...HOME_FEED_SCRAPE_CONFIG.scroll, max: maxScrolls },
+			interceptPatterns: [{ regex: X_HOME_INTERCEPT_PATTERN }],
+			allowedOrigins: X_ALLOWED_ORIGINS,
+			// The first response holds more posts than the largest budget.
+			maxScrolls: 0,
+			responseTimeoutMs: 8000,
+			// Home includes full author and media objects. A single response can
+			// exceed the 1 MiB default, cutting the JSON before it can be parsed.
+			maxBodyBytes: 4 * 1024 * 1024,
 		},
-		parseRows: (raw) => raw as HomeFeedRow[],
-		allowedOrigins: X_ALLOWED_ORIGINS,
+		url: "https://x.com/home",
+		parseResponse: (_url, json) => {
+			const data = (json as any)?.data;
+			const instructions =
+				data?.home?.home_timeline_urt?.instructions ??
+				data?.home_timeline?.home_timeline_urt?.instructions;
+			if (!Array.isArray(instructions)) return [];
+			recognized = true;
+			return extractTweetsFromInstructions(instructions, extractHomeTweet);
+		},
+		checkAuth: assertXPageOpen,
 	});
-
-	assertXPageOpen(landedUrl);
-	if (!loggedIn) {
-		throw Object.assign(
-			new Error(
-				"Not logged into X. Sign in to x.com in the paired Chrome profile, then re-run the sync.",
-			),
-			{ code: "AUTH_MISSING" as const },
+	if (!recognized) {
+		throw new Error(
+			`X home timeline captured ${result.apiCallCount} matching response(s) but no recognizable timeline (pattern=${X_HOME_INTERCEPT_PATTERN})`,
 		);
 	}
 
-	const tweets = buildHomeFeedTweets(rows);
-	const page = finalizeSyncResult(tweets, checkpoint, {
-		backend: "extension-cs-scrape",
-		items_scraped: rows.length,
-		scrolls_this_run: maxScrolls,
-		timeline: "home",
-	});
+	const tweets = result.items
+		.filter((tweet) => tweet.text.length >= X_HOME_MIN_TEXT_LENGTH)
+		.slice(0, maxPosts);
+	const page = finalizeSyncResult(
+		tweets,
+		checkpoint,
+		{
+			backend: result.backend,
+			api_calls: result.apiCallCount,
+			timeline: "home",
+		},
+		// The feed declares one event kind; replies carry `is_reply`.
+		{ originType: "tweet" },
+	);
 	// Stamp the connection's author setting for the home-feed author gate.
 	const createAuthors = config.create_authors === true;
 	return {
@@ -3123,14 +3140,14 @@ const homeFeedConfigSchema = {
 			maximum: 30,
 			default: 10,
 			description:
-				"Maximum scroll iterations for the home timeline (default: 10). Upper end of the range when min_scrolls is set.",
+				"Maximum posts to keep from the top of the home timeline per run, about one per screen scrolled (default: 10). Upper end of the range when min_scrolls is set.",
 		},
 		min_scrolls: {
 			type: "integer",
 			minimum: 1,
 			maximum: 30,
 			description:
-				"Optional lower bound. When set below max_scrolls, each sync picks a uniform random scroll count in [min_scrolls, max_scrolls].",
+				"Optional lower bound. When set below max_scrolls, each sync picks a uniform random budget in [min_scrolls, max_scrolls].",
 		},
 		create_authors: {
 			type: "boolean",
@@ -4371,7 +4388,7 @@ export default class XConnector extends ConnectorRuntime {
 		// These two are read in the browser only, whether or not an OAuth token
 		// is present.
 		if (feedKey === "home_feed") {
-			return syncHomeFeedViaDomScrape(ctx, config, checkpoint);
+			return syncHomeFeedViaExtension(ctx, config, checkpoint);
 		}
 		if (feedKey === "following") {
 			return syncFollowingViaExtension(ctx, config, checkpoint);

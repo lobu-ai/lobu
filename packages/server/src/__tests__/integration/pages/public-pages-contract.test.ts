@@ -264,7 +264,7 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
 
     const body = await response.text();
     expect(response.status).toBe(200);
-    expect(response.headers.get('cache-control')).toContain('public, max-age=300');
+    expect(response.headers.get('cache-control')).toBe('no-store');
     expect(body).toContain('Public Contract Org | Lobu');
     expect(body).toContain('window.__LOBU_PUBLIC_BOOTSTRAP__');
     expect(body).toContain(

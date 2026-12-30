@@ -82,6 +82,7 @@ import {
 } from "../utils/inline-attachments";
 import { insertEvent, recordLifecycleEvent } from "../utils/insert-event";
 import logger from "../utils/logger";
+import { notifyDeviceActionSettled } from "../runs/device-action-wakeup";
 import { logRunFailure } from "../runs/log-run-failure";
 import { operationFailureMessage, recordOperationFailure } from "../runs/operation-failure";
 import { recordSyncFailure, type SyncFailure } from "../runs/sync-failure";
@@ -2871,6 +2872,11 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 			);
 			return c.json({ success: false, reason: "already_finalized" });
 		}
+
+		// The run transaction committed; wake a waiting device-action waiter for
+		// this run. Best-effort: the row stays authoritative and the waiter's
+		// unchanged 500ms poll still observes it if the hint is lost.
+		await notifyDeviceActionSettled(sql, req.run_id);
 
 		const finalized = updatedRuns[0] as Parameters<typeof logRunFailure>[0] & {
 			organization_id: string;

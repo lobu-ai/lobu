@@ -15,18 +15,13 @@ let parseBrowserTimelineResponse: any;
 let parseBrowserTimelinePage: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let extractTweetsFromInstructions: any;
+let X_HOME_INTERCEPT_PATTERN: string;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let finalizeSyncResult: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let finalizeLikedTweetsResult: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let finalizeDmSyncResult: any;
-// biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
-let buildHomeFeedTweets: any;
-// biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
-let parseUsernameFromStatusPath: any;
-// biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
-let isHomeFeedNoise: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let parseBrowserDmResponse: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
@@ -57,12 +52,10 @@ beforeAll(async () => {
 	parseBrowserTimelinePage = mod.parseBrowserTimelinePage;
 	parseBrowserDmResponse = mod.parseBrowserDmResponse;
 	extractTweetsFromInstructions = mod.extractTweetsFromInstructions;
+	X_HOME_INTERCEPT_PATTERN = mod.X_HOME_INTERCEPT_PATTERN;
 	finalizeSyncResult = mod.finalizeSyncResult;
 	finalizeLikedTweetsResult = mod.finalizeLikedTweetsResult;
 	finalizeDmSyncResult = mod.finalizeDmSyncResult;
-	buildHomeFeedTweets = mod.buildHomeFeedTweets;
-	parseUsernameFromStatusPath = mod.parseUsernameFromStatusPath;
-	isHomeFeedNoise = mod.isHomeFeedNoise;
 	XConnector = mod.default;
 	normalizeXPostUrl = mod.normalizeXPostUrl;
 	assertXPageOpen = mod.assertXPageOpen;
@@ -76,6 +69,19 @@ beforeAll(async () => {
 });
 
 describe("X GraphQL response matching", () => {
+	test("the home timeline is captured from the desktop and the phone web app", () => {
+		const pattern = new RegExp(X_HOME_INTERCEPT_PATTERN);
+		for (const url of [
+			"https://x.com/i/api/graphql/synthetic-hash/HomeLatestTimeline?variables={}",
+			"https://api.x.com/graphql/synthetic-hash/HomeTimeline",
+		]) {
+			expect(url).toMatch(pattern);
+		}
+		expect("https://api.x.com/graphql/synthetic-hash/Likes").not.toMatch(
+			pattern,
+		);
+	});
+
 	for (const operation of [
 		"Search",
 		"UserTweets",
@@ -823,55 +829,6 @@ describe("finalizeLikedTweetsResult", () => {
 		);
 		expect(result.checkpoint.likes_backfill_status).toBe("complete");
 		expect(result.checkpoint.likes_backfill_completed_at).toBe(completedAt);
-	});
-});
-
-describe("parseUsernameFromStatusPath", () => {
-	test("extracts handle from a status permalink", () => {
-		expect(parseUsernameFromStatusPath("/alice/status/100")).toBe("alice");
-		expect(parseUsernameFromStatusPath("https://x.com/bob/status/200")).toBe(
-			"bob",
-		);
-		expect(parseUsernameFromStatusPath("")).toBe("");
-	});
-});
-
-describe("isHomeFeedNoise", () => {
-	test("drops empty, short, and promoted rows", () => {
-		expect(isHomeFeedNoise("")).toBe(true);
-		expect(isHomeFeedNoise("hi")).toBe(true);
-		expect(
-			isHomeFeedNoise("Promoted · buy this thing now with extra words"),
-		).toBe(true);
-		expect(isHomeFeedNoise("Just got promoted to senior engineer!")).toBe(false);
-		expect(isHomeFeedNoise("Promoted to senior engineer today")).toBe(false);
-		expect(
-			isHomeFeedNoise("A genuine tweet with enough body to pass the filter"),
-		).toBe(false);
-	});
-});
-
-describe("buildHomeFeedTweets", () => {
-	test("maps cs_scrape rows to tweets with ids and usernames", () => {
-		const tweets = buildHomeFeedTweets([
-			{
-				id: "100",
-				body: "hello from the home timeline",
-				status_path: "/alice/status/100",
-				published_at: "2026-06-30T18:41:53.000Z",
-			},
-			{
-				id: "101",
-				body: "Promoted · skip me",
-				status_path: "/ad/status/101",
-			},
-		]);
-		expect(tweets).toHaveLength(1);
-		expect(tweets[0]).toMatchObject({
-			id: "100",
-			text: "hello from the home timeline",
-			username: "alice",
-		});
 	});
 });
 
@@ -2330,85 +2287,80 @@ describe("finalizeDmSyncResult", () => {
 	});
 });
 
+/** One home timeline entry as x.com/home's GraphQL response carries it. */
+function homeEntry(
+	result: Record<string, unknown>,
+	entryId = `tweet-${result.rest_id}`,
+) {
+	return {
+		entryId,
+		content: { itemContent: { tweet_results: { result } } },
+	};
+}
+
+/** Dispatcher whose x.com/home page loads one captured timeline response. */
+function homeTimelineBrowser(
+	entries: unknown[],
+	timelineKey: "home" | "home_timeline" = "home",
+	instructions: unknown[] = [{ entries }],
+) {
+	const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
+	return {
+		calls,
+		dispatch: async (action: string, input: Record<string, unknown>) => {
+			calls.push({ action, input });
+			return {
+				tab_id: 1,
+				result: {
+					responses: [
+						{
+							url: "https://x.com/i/api/graphql/synthetic-hash/HomeLatestTimeline?variables=%7B%7D",
+							body: JSON.stringify({
+								data: {
+										[timelineKey]: {
+										home_timeline_urt: { instructions },
+									},
+								},
+							}),
+						},
+					],
+				},
+			};
+		},
+	};
+}
+
+function syncHomeFeed(
+	browser: { dispatch: unknown },
+	config: Record<string, unknown> = {},
+) {
+	return runSync(new XConnector(), {
+		feedKey: "home_feed",
+		config,
+		checkpoint: {},
+		browser,
+	});
+}
+
+const HOME_AUTHOR = {
+	core: {
+		user_results: {
+			result: {
+				rest_id: "9001",
+				core: { screen_name: "alice", name: "Alice Example" },
+				avatar: {
+					image_url: "https://pbs.twimg.com/profile_images/1/synthetic.jpg",
+				},
+			},
+		},
+	},
+};
+
 describe("XConnector home_feed", () => {
 	test("declares a home_feed feed with no required search fields", () => {
 		const def = new XConnector().definition;
 		expect(def.feeds.home_feed).toBeDefined();
 		expect(def.feeds.home_feed.configSchema.required).toBeUndefined();
-	});
-
-	test("syncHomeFeed dispatches cs_scrape and maps rows to events", async () => {
-		const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
-		const dispatcher = {
-			dispatch: async (action: string, input: Record<string, unknown>) => {
-				calls.push({ action, input });
-				return {
-					tab_id: 1,
-					cs_scrape: true,
-					result: {
-						loggedIn: true,
-						rows: [
-							{
-								id: "111",
-								body: "first tweet on my timeline",
-								avatar_url:
-									"https://pbs.twimg.com/profile_images/111/synthetic_x96.jpg",
-								status_path: "/alice/status/111",
-								published_at: "2026-06-30T12:00:00.000Z",
-							},
-							{
-								id: "222",
-								body: "second tweet on my timeline",
-								status_path: "/bob/status/222",
-								published_at: "2026-06-30T11:00:00.000Z",
-							},
-						],
-					},
-				};
-			},
-		};
-
-		const connector = new XConnector();
-		const ctx = {
-			feedKey: "home_feed",
-			config: { max_scrolls: 4 },
-			checkpoint: {},
-			browser: dispatcher,
-		};
-		const res = await runSync(connector, ctx);
-
-		expect(calls).toHaveLength(1);
-		expect(calls[0].action).toBe("navigate");
-		expect(calls[0].input.cs_scrape).toBe(true);
-		expect(calls[0].input.persistent).toBe(false);
-		expect(calls[0].input.focus).toBe(false);
-		expect(calls[0].input.url).toBe("https://x.com/home");
-		expect(
-			(calls[0].input.scrape_config as { scroll: { max: number } }).scroll.max,
-		).toBe(4);
-
-		expect(res.events).toHaveLength(2);
-		expect(res.events[0].origin_id).toBe("111");
-		expect(res.events[1].origin_id).toBe("222");
-		// An avatar the tab rendered is kept; a lazy, unrendered one is omitted.
-		expect(res.events[0].metadata.author_avatar_url).toBe(
-			"https://pbs.twimg.com/profile_images/111/synthetic_x96.jpg",
-		);
-		expect(res.events[1].metadata).not.toHaveProperty("author_avatar_url");
-		expect(res.metadata.backend).toBe("extension-cs-scrape");
-		// Default: timeline authors stay link-only.
-		for (const event of res.events) {
-			expect(event.metadata.create_authors).toBe(false);
-		}
-
-		const optedIn = await runSync(new XConnector(), {
-			...ctx,
-			config: { max_scrolls: 4, create_authors: true },
-		});
-		expect(optedIn.events).toHaveLength(2);
-		for (const event of optedIn.events) {
-			expect(event.metadata.create_authors).toBe(true);
-		}
 	});
 
 	test("home_feed creates timeline authors only when create_authors is on", () => {
@@ -2441,46 +2393,6 @@ describe("XConnector home_feed", () => {
 		}
 	});
 
-	test("throws a clear error when not logged into X", async () => {
-		const dispatcher = {
-			dispatch: async () => ({ result: { loggedIn: false, rows: [] } }),
-		};
-		const connector = new XConnector();
-		const ctx = {
-			feedKey: "home_feed",
-			config: {},
-			checkpoint: {},
-			browser: dispatcher,
-		};
-		await expect(runSync(connector, ctx)).rejects.toThrow(/Not logged into X/);
-	});
-
-	// The cs_scrape result prod recorded while X had the account locked: the
-	// page still counted as signed in and the run "succeeded" with 0 posts.
-	test("fails on X's account check instead of syncing an empty timeline", async () => {
-		const dispatcher = {
-			dispatch: async () => ({
-				tab_id: 1,
-				cs_scrape: true,
-				result: {
-					host: "x.com",
-					rows: [],
-					count: 0,
-					loggedIn: true,
-					landedUrl: "https://x.com/account/access",
-				},
-			}),
-		};
-		await expect(
-			runSync(new XConnector(), {
-				feedKey: "home_feed",
-				config: {},
-				checkpoint: {},
-				browser: dispatcher,
-			}),
-		).rejects.toThrow(/x\.com\/account\/access/);
-	});
-
 	test("home_feed configSchema accepts min_scrolls + max_scrolls", () => {
 		const props = new XConnector().definition.feeds.home_feed.configSchema
 			.properties as Record<string, { type?: string }>;
@@ -2494,132 +2406,509 @@ describe("XConnector home_feed", () => {
 		expect(props.use_existing_tab).toBeUndefined();
 	});
 
-	test("old feed config cannot re-enable unattended user-tab mutation", async () => {
-		const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
-		const dispatcher = {
-			dispatch: async (action: string, input: Record<string, unknown>) => {
-				calls.push({ action, input });
-				return {
-					tab_id: 1,
-					cs_scrape: true,
-					result: {
-						loggedIn: true,
-						rows: [
+	test("reads posts from a home timeline larger than the default capture limit", async () => {
+		const browser = homeTimelineBrowser([
+			homeEntry({
+				...tweetResult("111", "alice", "a home timeline post"),
+				...HOME_AUTHOR,
+				padding: "x".repeat(1150000),
+			}),
+		]);
+
+		const res = await syncHomeFeed(browser);
+		expect(res.events.map((event) => event.origin_id)).toEqual(["111"]);
+	});
+
+	test("reads counts, author and media from the page's own timeline response", async () => {
+		const browser = homeTimelineBrowser([
+			homeEntry({
+				...tweetResult("111", "alice", "a post with a photo https://t.co/pic", {
+					display_text_range: [0, 19],
+					favorite_count: 1234,
+					retweet_count: 56,
+					reply_count: 7,
+					quote_count: 3,
+					extended_entities: {
+						media: [
 							{
-								id: "111",
-								body: "first tweet on my timeline",
-								status_path: "/alice/status/111",
-								published_at: "2026-06-30T12:00:00.000Z",
+								type: "photo",
+								media_url_https: "https://pbs.twimg.com/media/synthetic.jpg",
 							},
 						],
 					},
-				};
-			},
-		};
+				}),
+				...HOME_AUTHOR,
+			}),
+		]);
+		const res = await syncHomeFeed(browser);
 
-		const connector = new XConnector();
-		const res = await runSync(connector, {
-			feedKey: "home_feed",
-			config: { max_scrolls: 4, use_existing_tab: true },
-			checkpoint: {},
-			browser: dispatcher,
-		});
-
-		expect(calls).toHaveLength(1);
-		expect(calls[0].input.existing_tab_match).toBeUndefined();
+		expect(browser.calls).toHaveLength(1);
+		expect(browser.calls[0].input.url).toBe("https://x.com/home");
 		expect(res.events).toHaveLength(1);
-		expect(res.metadata.backend).toBe("extension-cs-scrape");
-	});
-
-	test("without use_existing_tab no existing_tab_match is sent and backend stays extension-cs-scrape", async () => {
-		const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
-		const dispatcher = {
-			dispatch: async (action: string, input: Record<string, unknown>) => {
-				calls.push({ action, input });
-				return {
-					tab_id: 1,
-					cs_scrape: true,
-					result: {
-						loggedIn: true,
-						rows: [
-							{
-								id: "111",
-								body: "first tweet on my timeline",
-								status_path: "/alice/status/111",
-								published_at: "2026-06-30T12:00:00.000Z",
-							},
-						],
-					},
-				};
+		expect(res.events[0]).toMatchObject({
+			origin_id: "111",
+			origin_type: "tweet",
+			payload_text: "a post with a photo",
+			author_name: "@alice",
+			attachments: [
+				{ kind: "image", url: "https://pbs.twimg.com/media/synthetic.jpg" },
+			],
+			metadata: {
+				upvotes: 1234,
+				retweet_count: 56,
+				reply_count: 7,
+				quote_count: 3,
+				author_name: "Alice Example",
+				author_avatar_url:
+					"https://pbs.twimg.com/profile_images/1/synthetic.jpg",
+				create_authors: false,
 			},
-		};
-
-		const connector = new XConnector();
-		const res = await runSync(connector, {
-			feedKey: "home_feed",
-			config: { max_scrolls: 4 },
-			checkpoint: {},
-			browser: dispatcher,
 		});
-
-		expect(calls).toHaveLength(1);
-		expect(calls[0].input.existing_tab_match).toBeUndefined();
-		expect(res.metadata.backend).toBe("extension-cs-scrape");
 	});
 
-	test("min_scrolls/max_scrolls pick a scroll budget in range each run", async () => {
-		const scrollMaxes: number[] = [];
-		const dispatcher = {
-			dispatch: async (_action: string, input: Record<string, unknown>) => {
-				scrollMaxes.push(
-					(input.scrape_config as { scroll: { max: number } }).scroll.max,
-				);
-				return {
-					tab_id: 1,
-					cs_scrape: true,
-					result: { loggedIn: true, rows: [] },
+	for (const timelineKey of ["home", "home_timeline"] as const) {
+		test(`reads phone posts and conversations from data.${timelineKey}`, async () => {
+			const browser = homeTimelineBrowser(
+				[
+					{
+						entry_id: "tweet-111",
+						content: {
+							content: {
+								tweet_results: {
+									result: {
+										__typename: "Tweet",
+										rest_id: "111",
+										...HOME_AUTHOR,
+										legacy: { conversation_id_str: "100", lang: "en" },
+										counts: {
+											favorite_count: 1234,
+											retweet_count: 56,
+											reply_count: 7,
+											quote_count: 3,
+										},
+										details: {
+											full_text:
+												"a phone post https://t.co/abc https://t.co/pic",
+											display_text_range: [0, 46],
+											created_at_ms: Date.UTC(2025, 5, 4, 12),
+										},
+										url_entities: [
+											{
+												url: "https://t.co/abc",
+												expanded_url: "https://example.com/a",
+											},
+										],
+										media_entities2: [
+											{
+												indices: [30, 46],
+												type: "photo",
+												media_url_https:
+													"https://pbs.twimg.com/media/synthetic.jpg",
+											},
+										],
+										quoted_tweet_results: {
+											result: { __typename: "Tweet", rest_id: "50" },
+										},
+									},
+								},
+							},
+						},
+					},
+					{
+						entry_id: "home-conversation-112",
+						content: {
+							items: [
+								{
+									entry_id: "tweet-112",
+									item: {
+										content: {
+											tweet_results: {
+												result: {
+													__typename: "Tweet",
+													rest_id: "112",
+													...HOME_AUTHOR,
+													legacy: { conversation_id_str: "112" },
+													details: {
+														full_text: "conversation root",
+														created_at_ms: Date.UTC(2025, 5, 4, 12),
+													},
+												},
+											},
+										},
+									},
+								},
+								{
+									entry_id: "tweet-113",
+									item: {
+										content: {
+											tweet_results: {
+												result: {
+													__typename: "Tweet",
+													rest_id: "113",
+													...HOME_AUTHOR,
+													legacy: { conversation_id_str: "112" },
+													details: {
+														full_text: "conversation reply",
+														created_at_ms: Date.UTC(2025, 5, 4, 12),
+													},
+													reply_to_results: { rest_id: "112" },
+												},
+											},
+										},
+									},
+								},
+							],
+						},
+					},
+					{
+						entry_id: "promoted-tweet-114",
+						content: {
+							content: {
+								tweet_results: {
+									result: tweetResult("114", "brand", "a promoted post"),
+								},
+							},
+						},
+					},
+				],
+				timelineKey,
+			);
+			const res = await syncHomeFeed(browser);
+
+			expect(res.events).toHaveLength(3);
+			expect(res.events[0]).toMatchObject({
+				origin_id: "111",
+				payload_text: "a phone post https://example.com/a",
+				occurred_at: new Date("2025-06-04T12:00:00.000Z"),
+				attachments: [
+					{ kind: "image", url: "https://pbs.twimg.com/media/synthetic.jpg" },
+				],
+				metadata: {
+					upvotes: 1234,
+					retweet_count: 56,
+					reply_count: 7,
+					quote_count: 3,
+					is_quote: true,
+					quoted_tweet_id: "50",
+					conversation_id: "100",
+				},
+			});
+			expect(res.events.slice(1)).toMatchObject([
+				{ origin_id: "112", payload_text: "conversation root" },
+				{
+					origin_id: "113",
+					origin_parent_id: "112",
+					payload_text: "conversation reply",
+					metadata: { is_reply: true, conversation_id: "112" },
+				},
+			]);
+		});
+	}
+
+	for (const timelineKey of ["home", "home_timeline"] as const) {
+		test(`reads added module items, pinned and replacement entries from data.${timelineKey}`, async () => {
+			const phoneEntry = (id: string, replyTo?: string) => {
+				const result = {
+					__typename: "Tweet",
+					rest_id: id,
+					...HOME_AUTHOR,
+					legacy: { conversation_id_str: replyTo ?? id },
+					details: {
+						full_text: `phone post ${id}`,
+						created_at_ms: Date.UTC(2025, 5, 4, 12),
+					},
+					...(replyTo ? { reply_to_results: { rest_id: replyTo } } : {}),
 				};
+				return {
+					entry_id: `tweet-${id}`,
+					content: { content: { tweet_results: { result } } },
+				};
+			};
+			const moduleItem = (id: string) => {
+				const entry = phoneEntry(id, "110");
+				return { entry_id: entry.entry_id, item: entry.content };
+			};
+			const res = await syncHomeFeed(
+				homeTimelineBrowser([], timelineKey, [
+					{ __typename: "TimelineShowAlert" },
+					{
+						__typename: "TimelineAddToModule",
+						module_entry_id: "home-conversation-110",
+						module_items: [moduleItem("111"), moduleItem("112")],
+					},
+					{
+						__typename: "TimelineAddToModule",
+						moduleItems: [moduleItem("113")],
+					},
+					{ __typename: "TimelinePinEntry", entry: phoneEntry("114") },
+					{
+						__typename: "TimelineReplaceEntry",
+						entry_id_to_replace: "tweet-115",
+						entry: phoneEntry("115"),
+					},
+					{
+						__typename: "TimelinePinEntry",
+						entry: {
+							...phoneEntry("116"),
+							entry_id: "promoted-tweet-116",
+						},
+					},
+				]),
+			);
+			expect(res.events).toMatchObject([
+				...(["111", "112", "113"] as const).map((id) => ({
+					origin_id: id,
+					origin_parent_id: "110",
+					payload_text: `phone post ${id}`,
+					metadata: { is_reply: true, conversation_id: "110" },
+				})),
+				{ origin_id: "114", payload_text: "phone post 114" },
+				{ origin_id: "115", payload_text: "phone post 115" },
+			]);
+		});
+	}
+
+	test("keeps the replacement when X updates an entry in the same response", async () => {
+		const res = await syncHomeFeed(
+			homeTimelineBrowser([], "home", [
+				{
+					entries: [
+						homeEntry(tweetResult("111", "alice", "text before the edit")),
+						homeEntry(tweetResult("112", "bob", "an untouched post")),
+					],
+				},
+				{
+					type: "TimelineReplaceEntry",
+					entry_id_to_replace: "tweet-111",
+					entry: homeEntry(tweetResult("111", "alice", "text after the edit")),
+				},
+			]),
+		);
+		expect(res.events.map((event: any) => event.payload_text)).toEqual([
+			"text after the edit",
+			"an untouched post",
+		]);
+	});
+
+	test("normalizes phone repost references for shared parsing and home origins", async () => {
+		const original = {
+			__typename: "Tweet",
+			rest_id: "50",
+			...HOME_AUTHOR,
+			legacy: { conversation_id_str: "50" },
+			details: {
+				full_text: "the original phone post in full",
+				created_at_ms: Date.UTC(2025, 5, 4, 12),
 			},
 		};
-		const connector = new XConnector();
+		const repost = {
+			__typename: "Tweet",
+			rest_id: "111",
+			core: {
+				user_results: {
+					result: { rest_id: "9002", core: { screen_name: "bob" } },
+				},
+			},
+			legacy: {
+				retweeted_status_results: {
+					result: { __typename: "TweetWithVisibilityResults", tweet: original },
+				},
+			},
+			details: {
+				full_text: "RT @alice: the original phone po…",
+				created_at_ms: Date.UTC(2025, 5, 4, 12),
+			},
+		};
+		const entry = homeEntry(repost);
+		for (const instructions of [
+			[{ entries: [entry] }],
+			[
+				{
+					moduleItems: [
+						{ item: { content: { tweet_results: { result: repost } } } },
+					],
+				},
+			],
+		]) {
+			expect(extractTweetsFromInstructions(instructions)).toMatchObject([
+				{ id: "111", username: "bob", isRetweet: true, repostedTweetId: "50" },
+			]);
+		}
+		const res = await syncHomeFeed(homeTimelineBrowser([entry]));
+		expect(res.events).toHaveLength(1);
+		expect(res.events[0]).toMatchObject({
+			origin_id: "50",
+			payload_text: "the original phone post in full",
+			author_name: "@alice",
+			metadata: { author_id: "9001", conversation_id: "50" },
+		});
+	});
+
+	test("omits a count X did not send and keeps a real zero", async () => {
+		const res = await syncHomeFeed(
+			homeTimelineBrowser([
+				homeEntry(
+					tweetResult("111", "alice", "a post with no like count", {
+						favorite_count: undefined,
+						reply_count: 0,
+					}),
+				),
+			]),
+		);
+		const [event] = res.events;
+		expect(event.metadata).toMatchObject({ reply_count: 0, retweet_count: 1 });
+		expect(event.metadata).not.toHaveProperty("upvotes");
+		expect(event.metadata).not.toHaveProperty("score");
+		expect(event).not.toHaveProperty("score");
+	});
+
+	test("shows the text X displays: links expanded, mentions and entities resolved", async () => {
+		const reply = tweetResult(
+			"111",
+			"alice",
+			"@bob 🎉 cats &amp; dogs https://t.co/abc https://t.co/pic",
+			{
+				display_text_range: [5, 56],
+				in_reply_to_status_id_str: "100",
+				entities: {
+					media: [{ indices: [40, 56], type: "photo" }],
+					urls: [
+						{ url: "https://t.co/abc", expanded_url: "https://example.com/a" },
+					],
+				},
+			},
+		);
+		const long = {
+			...tweetResult("112", "alice", "the start of a long post…"),
+			note_tweet: {
+				note_tweet_results: {
+					result: {
+						text: "the start of a long post and its end https://t.co/xyz",
+						entity_set: {
+							urls: [
+								{
+									url: "https://t.co/xyz",
+									expanded_url: "https://example.com/b",
+								},
+							],
+						},
+					},
+				},
+			},
+		};
+		const res = await syncHomeFeed(
+			homeTimelineBrowser([homeEntry(reply), homeEntry(long)]),
+		);
+		expect(res.events.map((event: any) => event.payload_text)).toEqual([
+			"🎉 cats & dogs https://example.com/a",
+			"the start of a long post and its end https://example.com/b",
+		]);
+		// The feed declares one event kind, so a reply stays a tweet.
+		expect(res.events[0]).toMatchObject({
+			origin_type: "tweet",
+			origin_parent_id: "100",
+			metadata: { is_reply: true },
+		});
+	});
+
+	test("keeps a repost as the original post and drops ads and empty posts", async () => {
+		const original = {
+			...tweetResult("50", "alice", "the original post in full"),
+			...HOME_AUTHOR,
+		};
+		const res = await syncHomeFeed(
+			homeTimelineBrowser([
+				homeEntry(
+					tweetResult("111", "bob", "RT @alice: the original po…", {
+						retweeted_status_result: { result: original },
+					}),
+				),
+				homeEntry(
+					tweetResult("222", "ad", "buy this thing now"),
+					"promoted-tweet-222",
+				),
+				homeEntry(
+					tweetResult("333", "carol", "https://t.co/pic", {
+						display_text_range: [0, 0],
+					}),
+				),
+				...["", "hey"].flatMap((caption, i) =>
+					[true, false].map((hasDisplayRange, j) => {
+						const prefix = caption ? `${caption} ` : "";
+						const text = `${prefix}https://t.co/pic`;
+						return homeEntry({
+							rest_id: String(400 + i * 2 + j),
+							...HOME_AUTHOR,
+							details: {
+								full_text: text,
+								created_at_ms: Date.UTC(2025, 5, 4, 12),
+								...(hasDisplayRange
+									? { display_text_range: [0, text.length] }
+									: {}),
+							},
+							media_entities2: [
+								{
+									indices: [prefix.length, text.length],
+									type: "photo",
+									media_url_https:
+										"https://pbs.twimg.com/media/synthetic.jpg",
+								},
+							],
+						});
+					}),
+				),
+			]),
+		);
+		expect(res.events).toHaveLength(1);
+		expect(res.events[0]).toMatchObject({
+			origin_id: "50",
+			payload_text: "the original post in full",
+			author_name: "@alice",
+		});
+	});
+
+	test("create_authors is stamped on every post when turned on", async () => {
+		const res = await syncHomeFeed(
+			homeTimelineBrowser([
+				homeEntry(tweetResult("111", "alice", "first synthetic post")),
+				homeEntry(tweetResult("222", "bob", "second synthetic post")),
+			]),
+			{ create_authors: true },
+		);
+		expect(
+			res.events.map((event: any) => event.metadata.create_authors),
+		).toEqual([true, true]);
+	});
+
+	test("the scroll budget bounds how many posts a run keeps", async () => {
+		const entries = Array.from({ length: 34 }, (_, i) =>
+			homeEntry(tweetResult(String(500 + i), "alice", `synthetic post ${i}`)),
+		);
+		const fixed = await syncHomeFeed(homeTimelineBrowser(entries), {
+			max_scrolls: 7,
+		});
+		expect(fixed.events.map((event: any) => event.origin_id)).toEqual(
+			entries.slice(0, 7).map((entry) => entry.entryId.replace("tweet-", "")),
+		);
+
 		const realRandom = Math.random;
-		// Force mid-range pick: min + floor(0.5 * (max-min+1)) = 8 + floor(2.5) = 10
+		// Mid-range pick: min + floor(0.5 * (max - min + 1)) = 8 + floor(2.5) = 10
 		Math.random = () => 0.5;
 		try {
-			await runSync(connector, {
-				feedKey: "home_feed",
-				config: { min_scrolls: 8, max_scrolls: 12 },
-				checkpoint: {},
-				browser: dispatcher,
+			const ranged = await syncHomeFeed(homeTimelineBrowser(entries), {
+				min_scrolls: 8,
+				max_scrolls: 12,
 			});
+			expect(ranged.events).toHaveLength(10);
 		} finally {
 			Math.random = realRandom;
 		}
-		expect(scrollMaxes).toEqual([10]);
 	});
 
-	test("omitting min_scrolls keeps a fixed max_scrolls budget", async () => {
-		const scrollMaxes: number[] = [];
-		const dispatcher = {
-			dispatch: async (_action: string, input: Record<string, unknown>) => {
-				scrollMaxes.push(
-					(input.scrape_config as { scroll: { max: number } }).scroll.max,
-				);
-				return {
-					tab_id: 1,
-					cs_scrape: true,
-					result: { loggedIn: true, rows: [] },
-				};
-			},
-		};
-		const connector = new XConnector();
-		await runSync(connector, {
-			feedKey: "home_feed",
-			config: { max_scrolls: 7 },
-			checkpoint: {},
-			browser: dispatcher,
-		});
-		expect(scrollMaxes).toEqual([7]);
+	test("fails when the page sent no timeline instead of reporting an empty one", async () => {
+		await expect(
+			syncHomeFeed({ dispatch: async () => ({ result: { responses: [] } }) }),
+		).rejects.toThrow(/home timeline/i);
 	});
 });
 

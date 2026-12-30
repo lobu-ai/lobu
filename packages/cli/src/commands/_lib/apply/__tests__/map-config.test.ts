@@ -2038,7 +2038,7 @@ describe("mapProjectToDesiredState", () => {
       // Conditions are checked against the server's condition language.
       [
         [{ ...rule, when: [{ field: "/to", op: "starts_with", value: "a" }] }],
-        /when\[0\]\.op must be one of eq, neq, in, not_in, contains, ends_with, not_ends_with, exists/,
+        /when\[0\]\.op must be one of eq, neq, in, not_in, contains, has_word, ends_with, not_ends_with, exists/,
       ],
       [
         [{ ...rule, when: [{ field: "to", op: "exists" }] }],
@@ -2055,6 +2055,26 @@ describe("mapProjectToDesiredState", () => {
       [
         [{ ...rule, when: [{ field: "/to", op: "in", value: "a" }] }],
         /when\[0\]\.value must be a non-empty array with op in/,
+      ],
+      [
+        [{ ...rule, when: [{ field: "/to", op: "has_word", value: [""] }] }],
+        /when\[0\]\.value must be a non-empty list of non-empty text with op has_word/,
+      ],
+      [
+        [{ ...rule, when: [{ field: "/$target/name", op: "exists" }] }],
+        /when\[0\]\.field must be one of \/\$target\/label/,
+      ],
+      [
+        [
+          {
+            key: "m",
+            kind: "message_rule",
+            hook: "tool_call",
+            mode: "block",
+            when: [{ field: "/$target/label", op: "exists" }],
+          },
+        ],
+        /when\[0\]\.field: \$target is only accepted on kind: rule/,
       ],
       [
         [

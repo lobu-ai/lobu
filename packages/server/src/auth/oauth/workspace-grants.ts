@@ -5,6 +5,7 @@ import {
 	pgTextArray,
 } from "../../db/client";
 import { findExistingPersonalOrg } from "../personal-org-provisioning";
+import { roleForRequest } from "../sso/access";
 import { organizationLiveSql } from "../../workspace/deletion-state";
 
 /** Keep consent payloads and direct-search fan-out bounded. */
@@ -183,7 +184,7 @@ export async function findUngrantedMemberWorkspace({
 	const target = slugOrId.trim();
 	if (!target || !userId) return null;
 	const rows = await sql`
-      SELECT o.id, o.slug, o.name, m.role
+      SELECT o.id, o.slug, o.name, o."ssoRequiredAt", m.role
       FROM organization o
       JOIN member m
         ON m."organizationId" = o.id
@@ -192,14 +193,15 @@ export async function findUngrantedMemberWorkspace({
         AND ${sql.unsafe(organizationLiveSql("o"))}
       LIMIT 1
     `;
-	if (rows.length === 0) return null;
 	const row = rows[0];
-	return {
-		id: String(row.id),
-		slug: String(row.slug),
-		name: String(row.name),
+	if (!row) return null;
+	const role = await roleForRequest({
+		organizationId: String(row.id),
+		userId,
 		role: String(row.role),
-	};
+		ssoRequired: row.ssoRequiredAt !== null,
+	});
+	return role ? { id: String(row.id), slug: String(row.slug), name: String(row.name), role } : null;
 }
 
 /**

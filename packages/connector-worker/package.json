@@ -1,6 +1,6 @@
 {
   "name": "@lobu/connector-worker",
-  "version": "29.1.0",
+  "version": "29.4.0",
   "description": "Self-hosted worker for Lobu memory — connectors and embedding generation",
   "type": "module",
   "bin": {
@@ -94,8 +94,10 @@
     "@lobu/plugin-toolkit": "workspace:*",
     "@mariozechner/pi-coding-agent": "^0.73.1",
     "@types/node": "^20.10.0",
+    "pdfjs-dist": "6.5.438",
     "tsx": "^4.7.0",
-    "typescript": "^5.3.3"
+    "typescript": "^5.3.3",
+    "unpdf": "3.1.0"
   },
   "optionalDependencies": {
     "isolated-vm": "7.0.2"

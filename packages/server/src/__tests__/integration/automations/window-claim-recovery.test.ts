@@ -20,6 +20,7 @@ import {
   createTestConnection,
   createTestEntity,
   createTestEvent,
+  grantTestResource,
   settledArrival,
   seedOwnerContext,
 } from '../../setup/test-fixtures';
@@ -278,7 +279,31 @@ describe('Automation window claim and recovery', () => {
       }
     }
     await expect(api.automations.completeWindow({ automation_id: String(automationId), run_id: run.runId,
-      window_tokens: tokens, extracted_data: { signals: [] } })).resolves.toMatchObject({ completed_now: true });
+      window_tokens: tokens, extracted_data: { signals: [{ content: 'Live digest' }] } })).resolves.toMatchObject({ completed_now: true });
+    // Live rows are never stored, so the output takes the private connection from the feed.
+    const [output] = await sql`SELECT c.visibility FROM events e LEFT JOIN connections c ON c.id = e.connection_id
+      WHERE e.run_id = ${run.runId} AND e.payload_text = 'Live digest'`;
+    expect(output).toEqual({ visibility: 'private' });
+  }, 30_000);
+
+  it('keeps live-feed resource stamps readable to their members after completion', async () => {
+    const feeds = await addLiveSources();
+    const resource = await createTestEntity({
+      name: 'Restricted feed', entity_type: '$resource', organization_id: orgId, created_by: userId,
+    });
+    await grantTestResource({ organizationId: orgId, userId, resourceId: resource.id });
+    await sql`UPDATE feeds SET entity_ids = ${pgBigintArray([resource.id])}::bigint[]
+      WHERE id = ANY(${pgBigintArray(feeds)}::bigint[])`;
+    const [{ connection_id: connectionId }] = await sql`SELECT connection_id FROM feeds WHERE id = ${feeds[0]}`;
+    await sql`INSERT INTO authz_source_acl_state (organization_id, connection_id, acl_support, freshness_state, last_synced_at)
+      VALUES (${orgId}, ${String(connectionId)}, 'full', 'fresh', NOW())`;
+    const claimed = await claim({ limit: 10 });
+    expect(claimed.context.sources?.alpha).toHaveLength(3);
+    await api.automations.completeWindow({ automation_id: String(automationId), run_id: claimed.run_id,
+      window_token: claimed.context.window_token, extracted_data: { signals: [{ content: 'Live resource digest' }] } });
+    const [output] = await sql`SELECT id FROM events WHERE run_id = ${claimed.run_id} AND payload_text = 'Live resource digest'`;
+    const result = await api.knowledge.read({ content_ids: [Number(output.id)] }) as { content: Array<{ id: number }> };
+    expect(result.content.map(row => Number(row.id))).toContain(Number(output.id));
   }, 30_000);
 
   it('rejects a legacy unbound receipt that omits a queued run live sources', async () => {

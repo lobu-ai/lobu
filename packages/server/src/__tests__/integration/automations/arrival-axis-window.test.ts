@@ -375,6 +375,40 @@ describe('Automation windows on the arrival axis', () => {
 
 });
 
+it('keeps the arrival horizon past an idle listener while notifications wake it', async () => {
+  const db = getTestDb();
+  const sql = db as unknown as DbClient;
+  const listener = await db.reserve();
+  try {
+    await listener`LISTEN arrival_window_probe`;
+    // Separate the listener's last statement from the lower bound, and the
+    // bound from the first sender, beyond the clock's millisecond rounding.
+    await db`SELECT pg_sleep(0.02)`;
+    const floor = await readArrivalHorizon(sql);
+    await db`SELECT pg_sleep(0.02)`;
+
+    // The listener's internal transaction is visible only during delivery.
+    // Use separate commits so the notifications cannot be folded together.
+    const send = async () => {
+      for (let i = 0; i < 500; i++) {
+        await db`SELECT pg_notify('arrival_window_probe', repeat('x', 3000))`;
+      }
+    };
+    const sample = async () => {
+      let earliest = Infinity;
+      for (let i = 0; i < 500; i++) {
+        earliest = Math.min(earliest, (await readArrivalHorizon(sql)).getTime());
+      }
+      return earliest;
+    };
+    const [, earliest] = await Promise.all([send(), sample()]);
+    expect(earliest).toBeGreaterThanOrEqual(floor.getTime());
+  } finally {
+    await listener`UNLISTEN arrival_window_probe`;
+    listener.release();
+  }
+});
+
 describe('an Automation window and a writer still open across it', () => {
   let orgId: string;
   let entityId: number;
