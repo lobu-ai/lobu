@@ -23,9 +23,10 @@ export default class DiscoursePostsConnector extends ConnectorRuntime {
     const newest = Math.max(cursor, ...(await this.latest(ctx)).map((p) => p.id));
     // Walk up 50 ids at a time; a window of deleted or hidden posts is empty but still passed.
     for (let page = 0; cursor < newest && page < 20; page++) {
-      const before = Math.min(cursor + 50, newest);
-      const posts = (await this.latest(ctx, before)).filter((p) => p.id > cursor).sort((a, b) => a.id - b.id);
-      cursor = before;
+      const end = Math.min(cursor + 50, newest);
+      // Discourse's before is exclusive; include the last id before advancing past it.
+      const posts = (await this.latest(ctx, end + 1)).filter((p) => p.id > cursor).sort((a, b) => a.id - b.id);
+      cursor = end;
       await ctx.commit(posts.map((p) => ({
           origin_id: String(p.id),
           origin_type: "post_created",

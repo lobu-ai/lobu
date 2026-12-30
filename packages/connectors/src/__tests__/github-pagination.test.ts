@@ -160,6 +160,29 @@ describe('GitHub commits pagination', () => {
     expect(second.status).toBe('complete');
   });
 
+  test.each([401, 403, 408, 422, 429, 500, 502, 503, 504])(
+    'a compare HTTP %s failure preserves the base for a retry', async (status) => {
+      setSystemTime(new Date(START));
+      const api = provider(3);
+      const first = await sync(api.connector, null);
+      const saved = JSON.stringify(first.checkpoint);
+      const late = commit(4000, '2026-09-07T00:00:00.000Z');
+      api.setHistory([late, ...api.initial]);
+      setSystemTime(new Date(LATER));
+      api.intercept((url) => {
+        if (url.pathname.includes('/compare/')) throw new HttpStatusError({ status });
+      });
+
+      await expect(sync(api.connector, first.checkpoint)).rejects.toMatchObject({ status });
+      expect(JSON.stringify(first.checkpoint)).toBe(saved);
+      api.intercept(undefined);
+      const retry = await sync(api.connector, first.checkpoint);
+      expect(retry.events.map((event) => event.metadata?.sha)).toEqual([late.sha]);
+      expect(retry.status).toBe('complete');
+      expect(retry.checkpoint?.commits_head_sha).toBe(late.sha);
+    }
+  );
+
   test('a full final budget page is not proof of completion', async () => {
     setSystemTime(new Date(START));
     const api = provider(3000);
