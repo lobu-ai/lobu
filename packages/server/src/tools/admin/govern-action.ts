@@ -173,6 +173,7 @@ export async function governAction(
  * recognizable by name, or declared by the connector being configured. A
  * connector whose declaration cannot be read counts as one, because its secret
  * fields are unknown; other areas' `config` arguments configure no connector.
+ * A value already masked is none: writing it back keeps what is stored.
  */
 async function carriesSecret(
   organizationId: string,
@@ -182,7 +183,7 @@ async function carriesSecret(
   args: Record<string, unknown>
 ): Promise<boolean> {
   if (writeOnlyArgs(toolName, action).some((key) => args[key] != null)) return true;
-  if (JSON.stringify(deepRedactSecrets(args)).includes(REDACTED_SENTINEL)) return true;
+  if (JSON.stringify(deepRedactSecrets(args)) !== JSON.stringify(args)) return true;
   if (!['connection', 'connector', 'credential'].includes(resourceClass)) return false;
   const configs = Object.entries(args)
     .filter(([key, value]) => key.endsWith('config') && value !== null && typeof value === 'object')
@@ -190,7 +191,7 @@ async function carriesSecret(
     .filter((config) => Object.keys(config).length > 0);
   if (configs.length === 0) return false;
   const declared = await declaredSecretKeys(organizationId, args);
-  return declared === null || configs.some((config) => [...declared].some((key) => config[key] != null));
+  return declared === null || configs.some((config) => [...declared].some((key) => config[key] != null && config[key] !== REDACTED_SENTINEL));
 }
 
 async function declaredSecretKeys(

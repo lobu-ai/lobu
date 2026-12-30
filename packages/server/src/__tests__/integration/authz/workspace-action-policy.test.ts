@@ -4,6 +4,7 @@
  * connected app wherever the call comes from, a held call runs as its requester
  * once a person approves it, and people are never stopped.
  */
+import { REDACTED_SENTINEL } from '@lobu/core';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { getRequiredAccessLevel } from '../../../auth/tool-access';
 import { ACTION_GOVERNANCE, governanceOf } from '../../../authz/action-governance';
@@ -322,6 +323,29 @@ describe('workspace policy on setup actions', () => {
 
     expect(await client.connections.create({ connector_key: CONNECTOR, config: { region: 'eu' } }))
       .toMatchObject({ status: 'pending_approval' });
+  });
+
+  it('holds a config read back with its credentials masked, and keeps the stored ones when approved', async () => {
+    await rule('connection', { update: 'approval' });
+    const id = await connection();
+    const sql = getTestDb();
+    const stored = { pass_phrase: 'stored-secret', apiToken: 'stored-token', region: 'us' };
+    await sql`UPDATE connections SET config = ${sql.json(stored)} WHERE id = ${id}`;
+    const client = sdk(agent);
+    const masked = { pass_phrase: REDACTED_SENTINEL, apiToken: REDACTED_SENTINEL, region: 'eu' };
+
+    await expect(client.connections.update({ connection_id: id, config: { ...masked, apiToken: 'new-token' } }))
+      .rejects.toThrow('carries a credential');
+    await expect(client.connections.update({ connection_id: id, config: { ...masked, pass_phrase: 'new-secret' } }))
+      .rejects.toThrow('carries a credential');
+    expect(await heldRuns()).toEqual([]);
+
+    const held = (await client.connections.update({ connection_id: id, config: masked })) as unknown as Pending;
+    expect(held.status).toBe('pending_approval');
+    expect(JSON.stringify(await heldRuns())).not.toContain('stored-');
+    await approve(held.run_id);
+    const [row] = await sql`SELECT config FROM connections WHERE id = ${id}`;
+    expect(row.config).toEqual({ ...stored, region: 'eu' });
   });
 
   it('applies the credential rules to a credential that arrives with a connector or connection change', async () => {
