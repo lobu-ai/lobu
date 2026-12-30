@@ -812,6 +812,9 @@ export const PollResponseSchema = Type.Object({
       Type.Object({
         run_id: Type.Integer(),
         urls: Type.Array(Type.String()),
+        // What the draft's notice tells its owner; null for a draft without one.
+        title: Type.Union([Type.String(), Type.Null()]),
+        text: Type.Union([Type.String(), Type.Null()]),
       })
     )
   ),

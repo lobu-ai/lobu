@@ -49,7 +49,7 @@ import { isTransientDbError, noteDbConnRetry, withDbRetry } from '../db/with-ret
 import { incrementCounter, setGauge } from '../gateway/metrics/prometheus';
 import { notifyThreadResponse } from '../gateway/orchestration/turn-liveness';
 import type { Env } from '../index';
-import { supportsExactPageActivation } from '../runs/page-activation';
+import { draftOpenableByBrowserSql, supportsExactPageActivation } from '../runs/page-activation';
 import { claimPendingAutomationRun } from '../runs/queue-service';
 import { AUTOMATION_RUN_TYPE } from '../runs/run-types';
 import { resolveRunSkills } from '../skills/run-skills';
@@ -125,6 +125,8 @@ const BACKGROUND_CLAIM_SETBACK_SECONDS = 10 * 60;
 // minute later: a turn from an organization with one run in flight keeps 240s
 // of its head start, one with five loses all of it.
 const FLEET_LOAD_PENALTY_SECONDS = 60;
+// Enough of a waiting draft to recognise it in a list.
+const PAGE_ACTIVATION_TEXT_CHARS = 600;
 
 /** A feed's health as its claim found it, before the claim stamped it pending. */
 interface FeedHealth {
@@ -864,10 +866,19 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
     const pageActivations =
       isUserScopedWorker && effectivePlatform === 'chrome-extension' && supportsExactPageActivation(app_version)
         ? (
-            await sql<{ run_id: number; urls: string | string[] }>`
-            SELECT id AS run_id, activation_target_urls AS urls
+            await sql<{ run_id: number; urls: string | string[]; title: string | null; text: string | null }>`
+            SELECT runs.id AS run_id, activation_target_urls AS urls,
+                   notice.title, left(notice.payload_text, ${PAGE_ACTIVATION_TEXT_CHARS}) AS text
             FROM runs
-            WHERE organization_id = ANY(${pgTextArray(
+            LEFT JOIN LATERAL (
+              SELECT e.title, e.payload_text
+              FROM notification_targets t
+              JOIN events e ON e.id = t.event_id AND e.organization_id = runs.organization_id
+              WHERE t.browser_run_id = runs.id AND t.user_id = ${effectiveWorkerUserId}
+              ORDER BY t.event_id DESC
+              LIMIT 1
+            ) notice ON true
+            WHERE runs.organization_id = ANY(${pgTextArray(
               deviceWorkerId && effectiveWorkerUserId
                 ? await resolveDeviceActivationOrgs(sql, {
                     deviceWorkerId,
@@ -885,16 +896,18 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
               AND status = 'pending'
               AND approval_status IN ('auto', 'approved')
               AND activation_kind = 'page_visit'
-              AND (target_device_worker_id IS NULL OR target_device_worker_id = ${deviceWorkerId}::uuid)
+              AND ${draftOpenableByBrowserSql(sql, { deviceWorkerId, appVersion: app_version })}
               AND run_metadata->>'page_activation_identity' = 'exact'
               AND activated_at IS NULL
               AND expires_at > current_timestamp
-            ORDER BY expires_at, id
+            ORDER BY expires_at, runs.id
             LIMIT 100
           `
           ).map((row) => ({
             run_id: Number(row.run_id),
             urls: parsePgTextArray(row.urls),
+            title: row.title,
+            text: row.text,
           }))
         : // An extension that cannot verify the exact target itself gets an
           // empty list rather than no field: that is what makes it drop the

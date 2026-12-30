@@ -5,7 +5,7 @@ import type {
 import type { Context } from "hono";
 import { getDb, pgTextArray } from "../db/client";
 import type { Env } from "../index";
-import { normalizePageActivationUrl, supportsExactPageActivation } from "../runs/page-activation";
+import { draftOpenableByBrowserSql, normalizePageActivationUrl, supportsExactPageActivation } from "../runs/page-activation";
 import { resolveDeviceActivationOrgs } from "../utils/device-claimable-orgs";
 import { DEVICE_MOVED_TOMBSTONE } from "../utils/device-pin-tombstones";
 
@@ -81,7 +81,7 @@ export async function activatePageRun(
 		  AND status = 'pending'
 		  AND approval_status IN ('auto', 'approved')
 		  AND activation_kind = 'page_visit'
-		  AND (target_device_worker_id IS NULL OR target_device_worker_id = ${deviceId}::uuid)
+		  AND ${draftOpenableByBrowserSql(sql, { deviceWorkerId: deviceId, appVersion: devices[0].app_version })}
 		  AND run_metadata->>'page_activation_identity' = 'exact'
 		  AND activated_at IS NULL
 		  AND expires_at > current_timestamp

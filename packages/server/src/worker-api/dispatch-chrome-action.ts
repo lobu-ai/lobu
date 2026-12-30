@@ -57,7 +57,7 @@ import { isUniqueViolation } from '../utils/pg-errors';
 import { createConnectorOperationRun } from '../runs/queue-service';
 import { isSourceFeedRead, SOURCE_FEED_READ_METADATA_KEY } from '../lib/device-feed-read-protocol';
 import { scrubSourceReadRun } from '../lib/source-read-run';
-import { normalizePageActivationUrl } from '../runs/page-activation';
+import { normalizePageActivationUrl, refuseDraftInOpeningBrowser } from '../runs/page-activation';
 import {
   browserActionContextFromMetadata,
   browserContextWithFlow,
@@ -767,6 +767,9 @@ export async function dispatchChromeActionToExtension(params: {
   const createdByUserId = parent.created_by_user_id;
   const automationId = parent.automation_id == null ? null : Number(parent.automation_id);
   const activatedDeviceWorkerId = params.skipAccountProbe ? null : parent.activated_by_device_worker_id;
+  // A draft is filled in the browser its owner opened it in, whichever of theirs
+  // that is. Everything else stays in the browser the connection is bound to.
+  const browserDeviceId = parent.activated_by_device_worker_id ?? browserResource.deviceWorkerId;
   const activationTabId =
     params.skipAccountProbe || parent.activation_tab_id == null ? null : Number(parent.activation_tab_id);
   const activationTargetUrls = parsePgTextArray(parent.activation_target_urls);
@@ -831,6 +834,10 @@ export async function dispatchChromeActionToExtension(params: {
     }
     preferredDeviceWorkerId = resolved.deviceWorkerId;
     targetedBrowser = true;
+  } else if (parent.activated_by_device_worker_id) {
+    // The account check runs in that same browser, in a tab of its own.
+    preferredDeviceWorkerId = parent.activated_by_device_worker_id;
+    targetedBrowser = true;
   } else {
     preferredDeviceWorkerId = await preferredBrowserWorkerForConnection(
       parent.connection_id,
@@ -838,7 +845,7 @@ export async function dispatchChromeActionToExtension(params: {
     );
   }
 
-  if (preferredDeviceWorkerId !== browserResource.deviceWorkerId) {
+  if (preferredDeviceWorkerId !== browserDeviceId) {
     return dependencyUnavailableFailure('browser_binding_mismatch', 'This operation targets a different browser than the connection. Use a connection bound to that browser account.');
   }
   const chromeConnection = await resolveOnlineChromeConnection(organizationId, sql, {
@@ -894,7 +901,7 @@ export async function dispatchChromeActionToExtension(params: {
   }
   const probe = browserResource.requirement.accountProbe;
   const verifiedBinding = parent.run_metadata?.browser_verified as Record<string, unknown> | undefined;
-  const alreadyVerified = verifiedBinding?.device_worker_id === browserResource.deviceWorkerId
+  const alreadyVerified = verifiedBinding?.device_worker_id === browserDeviceId
     && verifiedBinding?.auth_profile_id === browserResource.authProfileId
     && verifiedBinding?.account_id === browserResource.accountId;
   if (!params.skipAccountProbe && probe && (!alreadyVerified || (sourceLease && actionKey === 'close_tab'))) {
@@ -948,6 +955,13 @@ export async function dispatchChromeActionToExtension(params: {
       const message = 'The expected browser account could not be verified on the source page.';
       return { status: 'failed', interruption: { reason: 'recovery_unavailable', message }, error_message: message };
     }
+    if ((!accountId || accountId.length > 512 || accountMismatch) && browserDeviceId !== browserResource.deviceWorkerId) {
+      // Another of the owner's browsers says nothing about the bound login, so
+      // the connection stays as it is and the draft waits for the others.
+      await refuseDraftInOpeningBrowser(sql, { organizationId, runId: parentRunId });
+      return dependencyUnavailableFailure('browser_account_mismatch',
+        `This browser is not signed in to the ${browserResource.connectorName} account this draft is for. Open the draft in a browser that is.`);
+    }
     if (!accountId || accountId.length > 512 || accountMismatch) {
       const expiredConnections = await sql.begin(async tx => {
         await tx`UPDATE auth_profiles SET status = 'pending_auth', updated_at = now()
@@ -990,7 +1004,7 @@ export async function dispatchChromeActionToExtension(params: {
       });
     }
     await sql`UPDATE runs SET run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${sql.json({ browser_verified: {
-      device_worker_id: browserResource.deviceWorkerId, auth_profile_id: browserResource.authProfileId, account_id: accountId,
+      device_worker_id: browserDeviceId, auth_profile_id: browserResource.authProfileId, account_id: accountId,
     } })} WHERE id = ${parentRunId} AND organization_id = ${organizationId} AND status = 'running'`;
     // A source's plain persistent navigation to the account probe page is
     // already complete if the probe loaded that exact URL and verified the

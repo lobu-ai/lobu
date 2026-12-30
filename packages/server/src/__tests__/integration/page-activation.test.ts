@@ -26,6 +26,8 @@ import {
 	createTestUser,
 } from "../setup/test-fixtures";
 import { post } from "../setup/test-helpers";
+import { serveWorkerJobs } from "../setup/worker-poll";
+import { CHROME, CHROME_HASH, VERSION as CHROME_VERSION } from "./connectors/browser-feed-read-fixture";
 
 const sql = getTestDb();
 
@@ -83,6 +85,42 @@ async function seed() {
 		RETURNING id
 	`;
 	return { user, org, workers, connection, run };
+}
+
+/** Both of the owner's browsers connected in the workspace, the draft bound to chrome-mini and its account. */
+async function pairBothBrowsers(seeded: Awaited<ReturnType<typeof seed>>) {
+	const { org, user, workers, connection, run } = seeded;
+	await sql`UPDATE device_workers SET app_version = '9.9.0', connector_manifests = ${sql.json({
+		chrome: { manifest: CHROME, manifest_hash: CHROME_HASH, received_at: new Date().toISOString() },
+	})} WHERE organization_id = ${org.id}`;
+	await sql`INSERT INTO connector_definitions
+		(key, name, version, organization_id, status, runtime, required_capability, feeds_schema, actions_schema, auth_schema)
+		VALUES ('chrome', 'Chrome', ${CHROME_VERSION}, ${org.id}, 'active', ${sql.json(CHROME.runtime!)}, 'browser.debugger', '{}'::jsonb,
+			${sql.json(CHROME.actions_schema!)}, ${sql.json({ methods: [{ type: "none" }] })})`;
+	await sql`INSERT INTO connector_versions (organization_id, connector_key, version, compiled_code_hash, source_path)
+		VALUES (${org.id}, 'chrome', ${CHROME_VERSION}, ${CHROME_HASH}, ${`device-manifest://chrome-extension/chrome@${CHROME_VERSION}`})`;
+	await upsertEntityApprovalPolicy(org.id, { resourceClass: "connector_action", connectorKey: "chrome", effects: { execute: "auto" } });
+	for (const worker of workers) {
+		await sql`INSERT INTO connections (organization_id, connector_key, slug, status, visibility, device_worker_id, created_by)
+			VALUES (${org.id}, 'chrome', ${`browser-${worker.worker_id}`}, 'active', 'private', ${worker.id}::uuid, ${user.id})`;
+	}
+	const [mini, book] = ["chrome-mini", "chrome-book"].map((id) => workers.find((worker) => worker.worker_id === id)!);
+	const [profile] = await sql<{ id: number }>`INSERT INTO auth_profiles
+		(organization_id, slug, display_name, connector_key, profile_kind, status, auth_data, device_worker_id, created_by)
+		VALUES (${org.id}, 'x-account', 'X account', 'x', 'browser_session', 'active', ${sql.json({ mode: "live", account_id: "ada" })}, ${mini.id}::uuid, ${user.id})
+		RETURNING id`;
+	await sql`UPDATE connector_definitions SET auth_schema = ${sql.json({ methods: [{ type: "browser", mode: "live" }] })},
+		browser = ${sql.json({ origins: ["https://x.com"], accountProbe: { url: "https://x.com/settings/account", expression: "self_probe" } })}
+		WHERE organization_id = ${org.id} AND key = 'x'`;
+	await sql`UPDATE connections SET auth_profile_id = ${profile.id} WHERE id = ${connection.id}`;
+	await sql`UPDATE runs SET target_device_worker_id = ${mini.id}::uuid WHERE id = ${run.id}`;
+	return { mini, book, profileId: profile.id };
+}
+
+function pollAs(workerId: string) {
+	return post("/api/workers/poll", {
+		body: { worker_id: workerId, platform: "chrome-extension", app_version: "9.9.0", capabilities: { "browser.debugger": true } },
+	}).then((response) => response.json() as Promise<Record<string, any>>);
 }
 
 function appFor(userId: string, orgId: string, boundWorkerId?: string) {
@@ -323,13 +361,67 @@ describe("page-activated operation runs", () => {
 		expect(row.activated_at).toBeNull();
 	});
 
-	it("only activates a queued operation in its selected browser", async () => {
+	it("does not open a draft in a browser that is not connected in its workspace", async () => {
 		const seeded = await seed();
 		const mini = seeded.workers.find(worker => worker.worker_id === "chrome-mini")!;
 		await sql`UPDATE runs SET target_device_worker_id = ${mini.id}::uuid WHERE id = ${seeded.run.id}`;
 		const app = appFor(seeded.user.id, seeded.org.id);
 		expect(await (await request(app, "chrome-book", seeded.run.id, "https://x.com/ada/status/123")).json()).toEqual({ status: "unavailable" });
 		expect(await (await request(app, "chrome-mini", seeded.run.id, "https://x.com/ada/status/123")).json()).toMatchObject({ status: "activated" });
+	});
+
+	it.each([
+		{ account: "ada", filled: true },
+		{ account: "someone-else", filled: false },
+		{ account: null, filled: false },
+	])("opens a draft in the owner's other browser, signed in as $account", async ({ account, filled }) => {
+		const seeded = await seed();
+		const { mini, book, profileId } = await pairBothBrowsers(seeded);
+		await createNotificationForUsers([seeded.user.id], {
+			organizationId: seeded.org.id, type: "agent_message", title: "Reply to Ada", body: "Why this one, and the draft.",
+			browserUrl: "https://x.com/ada/status/123", browserRunId: seeded.run.id,
+		});
+		const hint = { run_id: seeded.run.id, urls: ["https://x.com/ada/status/123"], title: "Reply to Ada", text: "Why this one, and the draft." };
+		for (const browser of ["chrome-mini", "chrome-book"]) expect((await pollAs(browser)).page_activations).toEqual([hint]);
+
+		const app = appFor(seeded.user.id, seeded.org.id);
+		expect(await (await request(app, "chrome-book", seeded.run.id, "https://x.com/ada/status/123")).json()).toEqual({ status: "activated" });
+		const fleet = await (await post("/api/workers/poll", { body: { worker_id: "fleet-draft", capabilities: {} } })).json() as { run_id?: number };
+		expect(fleet.run_id).toBe(seeded.run.id);
+
+		// The connector opens the page the owner is on; the account is checked first, in that browser.
+		const steps: Array<{ worker: string; operation: string; tab: unknown }> = [];
+		const step = dispatchChromeActionToExtension({
+			organizationId: seeded.org.id, parentRunId: seeded.run.id, actionKey: "navigate",
+			actionInput: { url: "https://x.com/ada/status/123", require_page_activation: true },
+		});
+		const serve = (worker: string) => serveWorkerJobs({ until: step, deadlineMs: 15_000, poll: () => pollAs(worker), handle: async (job) => {
+			steps.push({ worker, operation: job.operation_key, tab: job.action_input?.tab_id });
+			await post("/api/workers/complete-action", { body: { run_id: job.run_id, worker_id: worker, status: "success",
+				action_output: job.operation_key === "evaluate" ? { value: account ? { accountId: account } : null } : { tab_id: steps.length === 1 ? 77 : 17 } } });
+			return undefined;
+		} });
+		const [result] = await Promise.all([step, serve("chrome-book"), serve("chrome-mini")]);
+		expect(new Set(steps.map((s) => s.worker))).toEqual(new Set(["chrome-book"]));
+		expect(result.status).toBe(filled ? "completed" : "failed");
+		expect(steps.map((s) => s.operation)).toEqual(filled ? ["navigate", "evaluate", "navigate"] : ["navigate", "evaluate"]);
+
+		// The bound browser's sign-in is untouched either way.
+		const [bound] = await sql`SELECT c.status, c.device_worker_id, ap.status AS profile FROM connections c JOIN auth_profiles ap ON ap.id = c.auth_profile_id WHERE ap.id = ${profileId}`;
+		expect(bound).toEqual({ status: "active", device_worker_id: mini.id, profile: "active" });
+
+		const completion = await post("/api/workers/complete-action", { body: { run_id: seeded.run.id, worker_id: "fleet-draft",
+			...(filled ? { status: "success", action_output: { prepared: true } } : { status: "failed", error_message: result.error_message }) } });
+		expect(completion.status).toBe(200);
+		const [run] = await sql`SELECT status, activated_at, activated_by_device_worker_id, claimed_by FROM runs WHERE id = ${seeded.run.id}`;
+		if (filled) return expect(run).toMatchObject({ status: "completed", activated_by_device_worker_id: book.id });
+
+		// Nothing was typed: the draft waits again, for every browser but the refused one.
+		expect(run).toEqual({ status: "pending", activated_at: null, activated_by_device_worker_id: null, claimed_by: null });
+		expect((await pollAs("chrome-book")).page_activations).toEqual([]);
+		expect(await (await request(app, "chrome-book", seeded.run.id, "https://x.com/ada/status/123")).json()).toEqual({ status: "unavailable" });
+		expect((await pollAs("chrome-mini")).page_activations).toEqual([hint]);
+		expect(await (await request(app, "chrome-mini", seeded.run.id, "https://x.com/ada/status/123")).json()).toEqual({ status: "activated" });
 	});
 
 	it("retires lossy pending state repeat-safely and refuses recreation from its stripped target", async () => {
@@ -424,14 +516,17 @@ describe("page-activated operation runs", () => {
 				user_id, worker_id, platform, capabilities, organization_id, last_seen_at, app_version
 			) VALUES (
 				${other.id}, 'chrome-other', 'chrome-extension',
-				${sql.json(["browser.debugger"])}, ${seeded.org.id}, NOW(), '0.6.1'
+				${sql.json(["browser.debugger"])}, ${seeded.org.id}, NOW(), '9.9.0'
 			)
 		`;
+		await pairBothBrowsers(seeded);
+		await sql`INSERT INTO connections (organization_id, connector_key, slug, status, visibility, device_worker_id, created_by)
+			SELECT ${seeded.org.id}, 'chrome', 'browser-other', 'active', 'private', id, ${other.id} FROM device_workers WHERE worker_id = 'chrome-other'`;
 		const poll = await post("/api/workers/poll", {
 			body: {
 				worker_id: "chrome-other",
 				platform: "chrome-extension",
-				app_version: "0.6.1",
+				app_version: "9.9.0",
 				capabilities: { "browser.debugger": true },
 			},
 		});
