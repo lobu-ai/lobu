@@ -222,10 +222,23 @@ describe("approval notification live state", () => {
 				resource_id: "inv0000000000000000000000000test1",
 			},
 		});
-		await sql`
-			INSERT INTO notification_targets (event_id, user_id)
-			VALUES (${invitation.id}, ${user.id})
-		`;
+		const oversized = await createTestEvent({
+			organization_id: org.id,
+			title: "Oversized event id",
+			content: "Unmatched approval",
+			semantic_type: "notification",
+			metadata: {
+				notification_type: "action_approval_needed",
+				resource_type: "event",
+				resource_id: "9".repeat(20),
+			},
+		});
+		for (const { id } of [invitation, oversized]) {
+			await sql`
+				INSERT INTO notification_targets (event_id, user_id)
+				VALUES (${id}, ${user.id})
+			`;
+		}
 		// Give the planner enough events to drive the proposal lookup by index.
 		for (let i = 0; i < 40; i++) {
 			await createTestEvent({ organization_id: org.id, title: `filler ${i}`, content: "x" });
@@ -237,9 +250,10 @@ describe("approval notification live state", () => {
 		const listed = (await listNotifications(options)).notifications;
 		expect(listed.map((n) => [n.title, n.approval_status]).sort()).toEqual([
 			["Merge duplicates", "pending"],
+			["Oversized event id", null],
 			["You're invited", null],
 		]);
-		expect(await getUnreadCount(org.id, user.id)).toBe(2);
+		expect(await getUnreadCount(org.id, user.id)).toBe(3);
 	});
 
 	it("resolves a pending approval whose review card is unreachable as expired", async () => {

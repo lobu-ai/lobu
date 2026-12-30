@@ -1635,7 +1635,12 @@ function connectionAuthorizationSql(sql: DbClient, userId: string) {
 				)) IS TRUE AS pending
 			FROM connections c
 			LEFT JOIN auth_profiles ap ON ap.id = c.auth_profile_id AND ap.organization_id = c.organization_id
-			WHERE c.id::text = e.metadata->>'resource_id'
+			-- Probe the primary key only for requests. Keep exact text equality
+			-- so alternative spellings such as '001' cannot match connection 1.
+			WHERE c.id = CASE WHEN ${isRequest}
+				AND pg_input_is_valid(e.metadata->>'resource_id', 'bigint')
+				THEN (e.metadata->>'resource_id')::bigint END
+				AND c.id::text = e.metadata->>'resource_id'
 				AND c.organization_id = e.organization_id
 		) auth_request ON (${isRequest})`,
 		visible: sql`(${isRequest}) IS NOT TRUE OR auth_request.owner_user_id = ${userId}`,
@@ -1661,6 +1666,7 @@ function approvalDecisionSql(sql: DbClient, userId: string) {
      -- sit inside the CASE: as a sibling AND, the planner uses the cast as the
      -- index key for every outer row before the guard ever runs.
      AND pe.id = CASE WHEN e.metadata->>'resource_id' ~ '^[0-9]+$'
+       AND pg_input_is_valid(e.metadata->>'resource_id', 'bigint')
        THEN (e.metadata->>'resource_id')::bigint END
      AND pe.organization_id = e.organization_id
      AND pe.interaction_type = 'approval'
