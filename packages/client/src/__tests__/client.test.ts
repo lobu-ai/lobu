@@ -159,6 +159,64 @@ describe("Lobu", () => {
     expect(sseAttempts).toBe(1);
   });
 
+  test("maxRetryAttempts reconnects after a dropped stream and a 503", async () => {
+    const lastEventIds: Array<string | null> = [];
+    const responses = [
+      // Drops after one event. `retry: 1` keeps the reconnect delay at 1-2 ms.
+      () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  'id: 7\nretry: 1\nevent: output\ndata: {"content":"a"}\n\n'
+                )
+              );
+              setTimeout(() => controller.error(new Error("dropped")), 5);
+            },
+          }),
+          { headers: { "Content-Type": "text/event-stream" } }
+        ),
+      () => json({ error: "unavailable" }, 503),
+      () =>
+        new Response('id: 8\nevent: complete\ndata: {"done":true}\n\n', {
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    ];
+    const lobu = new Lobu({
+      baseUrl: "https://lobu.test/lobu",
+      token: "api-token",
+      fetch: (async (input, init) => {
+        const request =
+          input instanceof Request ? input : new Request(input, init);
+        lastEventIds.push(request.headers.get("last-event-id"));
+        return (
+          responses[lastEventIds.length - 1]?.() ?? json({ error: "gone" }, 503)
+        );
+      }) as typeof fetch,
+    });
+    const read = async (maxRetryAttempts: number) => {
+      lastEventIds.length = 0;
+      const events: string[] = [];
+      try {
+        for await (const event of lobu.rest.streamEvents("s1", "t", {
+          maxRetryAttempts,
+        })) {
+          events.push(event.event);
+        }
+      } catch (error) {
+        events.push((error as Error).message.trim());
+      }
+      return events;
+    };
+
+    expect(await read(3)).toEqual(["output", "complete"]);
+    expect(lastEventIds).toEqual([null, "7", "7"]);
+    // The last allowed failure still ends the stream.
+    expect(await read(2)).toEqual(["output", "SSE failed: 503"]);
+    expect(lastEventIds).toEqual([null, "7"]);
+  });
+
   test("terminates cleanly when the caller aborts the stream", async () => {
     const controller = new AbortController();
     const fetchImpl = (async (input, init) => {

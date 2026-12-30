@@ -297,14 +297,12 @@ async function loadChatAutomationSubscriptions(
 		includeAuthorizedChatLinks?: boolean;
 		chatLinkOnly?: boolean;
 		teamId?: string;
-		agentId?: string;
 		connectionId?: string;
 		connectionOrganizationId?: string;
 		/** A chat runtime connection id (slug, or a connector-transport row id). */
 		runtimeConnectionId?: string;
 		channelId?: string;
 		limit?: number;
-		oldestFirst?: boolean;
 	},
 ): Promise<ChatAutomationSubscription[]> {
 	const native = filters.channelId
@@ -326,9 +324,6 @@ async function loadChatAutomationSubscriptions(
 		: sql``;
 	const automationOrgFilter = filters.automationOrganizationId
 		? sql`AND (s.organization_id = ${filters.automationOrganizationId} ${linkedOrgFilter})`
-		: sql``;
-	const agentFilter = filters.agentId
-		? sql`AND s.agent_id = ${filters.agentId}`
 		: sql``;
 	const connectionIdFilter = filters.connectionId
 		? sql`AND s.connection_id = ${filters.connectionId}::bigint`
@@ -355,17 +350,6 @@ async function loadChatAutomationSubscriptions(
 	// resolveForConnection take LIMIT 1 — without the chat-link preference, a
 	// background Automation with a newer updated_at steals the interaction.
 	// Tie-break: newest update, then stable automation_id.
-	const order = filters.oldestFirst
-		? sql`
-			CASE WHEN w.tags @> ARRAY[${CHAT_LINK_TAG}]::text[] THEN 0 ELSE 1 END ASC,
-			s.created_at ASC,
-			s.automation_id ASC
-		`
-		: sql`
-			CASE WHEN w.tags @> ARRAY[${CHAT_LINK_TAG}]::text[] THEN 0 ELSE 1 END ASC,
-			s.updated_at DESC,
-			s.automation_id DESC
-		`;
 	const rows = await sql`
 		SELECT s.*
 		FROM automation_message_subscriptions s
@@ -373,12 +357,14 @@ async function loadChatAutomationSubscriptions(
 		WHERE true
 		  ${filters.chatLinkOnly ? sql`AND w.tags @> ARRAY[${CHAT_LINK_TAG}]::text[]` : sql``}
 		  ${automationOrgFilter}
-		  ${agentFilter}
 		  ${connectionIdFilter}
 		  ${connectionOrgFilter}
 		  ${runtimeConnectionFilter}
 		  ${channelFilter}
-		ORDER BY ${order}
+		ORDER BY
+		  CASE WHEN w.tags @> ARRAY[${CHAT_LINK_TAG}]::text[] THEN 0 ELSE 1 END ASC,
+		  s.updated_at DESC,
+		  s.automation_id DESC
 		${limit}
 	`;
 	return rows.map(rowToSubscription);
@@ -843,78 +829,5 @@ export class AutomationSubscriptionService {
 			return true;
 		};
 		return options?.sql ? write(sql) : sql.begin(write);
-	}
-
-	async listChatAutomations(
-		agentId: string,
-		organizationId: string,
-	): Promise<ChatAutomationSubscription[]> {
-		const sql = getDb();
-		const orgId = requireOrgId(
-			organizationId,
-			"AutomationSubscriptionService.listChatAutomations",
-		);
-		return loadChatAutomationSubscriptions(sql, {
-			automationOrganizationId: orgId,
-			agentId,
-			oldestFirst: true,
-		});
-	}
-
-	async archiveAllChatAutomations(
-		agentId: string,
-		organizationId: string,
-	): Promise<number> {
-		const sql = getDb();
-		const orgId = requireOrgId(
-			organizationId,
-			"AutomationSubscriptionService.archiveAllChatAutomations",
-		);
-		return sql.begin(async (tx) => {
-			const rows = await tx<{
-				automation_id: number;
-				connection_id: string;
-				channel_id: string;
-			}>`
-				SELECT
-					w.id AS automation_id,
-					(trigger->>'connection_id')::text AS connection_id,
-					COALESCE(
-						NULLIF(trigger->'match'->>'channel_key', ''),
-						(trigger->>'connector_key') || ':' || (trigger->'match'->>'channel_id')
-					) AS channel_id
-				FROM automations w
-				CROSS JOIN LATERAL jsonb_array_elements(COALESCE(w.triggers, '[]'::jsonb)) trigger
-				WHERE w.status = 'active'
-				  AND w.organization_id = ${orgId}
-				  AND w.managed_agent_id = ${agentId}
-				  AND trigger->>'kind' = 'event'
-				  AND jsonb_typeof(trigger->'connection_id') = 'number'
-				  AND trigger->'event_types' ? 'message.created'
-				  AND trigger->'match'->>'channel_id' IS NOT NULL
-				  AND w.tags @> ARRAY[${CHAT_LINK_TAG}]::text[]
-				FOR UPDATE OF w
-			`;
-			if (rows.length > 0) {
-				await tx`
-					UPDATE automations
-					SET status = 'archived', updated_at = current_timestamp
-					WHERE id = ANY(${pgBigintArray(rows.map((row) => row.automation_id))}::bigint[])
-				`;
-			}
-			for (const row of rows) {
-				if (
-					!(await hasChannelSubscription(tx, orgId, row.connection_id, row.channel_id))
-				) {
-					await softDeleteChannelFeed({
-						connectionId: row.connection_id,
-						channelKey: row.channel_id,
-						organizationId: orgId,
-						sql: tx,
-					});
-				}
-			}
-			return rows.length;
-		});
 	}
 }

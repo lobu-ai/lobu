@@ -23,7 +23,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const PRIVATE_TITLE = 'Private offer letter';
@@ -85,7 +84,6 @@ describe('private connection events', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Private Events Org', visibility: 'public' });
     alice = await createTestUser({ email: 'alice-private-events@example.com' });

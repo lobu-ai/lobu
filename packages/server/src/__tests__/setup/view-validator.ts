@@ -13,12 +13,13 @@ export function useViewValidator(env: Env) {
     const released = new Promise<void>(resolve => { resume = resolve; });
     pause = async () => { enter(); await released; };
     return { entered, resume };
-  }, mode: 'pass' as 'pass' | 'reject' | 'unavailable' | 'mismatch' };
+  }, mode: 'pass' as 'pass' | 'reject' | 'unavailable' | 'mismatch', requests: [] as Array<{ scenarios: unknown[] }> };
   let previous: string | undefined;
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
     const input = JSON.parse(Buffer.concat(chunks).toString());
+    control.requests.push(input);
     const waiting = pause; pause = undefined;
     if (waiting) await waiting();
     if (control.mode === 'unavailable') { res.writeHead(503).end(); return; }
@@ -34,7 +35,7 @@ export function useViewValidator(env: Env) {
     previous = process.env.VIEW_VALIDATOR_URL;
     process.env.VIEW_VALIDATOR_URL = url;
   });
-  beforeEach(() => { control.mode = 'pass'; });
+  beforeEach(() => { control.mode = 'pass'; control.requests = []; });
   afterAll(async () => {
     if (previous === undefined) delete process.env.VIEW_VALIDATOR_URL;
     else process.env.VIEW_VALIDATOR_URL = previous;

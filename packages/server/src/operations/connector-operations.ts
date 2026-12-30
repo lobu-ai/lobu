@@ -6,7 +6,7 @@ import { fetchPublicUrl } from "@lobu/connector-worker/egress";
 import { discoverTools } from "../mcp-proxy/client";
 import { normalizeMcpProxyConfig } from "../mcp-proxy/config";
 import type { DiscoveredTool } from "../mcp-proxy/types";
-import { errorMessage } from "../utils/errors";
+import { errorMessage, ToolUserError } from "../utils/errors";
 import {
 	pinnedDeviceConnectorContractSql,
 	selectedConnectorVersionArtifactSql,
@@ -298,6 +298,13 @@ async function fetchOpenApiSpec(
 			expiresAt: Date.now() + OPENAPI_CACHE_TTL_MS,
 		});
 		return spec;
+	} catch (error) {
+		if (!cached) throw error;
+		logger.warn(
+			{ specUrl, error: errorMessage(error) },
+			"OpenAPI spec refresh failed; using the last loaded copy",
+		);
+		return cached.spec;
 	} finally {
 		clearTimeout(timeout);
 	}
@@ -566,6 +573,7 @@ async function buildConnectorOperations(
 	options: {
 		connectionIds: Array<number | undefined>;
 		tolerateMcpFailure?: boolean;
+		onOpenApiFailure?: () => void;
 	},
 ): Promise<OperationDescriptor[]> {
 	const mcpOperations = Promise.all(options.connectionIds.map(async (connectionId) => {
@@ -595,7 +603,14 @@ async function buildConnectorOperations(
 			connector.key,
 			connector.name,
 			connector.openapi_config,
-		).catch(() => []),
+		).catch((error) => {
+			logger.warn(
+				{ connectorKey: connector.key, error: errorMessage(error) },
+				"Skipping generated operations: the OpenAPI spec could not be loaded",
+			);
+			options.onOpenApiFailure?.();
+			return [];
+		}),
 	]);
 	return dedupeOperations([...localActions, ...mcpTools, ...openApiOps]);
 }
@@ -939,6 +954,7 @@ export async function getOperationForConnection(
 } | null> {
 	const row = await readConnectionConnectorRow(organizationId, connectionId, sql);
 	if (!row) return null;
+	let openApiFailed = false;
 	const operations = await buildConnectorOperations(
 		{
 			key: row.connector_key,
@@ -950,11 +966,19 @@ export async function getOperationForConnection(
 			browser: row.browser,
 		},
 		organizationId,
-		{ connectionIds: [connectionId] },
+		{ connectionIds: [connectionId], onOpenApiFailure: () => { openApiFailed = true; } },
 	);
 	const operation = operations.find(
 		(entry) => entry.operation_key === operationKey,
 	);
+	if (!operation && openApiFailed) {
+		// Null means "no such operation", which cancels held runs for good.
+		throw new ToolUserError(
+			`The API description of '${row.name}' could not be loaded, so operation '${operationKey}' is unavailable right now. Retry shortly.`,
+			503,
+			"UPSTREAM_UNAVAILABLE",
+		);
+	}
 	if (!operation) return null;
 	return {
 		connection: {

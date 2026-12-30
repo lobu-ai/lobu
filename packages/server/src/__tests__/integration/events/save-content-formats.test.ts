@@ -2,7 +2,6 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { getContent } from '../../../tools/get_content';
 import { saveContent } from '../../../tools/save_content';
 import type { ToolContext } from '../../../tools/registry';
-import { getConfiguredEmbeddingModel } from '../../../utils/embeddings';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -10,7 +9,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('saveContent supported event formats', () => {
@@ -22,7 +20,6 @@ describe('saveContent supported event formats', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Synthetic content formats' });
     user = await createTestUser({ email: 'content-formats@example.com' });
@@ -290,12 +287,12 @@ describe('saveContent supported event formats', () => {
       expect(result.searchable).toBe(false);
     });
 
-    it('withholds the payload echo for a headless save; the readiness probe flips once an embedding exists', async () => {
+    it('withholds the payload echo for a headless save', async () => {
       const result = await saveContent(
         {
-          content: 'A memory that will be marked as embedded.',
+          content: 'A memory saved by a script.',
           semantic_type: 'note',
-          title: 'to-be-indexed note',
+          title: 'headless note',
           metadata: {},
         } as never,
         {} as never,
@@ -304,25 +301,6 @@ describe('saveContent supported event formats', () => {
       expect(result.indexing_status).toBe('pending');
       // A headless nested SDK save mounts no card, so the payload echo is withheld.
       expect(result.payload_type).toBeUndefined();
-
-      // Simulate the backfill writing the chunk-0 embedding under the configured
-      // model; assert the exact predicate the handler uses now reports embedded.
-      const sql = getTestDb();
-      const model = getConfiguredEmbeddingModel();
-      const zeroVec = `[${Array.from({ length: 768 }, () => 0).join(',')}]`;
-      await sql`
-        INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
-        VALUES (${result.id}, 0, ${zeroVec}::vector, ${model})
-      `;
-      const [probe] = await sql`
-        SELECT NOT EXISTS (
-          SELECT 1 FROM event_embeddings emb
-          WHERE emb.event_id = ${result.id}
-            AND emb.embedding_model = ${model}
-            AND emb.chunk_index = 0
-        ) AS needs_embedding
-      `;
-      expect(probe.needs_embedding).toBe(false);
     });
 
     it('reports not_applicable, never pending, for a save with no text to index', async () => {

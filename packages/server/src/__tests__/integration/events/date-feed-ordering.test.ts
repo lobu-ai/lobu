@@ -36,7 +36,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const HOUR = 60 * 60 * 1000;
@@ -91,7 +90,6 @@ describe('getContent > chronological feed ordering (NULL + future occurred_at)',
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Date Feed Ordering Org' });
     user = await createTestUser({ email: 'date-feed-order@example.com' });
@@ -469,7 +467,6 @@ describe('getContent > sort_by=created lists by stored time', () => {
 
   beforeAll(async () => {
     await initWorkspaceProvider();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Stored Order Org' });
     user = await createTestUser({ email: 'stored-order@example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');

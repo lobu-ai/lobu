@@ -50,6 +50,8 @@ const pinnedManifestHashes: Record<string, string> = {
     "6b099c370806197f55f1c69776b3e2fff84f6522e4172aa1cd0445911e46e2df",
   "os.shell@0.3.1":
     "d29e78b873f4b1b1b512b38dd4ead5a9eb0c2a69d06cb6de154884409da8c195",
+  "sqlite.file@1.0.0":
+    "4680f7e2ee387f20e98cc63fe007c1602fa1f6ef0fbb6b5b83558be88fe23b40",
 };
 
 function expectPinnedIdentity(
@@ -83,6 +85,7 @@ describe("Mac device connector registry", () => {
       "apple.reminders",
       "apple.screen_time",
       "os.shell",
+      "sqlite.file",
     ]);
   });
 

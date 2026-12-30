@@ -162,7 +162,7 @@ describe("conversations-store read helpers", () => {
 			{
 				conversationId,
 				messageId,
-				processedMessageIds: [messageId],
+				processedMessageIds: [],
 				finalText: "done",
 			},
 			"completed",

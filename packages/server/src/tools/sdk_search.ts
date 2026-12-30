@@ -153,42 +153,32 @@ export const SdkSearchResultSchema = Type.Object({
 
 export type SdkSearchResult = Static<typeof SdkSearchResultSchema>;
 
-async function agentConfigBlanketDenied(
-	ctx: AccountToolContext,
-	action: WriteAction
-): Promise<boolean> {
-	if (!ctx.organizationId || (!ctx.agentId && !ctx.actingAutomationId)) {
-		return false;
-	}
+/** Paths hidden for this agent principal by agent_config blanket policy. */
+async function deniedAgentsSdkPaths(ctx: AccountToolContext): Promise<Set<string>> {
+	const denied = new Set<string>();
+	if (!ctx.organizationId || (!ctx.agentId && !ctx.actingAutomationId)) return denied;
 	const actor = await resolveActingPrincipal(getDb(), {
 		organizationId: ctx.organizationId,
 		userId: ctx.userId,
 		agentId: ctx.agentId,
 		sessionAutomationId: ctx.actingAutomationId ?? null,
 	});
-	if (actor.kind === "user") return false;
-	const effect = await resolveWriteEffect({
-		organizationId: ctx.organizationId,
-		resourceClass: "agent_config",
-		principalKind: actor.kind,
-		principalId: actor.id,
-		ownerAgentId: actor.ownerAgentId,
-		ownerResolved: actor.ownerResolved,
-		action,
-		targetAgentId: null,
-	});
-	return effect === "deny";
-}
-
-/** Paths hidden for this agent principal by agent_config blanket policy. */
-async function deniedAgentsSdkPaths(ctx: AccountToolContext): Promise<Set<string>> {
-	const denied = new Set<string>();
-	if (!ctx.agentId && !ctx.actingAutomationId) return denied;
+	if (actor.kind === "user") return denied;
 
 	const actions: WriteAction[] = ["read", "create", "update", "delete"];
 	const denyByAction = new Map<WriteAction, boolean>();
 	for (const action of actions) {
-		denyByAction.set(action, await agentConfigBlanketDenied(ctx, action));
+		const effect = await resolveWriteEffect({
+			organizationId: ctx.organizationId,
+			resourceClass: "agent_config",
+			principalKind: actor.kind,
+			principalId: actor.id,
+			ownerAgentId: actor.ownerAgentId,
+			ownerResolved: actor.ownerResolved,
+			action,
+			targetAgentId: null,
+		});
+		denyByAction.set(action, effect === "deny");
 	}
 	const allDenied = actions.every((a) => denyByAction.get(a));
 
@@ -202,16 +192,16 @@ async function deniedAgentsSdkPaths(ctx: AccountToolContext): Promise<Set<string
 	return denied;
 }
 
-async function catalogForCaller(
+function catalogForCaller(
 	ctx: AccountToolContext,
-	mode: SdkDiscoveryMode
-): Promise<Array<[string, MethodMetadata]>> {
+	mode: SdkDiscoveryMode,
+	policyDenied: Set<string>
+): Array<[string, MethodMetadata]> {
 	const callerMax = resolveSdkMaxAccessLevel(
 		ctx.memberRole,
 		ctx.scopes,
 		ctx.allowCrossOrg,
 	);
-	const policyDenied = await deniedAgentsSdkPaths(ctx);
 	return Object.entries(SDK_DISCOVERY_METADATA).filter(([path, meta]) => {
 		if (!sdkMethodVisible(meta.access, callerMax, mode)) return false;
 		if (policyDenied.has(path)) return false;
@@ -423,8 +413,8 @@ async function sdkMethodSearch(
 		.filter(Boolean);
 	const lower = normalizeQueryTerm(lookup);
 	const mode: SdkDiscoveryMode = args.mode ?? "full";
-	const catalog = await catalogForCaller(ctx, mode);
 	const policyDenied = await deniedAgentsSdkPaths(ctx);
+	const catalog = catalogForCaller(ctx, mode, policyDenied);
 	const callerMax = resolveSdkMaxAccessLevel(
 		ctx.memberRole,
 		ctx.scopes,

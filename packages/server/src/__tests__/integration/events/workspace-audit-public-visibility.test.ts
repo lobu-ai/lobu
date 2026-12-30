@@ -22,7 +22,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('workspace-identity audit events > public-read exclusion', () => {
@@ -182,7 +181,6 @@ describe('workspace-identity audit events > public-read exclusion', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Workspace Audit Visibility Org' });
     alice = await createTestUser({ email: 'alice-workspace-audit@example.com' });

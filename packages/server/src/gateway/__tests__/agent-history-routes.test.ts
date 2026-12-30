@@ -262,7 +262,7 @@ describe("agent history routes", () => {
 		});
 
 		// A pending builder approval, stamped with the conversationId the way the
-		// internal interactions route does, so the history endpoint replays it —
+		// writer of a held change does, so the history endpoint replays it —
 		// the transcript itself carries no interaction parts.
 		const runId = await insertRun({
 			organizationId: ORG_ID,
@@ -344,8 +344,8 @@ describe("agent history routes", () => {
 			threadId,
 		});
 
-		// An agent proposed changing a human-owned field; the worker stamped the
-		// conversationId (via /internal/interactions/create) so it replays. The
+		// An agent proposed changing a human-owned field; holding the change stamped
+		// the conversationId so it replays. The
 		// entity_field_change card routes on `fields`, not `proposal`.
 		const runId = await insertRun({
 			organizationId: ORG_ID,
@@ -683,6 +683,15 @@ describe("agent history routes", () => {
 			`/api/v1/agents/agent-1/history/conversations/${encodeURIComponent(conversationId)}/messages`,
 		);
 		expect(ownerRead.status).toBe(200);
+		const messages = (await ownerRead.json()).messages;
+		expect(messages.length).toBeGreaterThan(0);
+		for (const limit of ["abc", "-1", "0"]) {
+			const read = await requestAs(
+				USER_ID,
+				`/api/v1/agents/agent-1/history/conversations/${encodeURIComponent(conversationId)}/messages?limit=${limit}`,
+			);
+			expect((await read.json()).messages).toEqual(messages);
+		}
 
 		const memberRead = await requestAs(
 			member.id,

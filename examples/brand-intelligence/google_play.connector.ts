@@ -23,11 +23,7 @@ const BASE_URL = "https://play.google.com";
 
 const http = createHttpClient({ errorPrefix: "Google Play" });
 
-const SORT = {
-  HELPFULNESS: 1,
-  NEWEST: 2,
-  RATING: 3,
-} as const;
+const SORT_NEWEST = 2;
 
 /**
  * Build the URL-encoded `f.req` form body for the batchexecute reviews RPC.
@@ -183,7 +179,6 @@ async function fetchReviewsPage(
 
 interface GooglePlayCheckpoint {
   last_timestamp?: string;
-  pagination_token?: string;
 }
 
 export default class GooglePlayConnector extends ConnectorRuntime {
@@ -191,7 +186,7 @@ export default class GooglePlayConnector extends ConnectorRuntime {
     key: "google_play",
     name: "Google Play Store",
     description: "Fetches app reviews from the Google Play Store.",
-    version: "1.1.0",
+    version: "1.1.1",
     faviconDomain: "play.google.com",
     authSchema: {
       methods: [{ type: "none" }],
@@ -259,54 +254,45 @@ export default class GooglePlayConnector extends ConnectorRuntime {
     const lang = (ctx.config.lang as string) || "en";
     const checkpoint = (ctx.checkpoint ?? {}) as GooglePlayCheckpoint;
 
+    // Bounds the first sync only: a later one pages until it meets the reviews
+    // it already has, so a burst is never cut short.
     const MAX_REVIEWS = 500;
     const allReviews: RawReview[] = [];
-    let nextToken: string | null = checkpoint.pagination_token ?? null;
     const lastTimestamp = checkpoint.last_timestamp
       ? new Date(checkpoint.last_timestamp).getTime()
       : null;
-    let hitCheckpoint = false;
 
-    // Tracks the token returned by the most recent fetch; `nextToken` (used for
-    // the persisted checkpoint) only advances after a fully-consumed page.
-    let lastFetchedToken: string | null = null;
-
+    // Newest first, always from the top: the loop below stops at the first
+    // review the last sync already covered.
     const pages = paginateByCursor<RawReview, string>(
       async (cursor) => {
         const page = await fetchReviewsPage(
           app_id,
-          SORT.HELPFULNESS,
+          SORT_NEWEST,
           lang,
           country,
           cursor
         );
-        lastFetchedToken = page.nextToken;
         return { items: page.reviews, nextCursor: page.nextToken };
       },
       // Rate-limit delay between pagination requests
-      { initialCursor: nextToken, delayMs: 1000 }
+      { delayMs: 1000 }
     );
 
     for await (const reviews of pages) {
       if (reviews.length === 0) break;
 
-      if (lastTimestamp) {
-        for (const review of reviews) {
-          const reviewTime = review.date ? new Date(review.date).getTime() : 0;
-          if (reviewTime > lastTimestamp) {
-            allReviews.push(review);
-          } else {
-            hitCheckpoint = true;
-            break;
-          }
-        }
-        if (hitCheckpoint) break;
-      } else {
+      if (lastTimestamp === null) {
         allReviews.push(...reviews);
+        if (allReviews.length >= MAX_REVIEWS) break;
+        continue;
       }
-
-      nextToken = lastFetchedToken;
-      if (allReviews.length >= MAX_REVIEWS) break;
+      const known = reviews.findIndex(
+        (review) =>
+          (review.date ? new Date(review.date).getTime() : 0) <= lastTimestamp
+      );
+      allReviews.push(...(known < 0 ? reviews : reviews.slice(0, known)));
+      if (known >= 0) break;
     }
 
     // Transform to EventEnvelope format — skip reviews without text
@@ -342,16 +328,10 @@ export default class GooglePlayConnector extends ConnectorRuntime {
     // Sort by published date descending
     events.sort((a, b) => b.occurred_at.getTime() - a.occurred_at.getTime());
 
-    const newCheckpoint: GooglePlayCheckpoint =
-      events.length > 0
-        ? {
-            last_timestamp: events[0].occurred_at.toISOString(),
-            pagination_token: nextToken ?? undefined,
-          }
-        : {
-            last_timestamp: checkpoint.last_timestamp,
-            pagination_token: checkpoint.pagination_token,
-          };
+    const newCheckpoint: GooglePlayCheckpoint = {
+      last_timestamp:
+        events[0]?.occurred_at.toISOString() ?? checkpoint.last_timestamp,
+    };
 
     await ctx.commit(events, newCheckpoint as Record<string, unknown>);
     return {

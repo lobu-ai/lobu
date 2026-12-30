@@ -436,6 +436,22 @@ describe("agent list wire keys", () => {
     });
   });
 
+  test("GET / counts only this workspace's users of a shared agent id", async () => {
+    const { getDb } = await import("../../db/client.js");
+    const sql = getDb();
+    await sql`INSERT INTO organization (id, name, slug) VALUES ('org-other', 'org-other', 'org-other')`;
+    await sql`INSERT INTO agents (id, organization_id, name) VALUES (${AGENT}, 'org-other', 'Same id elsewhere')`;
+    await sql`
+      INSERT INTO agent_users (organization_id, agent_id, platform, user_id) VALUES
+        (${ORG}, ${AGENT}, 'slack', 'mine'),
+        ('org-other', ${AGENT}, 'telegram', 'theirs-1'),
+        ('org-other', ${AGENT}, 'telegram', 'theirs-2')
+    `;
+    const res = await (await importAgentRoutes()).request("/");
+    const body = (await res.json()) as { agents: Array<Record<string, unknown>> };
+    expect(body.agents.find((item) => item.agentId === AGENT)?.userCount).toBe(1);
+  });
+
   test("GET / names what the agent last did: a reply or a run it analyzed", async () => {
     const { getDb } = await import("../../db/client.js");
     const sql = getDb();

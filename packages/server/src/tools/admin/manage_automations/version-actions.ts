@@ -1,6 +1,6 @@
 /**
  * Version management action handlers for manage_automations:
- *   create_version, upgrade, get_versions, get_version_details
+ *   create_version, get_versions, get_version_details
  */
 
 import { assertAutomationModuleConfiguration } from '../../../automations/preparation';

@@ -17,16 +17,9 @@ import { REST_TOOL_GET_ROUTES } from "../../http/rest-tool-routes";
 import type { Env } from "../../index";
 import { initWorkspaceProvider } from "../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
-import { createTestOrganization } from "../setup/test-fixtures";
+import { createTestEnv, createTestOrganization } from "../setup/test-fixtures";
 
-const testEnv: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const testEnv = createTestEnv();
 
 /**
  * Mirrors production route registration: the declared proxies come from the
@@ -38,13 +31,11 @@ function buildApp(): Hono<{ Bindings: Env }> {
 	const reached = (c: { json: (v: unknown) => Response }) =>
 		c.json({ reachedHandler: true });
 
-	app.use("/*", async (_c, next) => next());
 	for (const route of REST_TOOL_GET_ROUTES) {
 		app.get(route.routePath, mcpAuth, reached);
 	}
 	app.get("/api/:orgSlug/agents", mcpAuth, reached);
 	app.post("/api/:orgSlug/:toolName", mcpAuth, reached);
-	app.get("*", (c) => c.json({ catchAll: true }, 404));
 	return app;
 }
 
@@ -152,10 +143,6 @@ describe("public-org REST transport parity", () => {
 		} finally {
 			await sql`UPDATE organization SET visibility = 'public' WHERE slug = ${publicSlug}`;
 		}
-	});
-
-	it("refuses an unmatched path on a public org (Hono's catch-all must not resolve)", async () => {
-		expect(await anonymousGet(`/api/${publicSlug}/not-a-route`)).toBe(404);
 	});
 
 	it("does not open non-GET methods on the declared paths", async () => {

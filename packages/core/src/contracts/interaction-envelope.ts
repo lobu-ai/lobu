@@ -3,7 +3,7 @@
  * (`tool_approval` transport via POST /internal/interactions/create).
  *
  * Why this exists: resourceKind / attribution were scattered string literals
- * across plugin-mcp, server tools, gateway routes, and the SPA. A one-sided
+ * across server tools, gateway routes, and the SPA. A one-sided
  * vocabulary change silently breaks card routing between those components.
  *
  * Contract:
@@ -22,7 +22,7 @@ import { type Static, Type } from "@sinclair/typebox";
 
 /**
  * Canonical resourceKind values on the tool_approval interaction envelope.
- * Produced by plugin-mcp (card post) and manage_automations (event metadata);
+ * Produced by manage_automations (event metadata);
  * consumed by the SPA to pick the right approval card renderer.
  */
 export const InteractionResourceKind = {
@@ -52,8 +52,8 @@ export function isInteractionResourceKind(
 
 /**
  * Who proposed a human-owned field change (entity_field_change cards).
- * manage_entity emits this as approval_attribution; plugin-mcp forwards it as
- * `attribution` on the interaction envelope; the SPA labels "An agent" vs
+ * manage_entity emits this as approval_attribution; `attribution` on the
+ * interaction envelope carries it and the SPA labels "An agent" vs
  * "An Automation".
  */
 export const ApprovalAttribution = {
@@ -79,8 +79,7 @@ export function isApprovalAttribution(
 }
 
 /**
- * Coerce a wire value to ApprovalAttribution. Unknown / missing → agent
- * (matches the historical plugin-mcp default when attribution was absent).
+ * Coerce a wire value to ApprovalAttribution. Unknown / missing → agent.
  */
 export function coerceApprovalAttribution(value: unknown): ApprovalAttribution {
   return isApprovalAttribution(value) ? value : ApprovalAttribution.Agent;

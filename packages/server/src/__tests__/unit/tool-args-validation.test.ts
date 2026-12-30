@@ -1,5 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { initTracing, shutdownTracing, SpanStatusCode } from "@lobu/core";
+import { initTracing, shutdownTracing, SpanStatusCode, ToolError } from "@lobu/core";
 import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
@@ -87,6 +87,30 @@ describe("executeTool input-schema validation", () => {
     }
     if (caught instanceof ToolUserError) {
       expect(caught.message).not.toMatch(/Invalid arguments/);
+    }
+  });
+});
+
+describe("executeTool auto-retry", () => {
+  const script = { script: "export default async () => 1" };
+  it.each([
+    ["a transient ToolError from query_sql", "query_sql", { sql: "SELECT 1" }, new ToolError("RATE_LIMITED"), 2],
+    ["a transient ToolUserError from query_sdk", "query_sdk", script, new ToolUserError("upstream", 503, "UPSTREAM_5XX"), 2],
+    // run_sdk may already have written: a retry could write twice.
+    ["a transient ToolError from run_sdk", "run_sdk", script, new ToolError("RATE_LIMITED"), 1],
+    ["a permanent ToolError from query_sql", "query_sql", { sql: "SELECT 1" }, new ToolError("AUTH_MISSING"), 1],
+    ["a codeless ToolUserError from query_sql", "query_sql", { sql: "SELECT 1" }, new ToolUserError("bad input"), 1],
+    ["a plain Error from query_sql", "query_sql", { sql: "SELECT 1" }, new Error("boom"), 1],
+  ])("%s", async (_case, name, args, error, calls) => {
+    const tool = getTool(name);
+    if (!tool) throw new Error(`${name} is not registered`);
+    const handler = spyOn(tool, "handler").mockRejectedValueOnce(error).mockResolvedValue({ ok: true });
+    try {
+      const outcome = await executeTool(name, args, {} as never, baseAuth).catch((err) => err);
+      expect(handler).toHaveBeenCalledTimes(calls);
+      expect(outcome).toEqual(calls === 2 ? { ok: true } : error);
+    } finally {
+      handler.mockRestore();
     }
   });
 });

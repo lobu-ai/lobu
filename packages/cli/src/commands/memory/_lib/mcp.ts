@@ -11,17 +11,6 @@ import {
 
 const JSON_MCP_ACCEPT = "application/json";
 
-function uniqueStrings(values: string[]): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const value of values) {
-    if (seen.has(value)) continue;
-    seen.add(value);
-    result.push(value);
-  }
-  return result;
-}
-
 function getMcpUrlCandidates(rawUrl: string): string[] {
   let parsed: URL;
   try {
@@ -42,7 +31,7 @@ function getMcpUrlCandidates(rawUrl: string): string[] {
     candidates.push(dockerHost.toString());
   }
 
-  return uniqueStrings(candidates);
+  return candidates;
 }
 
 function formatNetworkErrorMessage(
@@ -227,26 +216,21 @@ export async function mcpRpc(
 }
 
 /**
- * Shared REST-proxy call against `{tool API origin}/api/{orgSlug}/{path}`, reusing the
- * same auth resolution and localhost/docker-host fallback as `mcpRpc`. Returns
- * the raw handler result as parsed JSON (no MCP envelope). Throws `ApiError` on
+ * Call a Lobu memory tool over the REST proxy at
+ * `POST {tool API origin}/api/{orgSlug}/{toolName}`, reusing the same auth
+ * resolution and localhost/docker-host fallback as `mcpRpc`. Returns the raw
+ * handler result as parsed JSON (no MCP envelope). Throws `ApiError` on
  * non-2xx, surfacing the server's `{ error }` message when present.
- *
- * `restToolCall` is a thin POST wrapper used by the CLI call path.
  */
-async function restCall<T>(
+export async function restToolCall<T = unknown>(
   mcpUrl: string,
-  path: string,
-  opts: {
-    method: "GET" | "POST";
-    body?: Record<string, unknown>;
-    failureLabel: string;
-    noOrgMessage: (mcpUrl: string) => string;
-  },
+  toolName: string,
+  args: Record<string, unknown>,
   contextName?: string
 ): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
   const tokenResult = await getUsableToken(mcpUrl, contextName);
   if (tokenResult) {
     headers.Authorization = `Bearer ${tokenResult.token}`;
@@ -256,15 +240,17 @@ async function restCall<T>(
   // session's bound org so callers using a bare `/mcp` URL still resolve.
   const orgSlug = orgFromMcpUrl(mcpUrl) ?? tokenResult?.session.org ?? null;
   if (!orgSlug) {
-    throw new ApiError(opts.noOrgMessage(mcpUrl));
+    throw new ApiError(
+      `Cannot call ${toolName}: no org slug on MCP URL ${mcpUrl}. Use --org or run: lobu memory org set <org>`
+    );
   }
 
-  const endpoint = `${toolApiOriginForMcpUrl(mcpUrl)}/api/${orgSlug}/${path}`;
+  const endpoint = `${toolApiOriginForMcpUrl(mcpUrl)}/api/${orgSlug}/${toolName}`;
 
   const { response: res, usedUrl } = await fetchMcpWithFallback(endpoint, {
-    method: opts.method,
+    method: "POST",
     headers,
-    ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    body: JSON.stringify(args),
   });
 
   const raw = await res.text();
@@ -289,33 +275,10 @@ async function restCall<T>(
         ? `${authContext}. Try --context <name> or run \`lobu context use <name>\`.`
         : authContext;
     throw new ApiError(
-      `${opts.failureLabel} failed via ${usedUrl}: ${message}${hint}`,
+      `${toolName} failed via ${usedUrl}: ${message}${hint}`,
       res.status
     );
   }
 
   return (raw.length > 0 ? JSON.parse(raw) : {}) as T;
-}
-
-/**
- * Call a Lobu memory tool over the REST proxy at `POST /api/{orgSlug}/{toolName}`.
- */
-export function restToolCall<T = unknown>(
-  mcpUrl: string,
-  toolName: string,
-  args: Record<string, unknown>,
-  contextName?: string
-): Promise<T> {
-  return restCall<T>(
-    mcpUrl,
-    toolName,
-    {
-      method: "POST",
-      body: args,
-      failureLabel: toolName,
-      noOrgMessage: (url) =>
-        `Cannot call ${toolName}: no org slug on MCP URL ${url}. Use --org or run: lobu memory org set <org>`,
-    },
-    contextName
-  );
 }

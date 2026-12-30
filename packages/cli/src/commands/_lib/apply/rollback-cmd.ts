@@ -253,7 +253,11 @@ export async function rollbackCommand(opts: RollbackOptions): Promise<void> {
     new Map(remote.connections.map((c) => [c.slug, c.id])),
     false
   );
-  const plan = computeDiff(sanitized.state, remote, {});
+  // Scopes the diff to this org's own types: the list endpoints also return
+  // other orgs' public types, which may share a slug.
+  const orgs = await client.listOrgs().catch(() => null);
+  const orgId = orgs?.find((o) => o.slug === orgSlug)?.id;
+  const plan = computeDiff(sanitized.state, remote, orgId ? { orgId } : {});
 
   // ── Preview ───────────────────────────────────────────────────────────────
   if (repoints.length > 0) {
@@ -345,14 +349,12 @@ export async function rollbackCommand(opts: RollbackOptions): Promise<void> {
     // ownership for the next `lobu apply --resume`.
     // Re-fetch remote after successful mutation so newly allocated incarnation
     // ids enter `owned` (pre-rollback remote lacks creates/recreates).
-    const orgs = await client.listOrgs().catch(() => null);
-    const orgId = orgs?.find((o) => o.slug === orgSlug)?.id;
     let remoteForBaseline = remote;
     if (!rollbackErr) {
       try {
         remoteForBaseline = await fetchRemoteSnapshot(
           client,
-          sanitized.state,
+          targetState,
           undefined,
           false
         );
@@ -364,7 +366,8 @@ export async function rollbackCommand(opts: RollbackOptions): Promise<void> {
       sanitized.state,
       remoteForBaseline,
       orgId,
-      false
+      false,
+      Object.keys(connectorPins)
     );
     await client.postDeploymentSummary({
       apply_id: newApplyId,

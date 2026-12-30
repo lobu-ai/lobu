@@ -327,6 +327,16 @@ describe('managed-auth onboarding', () => {
       WHERE "organizationId" = ${managed.id} AND "userId" = ${user.id}
     `;
     expect(memberships).toHaveLength(0);
+    // Only the caller's private consent grant lives in the lender: no feeds.
+    const [grant] = await sql`
+      SELECT created_by, visibility, config FROM connections WHERE id = ${first.connection_id}
+    `;
+    expect(grant).toMatchObject({
+      created_by: user.id,
+      visibility: 'private',
+      config: { consent_only: true },
+    });
+    expect(await sql`SELECT 1 FROM feeds WHERE connection_id = ${first.connection_id}`).toHaveLength(0);
     const organizations = await client.organizations.list();
     expect(organizations.find((organization) => organization.slug === managed.slug)).toMatchObject({
       is_member: false,
@@ -663,49 +673,6 @@ describe('managed-auth onboarding', () => {
       connection_id: expect.any(Number),
       status: 'pending_auth',
     });
-  });
-
-  it('creates only the caller-owned consent grant and no cloud feeds', async () => {
-    const home = await createTestOrganization({ name: 'Fresh User Home' });
-    const user = await createTestUser({ email: 'fresh-user@example.com' });
-    await addUserToOrganization(user.id, home.id, 'owner');
-    const managed = await seedManagedGoogleOrg();
-
-    const homeClient = await TestApiClient.for({
-      organizationId: home.id,
-      userId: user.id,
-      memberRole: 'owner',
-      scopedToOrg: false,
-    });
-    const result = (await homeClient.connections.connectManaged({
-      managed_by_org: managed.slug,
-      connector_key: 'google.gmail',
-    })) as { connection_id?: number; status?: string };
-
-    expect(result).toMatchObject({
-      connection_id: expect.any(Number),
-      status: 'pending_auth',
-    });
-
-    const sql = getTestDb();
-    const rows = (await sql`
-      SELECT created_by, visibility, config
-      FROM connections
-      WHERE id = ${result.connection_id}
-      LIMIT 1
-    `) as unknown as Array<{
-      created_by: string;
-      visibility: string;
-      config: Record<string, unknown> | null;
-    }>;
-    expect(rows[0]).toMatchObject({
-      created_by: user.id,
-      visibility: 'private',
-      config: { consent_only: true },
-    });
-
-    const feeds = await sql`SELECT 1 FROM feeds WHERE connection_id = ${result.connection_id}`;
-    expect(feeds).toHaveLength(0);
   });
 
   it('rejects a connector that the lender does not actively offer', async () => {

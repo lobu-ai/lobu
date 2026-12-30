@@ -7,30 +7,10 @@
  */
 
 import { beforeEach, describe, expect, it } from 'vitest';
-import { generateSecureToken, hashToken } from '../../auth/oauth/utils';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
+import { createWorkerBoundPat } from '../setup/test-fixtures';
 import { post } from '../setup/test-helpers';
 import { TestWorkspace } from '../setup/test-mcp-client';
-
-async function createWorkerBoundPat(
-  userId: string,
-  organizationId: string,
-  workerId: string
-): Promise<{ token: string }> {
-  const sql = getTestDb();
-  const token = `owl_pat_${generateSecureToken(24)}`;
-  await sql`
-    INSERT INTO personal_access_tokens (
-      token_hash, token_prefix, user_id, organization_id, name, scope, worker_id,
-      created_at, updated_at
-    ) VALUES (
-      ${hashToken(token)}, ${token.substring(0, 12)}, ${userId}, ${organizationId},
-      ${`Test worker PAT (${workerId})`}, 'device_worker:run', ${workerId},
-      NOW(), NOW()
-    )
-  `;
-  return { token };
-}
 
 describe('device_workers.label vs poll registration', () => {
   beforeEach(async () => {

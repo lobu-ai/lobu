@@ -33,7 +33,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 interface PlanNode {
@@ -96,7 +95,6 @@ function gatedQuery(userId: string, select: string): { query: string; params: un
 describe('resource visibility gate', () => {
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     await initWorkspaceProvider();
     const sql = getTestDb();
     const org = await createTestOrganization({ name: 'Gate plan shape' });

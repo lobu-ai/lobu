@@ -98,6 +98,35 @@ describe('entity metadata validation > automation provenance keys', () => {
     expect(err?.message).toContain("unknown property 'bogus_field'");
   });
 
+  it('keeps validating a schema that carries an $id, including after an edit', async () => {
+    const schema = (field: string) => ({
+      $id: 'https://example.test/identified.schema.json',
+      type: 'object',
+      additionalProperties: false,
+      properties: { [field]: { type: 'number' } },
+    });
+    const create = (metadata: Record<string, unknown>) =>
+      owner.entities.create({
+        entity_type: 'identified',
+        name: `Identified ${JSON.stringify(metadata)}`,
+        metadata,
+      });
+    await owner.entity_schema.createType({
+      slug: 'identified',
+      name: 'Identified',
+      metadata_schema: schema('before'),
+    } as never);
+    await create({ before: 1 });
+    await create({ before: 2 });
+
+    await owner.entity_schema.updateType({
+      slug: 'identified',
+      metadata_schema: schema('after'),
+    } as never);
+    await create({ after: 3 });
+    await expect(create({ before: 4 })).rejects.toThrow(/additional|unknown|before/i);
+  });
+
   it('validates a partial patch against the merged entity metadata', async () => {
     const created = (await owner.entities.create({
       entity_type: 'strict-task',

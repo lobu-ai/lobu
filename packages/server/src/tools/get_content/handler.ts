@@ -16,7 +16,7 @@ import {
   workspaceScopeDenialMessage,
 } from '../../tools/access-control';
 import { withAccessRemedy } from '../../tools/access-fix';
-import { createDbClientFromEnv, type DbClient, getDb, pgBigintArray } from '../../db/client';
+import { type DbClient, getDb, pgBigintArray } from '../../db/client';
 import { AUTOMATION_RUN_SOURCE } from '../../gateway/automation-run-session';
 import { ArtifactStore } from '../../gateway/files/artifact-store';
 import { parseAutomationRunConversationId } from '../../gateway/permissions/automation-run-intent';
@@ -271,7 +271,7 @@ async function getContentImpl(
   }
 
   // Dual client: PG for auth, PG for data
-  const pgSql = createDbClientFromEnv(env);
+  const pgSql = getDb();
   const sql = getDb();
   const baseUrl = getPublicWebUrl(ctx.requestUrl, ctx.baseUrl);
 

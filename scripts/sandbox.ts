@@ -203,8 +203,6 @@ function gitFiles(root: string): string[] {
  * a cleared /tmp, or FRESH=1 — means the full path.
  */
 interface SyncState {
-  lobuHead: string | null;
-  owlettoHead: string | null;
   lockHash: string | null;
   envHash?: string;
   pendingBoot?: boolean;
@@ -222,8 +220,6 @@ export function readSyncState(path: string): SyncState | null {
     if (typeof raw !== "object" || raw === null) return null;
     const files = raw.files;
     return {
-      lobuHead: typeof raw.lobuHead === "string" ? raw.lobuHead : null,
-      owlettoHead: typeof raw.owlettoHead === "string" ? raw.owlettoHead : null,
       lockHash: typeof raw.lockHash === "string" ? raw.lockHash : null,
       ...(typeof raw.envHash === "string" ? { envHash: raw.envHash } : {}),
       ...(raw.pendingBoot === true ? { pendingBoot: true } : {}),
@@ -244,14 +240,6 @@ export function readSyncState(path: string): SyncState | null {
 
 export function writeSyncState(path: string, state: SyncState): void {
   writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`);
-}
-
-function gitHead(cwd: string): string | null {
-  try {
-    return sh("git", ["rev-parse", "HEAD"], cwd).trim() || null;
-  } catch {
-    return null;
-  }
 }
 
 /** Git's -z format puts the destination first, then the rename/copy source. */
@@ -275,145 +263,6 @@ function statusNames(cwd: string): string[] {
   } catch {
     return [];
   }
-}
-
-function diffNames(cwd: string, oldHead: string | null): string[] | null {
-  if (!oldHead) return null;
-  try {
-    return sh(
-      "git",
-      [
-        "diff-tree",
-        "-r",
-        "--name-only",
-        "--no-commit-id",
-        "-z",
-        oldHead,
-        "HEAD",
-        "--",
-        ".",
-      ],
-      cwd
-    )
-      .split("\0")
-      .filter(Boolean);
-  } catch {
-    return null;
-  }
-}
-
-interface TreeChanges {
-  /** Syncable paths, prefixed for the remote tree (submodule filtered out). */
-  files: string[];
-  /** `.env` changed: never uploaded via the tree, but needs a reboot. */
-  envChanged: boolean;
-}
-
-/** Staged gitlink SHA for the submodule path, or null when absent. */
-export function parseLsFilesS(output: string): string | null {
-  const match = output.match(/^160000 ([0-9a-f]{40}) 0\t/m);
-  return match ? match[1] : null;
-}
-
-function subPointer(root: string): string | null {
-  try {
-    return parseLsFilesS(
-      sh("git", ["ls-files", "-s", "packages/owletto"], root)
-    );
-  } catch {
-    return null;
-  }
-}
-
-function isAncestor(cwd: string, maybeAncestor: string, head: string): boolean {
-  try {
-    return (
-      spawnSync("git", ["merge-base", "--is-ancestor", maybeAncestor, head], {
-        cwd,
-        encoding: "utf8",
-      }).status === 0
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function currentHeads(
-  root: string,
-  sub: string
-): { lobuHead: string | null; owlettoHead: string | null } {
-  return { lobuHead: gitHead(root), owlettoHead: gitHead(sub) };
-}
-
-/**
- * Changed paths since the recorded heads, prefixed for the remote tree
- * (`packages/owletto/...` for the submodule). Null when the range cannot be
- * computed — the caller takes the full path instead of guessing. Null too
- * when the parent index names submodule content the checkout does not
- * contain: the recorded range would otherwise miss it. A pointer merely
- * behind the checkout (unpushed work, an unbumped pointer) is fully covered
- * by old..HEAD and stays incremental.
- */
-export function changedSince(
-  root: string,
-  sub: string,
-  prev: { lobuHead: string | null; owlettoHead: string | null }
-): TreeChanges | null {
-  const pointer = subPointer(root);
-  const subHead = gitHead(sub);
-  // A pointer the checkout does not contain names content the recorded range
-  // would miss — but a pointer behind the checkout (unpushed submodule work,
-  // an unbumped pointer) is fully covered by old..HEAD. Only the former
-  // forces the full path.
-  if (
-    pointer &&
-    subHead &&
-    pointer !== subHead &&
-    !isAncestor(sub, pointer, subHead)
-  ) {
-    return null;
-  }
-  const parentDiff = diffNames(root, prev.lobuHead);
-  if (parentDiff === null) return null;
-  // A checkout without the submodule (minimal fixtures) has no range to
-  // compare and no status to read — both come back empty, never null.
-  const hasSubmodule = existsSync(join(sub, ".git"));
-  const subDiff = hasSubmodule ? diffNames(sub, prev.owlettoHead) : [];
-  if (subDiff === null) return null;
-  const parentStatus = statusNames(root);
-  const subStatus = statusNames(sub);
-  const envChanged =
-    parentDiff.includes(".env") ||
-    parentStatus.includes(".env") ||
-    subStatus.includes(".env");
-  const seen = new Set<string>();
-  const files: string[] = [];
-  const push = (path: string) => {
-    if (!seen.has(path)) {
-      seen.add(path);
-      files.push(path);
-    }
-  };
-  for (const path of [...parentDiff, ...parentStatus]) {
-    if (
-      path === "packages/owletto" ||
-      path.startsWith("packages/owletto/") ||
-      path === ".gitmodules" ||
-      path === ".env" ||
-      path === ".env.local" ||
-      isAppleDouble(path)
-    ) {
-      continue;
-    }
-    push(path);
-  }
-  for (const path of [...subDiff, ...subStatus]) {
-    if (path === ".env" || path === ".env.local" || isAppleDouble(path)) {
-      continue;
-    }
-    push(`packages/owletto/${path}`);
-  }
-  return { files, envChanged };
 }
 
 type SyncScope = "none" | "frontend" | "full";
@@ -989,13 +838,11 @@ function warnDirty(root: string, sub: string): void {
 export function fullSyncReason(
   state: SyncState | null,
   prevManifest: string[] | null,
-  fresh: boolean,
-  changes: TreeChanges | null
+  fresh: boolean
 ): string | null {
   if (fresh) return "FRESH=1 requested";
   if (state === null) return "no prior sync state";
   if (prevManifest === null) return "no remote manifest";
-  if (changes === null) return "change range uncomputable";
   if (!state.files || Object.keys(state.files).length === 0) {
     return "no file map yet";
   }
@@ -1013,27 +860,24 @@ export function fullSyncReason(
 export async function applyTreeSync(
   sandbox: Sandbox,
   root: string,
-  sub: string,
   state: SyncState | null,
   prevManifest: string[] | null
 ): Promise<{
   scope: SyncScope;
   next: SyncState;
 }> {
-  const heads = currentHeads(root, sub);
   const lockHash = hashEntries(lockfileEntries(root));
   const env = sanitizedEnv(root);
   const envHash = hashEntries(env === null ? [] : [[".env", env]]);
   const nextFiles = hashTreeFiles(root);
   const fresh = process.env.FRESH === "1";
-  const changes = !fresh && state ? changedSince(root, sub, state) : null;
-  const fullReason = fullSyncReason(state, prevManifest, fresh, changes);
-  if (fullReason !== null || changes === null || prevManifest === null) {
+  const fullReason = fullSyncReason(state, prevManifest, fresh);
+  if (fullReason !== null || prevManifest === null) {
     if (fullReason !== null) console.log(`>> ${fullReason} — full sync`);
     await syncTree(sandbox, root);
     return {
       scope: "full" as const,
-      next: { ...heads, lockHash, envHash, files: nextFiles },
+      next: { lockHash, envHash, files: nextFiles },
     };
   }
   const full = Object.keys(nextFiles);
@@ -1067,7 +911,7 @@ export async function applyTreeSync(
       rmSync(stage, { recursive: true, force: true });
     }
   }
-  return { scope, next: { ...heads, lockHash, envHash, files: nextFiles } };
+  return { scope, next: { lockHash, envHash, files: nextFiles } };
 }
 
 /** Content hashes for every syncable path (full-truth file map). */
@@ -1089,24 +933,26 @@ export async function syncIncremental(
   root: string,
   name: string
 ): Promise<void> {
-  const sub = join(root, "packages/owletto");
-  warnDirty(root, sub);
-  const fresh = process.env.FRESH === "1";
-  const state = fresh ? null : readSyncState(syncStatePath(name));
+  // FRESH always reinstalls and reboots, which is exactly a fresh `up`.
+  if (process.env.FRESH === "1") return upIncremental(sandbox, root, name);
+  warnDirty(root, join(root, "packages/owletto"));
+  const state = readSyncState(syncStatePath(name));
   const prevManifest = await readRemoteManifest(sandbox);
   rmSync(syncStatePath(name), { force: true });
-  const applied = await applyTreeSync(sandbox, root, sub, state, prevManifest);
+  const applied = await applyTreeSync(sandbox, root, state, prevManifest);
   const link = await sandbox.getPreviewLink(APP_PORT);
   const url = String(link?.url ?? link);
-  if (!fresh && sandbox.public && (await previewHealthy(url))) {
-    writeSyncState(syncStatePath(name), {
-      ...applied.next,
-      lockHash: state?.lockHash ?? null,
-      pendingBoot: state?.pendingBoot || applied.scope === "full",
-    });
+  const healthy = sandbox.public && (await previewHealthy(url));
+  writeSyncState(syncStatePath(name), {
+    ...applied.next,
+    lockHash: state?.lockHash ?? null,
+    pendingBoot: !healthy || state?.pendingBoot || applied.scope === "full",
+  });
+  if (healthy) {
     return console.log(`synced ${name} (preview healthy, app left running)`);
   }
-  // Recovery must use the same install and private boot/seat checks as `up`.
+  // Recovery must use the same install and private boot/seat checks as `up`,
+  // which reads the state above and so does not upload the tree again.
   await upIncremental(sandbox, root, name);
 }
 
@@ -1811,8 +1657,7 @@ export async function upIncremental(
   root: string,
   name: string
 ): Promise<void> {
-  const sub = join(root, "packages/owletto");
-  warnDirty(root, sub);
+  warnDirty(root, join(root, "packages/owletto"));
   const fresh = process.env.FRESH === "1";
   const state = fresh ? null : readSyncState(syncStatePath(name));
 
@@ -1869,7 +1714,7 @@ export async function upIncremental(
 
   const prevManifest = await readRemoteManifest(sandbox);
   rmSync(syncStatePath(name), { force: true });
-  const applied = await applyTreeSync(sandbox, root, sub, state, prevManifest);
+  const applied = await applyTreeSync(sandbox, root, state, prevManifest);
   const scope = applied.scope;
   const lockChanged = (state?.lockHash ?? null) !== applied.next.lockHash;
 

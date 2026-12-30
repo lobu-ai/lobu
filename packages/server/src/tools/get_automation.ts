@@ -11,7 +11,7 @@ import { resolveAutomationExecutor } from './admin/manage_automations/executors'
  */
 
 import { type Static, Type } from '@sinclair/typebox';
-import { createDbClientFromEnv, type DbClient, getDb } from '../db/client';
+import { type DbClient, getDb } from '../db/client';
 import type { Env } from '../index';
 import type {
   AutomationTrigger,
@@ -303,10 +303,10 @@ export const getAutomation = withValidatedArgs(
 
 async function getAutomationImpl(
   args: GetAutomationArgs,
-  env: Env,
+  _env: Env,
   ctx: ToolContext
 ): Promise<GetAutomationResult> {
-  const pgSql = createDbClientFromEnv(env);
+  const pgSql = getDb();
   const sql = getDb();
   const baseUrl = getPublicWebUrl(ctx.requestUrl, ctx.baseUrl);
 

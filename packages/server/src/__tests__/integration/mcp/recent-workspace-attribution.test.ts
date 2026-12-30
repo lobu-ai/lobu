@@ -13,7 +13,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get } from '../../setup/test-helpers';
 
@@ -26,7 +25,6 @@ describe('Recent attributes account conversations to the workspaces they ran in'
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     first = await createTestOrganization({ slug: 'recent-attribution-first' });
     second = await createTestOrganization({ slug: 'recent-attribution-second' });
     const user = await createTestUser({ email: 'recent-attribution@example.test' });

@@ -14,7 +14,6 @@ import {
   buildGenericOAuthEntry,
   collectEnabledLoginProviderConfigs,
   type EnabledLoginProviderConfig,
-  getAuthConfig,
   getLoginProviderScopes,
   mergeLoginProviderConfigs,
 } from '../config';
@@ -256,18 +255,6 @@ describe('mergeLoginProviderConfigs', () => {
     const merged = mergeLoginProviderConfigs([baselineGoogle, baselineGithub], [orgGoogle]);
     // google is replaced by the org config; github (baseline) survives.
     expect(merged).toEqual([orgGoogle, baselineGithub]);
-  });
-});
-
-describe('getAuthConfig', () => {
-  it('should be an async function', () => {
-    const result = getAuthConfig({} as never);
-    result.catch(() => {});
-    expect(result).toBeInstanceOf(Promise);
-  });
-
-  it('should export getAuthConfig function', () => {
-    expect(typeof getAuthConfig).toBe('function');
   });
 });
 

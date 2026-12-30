@@ -68,7 +68,12 @@ describe("BedrockOpenAIService", () => {
           yield {
             type: "toolcall_start",
             contentIndex: 1,
-            toolCall: { id: "call_1", name: "lookup" },
+            partial: {
+              content: [
+                { type: "text", text: "hello" },
+                { type: "toolCall", id: "call_1", name: "lookup", arguments: {} },
+              ],
+            },
           };
           yield {
             type: "toolcall_delta",
@@ -115,7 +120,9 @@ describe("BedrockOpenAIService", () => {
     expect(response.status).toBe(200);
     const body = await response.text();
     expect(body).toContain('"content":"hello"');
-    expect(body).toContain('"tool_calls":[{"index":0,"id":"call_1"');
+    expect(body).toContain(
+      '"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup"'
+    );
     expect(body).toContain('"finish_reason":"tool_calls"');
     expect(body).toContain('"prompt_tokens":12');
     expect(body).toContain("[DONE]");

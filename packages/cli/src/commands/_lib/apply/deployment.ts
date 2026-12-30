@@ -26,7 +26,11 @@ import {
   effectiveEntityTypeAfterApply,
   effectiveRelationshipTypeAfterApply,
 } from "./diff.js";
-import { canonical } from "./shared.js";
+import {
+  canonical,
+  locallyDeclaredConnectorKeys,
+  referencedConnectorKeys,
+} from "./shared.js";
 
 export function mintApplyId(): string {
   return `apl_${randomUUID()}`;
@@ -92,6 +96,10 @@ export function redactDesiredState(
     })),
     connectors: {
       ...state.connectors,
+      // Absolute paths differ per checkout and name the author's directories.
+      definitions: state.connectors.definitions.map(
+        ({ sourcePath: _sourcePath, sourceRoot: _sourceRoot, ...def }) => def
+      ),
       authProfiles: state.connectors.authProfiles.map((profile) => ({
         ...(profile as unknown as Record<string, unknown>),
         credentials: REDACTED_SENTINEL,
@@ -271,12 +279,15 @@ export function toBaseline(
  * `owned` records the incarnation ids of definitions this config applied
  * (delete-eligible); creates with no known id are conservatively omitted
  * (they block as drift instead of auto-deleting — fail-closed).
+ * `installedConnectorKeys` adds the connectors this deployment installed: the
+ * server resolves a key that the source alone may not reveal.
  */
 export function buildAttributionAndOwned(
   state: DesiredState,
   remote: RemoteSnapshot,
   orgId?: string,
-  prune = false
+  prune = false,
+  installedConnectorKeys: string[] = []
 ): BaselineRecord {
   // The list endpoints also return PUBLIC definitions from OTHER orgs — a
   // foreign same-slug row must never populate the baseline (it would replace
@@ -341,11 +352,9 @@ export function buildAttributionAndOwned(
   // Connector definitions this config declared (or references through an
   // auth-profile/connection) and has installed — delete-eligible under prune.
   const appliedConnectorKeys = new Set<string>([
-    ...(state.connectors.definitions
-      .map((d) => d.key)
-      .filter(Boolean) as string[]),
-    ...state.connectors.authProfiles.map((p) => p.connector),
-    ...state.connectors.connections.map((c) => c.connector),
+    ...locallyDeclaredConnectorKeys(state),
+    ...referencedConnectorKeys(state.connectors),
+    ...installedConnectorKeys,
   ]);
   for (const def of remote.connectorDefinitions) {
     if (
@@ -398,7 +407,6 @@ export function buildDeploymentManifest(
         definitions: definitions.map(
           ({
             sourceCode: _sourceCode,
-            sourceRoot: _sourceRoot,
             compiledArtifact: _compiledArtifact,
             ...def
           }) => def

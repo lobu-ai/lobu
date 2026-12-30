@@ -147,13 +147,6 @@ const configSchema = {
       description:
         "Full G2 product review URL e.g. https://www.g2.com/products/confluence/reviews",
     },
-    lookback_days: {
-      type: "integer",
-      minimum: 1,
-      maximum: 730,
-      default: 365,
-      description: "Number of days to look back for reviews (default 365)",
-    },
   },
 };
 
@@ -223,7 +216,6 @@ export default class G2Connector extends ConnectorRuntime {
     const productKey = productMatch ? productMatch[1] : "unknown";
 
     const baseUrl = productUrl;
-    const reviewCardSelector = '[itemprop="review"]';
 
     const dispatcher = requireBrowser(ctx);
     const allEvents: EventEnvelope[] = [];

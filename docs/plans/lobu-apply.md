@@ -89,7 +89,6 @@ Scope:
     ADD COLUMN pre_approved_tools jsonb DEFAULT '[]'::jsonb,
     ADD COLUMN guardrails jsonb DEFAULT '[]'::jsonb;
   ```
-- Update `db/schema.sql` to match (this is the dump that mirrors migrations).
 - Update `rowToSettings` (3 lines), `saveSettings` (3 lines), `deleteSettings` (3 lines reset).
 - Add a round-trip unit test asserting all three fields survive save → load with both populated and empty values.
 - Cross-check field shapes against `packages/core/src/lobu-toml-schema.ts` (Zod schemas for `egress`, `tools.pre_approved`, `guardrails`) and the `AgentSettings` interface in `packages/core/src/agent-store.ts:32`. Shapes must match exactly.

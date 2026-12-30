@@ -24,7 +24,6 @@ import {
   createTestUser,
   denyAgentRecordRead,
   grantTestResource,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { testRequest } from '../../setup/test-helpers';
 
@@ -90,7 +89,6 @@ describe('event reads by id', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const sql = getTestDb();
 
     org = await createTestOrganization({ name: 'Reads By Id Org', visibility: 'public' });

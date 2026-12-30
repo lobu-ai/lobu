@@ -50,6 +50,7 @@ import {
 	createTestAgent,
 	createTestEntity,
 	createTestEvent,
+	arrivalsSettled,
 	seedOwnerContext,
 } from "../../setup/test-fixtures";
 
@@ -152,11 +153,13 @@ describe("An Automation's output is visible when written and still not its own i
 	const dispatch = async (
 		automationId: number,
 		args: Record<string, unknown> = {},
-	): Promise<AutomationContent> =>
-		(await handleAutomationMode({ automation_id: automationId, ...args }, ENV, sql, {
+	): Promise<AutomationContent> => {
+		await arrivalsSettled();
+		return (await handleAutomationMode({ automation_id: automationId, ...args }, ENV, sql, {
 			organizationId: orgId,
 			userId,
 		})) as unknown as AutomationContent;
+	};
 
 	/** Create the run that owns the dispatched period and read the run-bound token
 	 *  that may atomically claim it during completion. */

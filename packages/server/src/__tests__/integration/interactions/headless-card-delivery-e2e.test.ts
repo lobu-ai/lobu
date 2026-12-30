@@ -261,11 +261,9 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
 
   // An API client is told about an uploaded file only by this event; without it
   // the agent says "uploaded" and the client has no file and no link.
-  it.each(["upload", "upload-batch"].flatMap((path) =>
-    ["legacy", "owner", "steered"].map((input) => ({ path, input }))
-  ))("tells an API client about a file delivered through $path for the $input input", async ({ path, input }) => {
+  it.each(["legacy", "owner", "steered"])("tells an API client about a delivered file for the %s input", async (input) => {
     const conversationId = "agent_user_thread-3";
-    const organizationId = `test-org-file-${path}-${input}`;
+    const organizationId = `test-org-file-${input}`;
     const messageId = "message-file";
     const sql = getDb();
     let token: string;
@@ -320,8 +318,8 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
         "https://gateway.example.test"
       ));
       const form = new FormData();
-      form.set(path === "upload" ? "file" : "files", new File(["a,b\n"], "report.csv"));
-      const res = await app.request(`/internal/files/${path}`, {
+      form.set("file", new File(["a,b\n"], "report.csv"));
+      const res = await app.request("/internal/files/upload", {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, ...headers },
         body: form,
@@ -359,12 +357,11 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
   // The notice cannot leave the pod: Postgres refuses one this large, or the
   // pod never managed to LISTEN and so has no fan-out at all.
   it.each(["too-large", "no-fanout"].flatMap((cause) => [
-    { cause, path: "upload", client: "elsewhere", delivered: false },
-    { cause, path: "upload-batch", client: "elsewhere", delivered: false },
-    { cause, path: "upload", client: "here", delivered: true },
-    { cause, path: "upload", client: "headless", delivered: true },
-  ]))("reports $path delivered=$delivered on $cause when the client is $client", async ({ cause, path, client, delivered }) => {
-    const conversationId = `agent_user_unpublished-${cause}-${path}-${client}`;
+    { cause, client: "elsewhere", delivered: false },
+    { cause, client: "here", delivered: true },
+    { cause, client: "headless", delivered: true },
+  ]))("reports delivered=$delivered on $cause when the client is $client", async ({ cause, client, delivered }) => {
+    const conversationId = `agent_user_unpublished-${cause}-${client}`;
     const workerPod = new SseManager();
     const fanout = new SseFanout(workerPod);
     if (cause === "too-large") await fanout.start();
@@ -386,8 +383,8 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
         "https://gateway.example.test"
       ));
       const form = new FormData();
-      form.set(path === "upload" ? "file" : "files", new File(["a,b\n"], "report.csv"));
-      const res = await app.request(`/internal/files/${path}`, {
+      form.set("file", new File(["a,b\n"], "report.csv"));
+      const res = await app.request("/internal/files/upload", {
         method: "POST",
         headers: { authorization: `Bearer ${generateWorkerToken("user", conversationId, "deploy-1", {
           channelId: conversationId, agentId: "agent", organizationId: "org", platform: "api", messageId: "message-file",
@@ -396,7 +393,7 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
         body: form,
       });
       const body = await res.json().catch(() => ({})) as any;
-      const reported = path === "upload" ? res.ok && body.success === true : body.results[0].success;
+      const reported = res.ok && body.success === true;
       expect(reported).toBe(delivered);
       expect(events).toEqual(client === "here" ? ["file-uploaded"] : []);
     } finally {

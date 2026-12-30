@@ -1,13 +1,14 @@
 import { createGatewayClient } from "@lobu/plugin-toolkit";
 
 interface AudioProviderSuggestions {
-  providerIds: string[];
   providerDisplayList: string;
   available: boolean | null;
-  usedFallback: boolean;
 }
 
-const FALLBACK_PROVIDER_IDS = ["chatgpt"] as const;
+const UNKNOWN_SUGGESTIONS: AudioProviderSuggestions = {
+  providerDisplayList: "",
+  available: null,
+};
 
 const KNOWN_PROVIDER_LABELS: Record<string, string> = {
   chatgpt: "ChatGPT/OpenAI",
@@ -20,15 +21,6 @@ function normalizeProviderId(raw: unknown): string | null {
   return value ? value : null;
 }
 
-function prefillProviderIdsFromCapabilityProvider(
-  providerId: string
-): string[] {
-  if (providerId === "openai") {
-    return ["chatgpt", "openai"];
-  }
-  return [providerId];
-}
-
 function normalizeProviderName(providerId: string, rawName: unknown): string {
   if (typeof rawName === "string" && rawName.trim()) {
     return rawName.trim();
@@ -36,22 +28,11 @@ function normalizeProviderName(providerId: string, rawName: unknown): string {
   return KNOWN_PROVIDER_LABELS[providerId] || providerId;
 }
 
-function getFallbackSuggestions(
-  available: boolean | null
-): AudioProviderSuggestions {
-  return {
-    providerIds: [...FALLBACK_PROVIDER_IDS],
-    providerDisplayList: "",
-    available,
-    usedFallback: true,
-  };
-}
-
-export function normalizeAudioProviderSuggestions(
+function normalizeAudioProviderSuggestions(
   payload: unknown
 ): AudioProviderSuggestions {
   if (typeof payload !== "object" || payload === null) {
-    return getFallbackSuggestions(null);
+    return UNKNOWN_SUGGESTIONS;
   }
 
   const body = payload as {
@@ -60,16 +41,11 @@ export function normalizeAudioProviderSuggestions(
     providers?: unknown;
   };
 
-  const available = typeof body.available === "boolean" ? body.available : null;
-
-  const ids: string[] = [];
   const names: string[] = [];
-  const addEntry = (providerId: string, providerName: unknown) => {
-    const mappedIds = prefillProviderIdsFromCapabilityProvider(providerId);
-    for (const mappedId of mappedIds) {
-      if (!ids.includes(mappedId)) ids.push(mappedId);
-    }
-    const name = normalizeProviderName(providerId, providerName);
+  const addName = (rawId: unknown, rawName: unknown) => {
+    const providerId = normalizeProviderId(rawId);
+    if (!providerId) return;
+    const name = normalizeProviderName(providerId, rawName);
     if (!names.includes(name)) names.push(name);
   };
 
@@ -77,26 +53,14 @@ export function normalizeAudioProviderSuggestions(
     for (const provider of body.providers) {
       if (typeof provider !== "object" || provider === null) continue;
       const entry = provider as { provider?: unknown; name?: unknown };
-      const providerId = normalizeProviderId(entry.provider);
-      if (!providerId) continue;
-      addEntry(providerId, entry.name);
+      addName(entry.provider, entry.name);
     }
   }
-
-  const primaryProviderId = normalizeProviderId(body.provider);
-  if (primaryProviderId) {
-    addEntry(primaryProviderId, undefined);
-  }
-
-  if (ids.length === 0) {
-    return getFallbackSuggestions(available);
-  }
+  addName(body.provider, undefined);
 
   return {
-    providerIds: ids,
     providerDisplayList: names.join(", "),
-    available,
-    usedFallback: false,
+    available: typeof body.available === "boolean" ? body.available : null,
   };
 }
 
@@ -115,11 +79,11 @@ export async function fetchAudioProviderSuggestions(params: {
       timeoutMs: 15_000,
     });
     if (!response.ok) {
-      return getFallbackSuggestions(null);
+      return UNKNOWN_SUGGESTIONS;
     }
     const payload = (await response.json()) as unknown;
     return normalizeAudioProviderSuggestions(payload);
   } catch {
-    return getFallbackSuggestions(null);
+    return UNKNOWN_SUGGESTIONS;
   }
 }

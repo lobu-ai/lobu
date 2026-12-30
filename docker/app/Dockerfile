@@ -38,7 +38,6 @@ COPY packages/plugin-toolkit/package.json packages/plugin-toolkit/
 COPY packages/plugin-memory/package.json packages/plugin-memory/
 COPY packages/plugin-conversations/package.json packages/plugin-conversations/
 COPY packages/plugin-media/package.json packages/plugin-media/
-COPY packages/plugin-mcp/package.json packages/plugin-mcp/
 COPY packages/server/package.json packages/server/
 COPY packages/connector-sdk/package.json packages/connector-sdk/
 COPY packages/connectors/package.json packages/connectors/
@@ -89,7 +88,6 @@ COPY packages/plugin-toolkit/ packages/plugin-toolkit/
 COPY packages/plugin-memory/ packages/plugin-memory/
 COPY packages/plugin-conversations/ packages/plugin-conversations/
 COPY packages/plugin-media/ packages/plugin-media/
-COPY packages/plugin-mcp/ packages/plugin-mcp/
 COPY packages/connector-sdk/ packages/connector-sdk/
 COPY packages/connectors/ packages/connectors/
 COPY packages/embeddings/ packages/embeddings/
@@ -115,7 +113,6 @@ RUN cd packages/core && bunx tsc \
     && cd ../plugin-memory && bunx tsc \
     && cd ../plugin-conversations && bunx tsc \
     && cd ../plugin-media && bunx tsc \
-    && cd ../plugin-mcp && bunx tsc \
     && cd ../connector-sdk && bunx tsc \
     && cd ../embeddings && bunx tsc \
     `# @lobu/views ships real guest runtime to server-side compilation;` \
@@ -235,7 +232,6 @@ COPY --from=builder /app/packages/plugin-toolkit ./packages/plugin-toolkit
 COPY --from=builder /app/packages/plugin-memory ./packages/plugin-memory
 COPY --from=builder /app/packages/plugin-conversations ./packages/plugin-conversations
 COPY --from=builder /app/packages/plugin-media ./packages/plugin-media
-COPY --from=builder /app/packages/plugin-mcp ./packages/plugin-mcp
 COPY --from=builder /app/packages/connector-sdk ./packages/connector-sdk
 COPY --from=builder /app/packages/connectors ./packages/connectors
 COPY --from=builder /app/packages/embeddings ./packages/embeddings

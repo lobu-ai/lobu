@@ -13,6 +13,7 @@ import type { WorkerContext } from "./types.js";
 import { captureSideEffect } from "./capture-mode.js";
 import { sendOncePerTurnInput } from "./turn-write-once.js";
 import { routeFailure } from "../../../diagnostics.js";
+import { runInKnownOrg } from "../../../lobu/stores/org-context.js";
 
 const logger = createLogger("internal-image-routes");
 
@@ -64,12 +65,14 @@ export function createImageRoutes(
           format,
         });
 
-        const result = await imageGenerationService.generate(prompt, agentId, {
-          size,
-          quality,
-          background,
-          format,
-        });
+        const result = await runInKnownOrg(worker.organizationId, () =>
+          imageGenerationService.generate(prompt, agentId, {
+            size,
+            quality,
+            background,
+            format,
+          })
+        );
         if ("error" in result) {
           return c.json(
             {
@@ -110,7 +113,9 @@ export function createImageRoutes(
         return errorResponse(c, "Missing agentId in worker context", 400);
       }
 
-      const config = await imageGenerationService.getConfig(agentId);
+      const config = await runInKnownOrg(worker.organizationId, () =>
+        imageGenerationService.getConfig(agentId)
+      );
       if (!config) {
         return c.json({
           available: false,

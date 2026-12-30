@@ -149,10 +149,18 @@ describe("RunsQueue — caller options", () => {
     });
 
     // Wait for first attempt + retry to be scheduled.
-    await new Promise((r) => setTimeout(r, 600));
-    const rows = await sql<{ run_at: Date; attempts: number }>`
-      SELECT run_at, attempts FROM runs WHERE queue_name = 'test-retry-delay'
+    const readRows = () => sql<{ run_at: Date; attempts: number; status: string }>`
+      SELECT run_at, attempts, status FROM runs WHERE queue_name = 'test-retry-delay'
     `;
+    let rows = await readRows();
+    const deadline = Date.now() + 5000;
+    while (
+      !(rows[0]?.status === "pending" && rows[0].attempts >= 1) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 50));
+      rows = await readRows();
+    }
     // First attempt has run; row is back to pending with run_at ~2s in future.
     expect(rows.length).toBe(1);
     expect(rows[0]?.attempts ?? 0).toBeGreaterThanOrEqual(1);
@@ -338,7 +346,15 @@ describe("RunsQueue — attempt budget reaches the handler", () => {
 
     await exhausted;
     // Let runHandler finish marking the last attempt failed.
-    await new Promise((r) => setTimeout(r, 750));
+    const readRows = () => getDb()<{ status: string }>`
+      SELECT status FROM public.runs WHERE id = ${Number(runId)}
+    `;
+    let rows = await readRows();
+    const deadline = Date.now() + 5000;
+    while (rows[0]?.status !== "failed" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      rows = await readRows();
+    }
 
     expect(seen.length).toBeGreaterThanOrEqual(retryLimit);
     for (const s of seen) {
@@ -354,9 +370,6 @@ describe("RunsQueue — attempt budget reaches the handler", () => {
       expect(s.attempt! + 1).toBeLessThan(s.maxAttempts!);
     }
 
-    const rows = await getDb()<{ status: string }>`
-      SELECT status FROM public.runs WHERE id = ${Number(runId)}
-    `;
     expect(rows[0]?.status).toBe("failed");
   }, 30_000);
 });

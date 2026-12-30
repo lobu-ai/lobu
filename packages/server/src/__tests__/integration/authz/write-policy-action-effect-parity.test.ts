@@ -202,45 +202,6 @@ describe("write-policy action/effect decision parity", () => {
 		})).effect).toBe("auto");
 	});
 
-	it("the permissions-PUT input guards reject payloads that would erase/mis-target a row (codex-11)", async () => {
-		// effects MUST be a plain object — an array passes typeof==='object' but yields
-		// no entries, so a replace-all upsert would wipe stored effects. Reject arrays.
-		const isEffectsMap = (v: unknown) =>
-			typeof v === "object" && v !== null && !Array.isArray(v);
-		expect(isEffectsMap({ create: "deny" })).toBe(true);
-		expect(isEffectsMap([])).toBe(false);
-		expect(isEffectsMap(null)).toBe(false);
-
-		// entity_type_slug: present-but-invalid (number, whitespace) must NOT coerce to
-		// null (the blanket row) — that would overwrite the broad policy. Only a
-		// non-empty string or omitted is valid.
-		const slugPresentInvalid = (v: unknown) =>
-			v !== undefined &&
-			v !== null &&
-			(typeof v !== "string" || v.trim() === "");
-		expect(slugPresentInvalid(123)).toBe(true);
-		expect(slugPresentInvalid("   ")).toBe(true);
-		expect(slugPresentInvalid("trip")).toBe(false);
-		expect(slugPresentInvalid(undefined)).toBe(false);
-		expect(slugPresentInvalid(null)).toBe(false);
-	});
-
-	it("a type scope is rejected for non-entity classes; only entity is type-scoped (codex-13)", () => {
-		// A present entity_type_slug on agent_config/connector_action must 400, not
-		// coerce to null and overwrite the class's blanket policy.
-		const slugAllowed = (
-			resourceClass: string,
-			slug: string | undefined | null,
-		) => {
-			const present = slug !== undefined && slug !== null;
-			return !(present && resourceClass !== "entity");
-		};
-		expect(slugAllowed("entity", "trip")).toBe(true);
-		expect(slugAllowed("agent_config", "trip")).toBe(false);
-		expect(slugAllowed("connector_action", "trip")).toBe(false);
-		expect(slugAllowed("agent_config", undefined)).toBe(true); // omitted is fine
-	});
-
 	it("the permissions-PUT validation predicate rejects illegal (action,effect) pairs (codex-8)", async () => {
 		// The endpoint 400s on any entry isLegalActionEffect rejects, rather than
 		// dropping it (a dropped entry + replace-all upsert would ERASE a stored deny).

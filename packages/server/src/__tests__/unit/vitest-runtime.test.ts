@@ -23,13 +23,21 @@ describe("server Vitest runtime", () => {
     expect(() =>
       assertNodeVitestRuntime({ node: "26.7.0", bun: "1.3.5" })
     ).toThrow(
-      "@lobu/server Vitest must run under Node: integration files share one Postgres and require a single fork worker.\n" +
+      "@lobu/server Vitest must run under Node: integration files share a module graph and need its fork workers.\n" +
         "Use: cd packages/server && bun run test -- run <files>"
     );
   });
 
   test("accepts a simulated Node runtime", () => {
     expect(() => assertNodeVitestRuntime({ node: "26.7.0" })).not.toThrow();
+  });
+
+  test("rejects any other Node major, naming the one to install", () => {
+    for (const node of ["22.24.0", "2.6.0", "260.0.0"]) {
+      expect(() => assertNodeVitestRuntime({ node })).toThrow(
+        `needs Node 26 (.node-version), not ${node}`
+      );
+    }
   });
 
   test("rejects bunx even when its current Vitest child honors the Node shebang", () => {

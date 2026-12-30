@@ -28,19 +28,12 @@ import type { CloudCommandOptions } from "./commands/_lib/cloud-options.js";
 // (no runtime module load), so they do NOT defeat the lazy-import hot path —
 // the handler modules are still pulled in only inside each `.action`.
 import type { AgentCommandOptions } from "./commands/agent.js";
-import {
-  browserListCommand,
-  browserNativeHostCommand,
-  browserRemoveCommand,
-  browserStartCommand,
-  browserStopCommand,
-} from "./commands/browser.js";
 import type { InitOptions } from "./commands/init.js";
 import {
   type OpenCodePluginAction,
   opencodePluginCommand,
 } from "./commands/opencode-plugin.js";
-import { GATEWAY_DEFAULT_URL } from "./internal/index.js";
+import { GATEWAY_DEFAULT_URL } from "./internal/gateway-url.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -543,7 +536,7 @@ Memory:
     .description("Manage Lobu API contexts");
 
   // Share the existing lazy context module. Help runs without loading the
-  // credential and API clients (see startup measurements above).
+  // credential and API clients (measurements at `loadBrowserCommands`).
   const loadContextCommands = () => import("./commands/context.js");
   const resource = context
     .command("mcp-resource")
@@ -1267,6 +1260,10 @@ Memory:
     .command("browser")
     .description("Run named Chrome browsers paired to Lobu as devices");
 
+  // Dynamic because browser.ts pulls in the credential and API clients and the
+  // @lobu/core root. Loading it for every command cost `lobu --version` 378 ms
+  // and 83 MB against 124 ms and 60 MB without it (median of 15, Node 26).
+  const loadBrowserCommands = () => import("./commands/browser.js");
   browser
     .command("start <name>")
     .description(
@@ -1279,7 +1276,7 @@ Memory:
         name: string,
         options: { context?: string; headless?: boolean }
       ) => {
-        await browserStartCommand(name, options);
+        await (await loadBrowserCommands()).browserStartCommand(name, options);
       }
     );
 
@@ -1287,7 +1284,7 @@ Memory:
     .command("stop <name>")
     .description("Close a named browser")
     .action(async (name: string) => {
-      await browserStopCommand(name);
+      await (await loadBrowserCommands()).browserStopCommand(name);
     });
 
   browser
@@ -1295,21 +1292,21 @@ Memory:
     .description("List named browsers and whether their devices are online")
     .option("--json", "Print JSON")
     .action(async (options: { json?: boolean }) => {
-      await browserListCommand(options);
+      await (await loadBrowserCommands()).browserListCommand(options);
     });
 
   browser
     .command("rm <name>")
     .description("Remove a named browser, its device, and its profile")
     .action(async (name: string) => {
-      await browserRemoveCommand(name);
+      await (await loadBrowserCommands()).browserRemoveCommand(name);
     });
 
   browser
     .command("native-host <name>", { hidden: true })
     .description("Pair the Lobu extension in a named browser (run by Chrome)")
     .action(async (name: string) => {
-      await browserNativeHostCommand(name);
+      await (await loadBrowserCommands()).browserNativeHostCommand(name);
     });
 
   program

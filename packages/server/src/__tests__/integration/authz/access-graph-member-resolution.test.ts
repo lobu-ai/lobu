@@ -25,14 +25,9 @@
  * only the login), so every tier is a shipped shape.
  */
 
-import {
-  type GithubRepoInput,
-  githubAclSource,
-  githubReposToResources,
-} from '@lobu/connectors/github-identity';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { buildAccessGraph } from '../../../authz/access-graph';
 import { clearEntityLinkRulesCache } from '../../../utils/entity-link-upsert';
+import { buildGithubRepoGraph, seedOrgWithPersonType } from '../../setup/access-graph';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -43,24 +38,6 @@ import {
 } from '../../setup/test-fixtures';
 
 const CONN = 'conn-gh-resolution';
-
-async function ensureType(orgId: string, slug: string, name: string): Promise<void> {
-  const sql = getTestDb();
-  await sql`
-    INSERT INTO entity_types (organization_id, slug, name, created_at, updated_at)
-    VALUES (${orgId}, ${slug}, ${name}, current_timestamp, current_timestamp)
-    ON CONFLICT (organization_id, slug) WHERE organization_id IS NOT NULL AND deleted_at IS NULL
-    DO NOTHING
-  `;
-}
-
-async function seedOrg(name: string) {
-  const org = await createTestOrganization({ name });
-  const user = await createTestUser();
-  await addUserToOrganization(user.id, org.id, 'owner');
-  await ensureType(org.id, 'person', 'Person');
-  return { org, user };
-}
 
 async function addIdentity(
   orgId: string,
@@ -105,21 +82,6 @@ async function memberOfFromIds(orgId: string): Promise<number[]> {
   return rows.map((r) => Number(r.from_entity_id));
 }
 
-function buildGraph(params: {
-  organizationId: string;
-  connectionId: string;
-  repos: GithubRepoInput[];
-}) {
-  return buildAccessGraph({
-    organizationId: params.organizationId,
-    connectionId: params.connectionId,
-    connectorKey: githubAclSource.key,
-    resourceNamespace: githubAclSource.resourceNamespace,
-    memberIdentities: githubAclSource.memberIdentities,
-    resources: githubReposToResources(params.repos),
-  });
-}
-
 describe('access graph member resolution', () => {
   beforeEach(async () => {
     await cleanupTestDatabase();
@@ -127,7 +89,7 @@ describe('access graph member resolution', () => {
   });
 
   it('does not resolve a member onto a SOFT-DELETED entity', async () => {
-    const { org, user } = await seedOrg('Deleted Owner Org');
+    const { org, user } = await seedOrgWithPersonType('Deleted Owner Org');
     const gh = await createTestConnection({
       organization_id: org.id,
       connector_key: 'github',
@@ -150,7 +112,7 @@ describe('access graph member resolution', () => {
       WHERE id = ${dead.id} AND organization_id = ${org.id}
     `;
 
-    await buildGraph({
+    await buildGithubRepoGraph({
       organizationId: org.id,
       connectionId: String(gh.id),
       repos: [
@@ -193,7 +155,7 @@ describe('access graph member resolution', () => {
     // member unresolved and recall failing closed with no visible cause. The
     // sync must stop with the clash instead.
     await expect(
-      buildGraph({
+      buildGithubRepoGraph({
         organizationId: org.id,
         connectionId: String(gh.id),
         repos: [{ fullName: 'acme/widgets', collaborators: [{ id: 601, login: 'pat' }] }],
@@ -206,7 +168,7 @@ describe('access graph member resolution', () => {
   });
 
   it('does not construct ACL edges from a tenant-scoped lookalike claim', async () => {
-    const { org, user } = await seedOrg('Tenant lookalike ACL org');
+    const { org, user } = await seedOrgWithPersonType('Tenant lookalike ACL org');
     const gh = await createTestConnection({
       organization_id: org.id,
       connector_key: 'github',
@@ -221,7 +183,7 @@ describe('access graph member resolution', () => {
     });
     await addIdentity(org.id, tenantOwner.id, 'github_user_id', '501', 'tenant-other');
 
-    await buildGraph({
+    await buildGithubRepoGraph({
       organizationId: org.id,
       connectionId: String(gh.id),
       repos: [
@@ -251,7 +213,7 @@ describe('access graph member resolution', () => {
   });
 
   it('resolves an ambiguous member deterministically via the PRIMARY identity', async () => {
-    const { org, user } = await seedOrg('Ambiguous Org');
+    const { org, user } = await seedOrgWithPersonType('Ambiguous Org');
     const gh = await createTestConnection({
       organization_id: org.id,
       connector_key: 'github',
@@ -278,7 +240,7 @@ describe('access graph member resolution', () => {
     });
     await addIdentity(org.id, bySecondary.id, 'github_login', 'octocat');
 
-    await buildGraph({
+    await buildGithubRepoGraph({
       organizationId: org.id,
       connectionId: String(gh.id),
       repos: [
@@ -296,7 +258,7 @@ describe('access graph member resolution', () => {
   });
 
   it('does NOT fall through to a secondary match when the primary is present but unmatched', async () => {
-    const { org, user } = await seedOrg('Recycled Login Org');
+    const { org, user } = await seedOrgWithPersonType('Recycled Login Org');
     const gh = await createTestConnection({
       organization_id: org.id,
       connector_key: 'github',
@@ -315,7 +277,7 @@ describe('access graph member resolution', () => {
     });
     await addIdentity(org.id, oldHolder.id, 'github_login', 'octocat');
 
-    await buildGraph({
+    await buildGithubRepoGraph({
       organizationId: org.id,
       connectionId: String(gh.id),
       repos: [
@@ -338,7 +300,7 @@ describe('access graph member resolution', () => {
   });
 
   it('still collapses equal-weight on a secondary when the member carries NO primary claim', async () => {
-    const { org, user } = await seedOrg('Login Only Org');
+    const { org, user } = await seedOrgWithPersonType('Login Only Org');
     const gh = await createTestConnection({
       organization_id: org.id,
       connector_key: 'github',
@@ -356,7 +318,7 @@ describe('access graph member resolution', () => {
     });
     await addIdentity(org.id, holder.id, 'github_login', 'hubot');
 
-    await buildGraph({
+    await buildGithubRepoGraph({
       organizationId: org.id,
       connectionId: String(gh.id),
       repos: [
@@ -373,7 +335,7 @@ describe('access graph member resolution', () => {
   });
 
   it('does not grant a recycled SECONDARY holder the edge when the PRIMARY owner is soft-deleted', async () => {
-    const { org, user } = await seedOrg('Dead Primary Live Secondary Org');
+    const { org, user } = await seedOrgWithPersonType('Dead Primary Live Secondary Org');
     const gh = await createTestConnection({
       organization_id: org.id,
       connector_key: 'github',
@@ -406,7 +368,7 @@ describe('access graph member resolution', () => {
     });
     await addIdentity(org.id, recycled.id, 'github_login', 'octocat');
 
-    await buildGraph({
+    await buildGithubRepoGraph({
       organizationId: org.id,
       connectionId: String(gh.id),
       repos: [

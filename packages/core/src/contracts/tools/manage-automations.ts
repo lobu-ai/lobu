@@ -620,7 +620,7 @@ export const ManageAutomationsSchema = Type.Object(
     automation_id: Type.Optional(
       Type.String({
         description:
-          "[list/update/upgrade/get_versions/get_version_details/set_reaction_script/trigger] Automation ID (numeric string)",
+          "[list/update/get_versions/get_version_details/set_reaction_script/trigger] Automation ID (numeric string)",
       })
     ),
     automation_ids: Type.Optional(
@@ -792,7 +792,7 @@ export const ManageAutomationsSchema = Type.Object(
     // Version management
     version: Type.Optional(
       Type.Number({
-        description: "[upgrade/get_version_details] Version number",
+        description: "[get_version_details] Version number",
       })
     ),
     target_version: Type.Optional(

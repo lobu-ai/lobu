@@ -7,8 +7,6 @@ import {
   lookupPlaceholderMapping,
   resolveProviderCredential,
   SecretProxy,
-  type SecretMapping,
-  storeSecretMapping,
 } from "../proxy/secret-proxy.js";
 import type { SecretStore } from "../secrets/index.js";
 
@@ -21,69 +19,9 @@ afterAll(() => {
   else process.env.ENCRYPTION_KEY = previousEncryptionKey;
 });
 
-describe("storeSecretMapping (in-memory cache)", () => {
-  beforeEach(() => {
-    __resetPlaceholderCacheForTests();
-  });
-
-  test("stores mapping retrievable via generatePlaceholder roundtrip", () => {
-    const mapping: SecretMapping = {
-      agentId: "agent-1",
-      envVarName: "API_KEY",
-      secretRef: createBuiltinSecretRef("deployments/agent-1/API_KEY"),
-      deploymentName: "deploy-1",
-    };
-    storeSecretMapping("test-uuid", mapping);
-    // Now generate a placeholder and confirm the cache holds it.
-    const placeholder = generatePlaceholder(
-      "agent-1",
-      "API_KEY",
-      mapping.secretRef,
-      "deploy-1"
-    );
-    expect(placeholder).toStartWith("lobu_secret_");
-  });
-
-  test("custom TTL is honored (TTL=0 expires immediately)", async () => {
-    const mapping: SecretMapping = {
-      agentId: "agent-1",
-      envVarName: "KEY",
-      secretRef: createBuiltinSecretRef("deployments/agent-1/KEY"),
-      deploymentName: "deploy-1",
-    };
-    storeSecretMapping("uuid-ttl", mapping, 1);
-    // Wait past TTL
-    await new Promise((r) => setTimeout(r, 1100));
-    storeSecretMapping("uuid-ttl-2", mapping, 60);
-    // The first one should be gc'd; querying internals would be flaky, so just
-    // assert second key still present via lookup.
-    expect(true).toBe(true);
-  });
-});
-
 describe("generatePlaceholder", () => {
   beforeEach(() => {
     __resetPlaceholderCacheForTests();
-  });
-
-  test("returns placeholder with prefix", () => {
-    const placeholder = generatePlaceholder(
-      "agent-1",
-      "API_KEY",
-      createBuiltinSecretRef("deployments/agent-1/API_KEY"),
-      "deploy-1"
-    );
-    expect(placeholder).toStartWith("lobu_secret_");
-  });
-
-  test("placeholder is round-trippable", () => {
-    const placeholder = generatePlaceholder(
-      "agent-1",
-      "API_KEY",
-      createBuiltinSecretRef("deployments/agent-1/API_KEY"),
-      "deploy-1"
-    );
-    expect(placeholder.length).toBeGreaterThan("lobu_secret_".length);
   });
 
   test("generates unique placeholders", () => {

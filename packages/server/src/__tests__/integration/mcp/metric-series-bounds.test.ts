@@ -7,9 +7,10 @@
  * bounded default range) and offer exclude_invalid_timestamps + strict modes.
  */
 
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { metricSeries } from "../../../tools/admin/metric_series";
 import type { ToolContext } from "../../../tools/registry";
+import * as boundedRead from "../../../utils/bounded-read";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	createTestConnection,
@@ -109,6 +110,21 @@ describe("metric_series — bounds + data quality (#2051)", () => {
 		).rejects.toThrow(/time_column/i);
 	});
 
+	it("stops reading at the row cap instead of loading the whole result first", async () => {
+		const read = vi.spyOn(boundedRead, "boundedQuery");
+		const series = (count: number) =>
+			metricSeries({ sql: `SELECT generate_series(1, ${count}) AS n -- one row each` }, {}, ctx());
+		try {
+			const refusal = await series(5000).catch((error: unknown) => error);
+			expect((await read.mock.results[0]?.value)?.length).toBe(2001);
+			expect(String(refusal)).toMatch(/more than 2000 rows/);
+			const full = await series(2000);
+			expect([full.rows.length, full.rows[0], full.rows[1999]]).toEqual([2000, [1], [2000]]);
+		} finally {
+			read.mockRestore();
+		}
+	});
+
 	it("returns no data-quality flags for a series without a time column", async () => {
 		const res = await metricSeries(
 			{ sql: "SELECT COUNT(*)::int AS n FROM events" },
@@ -155,9 +171,9 @@ describe("metric_series — member read-tier safety", () => {
 		expect(res.columns).toContain("connector_key");
 	});
 
-	it("refuses a data-modifying CTE (read-only transaction)", async () => {
-		// A data-modifying WITH passes the SELECT/WITH guard, so the read-only
-		// transaction is what must stop it.
+	it("refuses a data-modifying CTE", async () => {
+		// A data-modifying WITH passes the SELECT/WITH guard. Postgres rejects it
+		// inside the row-cap subquery; the read-only transaction is the backstop.
 		const db = getTestDb();
 		const ev = await createTestEvent({ organization_id: orgId, content: "keep-me" });
 		await expect(
@@ -166,7 +182,7 @@ describe("metric_series — member read-tier safety", () => {
 				{},
 				memberCtx(),
 			),
-		).rejects.toThrow(/read-only|read only|cannot execute/i);
+		).rejects.toThrow(/data-modifying/i);
 		const [row] = await db`SELECT id FROM events WHERE id = ${ev.id}`;
 		expect(row?.id).toBeDefined();
 	});

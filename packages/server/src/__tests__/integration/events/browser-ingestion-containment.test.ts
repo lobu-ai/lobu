@@ -1,7 +1,5 @@
 import { HTTPException } from 'hono/http-exception';
-import type { Context } from 'hono';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Env } from '../../../index';
 import { insertEvent } from '../../../utils/insert-event';
 import {
   completeActionRun,
@@ -15,28 +13,10 @@ import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   createTestConnection,
   createTestOrganization,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
+import { mockWorkerCtx } from '../../setup/worker-ctx';
 
 const WORKER_ID = 'browser-containment-worker';
-
-function mockWorkerCtx(body: unknown): {
-  ctx: Context<{ Bindings: Env }>;
-  result: () => { body: unknown; status: number };
-} {
-  let captured: { body: unknown; status: number } = { body: undefined, status: 200 };
-  const ctx = {
-    req: { json: async () => body, method: 'POST', path: '/', raw: new Request('http://localhost/') },
-    var: {},
-    get: () => undefined,
-    set: () => undefined,
-    json: (value: unknown, status?: number) => {
-      captured = { body: value, status: status ?? 200 };
-      return captured as unknown as Response;
-    },
-  } as unknown as Context<{ Bindings: Env }>;
-  return { ctx, result: () => captured };
-}
 
 describe('browser ingestion containment', () => {
   let org: Awaited<ReturnType<typeof createTestOrganization>>;
@@ -47,7 +27,6 @@ describe('browser ingestion containment', () => {
 
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Browser Containment Org' });
   });
 

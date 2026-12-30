@@ -24,36 +24,14 @@
 
 import type { Context } from 'hono';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { generateSecureToken, hashToken } from '../../../auth/oauth/utils';
 import { materializeDueAutomationRuns } from '../../../automations/automation';
 import { parsePgTextArray } from '../../../db/client';
 import type { Env } from '../../../index';
 import { listDeviceWorkers } from '../../../worker-api/device-management';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, createTestEntity } from '../../setup/test-fixtures';
+import { createTestAgent, createTestEntity, createWorkerBoundPat } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 import { TestWorkspace } from '../../setup/test-mcp-client';
-
-/** Mint a PAT bound to a device worker_id, as the Mac app / daemon holds. */
-async function createWorkerBoundPat(
-  userId: string,
-  organizationId: string,
-  workerId: string
-): Promise<string> {
-  const sql = getTestDb();
-  const token = `owl_pat_${generateSecureToken(24)}`;
-  await sql`
-    INSERT INTO personal_access_tokens (
-      token_hash, token_prefix, user_id, organization_id, name, scope, worker_id,
-      created_at, updated_at
-    ) VALUES (
-      ${hashToken(token)}, ${token.substring(0, 12)}, ${userId}, ${organizationId},
-      ${`Test worker PAT (${workerId})`}, 'device_worker:run', ${workerId},
-      NOW(), NOW()
-    )
-  `;
-  return token;
-}
 
 interface GateCtx {
   sql: ReturnType<typeof getTestDb>;
@@ -116,7 +94,7 @@ async function setup(opts: {
     WHERE id = ${automationId}
   `;
 
-  const token = await createWorkerBoundPat(userId, organizationId, opts.workerId);
+  const { token } = await createWorkerBoundPat(userId, organizationId, opts.workerId);
   return { sql, organizationId, userId, workerId: opts.workerId, token, deviceWorkerId, automationId };
 }
 

@@ -20,7 +20,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('public workspace > signed-in non-member reads', () => {
@@ -64,7 +63,6 @@ describe('public workspace > signed-in non-member reads', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const owner = await createTestUser({ email: 'owner-public-read@example.com' });
     outsider = await createTestUser({ email: 'outsider-public-read@example.com' });

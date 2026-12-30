@@ -166,9 +166,8 @@ export class GitHubInstallationTokenProvider
    * Cache key: provider-App and credential-mapping aware.
    *
    * A connector definition can repoint an existing installation at a different
-   * App env mapping. That change recycles warm workers; keeping the old cache
-   * entry eligible here would put the previous App's token straight back into
-   * the rebuilt worker.
+   * App env mapping. Keeping the old cache entry eligible here would hand the
+   * previous App's token to the next command.
    */
   private cacheKey(install: AppInstallationRow, appId: string): string {
     return `github:${install.providerInstance}:${install.providerAppId}:${install.externalTenantId}:${appId}`;

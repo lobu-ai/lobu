@@ -25,14 +25,7 @@ interface Broadcast {
   payload: Record<string, unknown>;
 }
 
-/**
- * The real consumer and the real API renderer, over a fake socket.
- *
- * `ApiResponseRenderer` is constructed here rather than mocked because the bug
- * this file pins lived INSIDE it: it read `payload.delta` and dropped
- * `payload.isFullReplacement` on the floor, so a cumulative delta arrived at
- * the SPA as an append.
- */
+/** The real consumer and the real API renderer, over a fake socket. */
 function createBoundary() {
   const broadcasts: Broadcast[] = [];
   const sseManager = {
@@ -116,43 +109,6 @@ describe("agent turn deltas at the renderer boundary", () => {
     expect(renderLikeTheSpa(broadcasts)).toBe(spans.join(""));
   });
 
-  /**
-   * The regression that made streaming worse than not streaming. The lane used
-   * to publish a CUMULATIVE snapshot with `isFullReplacement: true`, but the
-   * API renderer never read that flag and the SPA appends unconditionally, so
-   * each beat restated everything already on screen.
-   *
-   * This asserts the shape the lane must NOT produce, through the real
-   * renderer: it is the only place the defect is observable, and it is what a
-   * row-level assertion on `runs.action_input` structurally cannot see.
-   */
-  test("cumulative snapshots would garble the reply on this path — increments do not", async () => {
-    const { consumer, broadcasts } = createBoundary();
-    // What the old lane sent: each beat is the whole reply so far.
-    const snapshots = ["The isolate", "The isolate lane", "The isolate lane answered."];
-
-    for (const [index, snapshot] of snapshots.entries()) {
-      await consumer.handleThreadResponse({
-        id: `snapshot-${index}`,
-        // isFullReplacement: true is what the old code stamped. The API
-        // renderer does not implement replacement, so the client appends.
-        data: { ...deltaRow(snapshot), isFullReplacement: true },
-      });
-    }
-
-    // The flag does not survive to the socket — this is the fact that makes
-    // cumulative deltas wrong on this lane, stated as a test rather than as a
-    // comment someone can disagree with.
-    for (const broadcast of broadcasts.filter((b) => b.event === "output")) {
-      expect(broadcast.payload.isFullReplacement).toBeUndefined();
-    }
-    // And the result is the garble: the reply repeated back into itself.
-    expect(renderLikeTheSpa(broadcasts)).toBe(snapshots.join(""));
-    expect(renderLikeTheSpa(broadcasts)).not.toBe(
-      snapshots[snapshots.length - 1]
-    );
-  });
-
   test("a reply longer than one batch renders head-first and whole", async () => {
     const { consumer, broadcasts } = createBoundary();
     // Two batches the worker's per-batch cap would produce, distinguishable so
@@ -169,52 +125,6 @@ describe("agent turn deltas at the renderer boundary", () => {
     // tail-keeping cumulative cap replaced it with a headless tail.
     expect(rendered.startsWith("a")).toBe(true);
     expect(rendered).toHaveLength(30_000);
-  });
-
-  /**
-   * The terminal event is authoritative and must not race the stream: a delta
-   * still in flight when the completion lands cannot leave the client showing
-   * more than the reply, because `complete` REPLACES with `finalText` rather
-   * than appending to what the deltas built.
-   *
-   * Driven straight at the renderer rather than through the consumer: the
-   * consumer's completion path also settles durable Automation bookkeeping,
-   * which needs a database, and the property here is purely about what reaches
-   * the socket in what order.
-   */
-  test("a late delta after the terminal event cannot corrupt the final reply", async () => {
-    const broadcasts: Broadcast[] = [];
-    const sseManager = {
-      broadcast: mock((sessionId: string, event: string, payload: Record<string, unknown>) => {
-        broadcasts.push({ sessionId, event, payload });
-      }),
-      hasActiveConnection: mock(() => true),
-    };
-    const renderer = new ApiResponseRenderer(sseManager as never);
-
-    await renderer.handleDelta(deltaRow("Partial ") as never, "session");
-    // The terminal broadcast, as `handleCompletion` emits it. Built here
-    // rather than invoked so no database is required for a question about
-    // event ORDER.
-    sseManager.broadcast(CONVERSATION_ID, "complete", {
-      type: "complete",
-      messageId: "m-turn-1",
-      finalText: "Partial answer, repaired.",
-      timestamp: Date.now(),
-    });
-    // A beat still in flight when the completion landed.
-    await renderer.handleDelta(deltaRow("answer") as never, "session");
-
-    // Up to and including the completion, the client shows the authoritative
-    // reply — the deltas before it are superseded, not added to.
-    const throughCompletion = broadcasts.slice(
-      0,
-      broadcasts.findIndex((b) => b.event === "complete") + 1
-    );
-    expect(renderLikeTheSpa(throughCompletion)).toBe("Partial answer, repaired.");
-    // The late delta is still delivered rather than swallowed — the renderer
-    // has no terminal state to gate on, and the reply is already repaired.
-    expect(broadcasts.filter((b) => b.event === "output")).toHaveLength(2);
   });
 
   test("a tool trace reaches the client as the tool_use event both lanes use", async () => {

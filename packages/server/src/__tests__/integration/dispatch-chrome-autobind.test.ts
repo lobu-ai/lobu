@@ -2,12 +2,10 @@
  * resolveOnlineChromeConnection — integration test against real Postgres.
  *
  * The generic `chrome` action connection (used by server-side connectors like
- * Revolut/LinkedIn to dispatch a browser scrape) must reach an extension that is
- * ONLINE in the org, regardless of which worker — if any — it's currently pinned
- * to. Re-pairing mints a new device worker and leaves the chrome connection
- * pinned to the old (offline) one or NULL, which used to make dispatch fail with
- * "no online paired extension". The resolver self-heals the pin to the online
- * worker.
+ * Revolut/LinkedIn to dispatch a browser scrape) must reach the browser the data
+ * connection is bound to, and only that one. Re-pairing mints a new device worker
+ * and leaves the chrome connection pinned to the old (offline) one or NULL; the
+ * resolver then moves that pin to the bound browser, or returns null.
  */
 
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
@@ -85,72 +83,19 @@ describe('resolveOnlineChromeConnection — self-healing chrome pin', () => {
     await cleanupTestDatabase();
   });
 
-  it('binds an unpinned (NULL) chrome connection to the online extension worker', async () => {
-    const connId = await seedChromeConn(orgId, userId, null);
-    const workerId = await seedExtWorker(userId, orgId, { online: true });
-
-    const res = await resolveOnlineChromeConnection(orgId, sql);
-
-    expect(res).not.toBeNull();
-    expect(res?.connectionId).toBe(connId);
-    expect(res?.deviceWorkerId).toBe(workerId);
-    // The connection is now pinned to the online worker (so the poll can claim).
-    expect(await pinOf(connId)).toBe(workerId);
-  });
-
-  it('repins a connection stuck on an offline worker (the re-pair case)', async () => {
-    const stale = await seedExtWorker(userId, orgId, { online: false });
-    const connId = await seedChromeConn(orgId, userId, stale);
-    const fresh = await seedExtWorker(userId, orgId, { online: true });
-
-    const res = await resolveOnlineChromeConnection(orgId, sql);
-
-    expect(res?.deviceWorkerId).toBe(fresh);
-    expect(await pinOf(connId)).toBe(fresh); // repinned away from the stale worker
-  });
-
-  it('returns null and leaves the pin untouched when no extension is online', async () => {
-    const connId = await seedChromeConn(orgId, userId, null);
-    await seedExtWorker(userId, orgId, { online: false }); // only an offline worker
-
-    const res = await resolveOnlineChromeConnection(orgId, sql);
-
-    expect(res).toBeNull();
-    expect(await pinOf(connId)).toBeNull();
-  });
-
   it('ignores an online extension that lacks the browser.debugger capability', async () => {
     const connId = await seedChromeConn(orgId, userId, null);
-    await seedExtWorker(userId, orgId, {
+    const workerId = await seedExtWorker(userId, orgId, {
       online: true,
       capabilities: ['browser.tabs', 'browser.scripting'], // no debugger
     });
 
-    const res = await resolveOnlineChromeConnection(orgId, sql);
+    const res = await resolveOnlineChromeConnection(orgId, sql, {
+      preferredDeviceWorkerId: workerId,
+    });
 
     expect(res).toBeNull();
     expect(await pinOf(connId)).toBeNull();
-  });
-
-  it('keeps a still-online deliberate pin (does not jump to a fresher extension)', async () => {
-    // Older but still online pin (Mac mini) vs a more recently seen MacBook
-    // extension — multi-Chrome orgs must not steal scrapes to last_seen DESC.
-    const pinned = await seedExtWorker(userId, orgId, { online: true });
-    // Age the pinned worker's last_seen slightly so the fresher one would win
-    // under the old ORDER BY last_seen_at DESC rule.
-    await sql`
-      UPDATE device_workers
-      SET last_seen_at = now() - interval '30 seconds'
-      WHERE id = ${pinned}::uuid
-    `;
-    const fresher = await seedExtWorker(userId, orgId, { online: true });
-    const connId = await seedChromeConn(orgId, userId, pinned);
-
-    const res = await resolveOnlineChromeConnection(orgId, sql);
-
-    expect(res?.deviceWorkerId).toBe(pinned);
-    expect(res?.deviceWorkerId).not.toBe(fresher);
-    expect(await pinOf(connId)).toBe(pinned);
   });
 
   it('honors preferredDeviceWorkerId over last_seen when that extension is online', async () => {
@@ -178,14 +123,14 @@ describe('resolveOnlineChromeConnection — self-healing chrome pin', () => {
   it('returns null when preferred extension is offline (fail-closed, no last_seen steal)', async () => {
     const preferredOffline = await seedExtWorker(userId, orgId, { online: false });
     await seedExtWorker(userId, orgId, { online: true }); // would otherwise win
-    await seedChromeConn(orgId, userId, null);
+    const connId = await seedChromeConn(orgId, userId, null);
 
     const res = await resolveOnlineChromeConnection(orgId, sql, {
       preferredDeviceWorkerId: preferredOffline,
-      failIfPreferredOffline: true,
     });
 
     expect(res).toBeNull();
+    expect(await pinOf(connId)).toBeNull();
   });
 
   it('preferredBrowserWorkerForConnection only returns chrome-extension pins', async () => {
@@ -284,26 +229,6 @@ describe('resolveOnlineChromeConnection — self-healing chrome pin', () => {
     expect(await pinOf(connB)).toBe(b);
   });
 
-  it('no preference with two sticky online chrome rows: keeps first sticky pin', async () => {
-    const older = await seedExtWorker(userId, orgId, { online: true });
-    await sql`
-      UPDATE device_workers
-      SET last_seen_at = now() - interval '45 seconds'
-      WHERE id = ${older}::uuid
-    `;
-    const fresher = await seedExtWorker(userId, orgId, { online: true });
-    const connOlder = await seedChromeConn(orgId, userId, older);
-    const connFresher = await seedChromeConn(orgId, userId, fresher);
-
-    const res = await resolveOnlineChromeConnection(orgId, sql);
-
-    // Deterministic by connection id ASC — older connection wins, not last_seen.
-    expect(res?.connectionId).toBe(connOlder);
-    expect(res?.deviceWorkerId).toBe(older);
-    expect(await pinOf(connOlder)).toBe(older);
-    expect(await pinOf(connFresher)).toBe(fresher);
-  });
-
   it('heals offline pin onto unowned online worker when a sibling is sticky elsewhere', async () => {
     const sticky = await seedExtWorker(userId, orgId, { online: true });
     const stale = await seedExtWorker(userId, orgId, { online: false });
@@ -313,7 +238,6 @@ describe('resolveOnlineChromeConnection — self-healing chrome pin', () => {
       SET last_seen_at = now() - interval '15 seconds'
       WHERE id = ${sticky}::uuid
     `;
-    // Prefer sticky for no-preference path; this test exercises preferred=fresh.
     const stickyConn = await seedChromeConn(orgId, userId, sticky);
     const staleConn = await seedChromeConn(orgId, userId, stale);
 

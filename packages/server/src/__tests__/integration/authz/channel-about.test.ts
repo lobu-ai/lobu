@@ -16,6 +16,8 @@ import { buildAccessGraph } from "../../../authz/access-graph";
 import { EDGE_SOURCE_MANUAL } from "../../../utils/relationship-validation";
 import { clearEntityLinkRulesCache } from "../../../utils/entity-link-upsert";
 import { RELATIONSHIP_CLAIMS_METADATA_KEY } from "../../../utils/relationship-claims";
+import { handleSetChannelAbout } from "../../../tools/admin/manage_connections/handlers/channel-about";
+import { ensureEntityType } from "../../setup/access-graph";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
@@ -23,24 +25,11 @@ import {
 	createTestEntity,
 	createTestOrganization,
 	createTestUser,
+	ownerToolContext,
 } from "../../setup/test-fixtures";
 
 const TEAM = "T01ABC";
 const CHANNEL = "C01ENG";
-
-async function ensureType(
-	orgId: string,
-	slug: string,
-	name: string,
-): Promise<void> {
-	const sql = getTestDb();
-	await sql`
-    INSERT INTO entity_types (organization_id, slug, name, created_at, updated_at)
-    VALUES (${orgId}, ${slug}, ${name}, current_timestamp, current_timestamp)
-    ON CONFLICT (organization_id, slug) WHERE organization_id IS NOT NULL AND deleted_at IS NULL
-    DO NOTHING
-  `;
-}
 
 async function aboutEdges(orgId: string) {
 	const sql = getTestDb();
@@ -72,8 +61,8 @@ describe("channel about edges", () => {
 		const org = await createTestOrganization({ name: "About Org" });
 		const user = await createTestUser();
 		await addUserToOrganization(user.id, org.id, "owner");
-		await ensureType(org.id, "person", "Person");
-		await ensureType(org.id, "company", "Company");
+		await ensureEntityType(org.id, "person", "Person");
+		await ensureEntityType(org.id, "company", "Company");
 
 		const company = await createTestEntity({
 			name: "Acme",
@@ -123,11 +112,39 @@ describe("channel about edges", () => {
 		expect(Number(after[0].to_entity_id)).toBe(company.id);
 	});
 
+	it("set_channel_about rejects a deleted entity unless the channel already links it", async () => {
+		const org = await createTestOrganization({ name: "Deleted About Org" });
+		const user = await createTestUser();
+		await addUserToOrganization(user.id, org.id, "owner");
+		const company = async (name: string) =>
+			Number((await createTestEntity({ name, entity_type: "company", organization_id: org.id, created_by: user.id })).id);
+		const [linked, unlinked, live] = [await company("Linked"), await company("Unlinked"), await company("Live")];
+		const connection = await createTestConnection({
+			organization_id: org.id,
+			connector_key: "slack",
+			created_by: user.id,
+			createDefaultFeed: false,
+		});
+		const sql = getTestDb();
+		await sql`UPDATE connections SET credential_mode = 'byo', external_tenant_id = ${TEAM} WHERE id = ${connection.id}`;
+		const set = (about_entity_ids: number[]) =>
+			handleSetChannelAbout(
+				{ action: "set_channel_about", connection_id: Number(connection.id), channel_id: `slack:${CHANNEL}`, about_entity_ids },
+				ownerToolContext(org.id, user.id),
+			);
+		expect(await set([linked])).toMatchObject({ success: true });
+		await sql`UPDATE entities SET deleted_at = NOW() WHERE id IN (${linked}, ${unlinked})`;
+
+		expect(await set([linked, unlinked])).toMatchObject({ error: expect.stringContaining(`do not exist): ${unlinked}`) });
+		expect(await set([linked, live])).toMatchObject({ success: true });
+		expect((await aboutEdges(org.id)).map((edge) => Number(edge.to_entity_id))).toEqual([linked, live]);
+	});
+
 	it("reverse lookup lists channel entities about a business entity", async () => {
 		const org = await createTestOrganization({ name: "Reverse Org" });
 		const user = await createTestUser();
 		await addUserToOrganization(user.id, org.id, "owner");
-		await ensureType(org.id, "company", "Company");
+		await ensureEntityType(org.id, "company", "Company");
 
 		const company = await createTestEntity({
 			name: "Beta Co",
@@ -164,7 +181,7 @@ describe("channel about edges", () => {
 		const org = await createTestOrganization({ name: "Shared About Org" });
 		const user = await createTestUser();
 		await addUserToOrganization(user.id, org.id, "owner");
-		await ensureType(org.id, "company", "Company");
+		await ensureEntityType(org.id, "company", "Company");
 		const company = await createTestEntity({
 			name: "Shared Co",
 			entity_type: "company",

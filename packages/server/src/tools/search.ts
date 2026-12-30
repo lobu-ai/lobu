@@ -19,10 +19,10 @@ import {
   type ToolAccessLevel,
 } from '../auth/tool-access';
 import {
-  type GrantedMemberWorkspace,
+  type LiveGrantMembership,
   findUngrantedMemberWorkspace,
   formatUngrantedMemberMessage,
-  listLiveGrantedMemberWorkspaces,
+  listLiveGrantMemberships,
   resolveGrantedWorkspaceTarget,
 } from '../auth/oauth/workspace-grants';
 import { canReadWorkspaceIdentity, isInProcessSystemCall, isPublicReader, memberReadRole } from './access-control';
@@ -556,7 +556,7 @@ async function resolveSingleWorkspace(
 async function resolveFederatedTargets(
   args: SearchArgs,
   ctx: AccountToolContext
-): Promise<GrantedMemberWorkspace[]> {
+): Promise<LiveGrantMembership[]> {
   if (!ctx.userId) return [];
   const grantedOrganizationIds = ctx.grantedOrganizationIds ?? [];
   if (args.workspace?.trim()) {
@@ -584,7 +584,7 @@ async function resolveFederatedTargets(
     }
     return [target];
   }
-  return listLiveGrantedMemberWorkspaces({
+  return listLiveGrantMemberships({
     userId: ctx.userId,
     grantedOrganizationIds,
   });
@@ -676,7 +676,7 @@ function mergeContentProvenance(values: readonly ContentSnippet[]): ContentSnipp
 }
 
 function asWorkspaceCoverage(
-  workspace: GrantedMemberWorkspace,
+  workspace: LiveGrantMembership,
   result: UnifiedSearchResult
 ): WorkspaceCoverage {
   const coverage = result.coverage;
@@ -701,7 +701,7 @@ function asWorkspaceCoverage(
 }
 
 function unavailableWorkspaceCoverage(
-  workspace: GrantedMemberWorkspace,
+  workspace: LiveGrantMembership,
   sourceEntityDiscoveryRan: boolean
 ): WorkspaceCoverage {
   return {
@@ -780,7 +780,7 @@ function guidanceAccessTier(
  * admin, `entitySchema.createType` is reachable in at least one place.
  */
 export function highestGrantedRole(
-  targets: readonly GrantedMemberWorkspace[]
+  targets: readonly LiveGrantMembership[]
 ): string | null {
   let best: string | null = null;
   for (const target of targets) {
@@ -1041,7 +1041,7 @@ function normalizedNumberMatchSql(
 async function findSameKeyRecords(
   top: ResolutionRecord | undefined,
   topInput: ResolutionInput | undefined,
-  targets: readonly Pick<GrantedMemberWorkspace, 'id' | 'slug' | 'role'>[],
+  targets: readonly Pick<LiveGrantMembership, 'id' | 'slug' | 'role'>[],
   ctx: AccountToolContext,
   peers?: RelationshipPeers,
 ): Promise<ResolutionRecord[]> {
@@ -1280,7 +1280,7 @@ function crossWorkspaceTieSuggestion(
 
 export function mergeFederatedSearchResults(
   args: SearchArgs,
-  targets: readonly GrantedMemberWorkspace[],
+  targets: readonly LiveGrantMembership[],
   settled: readonly PromiseSettledResult<UnifiedSearchResult>[],
   callerMax?: ToolAccessLevel,
   /** Resolution inputs for the top match, its name tie, and sameKeyRecords. */
@@ -2549,7 +2549,7 @@ async function searchBeforeDeadline(
 async function loadSameRecordEvidence(
   top: Entity | undefined,
   tie: readonly Entity[],
-  targets: readonly GrantedMemberWorkspace[],
+  targets: readonly LiveGrantMembership[],
   ctx: AccountToolContext
 ): Promise<{ resolutionInputs: Map<number, ResolutionInput>; sameKeyRecords: ResolutionRecord[] }> {
   const resolutionInputs = await loadResolutionInputs(
@@ -2938,7 +2938,7 @@ function entitySelectColumns(callerOrgParamIdx: number, scope: AuthzScope, reada
     ), 0)
   ELSE 0 END as active_connection_count,
   CASE WHEN ${ownOrg} THEN
-    COALESCE((SELECT COUNT(*) FROM entities c WHERE c.parent_id = e.id AND c.organization_id = e.organization_id AND ${childReadPredicate}), 0)
+    COALESCE((SELECT COUNT(*) FROM entities c WHERE c.parent_id = e.id AND c.organization_id = e.organization_id AND c.deleted_at IS NULL AND ${childReadPredicate}), 0)
   ELSE 0 END as children_count,
   CASE WHEN ${ownOrg} THEN
     COALESCE((SELECT COUNT(*) FROM automations i WHERE e.id = ANY(i.entity_ids) AND i.organization_id = e.organization_id), 0)
@@ -3435,7 +3435,7 @@ async function formatEntityResult(
       FROM entities e
       JOIN entity_types et ON et.id = e.entity_type_id
       WHERE e.parent_id = $2
-        AND e.organization_id = $3 AND ${childReadPredicate}
+        AND e.organization_id = $3 AND e.deleted_at IS NULL AND ${childReadPredicate}
       ORDER BY e.created_at DESC
       LIMIT ${MAX_CHILDREN}
     `, childParams, searchReadBounds(detailsLifetime));
@@ -3556,14 +3556,18 @@ async function fetchConnectionsForEntity(
       ) as entity_names,
       c.created_at,
       c.updated_at,
-      COALESCE(COUNT(f.id), 0) as content_count
+      (
+        SELECT COUNT(*) FROM (
+          SELECT 1 FROM current_event_records f
+          WHERE f.connection_id = c.id ${sql.unsafe(eventReadSqlLiteral(eventRead, 'f'))}
+          LIMIT ${CONTENT_COUNT_PROBE_LIMIT}
+        ) content_probe
+      ) as content_count
     FROM connections c
-    LEFT JOIN current_event_records f ON f.connection_id = c.id ${sql.unsafe(eventReadSqlLiteral(eventRead, 'f'))}
     WHERE ${sql.unsafe(connectionLinkedToBusinessEntitySql(String(entityId), 'c', 'c.organization_id'))}
       AND c.organization_id = ${scope.organizationId}
       AND c.deleted_at IS NULL
       ${sql.unsafe(compileConnectionRowVisibility(scope, 'c'))}
-    GROUP BY c.id, c.connector_key, c.display_name, c.status, c.config, c.created_at, c.updated_at
     ORDER BY
       CASE c.status
         WHEN 'active' THEN 1

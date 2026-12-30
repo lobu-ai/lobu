@@ -14,7 +14,6 @@ import type { AgentSettingsStore } from "./auth/settings/agent-settings-store.js
 import type { UserAgentsStore } from "./auth/user-agents-store.js";
 import type { AutomationSubscriptionService } from "./channels/automation-subscription-service.js";
 import type { ArtifactStore } from "./files/artifact-store.js";
-import type { WorkerGateway } from "./worker-dispatch/worker-gateway.js";
 import type {
   IMessageQueue,
   QueueProducer,
@@ -45,7 +44,6 @@ export interface CoreServices {
   getQueueProducer(): QueueProducer;
   getSecretProxy(): SecretProxy | undefined;
   getSecretStore(): WritableSecretStore;
-  getWorkerGateway(): WorkerGateway | undefined;
   getMcpProxy(): McpProxy | undefined;
   getMcpConfigService(): McpConfigService | undefined;
   getOAuthStateStore(): ProviderOAuthStateStore | undefined;

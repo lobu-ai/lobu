@@ -29,6 +29,7 @@ import { TaskScheduler } from "../../../scheduled/task-scheduler";
 import { computePendingWindow } from "../../../utils/window-utils";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import { createTestAgent, createTestEntity } from "../../setup/test-fixtures";
+import { captureLogRecords } from "../../setup/test-helpers";
 import { TestApiClient, TestWorkspace } from "../../setup/test-mcp-client";
 
 const DEVICE_WORKER_ID = "77777777-7777-7777-7777-777777777777";
@@ -157,28 +158,6 @@ function reactionTasks(sql: ReturnType<typeof getTestDb>, runId: number) {
   `;
 }
 
-/** The structured server log records `fn` writes, in order. */
-async function captureLogRecords(fn: () => Promise<void>): Promise<Array<Record<string, unknown>>> {
-	const lines: string[] = [];
-	const write = process.stdout.write;
-	process.stdout.write = ((chunk: string | Uint8Array) => {
-		lines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
-		return true;
-	}) as typeof process.stdout.write;
-	try {
-		await fn();
-	} finally {
-		process.stdout.write = write;
-	}
-	return lines.flatMap((chunk) => chunk.split("\n")).flatMap((line) => {
-		try {
-			return [JSON.parse(line) as Record<string, unknown>];
-		} catch {
-			return [];
-		}
-	});
-}
-
 describe("automation reaction crash safety", () => {
 	beforeEach(async () => {
 		await cleanupTestDatabase();
@@ -269,10 +248,6 @@ describe("automation reaction crash safety", () => {
 		expect(seen.automation_id).toBe(automationId);
 		expect(seen.summary).toBe("Churn rose 4%.");
 		expect(seen.automation_slug).toBe("reaction-automation");
-		// Arrival-axis windows have no granularity, and the SDK field is gone with
-		// it. The BOUNDS are what a reaction reads; asserting the key is absent
-		// keeps a reintroduced field from going unnoticed.
-		expect(seen).not.toHaveProperty("granularity");
 		expect(seen.window_start).toBeTruthy();
 		expect(seen.window_end).toBeTruthy();
 
@@ -406,13 +381,12 @@ describe("automation reaction crash safety", () => {
 		);
 		await completeWindow(api, automationId, runId);
 		const [task] = await reactionTasks(sql, runId);
-		let outcome: Awaited<ReturnType<typeof runAutomationReactionTask>> | undefined;
-		const records = await captureLogRecords(async () => {
-			outcome = await runAutomationReactionTask(
+		const { result: outcome, records } = await captureLogRecords(() =>
+			runAutomationReactionTask(
 				{ organizationId: workspace.org.id, automationId, sourceRunId: runId }, {} as Env, Number(task.id),
-			);
-		});
-		expect(outcome?.status).toBe("failed");
+			),
+		);
+		expect(outcome.status).toBe("failed");
 		const [logged] = await sql`SELECT tool_result FROM automation_reactions WHERE source_run_id = ${runId}`;
 		expect(logged.tool_result).toMatchObject({ success: false, error: "ValidationError: Synthetic configuration required" });
 		// One error record, the Automation author's, counted against its workspace.
@@ -453,7 +427,7 @@ describe("automation reaction crash safety", () => {
 		let records: Array<Record<string, unknown>> = [];
 		let spans: ReturnType<InMemorySpanExporter["getFinishedSpans"]> = [];
 		try {
-			records = await captureLogRecords(async () => {
+			({ records } = await captureLogRecords(async () => {
 				await queue.start();
 				await scheduler.start();
 				await expect
@@ -461,7 +435,7 @@ describe("automation reaction crash safety", () => {
             SELECT count(*)::int AS n FROM runs WHERE id IN (${taskIds[0]}, ${taskIds[1]}) AND status = 'failed'
           `)[0]?.n, { timeout: 15_000 })
 					.toBe(2);
-			});
+			}));
 		} finally {
 			scheduler.stop();
 			await queue.stop();

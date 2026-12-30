@@ -5,8 +5,7 @@
  * account already owned by another user.
  */
 
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
 import { serializeSigned } from "hono/utils/cookie";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { clearLoginProviderCachesForTests } from "../../../auth/config";
@@ -17,6 +16,7 @@ import { clearEntityLinkRulesCache } from "../../../utils/entity-link-upsert";
 import { createAuthProfile } from "../../../utils/auth-profiles";
 import { getEnvFromProcess } from "../../../utils/env";
 import { initWorkspaceProvider } from "../../../workspace";
+import { cookieHeaderFrom, startMockOidc } from "../../setup/mock-oidc";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
@@ -35,77 +35,7 @@ const ORG_SLUG = "acme";
 const ALICE_EMAIL = "alice@acme.test";
 const ORIGIN = "http://localhost";
 
-/** Hand-build an HS256-shaped (unsigned-but-well-formed) JWT for the claims. */
-function makeJwt(claims: Record<string, unknown>): string {
-	const b64 = (o: unknown) =>
-		Buffer.from(JSON.stringify(o)).toString("base64url");
-	return `${b64({ alg: "HS256", typ: "JWT" })}.${b64(claims)}.sig`;
-}
-
-/** A mock Google OIDC provider: /authorize → /token → /userinfo. */
-function startMockGoogleOAuth(): Promise<{ server: Server; baseUrl: string }> {
-	const claims = {
-		sub: GOOGLE_SUB,
-		email: ALICE_EMAIL,
-		email_verified: true,
-		name: "Alice",
-	};
-	const idToken = makeJwt(claims);
-
-	const server = createServer((req, res) => {
-		const url = new URL(req.url ?? "/", "http://127.0.0.1");
-		if (req.method === "GET" && url.pathname === "/authorize") {
-			const redirectUri = url.searchParams.get("redirect_uri") ?? "";
-			const state = url.searchParams.get("state") ?? "";
-			const back = new URL(redirectUri);
-			back.searchParams.set("code", "mock-auth-code");
-			back.searchParams.set("state", state);
-			res.statusCode = 302;
-			res.setHeader("location", back.toString());
-			res.end();
-			return;
-		}
-		if (req.method === "POST" && url.pathname === "/token") {
-			res.statusCode = 200;
-			res.setHeader("content-type", "application/json");
-			res.end(
-				JSON.stringify({
-					access_token: "ya29-mock-access-token",
-					token_type: "Bearer",
-					id_token: idToken,
-				}),
-			);
-			return;
-		}
-		if (req.method === "GET" && url.pathname === "/userinfo") {
-			res.statusCode = 200;
-			res.setHeader("content-type", "application/json");
-			res.end(JSON.stringify(claims));
-			return;
-		}
-		res.statusCode = 404;
-		res.end();
-	});
-
-	return new Promise((resolve) => {
-		server.listen(0, "127.0.0.1", () => {
-			const { port } = server.address() as AddressInfo;
-			resolve({ server, baseUrl: `http://127.0.0.1:${port}` });
-		});
-	});
-}
-
-/** First `name=value` pair of every Set-Cookie, joined into a Cookie header. */
-function cookieHeaderFrom(res: Response): string {
-	const set =
-		typeof res.headers.getSetCookie === "function"
-			? res.headers.getSetCookie()
-			: [];
-	return set
-		.map((c) => c.split(";", 1)[0])
-		.filter(Boolean)
-		.join("; ");
-}
+const GOOGLE_CLAIMS = { sub: GOOGLE_SUB, email: ALICE_EMAIL, email_verified: true, name: "Alice" };
 
 /** The write is fire-and-forget off the auth hook, so poll briefly. */
 async function pollGoogleIdentity(
@@ -140,7 +70,7 @@ describe("google sign-in → gchat sender identity e2e (real BetterAuth handler)
 		clearEntityLinkRulesCache();
 		clearAuthCacheForTests();
 		clearLoginProviderCachesForTests();
-		mock = await startMockGoogleOAuth();
+		mock = await startMockOidc(GOOGLE_CLAIMS, "ya29-mock-access-token");
 
 		for (const key of [
 			"BETTER_AUTH_SECRET",

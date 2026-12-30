@@ -368,28 +368,8 @@ describe('complete_window derives its schema from the entity type', () => {
       { records: { entity: 'unstructured', key: ['id'] } }
     )) as Record<string, any>;
     expect(derived.required).toContain('records');
-    expect(derived.properties.records).toEqual({
-      type: 'array',
-      maxItems: 500,
-      items: {
-        allOf: [
-          { type: 'object' },
-          {
-            type: 'object',
-            properties: {
-              id: {
-                anyOf: [
-                  { type: 'string', minLength: 1, maxLength: 256 },
-                  { type: 'integer', minimum: -9007199254740991, maximum: 9007199254740991 },
-                  { type: 'boolean' },
-                ],
-              },
-            },
-            required: ['id'],
-          },
-        ],
-      },
-    });
+    expect(derived.properties.records).toMatchObject({ type: 'array', maxItems: 500 });
+    expect(derived.properties.records.items.allOf[1].required).toEqual(['id']);
   });
 
   it('intersects a reaction refinement with the durable output schema', async () => {

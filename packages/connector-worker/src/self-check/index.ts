@@ -33,10 +33,6 @@ import {
 } from "../compile/index.js";
 import { executeDaemonBuiltin } from "../daemon/builtins/index.js";
 import type { ExecutorJob } from "../executor/interface.js";
-import {
-	registerConnectorRuntimeDependencyLoader,
-	stageConnectorRuntimeDependencies,
-} from "../executor/runtime-dependency-loader.js";
 import { executeCompiledConnector } from "../executor/runtime.js";
 import {
 	isolatedVmSpecifier,
@@ -156,9 +152,9 @@ const errMsg = (err: unknown): string =>
 	err instanceof Error ? err.message : String(err);
 
 /**
- * Write `content` inside a private OS temp directory, stage the runtime package
- * facade used by both ESM and CommonJS resolution, run `fn`, then remove the
- * directory. This keeps startup independent of whether cwd is writable.
+ * Write `content` inside a private OS temp directory, run `fn`, then remove the
+ * directory. This keeps startup independent of whether cwd is writable. Nothing
+ * is staged beside the file: a compiled bundle inlines the SDK.
  */
 async function withRuntimeTempFile<T>(
 	ext: string,
@@ -168,7 +164,6 @@ async function withRuntimeTempFile<T>(
 	const tempDir = await mkdtemp(join(tmpdir(), "lobu-self-check-"));
 	const filePath = join(tempDir, `connector${ext}`);
 	try {
-		await stageConnectorRuntimeDependencies(tempDir);
 		await writeFile(filePath, content, {
 			encoding: "utf-8",
 			flag: "wx",
@@ -368,7 +363,6 @@ export async function probeIsolateLane(): Promise<SelfCheckIsolateLane> {
  * first poll can claim production work.
  */
 export async function assertConnectorRuntimeLoadable(): Promise<void> {
-	registerConnectorRuntimeDependencyLoader();
 	const { compileConnectorForIsolateFromFile } = createIsolateConnectorCompiler({ cacheMax: 1 });
 	await runSyntheticConnector(compileConnectorForIsolateFromFile);
 }
@@ -381,7 +375,6 @@ export async function assertConnectorRuntimeLoadable(): Promise<void> {
 export async function runConnectorRuntimeSelfCheck(
 	opts?: SelfCheckOptions,
 ): Promise<SelfCheckResult> {
-	registerConnectorRuntimeDependencyLoader();
 	const checks: SelfCheckEntry[] = [];
 	const require_ = createRequire(import.meta.url);
 

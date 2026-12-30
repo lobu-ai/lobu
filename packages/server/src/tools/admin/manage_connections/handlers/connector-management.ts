@@ -400,6 +400,7 @@ export async function handleUpdateConnectorAuth(
     FROM connector_definitions
     WHERE key = ${args.connector_key}
       AND organization_id = ${organizationId}
+      AND status = 'active'
     LIMIT 1
   `;
 	if (connectorRows.length === 0) {

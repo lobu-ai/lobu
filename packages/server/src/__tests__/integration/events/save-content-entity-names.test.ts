@@ -11,7 +11,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 function contextFor(organizationId: string, userId: string, memberRole: string): ToolContext {
@@ -45,7 +44,6 @@ describe('save_memory entity name references', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const org = await createTestOrganization({ name: 'Synthetic name refs' });
     orgId = org.id;

@@ -13,7 +13,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import Ajv from "ajv";
-import { getAllTools } from "../../tools/registry";
+import { getAllTools, getRawDispatchTools } from "../../tools/registry";
 import { SdkScriptResultSchema } from "../../tools/sdk_run";
 import { validateToolResult } from "../../tools/validate-args";
 
@@ -267,28 +267,28 @@ describe("manage_operations pagination on the flattened wire schema", () => {
 	});
 });
 
-describe("manage_connections: per-action required fields surface on the wire", () => {
-	// Spot-check a few actions whose required fields are non-trivial. The
-	// general invariant (every action's required fields named in the enum
-	// description) holds because flattenUnionSchema derives them from each
-	// variant's `required` array; these assertions pin it for the actions a
-	// client is most likely to call blind.
-	const conns = byName.get("manage_connections");
-	const description: string =
-		(conns?.inputSchema as any)?.properties?.action?.description ?? "";
+describe("per-action required fields surface on the wire", () => {
+	const unions = getRawDispatchTools()
+		.map(({ name, inputSchema }) => ({ name, variants: inputSchema.anyOf ?? inputSchema.oneOf }))
+		.filter(({ name, variants }) => Array.isArray(variants) && byName.has(name));
 
-	it("get names connection_id as required", () => {
-		expect(description).toContain("get:");
-		// The "Required:" segment for get should name connection_id.
-		const getLine = description.split("\n").find((l) => l.startsWith("- get:"));
-		expect(getLine).toBeDefined();
-		expect(getLine?.includes("connection_id")).toBe(true);
+	it("covers the manage_* unions", () => {
+		expect(unions.map(({ name }) => name)).toContain("manage_connections");
 	});
 
-	it("connect names connector_key as required", () => {
-		const line = description.split("\n").find((l) => l.startsWith("- connect:"));
-		expect(line).toBeDefined();
-		expect(line?.includes("connector_key")).toBe(true);
+	it.each(unions)("$name names each action's required fields", ({ name, variants }) => {
+		// The listing drops actions the tier cannot call, so walk the listed ones.
+		const listed = byName.get(name)?.inputSchema.properties.action;
+		const lines: string[] = listed.description.split("\n");
+		for (const action of listed.enum) {
+			const variant = variants.find((v: any) => v.properties.action.const === action);
+			// `- name: prose Required: …`, or `- name Required: …` without a description.
+			const line = lines.find((l) => /^- (\w+)/.exec(l)?.[1] === action);
+			const stated = line?.match(/ Required: ([^.]*)\.$/)?.[1]?.split(", ") ?? [];
+			expect({ action, stated }).toEqual({
+				action,
+				stated: variant.required.filter((field: string) => field !== "action"),
+			});
+		}
 	});
-
 });

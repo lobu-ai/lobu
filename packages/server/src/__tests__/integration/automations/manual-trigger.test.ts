@@ -14,12 +14,11 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
-import { generateSecureToken, hashToken } from '../../../auth/oauth/utils';
 import { createAutomationEventRun } from '../../../runs/queue-service';
 import { manageAutomations } from '../../../tools/admin/manage_automations';
 import type { ToolContext } from '../../../tools/registry';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, createTestEntity } from '../../setup/test-fixtures';
+import { createTestAgent, createTestEntity, createWorkerBoundPat } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 import { TestWorkspace } from '../../setup/test-mcp-client';
 
@@ -36,34 +35,6 @@ function ownerCtx(workspace: TestWorkspace): ToolContext {
     scopedToOrg: true,
     allowCrossOrg: false,
   };
-}
-
-/**
- * Mint a PAT bound to a specific device worker_id with `device_worker:run`
- * scope — same shape as createWorkerBoundPat in the sibling automation
- * contract test.
- */
-async function createWorkerBoundPat(
-  userId: string,
-  organizationId: string,
-  workerId: string,
-  scope = 'device_worker:run'
-): Promise<{ token: string }> {
-  const sql = getTestDb();
-  const token = `owl_pat_${generateSecureToken(24)}`;
-  const tokenHash = hashToken(token);
-  const tokenPrefix = token.substring(0, 12);
-  await sql`
-    INSERT INTO personal_access_tokens (
-      token_hash, token_prefix, user_id, organization_id, name, scope, worker_id,
-      created_at, updated_at
-    ) VALUES (
-      ${tokenHash}, ${tokenPrefix}, ${userId}, ${organizationId},
-      ${`Test worker PAT (${workerId})`}, ${scope}, ${workerId},
-      NOW(), NOW()
-    )
-  `;
-  return { token };
 }
 
 /**

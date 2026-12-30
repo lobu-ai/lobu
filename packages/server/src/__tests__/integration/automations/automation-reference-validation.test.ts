@@ -91,26 +91,7 @@ describe("manage_automations reference validation", () => {
 				ctx
 			)
 		).rejects.toThrow(/Agent "agent-does-not-exist" not found/i);
-	});
-
-	it("create does NOT persist an Automation when managed_agent_id is nonexistent", async () => {
-		await executeTool(
-			"manage_automations",
-			{
-				action: "create",
-				slug: "ghost-agent-norow",
-				name: "ghost-agent-norow",
-				prompt: "Track things.",
-				managed_agent_id: "agent-does-not-exist",
-			},
-			TEST_ENV,
-			ctx
-		).catch(() => undefined);
-
-		const rows = await getTestDb()<{ id: number }>`
-      SELECT id FROM automations WHERE slug = ${"ghost-agent-norow"}
-    `;
-		expect(rows).toHaveLength(0);
+		expect(await getTestDb()`SELECT id FROM automations WHERE slug = 'ghost-agent'`).toHaveLength(0);
 	});
 
 	it("create rejects a managed_agent_id belonging to ANOTHER organization", async () => {

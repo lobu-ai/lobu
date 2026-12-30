@@ -29,7 +29,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('saveContent > inline attachment materialization', () => {
@@ -43,7 +42,6 @@ describe('saveContent > inline attachment materialization', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Artifact Materialization Org' });
     user = await createTestUser({ email: 'artifact-materialize@example.com' });

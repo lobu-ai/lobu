@@ -71,9 +71,9 @@ describe("Google Ads Keyword Planner connector", () => {
             keywordIdeaMetrics: {
               avgMonthlySearches: "10000",
               monthlySearchVolumes: [
-                { year: "2026", month: 2, monthlySearches: "9000" },
+                { year: "2026", month: "JANUARY", monthlySearches: "9000" },
                 { year: "2026", month: "FEBRUARY", monthlySearches: null },
-                { year: "2026", month: 13, monthlySearches: "7000" },
+                { year: "2026", month: "DECEMBER", monthlySearches: "7000" },
               ],
               competition: "LOW",
               competitionIndex: "12",
@@ -210,8 +210,8 @@ describe("Google Ads Keyword Planner connector", () => {
             keywordMetrics: {
               avgMonthlySearches: "5000",
               monthlySearchVolumes: [
-                { year: 2025, month: 12, monthly_searches: "4500" },
-                { year: 2025, month: "DECEMBER", monthly_searches: "6100" },
+                { year: 2025, month: "NOVEMBER", monthlySearches: "4500" },
+                { year: 2025, month: "DECEMBER", monthlySearches: "6100" },
               ],
               competition: "HIGH",
               competitionIndex: 80,

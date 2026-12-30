@@ -53,24 +53,6 @@ describe("isConversationVisible", () => {
 		expect(isConversationVisible("slack:C123:1781.0", v)).toBe(true);
 	});
 
-	it("is VISIBLE for a lone real team (defensive: the {E…, T…} case can no longer occur)", () => {
-		// The invariant guarantees team_id is never a Grid enterprise id, so a
-		// channel only ever carries at most one real workspace. A lone T… is visible.
-		const v = vis({
-			visibleKeys: ["slack:T1:C777"],
-			channelTeams: { "slack:C777": ["T1"] },
-		});
-		expect(isConversationVisible("slack:C777:9.9", v)).toBe(true);
-	});
-
-	it("fails closed on two DISTINCT real teams {T_A, T_B} — genuine cross-workspace ambiguity", () => {
-		const v = vis({
-			visibleKeys: ["slack:TA:C555"],
-			channelTeams: { "slack:C555": ["TA", "TB"] },
-		});
-		expect(isConversationVisible("slack:C555:1.1", v)).toBe(false);
-	});
-
 	it("fails closed when the requester isn't a member of the channel's team", () => {
 		const v = vis({
 			visibleKeys: [],

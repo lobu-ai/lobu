@@ -16,7 +16,6 @@ import {
 	validateEntityRowPatchGrantingApprovedFields,
 } from "../../../authz/entity-row-validation";
 import type { Env } from "../../../index";
-import type { ToolContext } from "../../../tools/registry";
 import {
 	createEntity,
 	mergeEntityFields,
@@ -29,6 +28,9 @@ import {
 	createTestAgent,
 	createTestOrganization,
 	createTestUser,
+	actorToolContext,
+	readEntityMetadata,
+	createTestEntityTypeWithRules,
 } from "../../setup/test-fixtures";
 
 /** Any amount above 50k needs sign-off, on both the create and update paths. */
@@ -56,50 +58,6 @@ const TEST_ENV = {} as Env;
 
 let escalateCompiled: string;
 
-function ctxFor(
-	organizationId: string,
-	opts: { userId?: string | null; agentId?: string | null },
-): ToolContext {
-	return {
-		organizationId,
-		userId: opts.userId ?? null,
-		memberRole: "owner",
-		agentId: opts.agentId ?? null,
-		isAuthenticated: true,
-		clientId: null,
-		scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-		tokenType: "oauth",
-		scopedToOrg: true,
-		allowCrossOrg: false,
-	} as unknown as ToolContext;
-}
-
-async function seedType(
-	organizationId: string,
-	slug: string,
-	rulesCompiled: string | null,
-) {
-	const sql = getTestDb();
-	await sql`
-    INSERT INTO entity_types (organization_id, slug, name, metadata_schema,
-                              rules_compiled, created_at, updated_at)
-    VALUES (${organizationId}, ${slug}, ${slug}, ${sql.json({ type: "object" })},
-            ${rulesCompiled}, current_timestamp, current_timestamp)
-  `;
-}
-
-async function readMetadata(id: number): Promise<Record<string, unknown>> {
-	const sql = getTestDb();
-	const rows = await sql<{ metadata: unknown }[]>`
-    SELECT metadata FROM entities WHERE id = ${id}
-  `;
-	const raw = rows[0].metadata;
-	return (typeof raw === "string" ? JSON.parse(raw) : raw) as Record<
-		string,
-		unknown
-	>;
-}
-
 async function seedInvoice(
 	status: "draft" | "issued",
 	rule: string | null = escalateCompiled,
@@ -108,7 +66,7 @@ async function seedInvoice(
 	const user = await createTestUser();
 	await addUserToOrganization(user.id, org.id, "owner");
 	const agent = await createTestAgent({ organizationId: org.id });
-	await seedType(org.id, "invoice", rule);
+	await createTestEntityTypeWithRules(org.id, "invoice", rule);
 
 	const invoice = await createEntity({
 		entity_type: "invoice",
@@ -123,7 +81,7 @@ async function seedInvoice(
 			invoice.id,
 			{ metadata: { status: "issued" } },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 	}
 	return { org, user, agent, invoice };
@@ -152,7 +110,7 @@ describe("granting validator split — only the apply path may waive", () => {
 				await patchEntityRows({ tx, ids: [invoice.id], patch });
 			}),
 		).rejects.toThrow(/approval required for amount/);
-		expect((await readMetadata(invoice.id)).amount).toBe(100);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(100);
 	}, 60_000);
 
 	it("covered grant waives exactly the fields on the card", async () => {
@@ -169,7 +127,7 @@ describe("granting validator split — only the apply path may waive", () => {
 			await patchEntityRows({ tx, ids: [invoice.id], patch });
 		});
 
-		expect((await readMetadata(invoice.id)).amount).toBe(99_999);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(99_999);
 	}, 60_000);
 
 	it("uncovered grant throws naming what was approved", async () => {
@@ -187,7 +145,7 @@ describe("granting validator split — only the apply path may waive", () => {
 				await patchEntityRows({ tx, ids: [invoice.id], patch });
 			}),
 		).rejects.toThrow(/approved vendor/);
-		expect((await readMetadata(invoice.id)).amount).toBe(100);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(100);
 	}, 60_000);
 
 	it("the apply seam (mergeEntityFields) forwards a covered grant and lands the write", async () => {
@@ -206,7 +164,7 @@ describe("granting validator split — only the apply path may waive", () => {
 			expect(merge.applied["amount"]).toBeTruthy();
 		});
 
-		expect((await readMetadata(invoice.id)).amount).toBe(60_000);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(60_000);
 	}, 60_000);
 
 	it("the apply seam refuses a grant for a field the rule escalated, with the gap named", async () => {
@@ -225,14 +183,14 @@ describe("granting validator split — only the apply path may waive", () => {
 				});
 			}),
 		).rejects.toThrow(/approved vendor/);
-		expect((await readMetadata(invoice.id)).amount).toBe(100);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(100);
 	}, 60_000);
 
 	it("create applies only what a card showed: no grant stops it, a wrong grant names the gap", async () => {
 		const org = await createTestOrganization({ name: "Create grant" });
 		const user = await createTestUser();
 		await addUserToOrganization(user.id, org.id, "owner");
-		await seedType(org.id, "invoice", escalateCompiled);
+		await createTestEntityTypeWithRules(org.id, "invoice", escalateCompiled);
 
 		const base = {
 			entity_type: "invoice",
@@ -251,6 +209,6 @@ describe("granting validator split — only the apply path may waive", () => {
 		);
 
 		const created = await createEntity(base, { approvedFields: ["amount"] });
-		expect((await readMetadata(created.id)).amount).toBe(75_000);
+		expect((await readEntityMetadata(created.id)).amount).toBe(75_000);
 	}, 60_000);
 });

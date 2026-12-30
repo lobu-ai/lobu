@@ -383,13 +383,12 @@ describe("ChatInstanceManager — Telegram webhook auth E2E (finding #2)", () =>
   // Drive the REAL webhook router (manager.handleWebhook, the exact path
   // POST /api/v1/webhooks/:id reaches) and assert the auto-generated secret is
   // enforced: missing/wrong x-telegram-bot-api-secret-token → 401, correct →
-  // accepted; no-secret connection → unverified-accept (the forgeable hazard
-  // the fix closes).
+  // accepted.
   //
   // The registered instance is a STUB whose `chat.webhooks.telegram` mirrors
   // the @chat-adapter/telegram verification contract (constant-time compare of
-  // the header against the configured secretToken; reject when configured and
-  // missing/mismatched, accept otherwise). We deliberately do NOT instantiate
+  // the header against the configured secretToken; reject when missing or
+  // mismatched). We deliberately do NOT instantiate
   // the real Chat SDK / telegram adapter here: booting it opens a background
   // socket (bot-identity fetch / long-poll machinery) that hangs for 30s in
   // CI's network sandbox and poisons the shared bun:test process, cascading
@@ -398,21 +397,19 @@ describe("ChatInstanceManager — Telegram webhook auth E2E (finding #2)", () =>
   // exercised here with zero sockets. (Adapter-side verification is the SDK's
   // own contract, covered by its own tests.)
 
-  function makeTelegramWebhookStub(secretToken: string | undefined) {
+  function makeTelegramWebhookStub(secretToken: string) {
     return async (request: Request): Promise<Response> => {
-      if (secretToken) {
-        const header = request.headers.get("x-telegram-bot-api-secret-token");
-        let valid = false;
-        try {
-          valid =
-            !!header &&
-            timingSafeEqual(Buffer.from(header), Buffer.from(secretToken));
-        } catch {
-          valid = false;
-        }
-        if (!valid) {
-          return new Response("Invalid secret token", { status: 401 });
-        }
+      const header = request.headers.get("x-telegram-bot-api-secret-token");
+      let valid = false;
+      try {
+        valid =
+          !!header &&
+          timingSafeEqual(Buffer.from(header), Buffer.from(secretToken));
+      } catch {
+        valid = false;
+      }
+      if (!valid) {
+        return new Response("Invalid secret token", { status: 401 });
       }
       return new Response("OK", { status: 200 });
     };
@@ -422,7 +419,7 @@ describe("ChatInstanceManager — Telegram webhook auth E2E (finding #2)", () =>
     manager: any,
     orgId: string,
     connectionId: string,
-    secretToken: string | undefined
+    secretToken: string
   ): void {
     manager.instances.set(connectionId, {
       connection: {
@@ -432,7 +429,7 @@ describe("ChatInstanceManager — Telegram webhook auth E2E (finding #2)", () =>
         config: {
           platform: "telegram",
           botToken: "123456:fake-token",
-          ...(secretToken ? { secretToken } : {}),
+          secretToken,
         },
         settings: { allowGroups: true },
         metadata: {},
@@ -529,24 +526,6 @@ describe("ChatInstanceManager — Telegram webhook auth E2E (finding #2)", () =>
       webhookRequest(created.id, realToken)
     );
     expect(right.status).not.toBe(401);
-  }, 5000);
-
-  test("a connection with NO secret token is forgeable (the pre-fix hazard)", async () => {
-    // Pins the vulnerability the auto-gen + backfill close: when no secretToken
-    // is configured the webhook is accepted unverified. This is why
-    // addConnection auto-generates and startInstance backfills — so this state
-    // is never reached in practice.
-    const orgId = "org-tg-e2e-vuln";
-    const agentId = "agent-tg-e2e-vuln";
-    const { manager, orgContext } = await buildManager(orgId, agentId);
-
-    registerStubInstance(manager, orgId, "conn-no-secret", undefined);
-    // No secretToken → an unsigned forged update is ACCEPTED with no check.
-    const res = await manager.handleWebhook(
-      "conn-no-secret",
-      webhookRequest("conn-no-secret")
-    );
-    expect(res.status).not.toBe(401);
   }, 5000);
 });
 

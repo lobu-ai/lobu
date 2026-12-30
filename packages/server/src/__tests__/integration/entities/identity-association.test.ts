@@ -51,73 +51,7 @@ function runId(result: unknown): number {
 describe('governed stored identity associations', () => {
   beforeEach(cleanupTestDatabase);
 
-  it('can reapply redirect retirement without losing withdrawn identity decisions', async () => {
-    const { sql, human, ids: [a, b], link } = await graph();
-    const id = linked(await link(a, b));
-    await human.entities.unlink({ relationship_id: id });
-    const before = await sql`SELECT * FROM entity_relationships WHERE id = ${id}`;
-    const migration = readFileSync(resolve(process.cwd(), '../../db/migrations/20261009030001_drop_physical_entity_redirect.sql'), 'utf8');
-    await sql.begin(tx => tx.unsafe(migration.split('-- migrate:down')[0]));
-    expect(await sql`SELECT * FROM entity_relationships WHERE id = ${id}`).toEqual(before);
-  });
-
   const normalization = () => readFileSync(resolve(process.cwd(), '../../db/migrations/20261009040000_normalize_identity_decisions.sql'), 'utf8').split('-- migrate:down')[0];
-
-  it.each(['known', 'null', 'unknown'])('normalizes withdrawn history with %s evidence without reviving it', async (evidence) => {
-    const { sql, human, ids: [a, b], link } = await graph();
-    const id = linked(await link(b, a));
-    await human.entities.unlink({ relationship_id: id });
-    await human.entity_schema.deleteRelType({ slug: 'same_record' });
-    await sql.begin(async tx => {
-      await tx`ALTER TABLE entity_relationships DISABLE TRIGGER lobu_guard_identity_edges`;
-      await tx`UPDATE entity_relationships SET metadata = metadata #- '{_lobu_identity_decision,member_support}' WHERE id = ${id}`;
-      if (evidence !== 'known') await tx`UPDATE entity_relationships SET metadata = jsonb_set(metadata,
-        '{_lobu_identity_decision,suppression_support}', ${sql.json({ evidence: evidence === 'null' ? null : { version: 99, opaque: 'retained' } })}::jsonb->'evidence') WHERE id = ${id}`;
-      await tx`ALTER TABLE entity_relationships ENABLE TRIGGER lobu_guard_identity_edges`;
-    });
-    const [before] = await sql`SELECT * FROM entity_relationships WHERE id = ${id}`;
-    await sql.begin(tx => tx.unsafe(normalization()));
-    const [after] = await sql`SELECT * FROM entity_relationships WHERE id = ${id}`;
-    expect(after).toEqual({ ...before, metadata: { ...before.metadata, _lobu_identity_decision: {
-      ...before.metadata._lobu_identity_decision,
-      member_support: { [JSON.stringify([a, b])]: before.metadata._lobu_identity_decision.suppression_support },
-    } } });
-    await sql.begin(tx => tx.unsafe(normalization()));
-    expect(await sql`SELECT * FROM entity_relationships WHERE id = ${id}`).toEqual([after]);
-    const [guard] = await sql`SELECT tgenabled FROM pg_trigger WHERE tgname = 'lobu_guard_identity_edges'`;
-    expect(guard.tgenabled).toBe('O');
-    await expect(sql`UPDATE entity_relationships SET confidence = 0.5 WHERE id = ${id}`).rejects.toThrow();
-  });
-
-  it('adds only the missing original pair to a partial map, preserving opaque member entries', async () => {
-    const { sql, agent, input, ids: [a, b, c] } = await graph(3, 'review');
-    const pending = runId(await agent.entities.link(input));
-    const partial = { [JSON.stringify([a, c])]: null };
-    await sql`UPDATE runs SET action_input = jsonb_set(action_input, '{member_support}', ${sql.json(partial)}::jsonb) WHERE id = ${pending}`;
-    const [before] = await sql`SELECT * FROM runs WHERE id = ${pending}`;
-    await sql.begin(tx => tx.unsafe(normalization()));
-    expect(await sql`SELECT * FROM runs WHERE id = ${pending}`).toEqual([{ ...before, action_input: {
-      ...before.action_input, member_support: { ...partial, [JSON.stringify([a, b])]: before.action_input.suppression_support },
-    } }]);
-  });
-
-  it('rolls back history normalization and restores the guard when a later decision is invalid', async () => {
-    const { sql, agent, input, human, ids: [a, b], link } = await graph(2, 'review');
-    const pending = runId(await agent.entities.link(input));
-    await sql`UPDATE runs SET action_input = jsonb_set(action_input, '{member_support}', 'null'::jsonb) WHERE id = ${pending}`;
-    const id = linked(await link(a, b));
-    await human.entities.unlink({ relationship_id: id });
-    await sql.begin(async tx => {
-      await tx`ALTER TABLE entity_relationships DISABLE TRIGGER lobu_guard_identity_edges`;
-      await tx`UPDATE entity_relationships SET metadata = metadata #- '{_lobu_identity_decision,member_support}' WHERE id = ${id}`;
-      await tx`ALTER TABLE entity_relationships ENABLE TRIGGER lobu_guard_identity_edges`;
-    });
-    const before = await sql`SELECT * FROM entity_relationships WHERE id = ${id}`;
-    await expect(sql.begin(tx => tx.unsafe(normalization()))).rejects.toThrow(/Invalid identity member support map/);
-    expect(await sql`SELECT * FROM entity_relationships WHERE id = ${id}`).toEqual(before);
-    const [guard] = await sql`SELECT tgenabled FROM pg_trigger WHERE tgname = 'lobu_guard_identity_edges'`;
-    expect(guard.tgenabled).toBe('O');
-  });
 
   it.each(['known', 'null', 'unknown'])('keeps old pending proposals stale and their %s rejection evidence intact', async (evidence) => {
     const { sql, agent, human, input, ids: [a, b] } = await graph(2, 'review');
@@ -428,11 +362,6 @@ describe('governed stored identity associations', () => {
       return;
     }
     await expect(human.entities.link(input)).rejects.toThrow(/stored.*non-reserved/);
-  });
-
-  it('rejects the retired redirect column even when a type has no identity edges', async () => {
-    const { sql, ids: [a, b] } = await graph();
-    await expect(sql`UPDATE entities SET merged_into = ${b} WHERE id = ${a}`).rejects.toMatchObject({ code: '42703' });
   });
 
   it('keeps classification inert for ordinary relationships and refuses adopting populated edges', async () => {

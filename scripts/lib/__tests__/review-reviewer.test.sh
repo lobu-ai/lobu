@@ -56,15 +56,6 @@ for rejected_model in "" sonnet claude-sonnet-4-6 haiku claude-haiku-4-5 arbitra
   fi
 done
 
-review_should_retry_inline 0 "" || fail "empty successful output did not request an inline retry"
-review_should_retry_inline 0 $' \n\t' || fail "whitespace-only successful output did not request an inline retry"
-if review_should_retry_inline 0 '{"ok":true}'; then
-  fail "non-empty successful output requested an inline retry"
-fi
-if review_should_retry_inline 1 ""; then
-  fail "failed reviewer requested an inline retry"
-fi
-
 failure_message="$(review_fail_closed_message codex "command not found on PATH")"
 case "$failure_message" in
   *"Independent review could not be completed by 'codex'"*) ;;

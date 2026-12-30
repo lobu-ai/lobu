@@ -15,6 +15,7 @@ import {
   runInSpanContext,
 } from "@lobu/core";
 import { runtimeConnectionIdToSlug } from "../../lobu/stores/connections-projection.js";
+import { runInKnownOrg } from "../../lobu/stores/org-context.js";
 import {
   previewUnlinkedNotice,
   workspaceUnlinkedNotice,
@@ -885,10 +886,12 @@ export class MessageHandlerBridge {
     if (transcriptionService && audioBytes.length > 0) {
       for (const audio of audioBytes) {
         try {
-          const result = await transcriptionService.transcribe(
-            audio.buffer,
-            agentId,
-            audio.mimeType
+          const result = await runInKnownOrg(routingOrgId, () =>
+            transcriptionService.transcribe(
+              audio.buffer,
+              agentId,
+              audio.mimeType
+            )
           );
           if ("text" in result && result.text) {
             messageText = messageText
@@ -1029,18 +1032,21 @@ export class MessageHandlerBridge {
         if (adapter?.fetchMessages) {
           const result = await adapter.fetchMessages(thread.id, {
             limit: 50,
-            direction: recentThreadContext ? "backward" : "forward",
+            // The newest page: adapters return it oldest first, like `forward`.
+            direction: "backward",
           });
-          const priorMessages = (result.messages ?? []).filter((prior: { id?: string; text?: string }) =>
-            prior.id !== messageId && prior.text?.trim());
-          const firstRetained = recentThreadContext ? priorMessages.length - MAX_HISTORY_MESSAGES : 0;
-          for (const [index, prior] of priorMessages.entries()) {
+          const messages = (result.messages ?? []).filter((prior: { text?: string }) => prior.text?.trim());
+          // The newest page can already hold replies sent after this message.
+          const own = messages.findIndex((prior: { id?: string }) => prior.id === messageId);
+          const historyEnd = own === -1 ? messages.length : own;
+          for (const [index, prior] of messages.entries()) {
+            if (index === own) continue;
             const text = prior.text.trim();
             const sentAt =
               prior.metadata?.dateSent instanceof Date
                 ? prior.metadata.dateSent.getTime()
                 : Date.now();
-            if (index >= firstRetained) {
+            if (index < historyEnd && index >= historyEnd - MAX_HISTORY_MESSAGES) {
               await conversationState.appendHistory(
                 this.connection.id,
                 channelId,
@@ -1237,7 +1243,6 @@ export class MessageHandlerBridge {
         executionConfig:
           "executionConfig" in target ? target.executionConfig : undefined,
         conversationHistory: sharedHistory,
-        recordHistory: false,
         ephemeralContext: [automationContext, historyContext].filter(Boolean).join("\n\n") || undefined,
         senderUsername: message.author?.userName,
         senderDisplayName: message.author?.fullName,
@@ -1460,13 +1465,8 @@ export class MessageHandlerBridge {
   }
 
   /**
-   * Shared enqueue tail for inbound turns. Owns the history append, payload
-   * build, queue enqueue, and typing indicator that `handleMessage` and
-   * `ingestClick` both perform identically; each caller supplies its
-   * inbound-specific fields (message text, sender hints, span name, …).
-   *
-   * `senderDisplayName` doubles as the history `authorName` — both callers
-   * pass the same value for the two.
+   * Enqueue tail for inbound turns: payload build, queue enqueue, and typing
+   * indicator. The caller has already read and appended the channel history.
    */
   private async enqueueUserTurn(args: {
     agentId: string;
@@ -1506,10 +1506,9 @@ export class MessageHandlerBridge {
     senderDisplayName?: string;
     responseThreadId?: string;
     extraMetadata?: Record<string, unknown>;
-    conversationHistory?: Awaited<
+    conversationHistory: Awaited<
       ReturnType<ConversationStateStore["getHistory"]>
     >;
-    recordHistory?: boolean;
     spanName: string;
     logMessage: string;
     logExtra?: Record<string, unknown>;
@@ -1534,8 +1533,7 @@ export class MessageHandlerBridge {
       senderDisplayName,
       responseThreadId,
       extraMetadata,
-      conversationHistory: suppliedConversationHistory,
-      recordHistory = true,
+      conversationHistory,
       spanName,
       logMessage,
       logExtra,
@@ -1544,30 +1542,6 @@ export class MessageHandlerBridge {
       throw new Error("organizationId is required for agent message routing");
     }
     const platform = this.connection.platform;
-
-    const conversationState = this.conversationState();
-    const conversationHistory =
-      suppliedConversationHistory ??
-      (await conversationState?.getHistory(
-        this.connection.id,
-        channelId,
-        conversationId
-      )) ??
-      [];
-
-    if (recordHistory) {
-      await conversationState?.appendHistory(
-        this.connection.id,
-        channelId,
-        conversationId,
-        {
-          role: "user",
-          content: messageText,
-          authorName: senderDisplayName,
-          timestamp: Date.now(),
-        }
-      );
-    }
 
     // Build payload and enqueue
     const traceId = generateTraceId(messageId);

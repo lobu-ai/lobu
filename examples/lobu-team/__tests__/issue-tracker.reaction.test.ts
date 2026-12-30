@@ -737,6 +737,40 @@ describe("runIssueTracker", () => {
     expect(lookup).not.toContain("not-a-trace-id");
   });
 
+  test("a history past the query cap is read in full, so no known issue is created again", async () => {
+    const history = Array.from({ length: 5200 }, (_, n) => ({
+      id: n + 1,
+      metadata: { fingerprint: FP(n + 1), status: "ignored" },
+      deleted: false,
+    }));
+    const client = {
+      operations: { listRuns: async () => ({ runs: [] }) },
+      query: async (text: string) => {
+        if (text.includes("issue_occurrences_hourly"))
+          return [
+            {
+              fingerprint: FP(5200),
+              kind: "system",
+              issue_title: "Error: boom",
+              seen_24h: RULES.systemMinSeen24h,
+              first_seen_at: ago(3),
+              last_seen_at: ago(0.1),
+            },
+          ];
+        if (text.includes("count(*)")) return [{ n: 0 }];
+        const after = Number(text.match(/id > (\d+)/)?.[1] ?? 0);
+        const limit = Number(text.match(/LIMIT (\d+)/)?.[1] ?? 5000);
+        return history.filter((row) => row.id > after).slice(0, limit);
+      },
+    };
+    const result = await runIssueTracker(
+      { window: { automation_id: 1, run_id: 1 } } as never,
+      client as never,
+      true
+    );
+    expect(result.created).toBe(0);
+  });
+
   test("a failed health sweep never blocks occurrence ingestion", async () => {
     const client = {
       operations: { listRuns: async () => ({ runs: [] }) },

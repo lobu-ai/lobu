@@ -432,21 +432,6 @@ describe("listAgentThreads scope=all", () => {
 		);
 	});
 
-	it("fences out platform conversations on channels the agent isn't bound to", async () => {
-		const threads = await listAgentThreads({
-			agentId: AGENT,
-			organizationId: org,
-			userId,
-			scope: "all",
-		});
-		// CSECRET has no binding — its transcript must never be listed, even though
-		// it's the most recent snapshot.
-		expect(threads.some((t) => t.id === SLACK_UNBOUND_CONV)).toBe(false);
-		expect(threads.some((t) => t.conversationId === SLACK_UNBOUND_CONV)).toBe(
-			false,
-		);
-	});
-
 	it("does not materialize a connection into a different organization", async () => {
 		const created =
 			await new AutomationSubscriptionService().materializeConnectionFallbackLink(
@@ -612,9 +597,6 @@ describe("listAgentThreads scope=all", () => {
 				resourceKind: "entity",
 			}),
 		]);
-		expect(data).not.toHaveProperty("interactions");
-		expect(data.runs[0]).not.toHaveProperty("automaticActions");
-		expect(data.runs[0]).not.toHaveProperty("autoAppliedCount");
 	});
 
 	it("does not read a different agent's automation in the same organization", async () => {

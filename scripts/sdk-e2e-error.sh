@@ -37,6 +37,10 @@ RUN_LOG="$RUN_DIR/run.log"
 MOCK_LOG="$RUN_DIR/mock.log"
 CHAT_OUT="$RUN_DIR/chat.out"
 
+# Same isolation as sdk-e2e.sh: without it, `lobu run` rewrites the developer's
+# CLI credentials and switches their active context.
+export HOME="$RUN_DIR/home"
+
 NODE_MAJOR="$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"
 if [ -x /opt/homebrew/opt/node@26/bin/node ] && [ "$NODE_MAJOR" -ne 26 ]; then
   export PATH="/opt/homebrew/opt/node@26/bin:$PATH"
@@ -58,7 +62,7 @@ trap cleanup EXIT
 fail() { echo "❌ error-taxonomy e2e FAILED: $*" >&2; [ -f "$RUN_LOG" ] && { echo "--- last 40 lines of run.log ---" >&2; tail -40 "$RUN_LOG" >&2; }; exit 1; }
 
 echo "▶ node $(node --version), gateway :$GW_PORT, mock :$MOCK_PORT (429 mode)"
-rm -rf "$RUN_DIR"; mkdir -p "$RUN_DIR"
+rm -rf "$RUN_DIR"; mkdir -p "$RUN_DIR" "$HOME"
 cleanup  # free ports from any prior run
 
 if [ -z "${DATABASE_URL:-}" ]; then

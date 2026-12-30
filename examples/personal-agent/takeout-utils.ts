@@ -27,6 +27,25 @@ export interface LocalTakeoutConfig {
   batch_size?: number;
 }
 
+/** Config schema of a feed that reads an unpacked takeout folder. */
+export function localTakeoutSchema(
+  description: string
+): Record<string, unknown> {
+  return {
+    type: "object",
+    properties: {
+      takeout_dir: { type: "string", description },
+      batch_size: {
+        type: "integer",
+        minimum: 1,
+        maximum: 5000,
+        default: 1000,
+        description: "Maximum events to emit per sync run.",
+      },
+    },
+  };
+}
+
 export function batchSize(config: LocalTakeoutConfig): number {
   return Math.max(1, Math.min(config.batch_size ?? DEFAULT_BATCH_SIZE, 5000));
 }
@@ -35,14 +54,6 @@ export function parseDate(input: unknown): Date | undefined {
   if (typeof input !== "string" && typeof input !== "number") return undefined;
   const date = new Date(input);
   return Number.isNaN(date.getTime()) ? undefined : date;
-}
-
-export function isoDate(input: unknown): string | undefined {
-  return parseDate(input)?.toISOString();
-}
-
-export function isAfterWatermark(date: Date, watermark?: string): boolean {
-  return date.toISOString() > (watermark ?? DEFAULT_WATERMARK);
 }
 
 export function takeBatch<T extends EventEnvelope>(

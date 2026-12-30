@@ -1,17 +1,16 @@
 /**
- * Connector-contributed agent tooling — deployment-time resolution.
+ * Connector-contributed agent tooling.
  *
  * A connection whose connector declares `agentTooling` contributes three things
  * to the agent's sandbox: nix packages (so the CLI is on PATH), env vars (so it
  * is authenticated), and egress domains (so it can reach the provider). This
- * module turns the org's connection rows into that contribution; the deployment
- * manager applies it to the worker environment.
+ * module turns the org's connection rows into that contribution: packages and
+ * domains when a message is enqueued, env vars per sandbox command.
  *
  * The declaration is read from `connector_definitions.agent_tooling` — the
  * database, never connector code. Nothing here loads or executes a connector.
  */
 
-import { createHash } from "node:crypto";
 import {
   createLogger,
   isValidDomainPattern,
@@ -43,54 +42,12 @@ const logger = createLogger("agent-tooling-resolver");
  * A lease minted with less life than this is reported, because a provider
  * handing out a nearly-dead credential is a fault worth a log line even when
  * the command it is attached to will finish long before it lapses.
- *
- * No longer a recycle trigger: it mirrored the subprocess lane's
- * `DeploymentManager.LEASE_RECYCLE_MARGIN_MS`, which decided when to retire a
- * warm worker that had read its env at startup. Nothing is warm now, so this
- * is a reporting threshold only.
  */
 const SHORT_LEASE_WARN_MS = 5 * 60_000;
 
 function isShortLivedLease(expiresAt: Date): boolean {
   return expiresAt.getTime() - Date.now() <= SHORT_LEASE_WARN_MS;
 }
-
-/** The sandbox contribution of every eligible connection, already unioned. */
-export interface ResolvedAgentTooling {
-  /** Nix packages to union into the agent's `nixConfig.packages`. */
-  packages: string[];
-  /** Env vars to set in the worker environment. */
-  env: Record<string, string>;
-  /** Domains to grant on the worker's egress allowlist. */
-  domains: string[];
-  /**
-   * Earliest expiry across every minted lease, or null when nothing minted (or
-   * no provider reported one). The deployment stores this so the warm path can
-   * recycle the worker before its credential lapses.
-   */
-  leaseExpiresAt: Date | null;
-  /** See {@link ResolvedAgentToolingDeclaration.fingerprint}. */
-  fingerprint: string;
-}
-
-/**
- * The contribution of an org that has no eligible connections: nothing to put
- * on PATH, nothing to authenticate with, and the zero-row fingerprint.
- *
- * Exported because a payload with no org is the same *known* state, not an
- * ambiguous failure: with no org there are no connection rows to read, so the
- * empty digest is the correct answer rather than a guess.
- */
-export const EMPTY_AGENT_TOOLING: ResolvedAgentTooling = {
-  packages: [],
-  env: {},
-  domains: [],
-  leaseExpiresAt: null,
-  // Must equal what `resolveAgentToolingDeclaration` digests for zero rows, or
-  // an org with no tooling connections would look "changed" on every turn and
-  // recycle its worker forever.
-  fingerprint: toolingFingerprint([]),
-};
 
 /**
  * Env var names a connector may never contribute. A consumer that builds a base
@@ -141,12 +98,6 @@ interface ToolingConnectionRow {
   config: Record<string, unknown> | null;
   agent_tooling: unknown;
   auth_schema: unknown;
-  /** Install state, fingerprint-only — see the query comment. */
-  installation_status: string | null;
-  installation_provider: string | null;
-  installation_provider_instance: string | null;
-  installation_app_id: string | null;
-  installation_tenant: string | null;
   definition_version: string;
 }
 
@@ -206,8 +157,7 @@ export function parseAgentTooling(value: unknown): ConnectorAgentTooling | null 
   // Accepted entries are normalized to the form grants are stored and matched
   // in, so a declaration spelling it `GitHub.COM` or `*.GitHub.COM` joins the
   // existing `github.com`/`.github.com` grant instead of adding a second row
-  // for the same host — and the fingerprint (which digests this declaration)
-  // stops treating a re-cased spelling as a tooling change.
+  // for the same host.
   const domains = Array.isArray(raw.domains)
     ? (raw.domains as unknown[])
         .filter(isValidDomainPattern)
@@ -234,84 +184,18 @@ async function loadToolingConnections(
            c.config,
            cd.agent_tooling,
            cd.auth_schema,
-           cd.version AS definition_version,
-           -- Lease AUTHORITY, joined only for the fingerprint: revoking or
-           -- transferring an installation must invalidate a warm worker that
-           -- is still holding a token minted under it. These fields do not
-           -- change the declared packages/domains, so nothing else reads them.
-           ai.status AS installation_status,
-           ai.provider AS installation_provider,
-           ai.provider_instance AS installation_provider_instance,
-           ai.provider_app_id AS installation_app_id,
-           ai.external_tenant_id AS installation_tenant
+           cd.version AS definition_version
     FROM connections c
     JOIN connector_definitions cd
       ON cd.key = c.connector_key
      AND cd.organization_id = c.organization_id
      AND cd.status = 'active'
-    LEFT JOIN app_installations ai
-      -- connections.config is a jsonb blob written by the install path, not a
-      -- typed column, so a malformed installation_ref is representable. A bare
-      -- ::bigint cast can raise on non-digits OR an out-of-range digit string,
-      -- aborting this whole query; resolution failures PROPAGATE to the
-      -- enqueue/build/dispatch callers (fail closed), so one malformed row
-      -- would fail every turn in the org. Normalize leading zeroes and cast
-      -- only a positive safe integer; anything else joins to NULL like an
-      -- absent ref.
-      ON ai.id = (
-           CASE
-             WHEN (
-                c.config->>'installation_ref' ~ '^0*[1-9][0-9]{0,14}$'
-                OR (
-                  c.config->>'installation_ref' ~ '^0*[1-9][0-9]{15}$'
-                  AND ltrim(c.config->>'installation_ref', '0') <= '9007199254740991'
-                )
-              )
-               THEN ltrim(c.config->>'installation_ref', '0')::bigint
-           END
-         )
-     AND ai.organization_id = c.organization_id
     WHERE c.organization_id = ${organizationId}
       AND c.deleted_at IS NULL
       AND c.status = 'active'
       AND cd.agent_tooling IS NOT NULL
     ORDER BY c.id
   `) as unknown as ToolingConnectionRow[];
-}
-
-/**
- * One connection's contribution to the tooling fingerprint: which connection,
- * which installation, and what it declares. Shared by both resolvers so the
- * cold and warm paths can never disagree about whether tooling changed.
- */
-function toolingIdentityEntry(
-  row: ToolingConnectionRow,
-  tooling: ConnectorAgentTooling | null,
-  authSchema: unknown,
-): string {
-  const installationRef = parseJsonObject(row.config).installation_ref;
-  const method = getAppInstallationAuthMethods(
-    normalizeConnectorAuthSchema(authSchema)
-  )[0];
-  return JSON.stringify([
-    String(row.connection_id),
-    row.connector_key,
-    installationRef == null ? null : String(installationRef),
-    method
-      ? [
-          method.provider,
-          method.providerInstance ?? null,
-          method.appIdKey ?? null,
-          method.privateKeyKey ?? null,
-        ]
-      : null,
-    row.installation_status,
-    row.installation_provider,
-    row.installation_provider_instance,
-    row.installation_app_id,
-    row.installation_tenant,
-    tooling,
-  ]);
 }
 
 type TrustedToolingMetadata = {
@@ -358,61 +242,33 @@ async function resolveToolingMetadata(
   }
 }
 
-/** Digest the per-connection identity entries into a stable fingerprint. */
-function toolingFingerprint(entries: string[]): string {
-  return createHash("sha256")
-    .update(entries.join("\n"))
-    .digest("hex")
-    .slice(0, 32);
-}
-
 /** The declaration-only half of the contribution: no credential is minted. */
 export interface ResolvedAgentToolingDeclaration {
   packages: string[];
   domains: string[];
-  /**
-   * Stable digest of WHICH connections contribute and WHAT they declare —
-   * connection id, its `installation_ref`, and the validated declaration.
-   *
-   * A worker reads its env once at process start, so a warm deployment keeps
-   * whatever tooling it was born with. Comparing this across turns is how the
-   * warm path notices that a connection was added, removed, or repointed at a
-   * different installation, and recycles instead of serving an agent that is
-   * missing a CLI or still authenticating as the previous identity.
-   */
-  fingerprint: string;
 }
 
 /**
- * Resolve the declaration-only contribution before minting a per-run worker
- * token. Credentials remain deployment-only and never enter the queue payload.
+ * Resolve the declaration-only contribution when a message is enqueued.
+ * Credentials never enter the queue payload.
  *
- * Packages are returned alongside domains because the warm path reconciles
+ * Packages are returned alongside domains because every dispatch reconciles
  * egress grants against this payload: `syncNetworkConfigGrants` derives the nix
  * binary-cache hosts from `nixConfig.packages`, so a caller that folded domains
  * but not packages would revoke the substituter hosts that the contributed
- * packages need — including out from under an in-flight first-deploy download.
+ * packages need.
  */
 export async function resolveAgentToolingDeclaration(params: {
   organizationId: string;
 }): Promise<ResolvedAgentToolingDeclaration> {
   const packages = new Set<string>();
   const domains = new Set<string>();
-  const identity: string[] = [];
-  // `loadToolingConnections` is ORDER BY c.id, so the digest is stable across
-  // turns and replicas without sorting here.
   for (const row of await loadToolingConnections(params.organizationId)) {
     const trusted = await resolveToolingMetadata(row);
     if (!trusted) continue;
-    const { tooling, authSchema } = trusted;
+    const { tooling } = trusted;
     for (const pkg of tooling?.nix?.packages ?? []) packages.add(pkg);
     for (const domain of tooling?.domains ?? []) domains.add(domain);
-
-    // Identity, not just capability: two connections can declare identical
-    // tooling while pointing at different installations, and swapping between
-    // them changes WHO the agent is. The installation ref therefore has to be
-    // in the digest even though it contributes nothing to packages/domains.
-    identity.push(toolingIdentityEntry(row, tooling, authSchema));
   }
   // NOTE: packages and domains only — deliberately NO env, and no lease is
   // minted here. This path runs at DISPATCH, to decide what the sandbox needs
@@ -426,23 +282,16 @@ export async function resolveAgentToolingDeclaration(params: {
   return {
     packages: [...packages],
     domains: [...domains],
-    fingerprint: toolingFingerprint(identity),
   };
 }
 
 /**
- * Resolve every eligible connection's sandbox contribution for one deployment,
- * minting the short-lived provider leases its env vars name.
+ * Mint the short-lived provider leases every eligible connection declares, as
+ * the env vars for one sandbox command.
  *
  * Called per sandbox command by `resolveLeasedExecEnv` (the exec route), which
  * is the delivery boundary: the env it returns is attached to that one command
  * gateway-side and never round-trips through the worker.
- *
- * The `leaseExpiresAt` it reports is vestigial on this path. It existed so a
- * warm subprocess worker could be recycled before the credential it read at
- * startup lapsed; a per-command mint has no such window. It stays on the
- * result because the value is a true fact about the leases minted, and the
- * caller is free to ignore it.
  *
  * Eligibility (v1): every ACTIVE, non-deleted connection in the agent's org
  * whose connector declares `agent_tooling`. `connections.agent_id` is not an
@@ -450,9 +299,9 @@ export async function resolveAgentToolingDeclaration(params: {
  * connections, so it must not scope this resolver.
  *
  * Failure is always "contribute nothing": a connection whose lease cannot be
- * minted drops its env var and the deployment proceeds. A sandbox with no
- * GH_TOKEN reports itself unauthenticated; a sandbox that failed to deploy tells
- * the user nothing.
+ * minted drops its env var and the command proceeds. A sandbox with no
+ * GH_TOKEN reports itself unauthenticated; a command that failed on the lookup
+ * tells the user nothing.
  */
 export async function resolveAgentTooling(params: {
   agentId: string;
@@ -460,29 +309,16 @@ export async function resolveAgentTooling(params: {
   deploymentName: string;
   leaseRegistry: CredentialLeaseRegistry;
   runId?: number;
-}): Promise<ResolvedAgentTooling> {
+}): Promise<Record<string, string>> {
   const { agentId, organizationId } = params;
-  const rows = await loadToolingConnections(organizationId);
-
-  if (rows.length === 0) return EMPTY_AGENT_TOOLING;
-
-  const packages = new Set<string>();
-  const domains = new Set<string>();
   const env: Record<string, string> = {};
   /** env name → the connection whose lease is in `env`, for collision logging. */
   const envSource = new Map<string, number>();
-  const identity: string[] = [];
-  let leaseExpiresAt: Date | null = null;
 
-  for (const row of rows) {
+  for (const row of await loadToolingConnections(organizationId)) {
     const trusted = await resolveToolingMetadata(row);
     if (!trusted) continue;
     const { tooling, authSchema } = trusted;
-    // Recorded for every trusted row, including ones that contribute nothing:
-    // removing a malformed connection still changes the org's tooling identity.
-    // Cloud-untrusted rows are skipped on the declaration side too, so the two
-    // fingerprints stay in agreement.
-    identity.push(toolingIdentityEntry(row, tooling, authSchema));
     if (!tooling) {
       // Covers both a structurally malformed value and one whose every entry
       // was filtered out (an unknown credential tier, an invalid package name,
@@ -494,13 +330,6 @@ export async function resolveAgentTooling(params: {
       );
       continue;
     }
-
-    // Packages and domains are declaration-only: they describe what the CLI
-    // needs to run at all, so they apply whether or not the credential resolves.
-    // A `gh` on PATH that reports "not logged in" is a better failure than a
-    // missing binary.
-    for (const pkg of tooling.nix?.packages ?? []) packages.add(pkg);
-    for (const domain of tooling.domains ?? []) domains.add(domain);
 
     if (!tooling.env?.length) continue;
 
@@ -555,9 +384,6 @@ export async function resolveAgentTooling(params: {
       if (!lease) continue;
       env[entry.name] = lease.token;
       envSource.set(entry.name, connectionId);
-      // Earliest wins: the reported expiry is the FIRST credential to lapse,
-      // not the last.
-      //
       // A freshly minted token that is already near expiry means the provider
       // is issuing short-lived credentials (clock skew, or a fault). It is
       // still delivered — a short life beats none, and the command it is
@@ -573,22 +399,10 @@ export async function resolveAgentTooling(params: {
           "Provider issued a lease that is already near expiry; the sandbox may lose this credential mid-conversation"
         );
       }
-      if (
-        lease.expiresAt &&
-        (!leaseExpiresAt || lease.expiresAt < leaseExpiresAt)
-      ) {
-        leaseExpiresAt = lease.expiresAt;
-      }
     }
   }
 
-  return {
-    packages: [...packages],
-    env,
-    domains: [...domains],
-    leaseExpiresAt,
-    fingerprint: toolingFingerprint(identity),
-  };
+  return env;
 }
 
 /**

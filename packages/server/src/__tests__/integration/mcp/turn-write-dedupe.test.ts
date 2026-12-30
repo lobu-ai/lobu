@@ -12,7 +12,7 @@ import { mintGatewayMcpToken, type MessagePayload } from '@lobu/core';
 import { TURN_INPUT_RUN_HEADER } from '@lobu/core/agent-tooling';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
-import { enqueueAgentTurn, mintTurnToken } from '../../../gateway/orchestration/agent-turn-producer';
+import { enqueueAgentTurn } from '../../../gateway/orchestration/agent-turn-producer';
 import type { AgentSettingsStore } from '../../../gateway/auth/settings/agent-settings-store';
 import type { ProviderCatalogService } from '../../../gateway/auth/provider-catalog';
 import type { ModelProviderModule } from '../../../gateway/modules/module-system';
@@ -27,9 +27,9 @@ import {
   createTestUser,
   insertChatConnectionRow,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
   insertAgentTurnRun,
 } from '../../setup/test-fixtures';
+import { type ChatEvidence, chatTurnGatewayToken, DIRECT_AUTH, openTurnSession, slackChatMessage } from '../../setup/chat-turn';
 import { post } from '../../setup/test-helpers';
 
 const AGENT_ID = 'turn-write-dedupe-agent';
@@ -38,63 +38,16 @@ const OWNER_PLATFORM_ID = 'U0TURNOWNER';
 const COWORKER_PLATFORM_ID = 'U0TURNCOWORKER';
 const ADMIN_PLATFORM_ID = 'U0TURNADMIN';
 const CONNECTOR = 'demo.device.turn_write_dedupe';
-const CONVERSATION_ID = 'slack:C0TURNWRITE:1787292000.000901';
-const DIRECT_AUTH = { 'X-Lobu-Memory-Direct-Auth': '1' };
-
-interface Evidence {
-  isDirect?: boolean;
-  senderVouched?: boolean;
-}
-
-function slackChatMessage(organizationId: string, sender: string, messageId: string, evidence: Evidence): MessagePayload {
-  return {
-    userId: sender,
-    conversationId: CONVERSATION_ID,
-    messageId,
-    channelId: 'slack:C0TURNWRITE',
-    teamId: `slack:${TEAM_ID}`,
-    agentId: AGENT_ID,
-    organizationId,
-    botId: 'slack',
-    platform: 'slack',
-    messageText: 'run it on the laptop',
-    platformMetadata: {
-      connectionId: 'slackinst-turn-write-dedupe',
-      teamId: TEAM_ID,
-      senderId: sender,
-      responseThreadId: CONVERSATION_ID,
-      ...(evidence.isDirect !== undefined ? { isDirect: evidence.isDirect } : {}),
-      ...(evidence.senderVouched ? { senderVouched: true } : {}),
-    },
-    agentOptions: {},
-  } as MessagePayload;
-}
+const THREAD = { agentId: AGENT_ID, teamId: TEAM_ID, channel: 'C0TURNWRITE', threadId: '1787292000.000901', connectionId: 'slackinst-turn-write-dedupe' };
 
 /** One stored agent turn for `messageId` plus the gateway-hop credential minted for it. */
-async function turnFor(organizationId: string, sender: string, messageId: string, evidence: Evidence): Promise<string> {
-  const message = slackChatMessage(organizationId, sender, messageId, evidence);
-  const token = mintGatewayMcpToken(await mintTurnToken(message, await insertAgentTurnRun(message)));
-  if (!token) throw new Error('turn token did not verify');
-  return token;
-}
+const turnFor = (organizationId: string, sender: string, messageId: string, evidence: ChatEvidence) =>
+  chatTurnGatewayToken(slackChatMessage(THREAD, organizationId, sender, evidence, messageId));
 
 async function openSession(orgSlug: string, token: string, headers: Record<string, string> = DIRECT_AUTH): Promise<string> {
-  const init = await post(`/mcp/${orgSlug}`, {
-    body: {
-      jsonrpc: '2.0', method: 'initialize', id: 0,
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'turn', version: '1.0.0' } },
-    },
-    token,
-    headers,
-  });
-  expect(init.status).toBe(200);
-  const sessionId = init.headers.get('mcp-session-id') as string;
-  await post(`/mcp/${orgSlug}`, {
-    body: { jsonrpc: '2.0', method: 'notifications/initialized' },
-    token,
-    headers: { ...headers, 'mcp-session-id': sessionId },
-  });
-  return sessionId;
+  const session = await openTurnSession(orgSlug, token, headers);
+  expect(session.status).toBe(200);
+  return session.sessionId as string;
 }
 
 async function callTool(
@@ -175,7 +128,7 @@ async function produceTurn(message: MessagePayload): Promise<number> {
  * execution carries) and the follow-up's run id.
  */
 async function steeredTurn(messageId: string, followUpId: string) {
-  const owner = slackChatMessage(org.id, OWNER_PLATFORM_ID, messageId, { isDirect: true });
+  const owner = slackChatMessage(THREAD, org.id, OWNER_PLATFORM_ID, { isDirect: true }, messageId);
   const ownerRunId = await produceTurn(owner);
   const polled = await post('/api/workers/poll', {
     body: { worker_id: 'fleet-turn-write', capabilities: { agent_turn: true } },
@@ -199,7 +152,6 @@ function asInput(runId: number) {
 describe('a repeated turn write runs once per input message', () => {
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Turn Write Dedupe Org' });
     const admin = await createTestUser({ email: 'turn-write-admin@example.test' });
     const owner = await createTestUser({ email: 'turn-write-owner@example.test' });
@@ -363,7 +315,7 @@ describe('a repeated turn write runs once per input message', () => {
     await read(String(stranger), null);
     const foreignOrg = await createTestOrganization({ name: 'Foreign Input Audit Org' });
     const foreign = await insertAgentTurnRun({
-      organizationId: foreignOrg.id, agentId: AGENT_ID, conversationId: CONVERSATION_ID, messageId: 'm-foreign-read',
+      organizationId: foreignOrg.id, agentId: AGENT_ID, conversationId: `slack:${THREAD.channel}:${THREAD.threadId}`, messageId: 'm-foreign-read',
     });
     await read(String(foreign), null);
     await read('not-a-run', null);

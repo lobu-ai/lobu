@@ -9,16 +9,13 @@ import { uploadMultipart } from "./multipart";
  * How `upload_file` reaches a file, without saying what a file is.
  *
  * The agent-turn isolate keeps its workspace in just-bash's in-memory
- * filesystem, while Node consumers may use a real directory. Everything else
- * about the tool — schema, prose, multipart body, gateway handling and
- * notification — stays behind this one injected port.
+ * filesystem. Everything else about the tool — schema, prose, multipart body,
+ * gateway handling and notification — stays behind this one injected port.
  *
  * The port is deliberately not an `fs` shape. It answers exactly the two
  * questions the tool asks ("what is this path, if I am allowed to see it?" and
- * "give me its bytes"), which keeps each implementation free to enforce
- * containment the way its own filesystem can: the Node port with `realpath`
- * against symlinks, the isolate port with the same path resolution its
- * workspace tools already use.
+ * "give me its bytes"), so the implementation enforces containment with the
+ * same path resolution its workspace tools already use.
  */
 export interface MediaFilePort {
   /**
@@ -60,8 +57,7 @@ export type MediaFileResolution =
 /**
  * Cap the upload BEFORE reading a byte. The whole file is buffered into the
  * multipart body, so an agent pointing this at a huge file it wrote in the
- * workspace could exhaust the runtime's memory — the Node worker's heap or the
- * isolate's `memoryLimit`. Override via `LOBU_MAX_UPLOAD_BYTES`.
+ * workspace could exhaust the isolate's `memoryLimit`. Override via `LOBU_MAX_UPLOAD_BYTES`.
  *
  * Read through `globalThis.process` rather than a bare `process`: the isolate
  * guest has one (the prelude installs `process = { env }`), but a portable

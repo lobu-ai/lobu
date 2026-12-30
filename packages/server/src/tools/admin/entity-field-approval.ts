@@ -24,7 +24,11 @@ import {
 	resolveActingPrincipal,
 	resolveEntityApprovalPolicy,
 } from "../../authz/entity-policy";
-import { resolveApprovalChatOrigin } from "./approval-delivery";
+import {
+	queueWebChatApprovalCard,
+	resolveApprovalChatOrigin,
+	webChatCardTarget,
+} from "./approval-delivery";
 import { type DbClient, getDb, pgTextArray } from "../../db/client";
 import type { Env } from "../../index";
 import {
@@ -507,6 +511,7 @@ export async function proposeEntityChange(
 				? `Delete ${entityType ? formatLabel(entityType).toLowerCase() : "entity"}`
 				: `Create ${formatLabel(entityType ?? "entity").toLowerCase()}`;
 
+	const cardTarget = webChatCardTarget(ctx, { resource_kind: null, tool: actionKey });
 	const insertApprovalEvent = (runId: number, db: DbClient) =>
 		insertEvent(
 			{
@@ -591,6 +596,7 @@ export async function proposeEntityChange(
 					},
 					reason: proposal.reason ?? null,
 					status: "pending_approval",
+					...(cardTarget ? { conversationId: cardTarget.conversationId } : {}),
 					...currentMcpActivityEventMetadata(ctx),
 				},
 				authorName: attribution,
@@ -793,6 +799,7 @@ export async function proposeEntityChange(
 							reason: proposal.reason ?? null,
 						},
 		}, tx);
+		await queueWebChatApprovalCard(tx, cardTarget, eventId);
 
 		return { runId, eventId, approvalUrl };
 	});

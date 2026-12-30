@@ -23,8 +23,8 @@ export class OpenAIEmbeddingsHTTPError extends Error {
 }
 
 /**
- * Thrown when the local AbortController fires before the upstream response,
- * so the HTTP layer can map it to 504 Gateway Timeout.
+ * Thrown when the local AbortController fires before the upstream response is
+ * fully read, so the HTTP layer can map it to 504 Gateway Timeout.
  */
 export class OpenAIEmbeddingsTimeoutError extends Error {
 	readonly timeoutMs: number;
@@ -51,9 +51,11 @@ export async function generateOpenAIEmbeddings(config: {
 		controller.abort();
 	}, config.timeoutMs);
 
-	let response: Response;
+	// The timer also covers the body: a response that stalls after its headers
+	// would otherwise never settle.
+	let payload: OpenAIEmbeddingResponse;
 	try {
-		response = await fetch(config.apiUrl, {
+		const response = await fetch(config.apiUrl, {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
@@ -65,6 +67,30 @@ export async function generateOpenAIEmbeddings(config: {
 			}),
 			signal: controller.signal,
 		});
+
+		if (!response.ok) {
+			// A truncated/aborted upstream may make response.text() throw; still emit
+			// a typed error with the status.
+			let errorText = "";
+			try {
+				errorText = await response.text();
+			} catch {
+				errorText = "<unreadable response body>";
+			}
+			throw new OpenAIEmbeddingsHTTPError(
+				response.status,
+				`OpenAI embeddings error (${response.status}): ${scrubSecrets(errorText, [config.apiKey]).slice(0, 300)}`,
+			);
+		}
+
+		try {
+			payload = (await response.json()) as OpenAIEmbeddingResponse;
+		} catch (err) {
+			const detail = err instanceof Error ? err.message : String(err);
+			throw new Error(
+				`OpenAI embeddings response was not valid JSON: ${detail}`,
+			);
+		}
 	} catch (err) {
 		if (timedOut) {
 			throw new OpenAIEmbeddingsTimeoutError(config.timeoutMs);
@@ -72,29 +98,6 @@ export async function generateOpenAIEmbeddings(config: {
 		throw err;
 	} finally {
 		clearTimeout(timeout);
-	}
-
-	if (!response.ok) {
-		// A truncated/aborted upstream may make response.text() throw; still emit
-		// a typed error with the status.
-		let errorText = "";
-		try {
-			errorText = await response.text();
-		} catch {
-			errorText = "<unreadable response body>";
-		}
-		throw new OpenAIEmbeddingsHTTPError(
-			response.status,
-			`OpenAI embeddings error (${response.status}): ${scrubSecrets(errorText, [config.apiKey]).slice(0, 300)}`,
-		);
-	}
-
-	let payload: OpenAIEmbeddingResponse;
-	try {
-		payload = (await response.json()) as OpenAIEmbeddingResponse;
-	} catch (err) {
-		const detail = err instanceof Error ? err.message : String(err);
-		throw new Error(`OpenAI embeddings response was not valid JSON: ${detail}`);
 	}
 
 	if (!Array.isArray(payload.data)) {

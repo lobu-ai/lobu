@@ -152,7 +152,7 @@ export interface ConnectorAgentToolingEnv {
   /**
    * How the gateway materializes the value. `'lease'` is the only tier: the
    * provider can derive short-lived scoped tokens, so the gateway mints one per
-   * deployment and injects the REAL token. Safe under the
+   * sandbox command and injects the REAL token. Safe under the
    * workers-never-receive-durable-credentials invariant because it expires on
    * its own (GitHub installation tokens: ~1h). Requires the connection to
    * resolve to a mintable installation; without one the var is simply absent
@@ -164,12 +164,8 @@ export interface ConnectorAgentToolingEnv {
    * tokens can contribute packages and domains but no credential until a
    * credential-aware relay exists.
    *
-   * The lease is minted at deployment time, and a sandbox reads its env once at
-   * startup — so a WARM deployment keeps the credential it was born with. On a
-   * conversation continuously active past the token's life the CLI starts
-   * reporting itself unauthenticated, until the idle reaper rebuilds the worker
-   * (`WORKER_IDLE_CLEANUP_MINUTES`, default 60). Renewing before that point is
-   * deliberately out of scope here; see `packages/server/AGENTS.md`.
+   * The lease is minted for each sandbox command, so a long conversation always
+   * runs its next command with a live credential.
    */
   credential: 'lease';
 }

@@ -1,5 +1,5 @@
 import { getDb, pgBigintArray } from '../../../db/client';
-import { formatAjvError, getAjv } from '../../../utils/ajv-singleton';
+import { compileSchema, formatAjvError } from '../../../utils/ajv-singleton';
 import { exceedsValidationLimits } from '../../../utils/metadata-limits';
 
 export interface FeedDefinition {
@@ -55,7 +55,7 @@ export function validateFeedConfig(
     return `Invalid config for feed '${feedKey}': config exceeds size/nesting limits`;
   }
 
-  const validate = getAjv().compile(configSchema);
+  const validate = compileSchema(configSchema);
   if (validate(config)) return null;
   const detail = (validate.errors ?? []).map(formatAjvError).join('; ') || 'validation failed';
   return `Invalid config for feed '${feedKey}': ${detail}`;

@@ -374,7 +374,6 @@ describe('YouTubeConnector stale page-token recovery', () => {
    */
   function searchHttp(rejection: { status: number; body: string }) {
     const pageTokens: Array<string | null> = [];
-    let call = 0;
     return {
       pageTokens,
       http: fakeClient({
@@ -382,8 +381,7 @@ describe('YouTubeConnector stale page-token recovery', () => {
           const u = new URL(url);
           if (u.pathname.endsWith('/search')) {
             pageTokens.push(u.searchParams.get('pageToken'));
-            call++;
-            if (call === 1) {
+            if (u.searchParams.has('pageToken')) {
               return {
                 ok: false,
                 status: rejection.status,
@@ -395,6 +393,7 @@ describe('YouTubeConnector stale page-token recovery', () => {
               ok: true,
               status: 200,
               json: async () => ({
+                nextPageToken: 'DEAD_TOKEN',
                 items: [
                   {
                     id: { videoId: 'vid1' },
@@ -453,14 +452,13 @@ describe('YouTubeConnector stale page-token recovery', () => {
           include_comments: false,
         },
         credentials: { accessToken: 'tok' },
-        checkpoint: { next_page_token: 'DEAD_TOKEN' },
+        checkpoint: { next_page_token: 'DEAD_TOKEN', newest_video_at: '2026-07-01T10:00:00Z' },
       },
       { accessToken: 'tok' }
     );
 
     // Dead cursor tried once, then abandoned for a first-page request.
-    expect(pageTokens[0]).toBe('DEAD_TOKEN');
-    expect(pageTokens[1]).toBeNull();
+    expect(pageTokens).toEqual([null, 'DEAD_TOKEN', null]);
     // Recovery actually produced events instead of throwing.
     expect(result.events.length).toBeGreaterThan(0);
   });
@@ -478,14 +476,14 @@ describe('YouTubeConnector stale page-token recovery', () => {
         {
           config: { search_query: 'lobu', max_results: 5 },
           credentials: { accessToken: 'tok' },
-          checkpoint: { next_page_token: 'GOOD' },
+          checkpoint: { next_page_token: 'GOOD', newest_video_at: '2026-07-01T10:00:00Z' },
         },
         { accessToken: 'tok' }
       )
     ).rejects.toThrow(/quotaExceeded/);
 
     // No blind restart was attempted.
-    expect(pageTokens).toHaveLength(1);
+    expect(pageTokens).toEqual([null, 'GOOD']);
   });
 
   /**
@@ -584,6 +582,93 @@ describe('YouTubeConnector stale page-token recovery', () => {
     expect(result.checkpoint.next_page_token).toBeUndefined();
   });
 
+  /** search.list over a newest-first listing, with offsets as page tokens. */
+  function listingHttp(videos: Array<{ id: string; publishedAt: string }>) {
+    const pageTokens: Array<string | null> = [];
+    const snippet = (video: { id: string; publishedAt: string }) => ({
+      publishedAt: video.publishedAt,
+      title: video.id,
+      channelTitle: 'Chan',
+      description: '',
+    });
+    return {
+      pageTokens,
+      http: fakeClient({
+        raw: async (url: string) => {
+          const u = new URL(url);
+          if (!u.pathname.endsWith('/search')) {
+            const ids = (u.searchParams.get('id') ?? '').split(',');
+            return Response.json({
+              items: videos.filter((video) => ids.includes(video.id)).map((video) => ({
+                id: video.id,
+                snippet: snippet(video),
+                statistics: { viewCount: '1', likeCount: '0', commentCount: '0' },
+              })),
+            });
+          }
+          const token = u.searchParams.get('pageToken');
+          pageTokens.push(token);
+          const start = Number(token ?? 0);
+          const end = start + Number(u.searchParams.get('maxResults'));
+          return Response.json({
+            items: videos.slice(start, end).map((video) => ({
+              id: { videoId: video.id },
+              snippet: snippet(video),
+            })),
+            ...(end < videos.length ? { nextPageToken: String(end) } : {}),
+          });
+        },
+      }),
+    };
+  }
+
+  const day = (n: number) => new Date(Date.UTC(2026, 0, n)).toISOString();
+  const searchOnce = async (http: unknown, checkpoint: Record<string, unknown>) => {
+    const connector = new YouTubeConnector();
+    connector.RATE_LIMIT_MS = 0;
+    connector.http = http;
+    const result = await connector.syncSearchVideos(
+      {
+        config: { search_query: 'lobu', max_results: 5, include_transcripts: false, include_comments: false },
+        credentials: { accessToken: 'tok' },
+        checkpoint,
+      },
+      { accessToken: 'tok' }
+    );
+    return {
+      ids: result.events.map((event: { title: string }) => event.title),
+      checkpoint: result.checkpoint,
+    };
+  };
+
+  test('each run looks for new videos before continuing through older ones', async () => {
+    const videos = Array.from({ length: 12 }, (_, i) => ({ id: `old${i}`, publishedAt: day(20 - i) }));
+    const { http, pageTokens } = listingHttp(videos);
+
+    const first = await searchOnce(http, {});
+    expect(first.ids).toEqual(['old0', 'old1', 'old2', 'old3', 'old4']);
+
+    videos.unshift({ id: 'new', publishedAt: day(21) });
+    pageTokens.length = 0;
+    const second = await searchOnce(http, first.checkpoint);
+    expect(pageTokens).toEqual([null, '5']);
+    // The new video shifted the listing by one, so 'old4' is read again.
+    expect(second.ids).toEqual(['new', 'old4', 'old5', 'old6', 'old7']);
+
+    const third = await searchOnce(http, second.checkpoint);
+    expect(third.ids).toEqual(['old8', 'old9', 'old10', 'old11']);
+    expect(third.checkpoint.next_page_token).toBeUndefined();
+  });
+
+  test('a token saved without the newest video date restarts at the newest video', async () => {
+    const videos = Array.from({ length: 8 }, (_, i) => ({ id: `old${i}`, publishedAt: day(20 - i) }));
+    const { http, pageTokens } = listingHttp(videos);
+    const result = await searchOnce(http, { next_page_token: '5', last_published_at: day(20) });
+    expect(pageTokens).toEqual([null]);
+    expect(result.ids).toContain('old0');
+    expect(result.checkpoint.next_page_token).toBe('5');
+  });
+
   test('subscriptions pagination is bounded even when the API never stops paging', async () => {
     const connector = new YouTubeConnector();
     // Drop the politeness delay: 200 pages x 200ms would blow the test timeout.
@@ -643,7 +728,7 @@ describe('YouTubeConnector stale page-token recovery', () => {
           include_comments: false,
         },
         credentials: { accessToken: 'tok' },
-        checkpoint: { next_page_token: 'DEAD_TOKEN' },
+        checkpoint: { next_page_token: 'DEAD_TOKEN', newest_video_at: '2026-07-01T10:00:00Z' },
       },
       { accessToken: 'tok' }
     );

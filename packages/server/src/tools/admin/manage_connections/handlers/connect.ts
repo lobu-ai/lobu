@@ -698,6 +698,23 @@ async function handleConnectImpl(
 	if ("error" in connectSlugResult)
 		return withFailureCode({ error: connectSlugResult.error, setup_url: setupUrl }, 'VALIDATION');
 
+	// Without an OAuth app there is nothing to authorize against. Say so before
+	// the insert: its audit events are append-only, so a row deleted afterwards
+	// would leave a connection in the log that never existed.
+	if (needsConnectFlow && !isInteractiveConnect && authSelection.appAuthProfile?.status !== "active") {
+		return oauthAppSetupContinuation({
+			action: "connect",
+			connectorKey: args.connector_key,
+			setup: buildOAuthAppProfileSetupError({
+				connectorKey: args.connector_key,
+				method: authSelection.oauthMethod!,
+				setupUrl,
+			}),
+			fallbackSetupUrl: setupUrl,
+			resumeCall,
+		});
+	}
+
 	const insertConnection = async (
 		db: DbClient,
 		authProfileId: number | null,
@@ -873,79 +890,9 @@ async function handleConnectImpl(
     };
   }
 
-  const rollbackConnection = async () => {
-    await sql`DELETE FROM feeds WHERE connection_id = ${connection.id}`;
-    await sql`DELETE FROM connections WHERE id = ${connection.id}`;
-  };
-
-  if (!authSelection.oauthMethod) {
-    await rollbackConnection();
-		// Reached when a non-oauth method still needs setup (e.g. browser pairing
-		// whose profile wasn't ready). Surface a continuation, not a prose error.
-		return buildConnectionSetupContinuation({
-			action: "connect",
-			connectorKey: args.connector_key,
-			setupFamily: authSelection.browserMethod ? "browser" : "env_keys",
-			nextAction: authSelection.browserMethod
-				? "pair_browser"
-				: "select_auth_profile",
-			instructions:
-				"This connection still needs an auth profile or pairing step before it can run. Complete it, then retry connect.",
-			setupUrl,
-			resumeCall,
-		});
-  }
-
-  const oauthMethod = authSelection.oauthMethod;
-  const appAuthProfile =
-    authSelection.appAuthProfile ??
-    (await getPrimaryAuthProfileForKind({
-      organizationId,
-      connectorKey: args.connector_key,
-			profileKind: "oauth_app",
-      route: oauthMethod,
-    })) ??
-    // Auto-provision an env-backed app profile from deployment env vars
-    // (GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET etc.) — the same client GitHub
-    // LOGIN already uses — so connecting a connector whose OAuth app creds are
-    // env-configured needs zero manual secret entry. No-op (null) when those
-    // env vars are absent, falling through to the original guidance below.
-    (await ensureEnvBackedOAuthAppProfile({
-      organizationId,
-      connectorKey: args.connector_key,
-      connectorName: connector.name,
-      method: oauthMethod,
-      createdBy: userId,
-    }));
-
-	if (!appAuthProfile || appAuthProfile.status !== "active") {
-    await rollbackConnection();
-
-		const setupError = buildOAuthAppProfileSetupError({
-      connectorKey: args.connector_key,
-      method: oauthMethod,
-      setupUrl,
-    });
-		// OAuth app credentials are a setup step, not a business error. Surface a
-		// continuation so an agent can read next_action and drive the admin to
-		// configure the OAuth app, then retry connect.
-		return oauthAppSetupContinuation({
-			action: "connect",
-			connectorKey: args.connector_key,
-			setup: setupError,
-			fallbackSetupUrl: setupUrl,
-			resumeCall,
-		});
-  }
-
-  // Link app auth profile to connection; user auth profile will be created
-  // when the OAuth callback completes (avoids orphaned pending_auth profiles).
-  await sql`
-    UPDATE connections
-    SET app_auth_profile_id = ${appAuthProfile.id},
-        updated_at = NOW()
-    WHERE id = ${connection.id}
-  `;
+  // The gate before the insert proved both.
+  const oauthMethod = authSelection.oauthMethod!;
+  const appAuthProfile = authSelection.appAuthProfile!;
 
   const connectToken = await createConnectToken({
     connectionId: connection.id,

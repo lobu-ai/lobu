@@ -406,7 +406,7 @@ const midasNetWorth = defineAutomation({
     "Preparation already calculated and persisted the authoritative balance sheet; do not rerun calculations or change its totals. " +
     "Use knowledge.read with content_ids:[snapshot_event_id] from that source when the stored position book is needed. " +
     "Explain weekly portfolio changes, attribution, missing or stale coverage, and questions supported by the saved evidence. " +
-    "Record the concise review in weekly_review; the completion reaction sends the existing private briefing. " +
+    "Record the concise review, at most 800 characters, in weekly_review; the completion reaction sends the existing private briefing. " +
     "Do not open or refresh broker accounts, trade, transfer money, change connections or send a separate notification.",
 });
 

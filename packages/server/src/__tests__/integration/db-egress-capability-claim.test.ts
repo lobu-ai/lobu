@@ -14,7 +14,7 @@
  * Self-hosted (non-cloud) mode is unaffected.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { generateSecureToken } from '../../auth/oauth/utils';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import { post } from '../setup/test-helpers';
@@ -108,8 +108,8 @@ describe('DB-egress capability claim negotiation', () => {
     delete process.env.LOBU_CLOUD_MODE;
     delete process.env.WORKER_API_TOKEN;
   });
-  afterEach(async () => {
-    await cleanupTestDatabase();
+  afterAll(cleanupTestDatabase);
+  afterEach(() => {
     delete process.env.LOBU_CLOUD_MODE;
     delete process.env.WORKER_API_TOKEN;
   });

@@ -13,7 +13,7 @@ import { createHmac } from 'node:crypto';
 import { encrypt } from '@lobu/core';
 import { type Context, Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
-import { createDbClientFromEnv } from '../db/client';
+import { type DbClient, getDb } from '../db/client';
 import type { Env } from '../index';
 import { errorMessage, ToolUserError } from '../utils/errors';
 import { resolveBaseUrl } from './base-url';
@@ -55,7 +55,7 @@ function getAuthenticatedUser(c: Context<{ Bindings: Env }>) {
  */
 credentialRoutes.get('/accounts', requireAuth, async (c) => {
   const user = getAuthenticatedUser(c);
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
 
   const result = await sql`
     SELECT
@@ -85,7 +85,7 @@ credentialRoutes.get('/agents', requireWorkspaceAuth, async (c) => {
   const user = getAuthenticatedUser(c);
   const orgSlug = c.req.query('org_slug');
 
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
 
   let organizationId: string;
 
@@ -223,7 +223,7 @@ credentialRoutes.post('/:orgSlug/tokens', mcpAuth, async (c) => {
   }
 
   const description = typeof body.description === 'string' ? body.description.trim() : undefined;
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
   const patService = new PersonalAccessTokenService(sql);
 
   try {
@@ -281,7 +281,7 @@ credentialRoutes.get('/:orgSlug/tokens', mcpAuth, async (c) => {
     return c.json({ error: 'Unauthorized', message: 'Authentication required' }, 401);
   }
 
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
   const tokens = await new PersonalAccessTokenService(sql).list(user.id, organizationId);
   return c.json({ tokens });
 });
@@ -304,7 +304,7 @@ credentialRoutes.delete('/:orgSlug/tokens/:id', mcpAuth, async (c) => {
     return c.json({ error: 'Token not found' }, 404);
   }
 
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
   const patService = new PersonalAccessTokenService(sql);
   const token = await patService.findInOrganization(id, organizationId);
   if (!token) {
@@ -514,7 +514,7 @@ async function mintSessionCookieValue(
  * (`device_workers.app_version`); then delete this.
  */
 async function isPre094ChromePanelCredential(
-  sql: ReturnType<typeof createDbClientFromEnv>,
+  sql: DbClient,
   authInfo: AuthInfo
 ): Promise<boolean> {
   if (!authInfo.scopes.includes('device_worker:run') || authInfo.resource) return false;
@@ -558,7 +558,7 @@ async function resolveDeepLinkToken(
   token: string,
   options: { acceptPre094ChromePanel?: boolean } = {}
 ): Promise<DeepLinkIdentity | 'insufficient_scope' | null> {
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
   const baseUrl = resolveBaseUrl({ request: c.req.raw });
   const authInfo = await new OAuthProvider(sql, baseUrl).verifyAccessToken(token);
   if (authInfo?.userId) {
@@ -612,7 +612,7 @@ async function exchangeDeepLinkToken<T>(
   if (identity.ssoWorkspace) {
     // Waits for such a change to finish. Nothing stays locked, and no
     // connection is held while another is needed.
-    await createDbClientFromEnv(c.env)`SELECT 1 FROM organization WHERE id = ${identity.ssoWorkspace} FOR SHARE`;
+    await getDb()`SELECT 1 FROM organization WHERE id = ${identity.ssoWorkspace} FOR SHARE`;
   }
   const current = await resolveDeepLinkToken(c, token, options);
   if (current && current !== 'insufficient_scope') return minted;
@@ -1024,7 +1024,7 @@ credentialRoutes.post('/local-init', async (c) => {
     return c.json(guardError, 403);
   }
 
-  const sql = createDbClientFromEnv(c.env);
+  const sql = getDb();
   // Find the single user this install belongs to. Prefer the real human
   // (if one has signed up via /sign-up) over the synthetic install_operator
   // row (auto-provisioned at boot in ensureInstallOperator). Ordering by

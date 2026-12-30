@@ -122,10 +122,14 @@ async function driveProxiedTurn(proxy: InstanceType<typeof SecretProxy>) {
 }
 
 /** Swap globalThis.fetch for one upstream response; returns a restorer. */
-function mockUpstream(status: number, headers: Record<string, string> = {}) {
+function mockUpstream(
+  status: number,
+  headers: Record<string, string> = {},
+  body: BodyInit = JSON.stringify({ ok: status < 400 })
+) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () =>
-    new Response(JSON.stringify({ ok: status < 400 }), {
+    new Response(body, {
       status,
       headers: { "content-type": "application/json", ...headers },
     });
@@ -402,6 +406,112 @@ describe("secret proxy — inference-provider health writeback", () => {
       const res = await driveProxiedTurn(proxy);
       expect(res.status).toBe(400);
       expect((await providerHealth("org-1", "zai")).status).toBe("error");
+    } finally {
+      restore();
+    }
+  });
+
+  test("an empty balance reported as a 400 marks the provider row error", async () => {
+    // Anthropic's balance wall is a 400 `invalid_request_error`, so its status
+    // alone reads as a caller fault.
+    await seedProvider("org-1", "zai");
+    const body = JSON.stringify({
+      type: "error",
+      error: {
+        type: "invalid_request_error",
+        message: "Your credit balance is too low to access the Anthropic API.",
+      },
+    });
+    const restore = mockUpstream(400, {}, body);
+    try {
+      const res = await driveProxiedTurn(makeProxy("org-1"));
+      expect(res.status).toBe(400);
+      expect(await res.text()).toBe(body);
+      expect(await providerHealth("org-1", "zai")).toEqual({
+        status: "error",
+        error_message: "HTTP 400 — PROVIDER_QUOTA_EXHAUSTED",
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  test("a 400 that only quotes the caller's words leaves the provider row alone", async () => {
+    await seedProvider("org-1", "zai");
+    const restore = mockUpstream(
+      400,
+      {},
+      JSON.stringify({
+        error: {
+          type: "invalid_request_error",
+          code: "invalid_value",
+          param: "messages[0].role",
+          message: "Invalid value: 'out of credits'.",
+        },
+      })
+    );
+    try {
+      const res = await driveProxiedTurn(makeProxy("org-1"));
+      expect(res.status).toBe(400);
+      expect(await providerHealth("org-1", "zai")).toEqual({
+        status: "active",
+        error_message: null,
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  test("an endless 400 body stops being read once the caller leaves", async () => {
+    await seedProvider("org-1", "zai");
+    let cancelled = false;
+    const endless = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        controller.enqueue(new Uint8Array(1024));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const restore = mockUpstream(
+      400,
+      { "transfer-encoding": "chunked" },
+      endless
+    );
+    try {
+      const res = await driveProxiedTurn(makeProxy("org-1"));
+      expect(res.status).toBe(400);
+      await res.body?.cancel();
+      expect(cancelled).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
+  test("a 400 whose body stalls is relayed instead of held for classification", async () => {
+    await seedProvider("org-1", "zai");
+    let finish = () => {};
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const encoder = new TextEncoder();
+        controller.enqueue(encoder.encode("credit balance is "));
+        finish = () => {
+          controller.enqueue(encoder.encode("too low"));
+          controller.close();
+        };
+      },
+    });
+    const restore = mockUpstream(
+      400,
+      { "transfer-encoding": "chunked" },
+      stalled
+    );
+    try {
+      const res = await driveProxiedTurn(makeProxy("org-1"));
+      expect(res.status).toBe(400);
+      finish();
+      expect(await res.text()).toBe("credit balance is too low");
     } finally {
       restore();
     }

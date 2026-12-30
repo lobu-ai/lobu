@@ -155,10 +155,7 @@ export function validateMcpResource(value: unknown, gateway: string): string {
     value !== url.origin + url.pathname ||
     (url.pathname !== "/mcp" && (!slug || !ORG_SLUG_PATTERN.test(slug))) ||
     (url.protocol !== "https:" &&
-      !(
-        url.protocol === "http:" &&
-        ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
-      ))
+      !(url.protocol === "http:" && isLoopbackUrl(url.href)))
   ) {
     throw new Error(
       "Use an exact HTTPS URL ending in /mcp or /mcp/<workspace>. HTTP is allowed on loopback only."
@@ -236,27 +233,6 @@ export async function setActiveOrg(
   }
 
   context.activeOrg = trimmed;
-  await saveContextConfig(config);
-  return config;
-}
-
-export async function setMemoryUrl(
-  memoryUrl: string,
-  contextName?: string
-): Promise<LobuContextConfig> {
-  const trimmed = memoryUrl.trim();
-  if (!trimmed) {
-    throw new Error("Memory URL cannot be empty.");
-  }
-
-  const config = await loadContextConfig();
-  const name = contextName || config.currentContext;
-  const context = config.contexts[name];
-  if (!context) {
-    throw new Error(`Unknown context "${name}".`);
-  }
-
-  context.memoryUrl = normalizeAndValidateApiUrl(trimmed);
   await saveContextConfig(config);
   return config;
 }
@@ -481,26 +457,15 @@ export async function getServerConfig(
 
 function deriveManagedServerConfig(
   context: LobuContextEntry
-): LobuServerConfig | undefined {
-  const out: LobuServerConfig = { lifecycle: context.lifecycle };
-  if (context.cwd) out.cwd = context.cwd;
-
-  try {
-    const parsed = new URL(context.url);
-    const port = derivePort(parsed);
-    if (port && Number.isInteger(port) && port > 0 && port <= 65535) {
-      out.port = port;
-    }
-    const host = stripIpv6Brackets(parsed.hostname);
-    if (host) {
-      out.host = host;
-    }
-  } catch {
-    // URL validation happens when contexts are saved/loaded; ignore here so a
-    // hand-edited malformed config does not make the caller crash.
-  }
-
-  return Object.keys(out).length === 0 ? undefined : out;
+): LobuServerConfig {
+  const url = new URL(context.url);
+  const port = derivePort(url);
+  return {
+    lifecycle: context.lifecycle,
+    ...(context.cwd ? { cwd: context.cwd } : {}),
+    ...(port ? { port } : {}),
+    host: stripIpv6Brackets(url.hostname),
+  };
 }
 
 /**
@@ -522,6 +487,14 @@ function derivePort(parsed: URL): number | undefined {
  */
 function stripIpv6Brackets(hostname: string): string {
   return hostname.replace(/^\[|\]$/g, "");
+}
+
+/** Whether a URL points at this machine. IPv6 hosts keep their brackets. */
+export function isLoopbackUrl(url: string): boolean {
+  const hostname = URL.parse(url)?.hostname;
+  return (
+    hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]"
+  );
 }
 
 function normalizeAndValidateApiUrl(apiUrl: string): string {

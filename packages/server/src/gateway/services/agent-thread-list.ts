@@ -1,6 +1,3 @@
-import { readFile, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import { sanitizeConversationId } from "@lobu/core";
 import { filterChannelsForRequester } from "../../authz/channel-visibility.js";
 import { type DbClient, getDb } from "../../db/client.js";
 import {
@@ -12,12 +9,7 @@ import { listConversations } from "./conversations-store.js";
 import { paginateSessionMessages } from "./session-message-page.js";
 import { readSnapshotJsonl } from "./transcript-snapshot.js";
 
-const SAFE_AGENT_ID = /^[a-zA-Z0-9_-]+$/;
 const SAFE_THREAD_ID = /^[a-zA-Z0-9_-]+$/;
-
-function isSafeAgentId(id: string): boolean {
-	return SAFE_AGENT_ID.test(id);
-}
 
 function isSafeThreadId(id: string): boolean {
 	return SAFE_THREAD_ID.test(id);
@@ -129,30 +121,6 @@ export function isConversationVisible(
 	// teamless/unknown-yet binding — resolves via the "" wildcard visible key).
 	const team = realTeams[0] ?? null;
 	return vis.visibleKeys.has(channelVisibilityKey(platform, team, channel));
-}
-
-async function findConversationSessionFile(
-	agentId: string,
-	conversationId: string,
-): Promise<string | null> {
-	if (!isSafeAgentId(agentId)) return null;
-	const workspacesRoot = resolve("workspaces");
-	const workspaceDir = resolve(workspacesRoot, agentId);
-	if (!workspaceDir.startsWith(`${workspacesRoot}/`)) return null;
-
-	const sanitized = sanitizeConversationId(conversationId);
-	const sessionPath = join(
-		workspaceDir,
-		sanitized,
-		".lobu",
-		"session.jsonl",
-	);
-	try {
-		await stat(sessionPath);
-		return sessionPath;
-	} catch {
-		return null;
-	}
 }
 
 export async function listAgentThreads(args: {
@@ -342,26 +310,6 @@ export async function readConversationMessages(args: {
 	};
 }
 
-export async function loadConversationTranscriptJsonl(
-	agentId: string,
-	organizationId: string | undefined,
-	conversationId: string,
-): Promise<string | null> {
-	const fromDb = await readSnapshotJsonl({
-		agentId,
-		organizationId,
-		conversationId,
-	});
-	if (fromDb !== null) return fromDb;
-
-	const sessionPath = await findConversationSessionFile(
-		agentId,
-		conversationId,
-	);
-	if (!sessionPath) return null;
-	return readFile(sessionPath, "utf-8");
-}
-
 export async function readThreadMessages(args: {
 	agentId: string;
 	threadId: string;
@@ -378,11 +326,11 @@ export async function readThreadMessages(args: {
 		threadId,
 	});
 
-	const content = await loadConversationTranscriptJsonl(
+	const content = await readSnapshotJsonl({
 		agentId,
 		organizationId,
 		conversationId,
-	);
+	});
 	if (content === null) {
 		return {
 			messages: [],

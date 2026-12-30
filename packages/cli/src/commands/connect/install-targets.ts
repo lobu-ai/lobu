@@ -261,6 +261,7 @@ export function buildConnectPlan(
             allowAlreadyPresent: true,
           },
         ],
+        endpoint: mcpUrl,
         serverName,
         skillDirectory: join(homedir(), ".claude", "skills", "lobu"),
         instructions: `Start a fresh Claude Code session and use a ${serverName} tool. Claude opens Lobu OAuth on first use.`,
@@ -380,13 +381,15 @@ export function buildConnectPlan(
   }
 }
 
-function runCommand(step: CommandStep): void {
+/** Run one setup step. Returns false when the client already had the entry. */
+function runCommand(step: CommandStep): boolean {
   try {
     execFileSync(step.command, step.args, {
       encoding: "utf8",
       timeout: 60_000,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    return true;
   } catch (error) {
     const output = [
       error instanceof Error ? error.message : String(error),
@@ -400,8 +403,31 @@ function runCommand(step: CommandStep): void {
       ["exist", "installed", "configured", "added", "present"].some((word) =>
         output.includes(word)
       );
-    if (step.allowAlreadyPresent && alreadyPresent) return;
+    if (step.allowAlreadyPresent && alreadyPresent) return false;
     throw error;
+  }
+}
+
+/**
+ * `claude mcp add` refuses a name that is already configured and keeps its old
+ * URL (`codex` and `opencode` overwrite theirs), so an entry that points
+ * somewhere else has to be removed before it can be added again.
+ */
+function claudeServerIsCurrent(serverName: string, mcpUrl: string): boolean {
+  try {
+    const lines = execFileSync("claude", ["mcp", "get", serverName], {
+      encoding: "utf8",
+      timeout: 60_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .split("\n")
+      .map((line) => line.trim());
+    return (
+      lines.includes(`URL: ${mcpUrl}`) &&
+      lines.some((line) => line.startsWith("Scope: User"))
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -467,7 +493,17 @@ export async function configureTarget(
   }
 
   try {
-    for (const step of plan.commands) runCommand(step);
+    for (const step of plan.commands) {
+      if (runCommand(step)) continue;
+      if (plan.id !== "claude-code" || !plan.serverName || !plan.endpoint)
+        continue;
+      if (claudeServerIsCurrent(plan.serverName, plan.endpoint)) continue;
+      runCommand({
+        command: "claude",
+        args: ["mcp", "remove", "--scope", "user", plan.serverName],
+      });
+      runCommand({ ...step, allowAlreadyPresent: false });
+    }
     const skillState = plan.skillDirectory
       ? installBundledSkill(plan.skillDirectory)
       : undefined;

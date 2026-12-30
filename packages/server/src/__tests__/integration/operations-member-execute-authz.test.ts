@@ -142,32 +142,18 @@ describe("manage_operations.execute member authorization", () => {
 			});
 		});
 
-		it("member is not denied at authz or visibility on a visible org connection", async () => {
-			// Reaching operation resolution (past the authz + visibility gates)
-			// proves the member is authorized; any backend execution outcome is
-			// out of scope for this authz test.
-			let outcome: unknown;
-			try {
-				outcome = await manageOperations(
-					{
-						action: "execute",
-						connection_id: orgConnectionId,
-						operation_key: "run",
-						input: {},
-					},
-					{} as Env,
-					memberCtx,
-				);
-			} catch (err) {
-				outcome = err instanceof Error ? err.message : String(err);
-			}
-			const text =
-				typeof outcome === "string"
-					? outcome
-					: JSON.stringify(outcome ?? null);
-			expect(text).not.toMatch(
-				/requires (an MCP session with )?(admin|write) access|admin or owner|Connection not found or not visible/i,
+		it("member's execute on a visible org connection creates the run", async () => {
+			const res = await manageOperations(
+				{
+					action: "execute",
+					connection_id: orgConnectionId,
+					operation_key: "run",
+					input: {},
+				},
+				{} as Env,
+				memberCtx,
 			);
+			expect(res).toMatchObject({ run_id: expect.any(Number) });
 		});
 	});
 

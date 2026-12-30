@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { validateOperationInput } from '../../operations/input-validation';
 import type { OperationDescriptor } from '../../operations/types';
+import { compileSchema } from '../../utils/ajv-singleton';
 
 function operation(inputSchema?: Record<string, unknown>): OperationDescriptor {
   return {
@@ -19,6 +20,16 @@ function operation(inputSchema?: Record<string, unknown>): OperationDescriptor {
     },
   };
 }
+
+describe('compileSchema', () => {
+  test('compiles equal schemas once and forgets the oldest at its bound', () => {
+    const schema = (title: string) => ({ $id: 'https://example.test/s', title, type: 'object' });
+    const first = compileSchema(schema('first'));
+    expect(compileSchema(schema('first'))).toBe(first);
+    for (let i = 0; i < 500; i++) compileSchema(schema(`other ${i}`));
+    expect(compileSchema(schema('first'))).not.toBe(first);
+  });
+});
 
 describe('validateOperationInput', () => {
   test('validates remote tools declaring JSON Schema 2020-12', () => {

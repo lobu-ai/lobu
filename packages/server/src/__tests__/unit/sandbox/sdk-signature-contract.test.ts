@@ -132,27 +132,12 @@ describe("ClientSDK object signature contract", () => {
 		automationGets.length = 0;
 	});
 
-	it("exposes exactly the ten named entity methods", () => {
-		expect(Object.keys(builders.entities(ctx, env)).sort()).toEqual([
-			"create", "delete", "discoverDuplicates", "get", "link", "list",
-			"listLinks", "unlink", "update", "updateLink",
-		]);
-	});
-
 	it("forwards named id objects instead of treating them as positional ids", async () => {
 		const entities = builders.entities(ctx, env);
 		const feeds = builders.feeds(ctx, env);
 		const classifiers = builders.classifiers(ctx, env);
 		const schedules = builders.schedules(ctx, env);
 		const automations = builders.automations(ctx, env);
-		type ClaimResult = Awaited<ReturnType<typeof automations.claimNextWindow>>;
-		const assertTypedClaim = (claim: ClaimResult) => {
-			const windowToken: string = claim.context.window_token;
-			const nextCursor: { occurred_at: string; id: number } | undefined =
-				claim.context.page.next_cursor;
-			return { windowToken, nextCursor };
-		};
-		void assertTypedClaim;
 		const entitySchema = builders.entitySchema(ctx, env);
 
 		await entities.get({ entity_id: 11 });

@@ -11,7 +11,6 @@ mock.module("@lobu/connector-sdk", connectorSdkMock);
 let InstagramTakeoutConnector: any;
 let normalizeInstagramUsername: any;
 let usernameFromProfileUrl: any;
-let INSTAGRAM_IDENTITY: any;
 
 beforeAll(async () => {
   const connectorMod = await import("../instagram-takeout.connector");
@@ -19,7 +18,6 @@ beforeAll(async () => {
   const identityMod = await import("../instagram-identity");
   normalizeInstagramUsername = identityMod.normalizeInstagramUsername;
   usernameFromProfileUrl = identityMod.usernameFromProfileUrl;
-  INSTAGRAM_IDENTITY = identityMod.INSTAGRAM_IDENTITY;
 });
 
 describe("instagram-identity normalization", () => {
@@ -79,10 +77,6 @@ describe("instagram-identity normalization", () => {
     expect(usernameFromProfileUrl("https://instagram.com/_n/some.user")).toBe(
       "some.user"
     );
-  });
-
-  test("namespace is the IG-internal username key", () => {
-    expect(INSTAGRAM_IDENTITY.USERNAME).toBe("ig_username");
   });
 });
 
