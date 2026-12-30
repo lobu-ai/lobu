@@ -910,8 +910,12 @@ export interface ActionDefinition {
    * policy surface) without a second poster. Such an action is listed but is
    * not directly executable; an agent's `send_message` creates its runs. Its
    * input schema marks the destination field with `x-lobu-destination: true`.
+   * `'standard_webhook'`: the gateway signs the input as a Standard Webhooks
+   * request and posts it to the connection's fixed URL, retrying for about an
+   * hour. The connection's `url` and `signing_secret` env credentials are
+   * resolved only by the gateway sender; the connector's `execute()` never runs.
    */
-  delivery?: 'chat_transport';
+  delivery?: 'chat_transport' | 'standard_webhook';
   /**
    * What the files this action returns are. Absent: new content the run keeps.
    * `'source-copy'`: a copy of a file that still lives in the connected source

@@ -1,6 +1,6 @@
 # Signed outbound event delivery
 
-Status: decided on 2026-12-14. Build nothing until a real external receiver exists. The contract shape in Appendix B is approved for when one does. This document does not implement API, SDK, schema, or deployment changes.
+Status: decided on 2026-12-14. On 2026-12-15 Q1 named a receiver (Zapier REST hooks) and Q5 became "approve and build now", so phase 1 (option A) is being built. Per R1, the connection keeps its URL as a secret:// env credential beside `signing_secret`, not as a plain option, and a 410 ends the delivery as revoked.
 
 Code facts checked on 2026-12-14 against `origin/main` at [`8a0bc81599254d8ebd70dc7f63728a518360eed1`](https://github.com/lobu-ai/lobu/tree/8a0bc81599254d8ebd70dc7f63728a518360eed1). The OpenAI MCP Events guide was read raw on the same day. Revalidate this baseline before implementation.
 
@@ -14,7 +14,7 @@ Agents inside a workspace already wake each other through Automations, and that 
 
 | # | Question | Answer | Other options |
 | --- | --- | --- | --- |
-| Q1 | Who is the first real receiver? | Nobody yet | A plain HTTPS URL; ChatGPT Work chats |
+| Q1 | Who is the first real receiver? | A plain HTTPS URL: Zapier REST hooks (2026-12-15) | Nobody yet; ChatGPT Work chats |
 | Q2 | What should the request body carry? | A pointer | A pointer, with content as an opt-in per connection; Full content by default |
 | Q3 | Is live delivery with about an hour of retries enough? | Live plus retries | Also replay or backfill |
 | Q4 | Who generates the signing secret for a plain URL? | Lobu generates it | The user pastes one; Either |

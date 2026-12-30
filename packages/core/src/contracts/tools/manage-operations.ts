@@ -44,6 +44,7 @@ export const BackendLiteral = Type.Union(
     Type.Literal("mcp_tool"),
     Type.Literal("http_operation"),
     Type.Literal("chat_transport"),
+    Type.Literal("standard_webhook"),
   ],
   { description: "Filter by operation backend type" }
 );

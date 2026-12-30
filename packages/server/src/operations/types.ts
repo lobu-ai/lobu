@@ -1,5 +1,5 @@
 export type OperationKind = 'read' | 'write';
-export type OperationBackend = 'local_action' | 'mcp_tool' | 'http_operation' | 'chat_transport';
+export type OperationBackend = 'local_action' | 'mcp_tool' | 'http_operation' | 'chat_transport' | 'standard_webhook';
 
 export interface OperationAnnotations {
   destructiveHint?: boolean;
@@ -48,6 +48,16 @@ interface ChatTransportBackendConfig {
   actionKey: string;
 }
 
+/**
+ * A connector action the gateway's Standard Webhooks sender delivers to the
+ * connection's fixed URL (`ActionDefinition.delivery: 'standard_webhook'`). A
+ * direct execute queues the delivery; the connector's own code never runs.
+ */
+interface StandardWebhookBackendConfig {
+  backend: 'standard_webhook';
+  actionKey: string;
+}
+
 interface McpToolBackendConfig {
   backend: 'mcp_tool';
   toolName: string;
@@ -66,6 +76,7 @@ interface HttpOperationBackendConfig {
 export type OperationBackendConfig =
   | LocalActionBackendConfig
   | ChatTransportBackendConfig
+  | StandardWebhookBackendConfig
   | McpToolBackendConfig
   | HttpOperationBackendConfig;
 

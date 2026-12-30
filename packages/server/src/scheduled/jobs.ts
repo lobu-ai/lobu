@@ -64,8 +64,11 @@ import {
   WAKE_AGENT_TASK,
   OPERATION_ADMISSION_RETRY_TASK,
   type AdmissionRetryTaskPayload,
+  STANDARD_WEBHOOK_DELIVERY_TASK,
+  type StandardWebhookDeliveryTaskPayload,
 } from './task-definitions';
 import { runOperationAdmissionRetryTask } from '../tools/admin/manage_operations/handlers/approvals';
+import { runStandardWebhookDeliveryAttempt } from '../operations/standard-webhook-delivery';
 import { embedBackfillCron, triggerEmbedBackfill } from './trigger-embed-backfill';
 import { logInstallTelemetryNotice, sendInstallPing } from '../telemetry/install-ping';
 import { runMemberClaimRepair } from './member-claim-drift';
@@ -590,6 +593,10 @@ function registerMaintenanceTasks(
 
   scheduler.register(OPERATION_ADMISSION_RETRY_TASK, async (ctx) => {
     await runOperationAdmissionRetryTask(ctx.payload as AdmissionRetryTaskPayload);
+  });
+
+  scheduler.register(STANDARD_WEBHOOK_DELIVERY_TASK, async (ctx) => {
+    await runStandardWebhookDeliveryAttempt(ctx.payload as StandardWebhookDeliveryTaskPayload);
   });
 
   // The Automation reaction script. Queued inside `complete_window`'s window

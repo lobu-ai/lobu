@@ -469,7 +469,7 @@ export function getLocalActionKind(def: Record<string, any>): "read" | "write" {
 
 /** An action definition's `outputFiles` declaration; only executable local actions have one. */
 function localActionOutputFiles(def: Record<string, any> | undefined): "source-copy" | undefined {
-	return def?.delivery !== "chat_transport" && def?.outputFiles === "source-copy"
+	return def?.delivery === undefined && def?.outputFiles === "source-copy"
 		? "source-copy"
 		: undefined;
 }
@@ -509,6 +509,15 @@ function getLocalActionOperations(
 				backend_config: { backend: "chat_transport", actionKey: key },
 			};
 		}
+		// The gateway's Standard Webhooks sender delivers it; a direct execute queues it.
+		if (def.delivery === "standard_webhook") {
+			return {
+				...common,
+				backend: "standard_webhook",
+				supports_execute: true,
+				backend_config: { backend: "standard_webhook", actionKey: key },
+			};
+		}
 		return {
 			...common,
 			backend: "local_action",
@@ -530,6 +539,7 @@ function dedupeOperations(
 	const priority: Record<OperationDescriptor["backend"], number> = {
 		local_action: 0,
 		chat_transport: 0,
+		standard_webhook: 0,
 		mcp_tool: 1,
 		http_operation: 2,
 	};
@@ -754,7 +764,8 @@ async function withPinnedDeviceOperations(
       ))
   `;
 	const nativeKeys = new Set(rows.filter((row) => row.manifest !== null).map((row) => row.connector_key));
-	const declared = (op: OperationDescriptor) => op.backend === "local_action" || op.backend === "chat_transport";
+	const declared = (op: OperationDescriptor) =>
+		op.backend === "local_action" || op.backend === "chat_transport" || op.backend === "standard_webhook";
 	const retained = operations.filter((op) => !declared(op) || !nativeKeys.has(op.connector_key));
 	for (const key of nativeKeys) {
 		const base = operations.filter((op) => op.connector_key === key && declared(op));
@@ -985,6 +996,7 @@ type OperationsSummary = {
 	writes: number;
 	local_action: number;
 	chat_transport: number;
+	standard_webhook: number;
 	mcp_tool: number;
 	http_operation: number;
 };
@@ -995,6 +1007,7 @@ export const EMPTY_SUMMARY: OperationsSummary = {
 	writes: 0,
 	local_action: 0,
 	chat_transport: 0,
+	standard_webhook: 0,
 	mcp_tool: 0,
 	http_operation: 0,
 };
