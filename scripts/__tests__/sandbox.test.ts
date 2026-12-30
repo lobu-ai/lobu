@@ -18,9 +18,7 @@ import {
   applyTreeSync,
   bootEnv,
   buildTarball,
-  changedSince,
   credentialsFromConfig,
-  currentHeads,
   ExpiredCliTokenError,
   fullSyncReason,
   hashEntries,
@@ -30,7 +28,6 @@ import {
   lockfileEntries,
   needsMcpRebuild,
   orphanSandboxNames,
-  parseLsFilesS,
   parsePorcelainZ,
   parseWorktreeRoots,
   planSync,
@@ -626,68 +623,19 @@ describe("listTreeFiles", () => {
 
 describe("fullSyncReason", () => {
   test("names each fallback before the delta path", () => {
-    const changes = { files: [], envChanged: false };
-    expect(fullSyncReason(null, [], false, changes)).toBe(
-      "no prior sync state"
+    const state = { lockHash: null, files: { "a.ts": "h" } };
+    expect(fullSyncReason(null, [], false)).toBe("no prior sync state");
+    expect(fullSyncReason({ lockHash: null }, null, false)).toBe(
+      "no remote manifest"
     );
-    expect(
-      fullSyncReason(
-        { lobuHead: "a", owlettoHead: null, lockHash: null },
-        null,
-        false,
-        changes
-      )
-    ).toBe("no remote manifest");
-    expect(
-      fullSyncReason(
-        { lobuHead: "a", owlettoHead: null, lockHash: null },
-        [],
-        false,
-        null
-      )
-    ).toBe("change range uncomputable");
-    expect(
-      fullSyncReason(
-        { lobuHead: "a", owlettoHead: null, lockHash: null },
-        [],
-        false,
-        changes
-      )
-    ).toBe("no file map yet");
-    expect(
-      fullSyncReason(
-        { lobuHead: "a", owlettoHead: null, lockHash: null, files: {} },
-        [],
-        false,
-        changes
-      )
-    ).toBe("no file map yet");
-    expect(
-      fullSyncReason(
-        {
-          lobuHead: "a",
-          owlettoHead: null,
-          lockHash: null,
-          files: { "a.ts": "h" },
-        },
-        ["a.ts"],
-        false,
-        changes
-      )
-    ).toBeNull();
-    expect(
-      fullSyncReason(
-        {
-          lobuHead: "a",
-          owlettoHead: null,
-          lockHash: null,
-          files: { "a.ts": "h" },
-        },
-        ["a.ts"],
-        true,
-        changes
-      )
-    ).toBe("FRESH=1 requested");
+    expect(fullSyncReason({ lockHash: null }, [], false)).toBe(
+      "no file map yet"
+    );
+    expect(fullSyncReason({ lockHash: null, files: {} }, [], false)).toBe(
+      "no file map yet"
+    );
+    expect(fullSyncReason(state, ["a.ts"], false)).toBeNull();
+    expect(fullSyncReason(state, ["a.ts"], true)).toBe("FRESH=1 requested");
   });
 });
 
@@ -772,113 +720,21 @@ describe("parsePorcelainZ", () => {
   });
 });
 
-describe("parseLsFilesS", () => {
-  test("reads the staged gitlink SHA", () => {
-    expect(
-      parseLsFilesS(
-        "160000 0123456789abcdef0123456789abcdef01234567 0\tpackages/owletto\n"
-      )
-    ).toBe("0123456789abcdef0123456789abcdef01234567");
-  });
-
-  test("returns null when the path is not a submodule", () => {
-    expect(parseLsFilesS("")).toBeNull();
-    expect(parseLsFilesS("100644 abc123 0\tREADME.md\n")).toBeNull();
-  });
-});
-
 describe("syncState", () => {
   test("round-trips and rejects corrupt files", () => {
     const dir = temporaryDirectory("sandbox-state-");
     const path = syncStatePath("test-name", dir);
     expect(readSyncState(path)).toBeNull();
     writeSyncState(path, {
-      lobuHead: "aaa",
-      owlettoHead: "bbb",
       lockHash: "ccc",
       files: { "a.ts": "h1" },
     });
     expect(readSyncState(path)).toEqual({
-      lobuHead: "aaa",
-      owlettoHead: "bbb",
       lockHash: "ccc",
       files: { "a.ts": "h1" },
     });
     writeFileSync(path, "not json{{{");
     expect(readSyncState(path)).toBeNull();
-  });
-});
-
-describe("changedSince", () => {
-  function commitAll(root: string, message: string) {
-    execFileSync("git", ["add", "-A"], { cwd: root });
-    execFileSync(
-      "git",
-      ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", message],
-      { cwd: root }
-    );
-  }
-
-  test("lists committed edits plus untracked files, minus .env", () => {
-    const root = fixtureRepo();
-    const sub = join(root, "packages/owletto");
-    const before = currentHeads(root, sub);
-    writeFileSync(join(root, "README.md"), "changed\n");
-    writeFileSync(join(root, "scratch.ts"), "export const a = 1;\n");
-    writeFileSync(join(root, ".env"), "DATABASE_URL=x\n");
-    const changes = changedSince(root, sub, before);
-    expect(changes?.files).toContain("README.md");
-    expect(changes?.files).toContain("scratch.ts");
-    expect(changes?.files).not.toContain(".env");
-    expect(changes?.envChanged).toBe(true);
-  });
-
-  test("returns null for an unknown range instead of guessing", () => {
-    const root = fixtureRepo();
-    const sub = join(root, "packages/owletto");
-    expect(
-      changedSince(root, sub, { lobuHead: null, owlettoHead: null })
-    ).toBeNull();
-  });
-
-  test("stays incremental when the pointer trails the checkout", () => {
-    const root = fixtureRepo();
-    addOwlettoSubmodule(root);
-    commitAll(root, "add submodule");
-    const sub = join(root, "packages/owletto");
-    const before = currentHeads(root, sub);
-    // Advance the checkout past the recorded pointer: the index trails, but
-    // old..HEAD still covers everything the pointer names.
-    writeFileSync(join(sub, "app.ts"), "export const app = 2;\n");
-    execFileSync("git", ["add", "app.ts"], { cwd: sub });
-    execFileSync(
-      "git",
-      ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "ahead"],
-      { cwd: sub }
-    );
-    const changes = changedSince(root, sub, before);
-    expect(changes?.files).toContain("packages/owletto/app.ts");
-  });
-
-  test("returns null when the index names content the checkout lacks", () => {
-    const root = fixtureRepo();
-    addOwlettoSubmodule(root);
-    commitAll(root, "add submodule");
-    const sub = join(root, "packages/owletto");
-    // Advance the submodule, stage the new pointer in the parent, then rewind
-    // the checkout: the index names C2 while the checkout sits at C1, so the
-    // recorded range would miss C2's content.
-    writeFileSync(join(sub, "app.ts"), "export const app = 2;\n");
-    execFileSync("git", ["add", "app.ts"], { cwd: sub });
-    execFileSync(
-      "git",
-      ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "ahead"],
-      { cwd: sub }
-    );
-    execFileSync("git", ["add", "packages/owletto"], { cwd: root });
-    execFileSync("git", ["reset", "-q", "--hard", "HEAD~1"], { cwd: sub });
-    const before = currentHeads(root, sub);
-    expect(changedSince(root, sub, before)).toBeNull();
   });
 });
 
@@ -990,14 +846,12 @@ describe("incremental sync regressions", () => {
 
   test("excludes unstaged deletions from archives and removes them remotely", async () => {
     const root = fixtureRepo();
-    const sub = join(root, "packages/owletto");
     const { sandbox, uploads } = remote();
-    const first = await applyTreeSync(sandbox, root, sub, null, null);
+    const first = await applyTreeSync(sandbox, root, null, null);
     rmSync(join(root, "README.md"));
     const next = await applyTreeSync(
       sandbox,
       root,
-      sub,
       first.next,
       Object.keys(first.next.files!)
     );
@@ -1025,15 +879,13 @@ describe("incremental sync regressions", () => {
       { cwd: root }
     );
     writeFileSync(join(root, ".env"), "FEATURE=old\n");
-    const sub = join(root, "packages/owletto");
     const { sandbox, uploads } = remote();
-    const first = await applyTreeSync(sandbox, root, sub, null, null);
+    const first = await applyTreeSync(sandbox, root, null, null);
     uploads.clear();
     writeFileSync(join(root, ".env"), "FEATURE=new\n");
     const next = await applyTreeSync(
       sandbox,
       root,
-      sub,
       first.next,
       Object.keys(first.next.files!)
     );
@@ -1046,14 +898,12 @@ describe("incremental sync regressions", () => {
   test("does not re-upload unchanged uncommitted files", async () => {
     const root = fixtureRepo();
     writeFileSync(join(root, "README.md"), "dirty\n");
-    const sub = join(root, "packages/owletto");
     const { sandbox, uploads } = remote();
-    const first = await applyTreeSync(sandbox, root, sub, null, null);
+    const first = await applyTreeSync(sandbox, root, null, null);
     uploads.clear();
     const next = await applyTreeSync(
       sandbox,
       root,
-      sub,
       first.next,
       Object.keys(first.next.files!)
     );
@@ -1064,14 +914,12 @@ describe("incremental sync regressions", () => {
   test("removing an uploaded untracked backend file requests a reboot", async () => {
     const root = fixtureRepo();
     writeFileSync(join(root, "scratch.ts"), "export const x = 1;\n");
-    const sub = join(root, "packages/owletto");
     const { sandbox } = remote();
-    const first = await applyTreeSync(sandbox, root, sub, null, null);
+    const first = await applyTreeSync(sandbox, root, null, null);
     rmSync(join(root, "scratch.ts"));
     const next = await applyTreeSync(
       sandbox,
       root,
-      sub,
       first.next,
       Object.keys(first.next.files!)
     );
@@ -1155,17 +1003,49 @@ describe("incremental sync regressions", () => {
     }
   });
 
+  for (const path of ["FRESH=1 sync", "sync with an unhealthy preview"]) {
+    test(`a ${path} uploads the tree once and boots`, async () => {
+      const root = fixtureRepo();
+      const name = sandboxName(root);
+      const statePath = syncStatePath(name);
+      const { sandbox, commands } = remote();
+      const fetchMock = spyOn(globalThis, "fetch").mockImplementation(
+        healthyPreviewResponse
+      );
+      const previousFresh = process.env.FRESH;
+      try {
+        delete process.env.FRESH;
+        await upIncremental(sandbox, root, name);
+        writeFileSync(join(root, "README.md"), "edited\n");
+        commands.length = 0;
+        if (path === "FRESH=1 sync") process.env.FRESH = "1";
+        else await sandbox.sandboxApi.updatePublicStatus(sandbox.id, false);
+        await syncIncremental(sandbox, root, name);
+        expect(
+          commands.filter((command) => command.includes("/tmp/tree.tar.gz"))
+        ).toHaveLength(1);
+        expect(commands.some((command) => command.includes("nohup"))).toBe(
+          true
+        );
+        expect(readSyncState(statePath)?.pendingBoot).not.toBe(true);
+      } finally {
+        if (previousFresh === undefined) delete process.env.FRESH;
+        else process.env.FRESH = previousFresh;
+        fetchMock.mockRestore();
+        rmSync(statePath, { force: true });
+      }
+    });
+  }
+
   test("tracks executable bits, symlinks, reverted edits, and env removal", async () => {
     const root = fixtureRepo();
-    const sub = join(root, "packages/owletto");
     writeFileSync(join(root, ".env"), "FEATURE=old\n");
     const { sandbox, uploads, commands } = remote();
-    let applied = await applyTreeSync(sandbox, root, sub, null, null);
+    let applied = await applyTreeSync(sandbox, root, null, null);
     const sync = async () => {
       applied = await applyTreeSync(
         sandbox,
         root,
-        sub,
         applied.next,
         Object.keys(applied.next.files!)
       );
@@ -1194,12 +1074,11 @@ describe("incremental sync regressions", () => {
     addOwlettoSubmodule(root);
     const sub = join(root, "packages/owletto");
     const { sandbox } = remote();
-    const first = await applyTreeSync(sandbox, root, sub, null, null);
+    const first = await applyTreeSync(sandbox, root, null, null);
     writeFileSync(join(sub, "app.ts"), "export const app = false;\n");
     const edit = await applyTreeSync(
       sandbox,
       root,
-      sub,
       first.next,
       Object.keys(first.next.files!)
     );
@@ -1208,7 +1087,6 @@ describe("incremental sync regressions", () => {
     const removal = await applyTreeSync(
       sandbox,
       root,
-      sub,
       edit.next,
       Object.keys(edit.next.files!)
     );

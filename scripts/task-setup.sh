@@ -14,8 +14,8 @@
 # Companion: `make task-clean NAME=<name> [FORCE=1]` removes the worktree,
 # its branches in both repos, and the Lobu CLI context.
 #
-# Automation (idempotent — re-running on an existing worktree refreshes .env
-# and .env.local only):
+# Automation (idempotent — re-running on a finished worktree refreshes .env
+# and .env.local only, and re-running after a failure resumes the setup):
 #   1. Creates a lobu worktree at .claude/worktrees/<name> on branch feat/<name>.
 #      Inside a BB-managed worktree, keeps the current worktree instead of
 #      nesting another hidden worktree under the main checkout.
@@ -29,6 +29,7 @@
 #      with other worktrees and the main repo (which defaults to 8787 / 8118).
 #   6. Drops a .task marker file at the worktree root so `git worktree list`
 #      can distinguish human task-worktrees from agent-* isolation worktrees.
+#      Written last, so a worktree without it did not finish setup.
 #
 # Native BB Worktree environments run .bb-env-setup.sh, which shares these
 # package, submodule, .env, and port steps through scripts/lib/worktree-setup.sh.
@@ -137,12 +138,15 @@ if lobu_is_bb_managed_worktree "$current_top" "$repo"; then
   [[ -n "$task_name" ]] || task_name="$name"
   echo "→ already inside a BB-managed worktree: $worktree_dir (keeping it; not creating a nested worktree)"
   refresh_only=1
-elif [[ -d "$worktree_dir" ]]; then
+elif [[ -f "$worktree_dir/.task" ]]; then
   echo "→ worktree exists; refreshing .env + .env.local only"
   refresh_only=1
+elif [[ -d "$worktree_dir" ]]; then
+  # .task is written last, so an earlier run stopped part-way.
+  echo "→ worktree exists but its setup did not finish; resuming"
 fi
 
-if [[ $refresh_only -eq 0 ]]; then
+if [[ ! -d "$worktree_dir" ]]; then
   echo "→ creating lobu worktree: $worktree_dir on $branch"
   (cd "$repo" && git fetch origin --quiet)
   # Same three-way resolution the submodule block below already uses: a local
@@ -158,7 +162,9 @@ if [[ $refresh_only -eq 0 ]]; then
   else
     (cd "$repo" && git worktree add "$worktree_dir" -b "$branch" origin/main)
   fi
+fi
 
+if [[ $refresh_only -eq 0 ]]; then
   lobu_prepare_owletto_submodule "$worktree_dir" "$branch"
   lobu_install_and_build_packages "$worktree_dir"
 fi

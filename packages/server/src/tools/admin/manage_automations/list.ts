@@ -263,7 +263,7 @@ export async function handleList(
 		// declares `automation_id` as a string, and downstream callers (CLI
 		// `apply-cmd.ts` → `updateAutomation`, MCP tools) forward whatever they
 		// receive straight back. Without the cast the raw integer leaks through
-		// and a follow-up `update`/`upgrade` call fails the schema gate with
+		// and a follow-up `update` call fails the schema gate with
 		// `/automation_id: Expected string`. Same bug pattern for `current_version_id`
 		// (kept as-is — no consumer feeds it back into manage_automations today).
 		if ((rest as Record<string, unknown>).automation_id != null) {

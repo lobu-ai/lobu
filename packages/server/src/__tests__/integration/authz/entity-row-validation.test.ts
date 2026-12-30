@@ -16,7 +16,6 @@ import { compileEntityRule } from "../../../authz/entity-rule-executor";
 import type { Env } from "../../../index";
 import { applyEntityChangeProposal } from "../../../tools/admin/entity-field-approval";
 import { manageEntity } from "../../../tools/admin/manage_entity";
-import type { ToolContext } from "../../../tools/registry";
 import {
 	createEntity,
 	deleteEntity,
@@ -29,6 +28,9 @@ import {
 	createTestAgent,
 	createTestOrganization,
 	createTestUser,
+	actorToolContext,
+	readEntityMetadata,
+	createTestEntityTypeWithRules,
 } from "../../setup/test-fixtures";
 
 /** The invoice lifecycle as an author would write it. */
@@ -106,50 +108,6 @@ let escalateDeleteCompiled: string;
 let escalateOtherFieldCompiled: string;
 let escalateNoFieldsCompiled: string;
 
-function ctxFor(
-	organizationId: string,
-	opts: { userId?: string | null; agentId?: string | null },
-): ToolContext {
-	return {
-		organizationId,
-		userId: opts.userId ?? null,
-		memberRole: "owner",
-		agentId: opts.agentId ?? null,
-		isAuthenticated: true,
-		clientId: null,
-		scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-		tokenType: "oauth",
-		scopedToOrg: true,
-		allowCrossOrg: false,
-	} as unknown as ToolContext;
-}
-
-async function seedType(
-	organizationId: string,
-	slug: string,
-	rulesCompiled: string | null,
-) {
-	const sql = getTestDb();
-	await sql`
-    INSERT INTO entity_types (organization_id, slug, name, metadata_schema,
-                              rules_compiled, created_at, updated_at)
-    VALUES (${organizationId}, ${slug}, ${slug}, ${sql.json({ type: "object" })},
-            ${rulesCompiled}, current_timestamp, current_timestamp)
-  `;
-}
-
-async function readMetadata(id: number): Promise<Record<string, unknown>> {
-	const sql = getTestDb();
-	const rows = await sql<{ metadata: unknown }[]>`
-    SELECT metadata FROM entities WHERE id = ${id}
-  `;
-	const raw = rows[0].metadata;
-	return (typeof raw === "string" ? JSON.parse(raw) : raw) as Record<
-		string,
-		unknown
-	>;
-}
-
 async function readDeletedAt(id: number): Promise<Date | null> {
 	const sql = getTestDb();
 	const rows = await sql<{ deleted_at: Date | null }[]>`
@@ -211,7 +169,7 @@ async function seedInvoice(
 	rule: string | null = invoiceCompiled,
 ) {
 	const { org, user, agent } = await seedOrg(`Invoice ${status}`);
-	await seedType(org.id, "invoice", rule);
+	await createTestEntityTypeWithRules(org.id, "invoice", rule);
 
 	const invoice = await createEntity({
 		entity_type: "invoice",
@@ -221,7 +179,7 @@ async function seedInvoice(
 		metadata: { status: "draft", einvoice_uuid: null, amount: 100 },
 	} as Parameters<typeof createEntity>[0]);
 
-	const ctx = ctxFor(org.id, { userId: user.id });
+	const ctx = actorToolContext(org.id, { userId: user.id });
 	if (status === "issued" || status === "posted") {
 		await updateEntity(
 			invoice.id,
@@ -244,7 +202,7 @@ async function seedInvoice(
 /** A doc whose type asks for review of any delete. */
 async function seedEscalatingDoc() {
 	const { org, user, agent } = await seedOrg("Escalating delete");
-	await seedType(org.id, "doc", escalateDeleteCompiled);
+	await createTestEntityTypeWithRules(org.id, "doc", escalateDeleteCompiled);
 	const doc = await createEntity({
 		entity_type: "doc",
 		name: "DOC-1",
@@ -285,11 +243,11 @@ describe("entity row validation at the physical writer", () => {
 				invoice.id,
 				{ metadata: { amount: 999 } },
 				TEST_ENV,
-				ctxFor(org.id, { agentId: agent.agentId }),
+				actorToolContext(org.id, { agentId: agent.agentId }),
 			),
 		).rejects.toThrow(/posted is frozen: amount/);
 
-		expect((await readMetadata(invoice.id)).amount).toBe(100);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(100);
 	}, 60_000);
 
 	it("denies a HUMAN editing a frozen document — validation has no principal in it", async () => {
@@ -302,19 +260,19 @@ describe("entity row validation at the physical writer", () => {
 				invoice.id,
 				{ metadata: { amount: 999 } },
 				TEST_ENV,
-				ctxFor(org.id, { userId: user.id }),
+				actorToolContext(org.id, { userId: user.id }),
 			),
 		).rejects.toThrow(/posted is frozen: amount/);
 	}, 60_000);
 
 	it("denies an illegal transition and permits a legal one", async () => {
 		const { org, user, invoice } = await seedInvoice("draft");
-		const ctx = ctxFor(org.id, { userId: user.id });
+		const ctx = actorToolContext(org.id, { userId: user.id });
 
 		await expect(
 			updateEntity(invoice.id, { metadata: { status: "posted" } }, TEST_ENV, ctx),
 		).rejects.toThrow(/cannot move draft -> posted/);
-		expect((await readMetadata(invoice.id)).status).toBe("draft");
+		expect((await readEntityMetadata(invoice.id)).status).toBe("draft");
 
 		await updateEntity(
 			invoice.id,
@@ -322,7 +280,7 @@ describe("entity row validation at the physical writer", () => {
 			TEST_ENV,
 			ctx,
 		);
-		expect((await readMetadata(invoice.id)).status).toBe("issued");
+		expect((await readEntityMetadata(invoice.id)).status).toBe("issued");
 	}, 60_000);
 
 	it("permits a writableOnExit field in the same write as its move", async () => {
@@ -332,10 +290,10 @@ describe("entity row validation at the physical writer", () => {
 			invoice.id,
 			{ metadata: { status: "posted", einvoice_uuid: "uuid-xyz" } },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 
-		const after = await readMetadata(invoice.id);
+		const after = await readEntityMetadata(invoice.id);
 		expect(after.status).toBe("posted");
 		expect(after.einvoice_uuid).toBe("uuid-xyz");
 	}, 60_000);
@@ -346,7 +304,7 @@ describe("entity row validation at the physical writer", () => {
 		// Freezing a document has to stop a rename, not merely a metadata edit —
 		// which is why `$name` is a governed column rather than an ungoverned one.
 		await expect(
-			updateEntity(invoice.id, { name: "INV-RENAMED" }, TEST_ENV, ctxFor(org.id, {
+			updateEntity(invoice.id, { name: "INV-RENAMED" }, TEST_ENV, actorToolContext(org.id, {
 				userId: user.id,
 			})),
 		).rejects.toThrow(/posted is frozen: \$name/);
@@ -359,10 +317,10 @@ describe("entity row validation at the physical writer", () => {
 			invoice.id,
 			{ metadata: { amount: 100 } },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 
-		expect((await readMetadata(invoice.id)).amount).toBe(100);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(100);
 	}, 60_000);
 
 	it("leaves a type declaring no rules untouched", async () => {
@@ -374,10 +332,10 @@ describe("entity row validation at the physical writer", () => {
 			invoice.id,
 			{ metadata: { status: "posted" } },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 
-		expect((await readMetadata(invoice.id)).status).toBe("posted");
+		expect((await readEntityMetadata(invoice.id)).status).toBe("posted");
 	}, 60_000);
 
 	it("ignores a write that leaves the governed field untouched", async () => {
@@ -391,17 +349,17 @@ describe("entity row validation at the physical writer", () => {
 			invoice.id,
 			{ metadata: { einvoice_uuid: "uuid-seed" } },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 
-		expect((await readMetadata(invoice.id)).status).toBe("posted");
+		expect((await readEntityMetadata(invoice.id)).status).toBe("posted");
 	}, 60_000);
 
 	it("scopes rules to their own type", async () => {
 		const { org, user } = await seedOrg("Mixed types");
-		await seedType(org.id, "invoice", invoiceCompiled);
-		await seedType(org.id, "ticket", ticketCompiled);
-		const ctx = ctxFor(org.id, { userId: user.id });
+		await createTestEntityTypeWithRules(org.id, "invoice", invoiceCompiled);
+		await createTestEntityTypeWithRules(org.id, "ticket", ticketCompiled);
+		const ctx = actorToolContext(org.id, { userId: user.id });
 
 		const ticket = await createEntity({
 			entity_type: "ticket",
@@ -414,7 +372,7 @@ describe("entity row validation at the physical writer", () => {
 		// The invoice rule would have denied a create whose status is not "draft".
 		// The ticket has no `status` at all and its own rule permits the create.
 		await updateEntity(ticket.id, { metadata: { state: "closed" } }, TEST_ENV, ctx);
-		expect((await readMetadata(ticket.id)).state).toBe("closed");
+		expect((await readEntityMetadata(ticket.id)).state).toBe("closed");
 
 		await expect(
 			updateEntity(ticket.id, { metadata: { state: "open" } }, TEST_ENV, ctx),
@@ -433,7 +391,7 @@ describe("entity row validation at the physical writer", () => {
 			const { org, user, invoice } = await seedInvoice("posted");
 
 			await expect(
-				deleteEntity(invoice.id, false, TEST_ENV, ctxFor(org.id, { userId: user.id })),
+				deleteEntity(invoice.id, false, TEST_ENV, actorToolContext(org.id, { userId: user.id })),
 			).rejects.toThrow(/posted is frozen: \$deleted is not writable/);
 
 			// The verdict has to have stopped the WRITE, not merely produced an error
@@ -445,7 +403,7 @@ describe("entity row validation at the physical writer", () => {
 			const { org, agent, invoice } = await seedInvoice("posted");
 
 			await expect(
-				deleteEntity(invoice.id, false, TEST_ENV, ctxFor(org.id, { agentId: agent.agentId })),
+				deleteEntity(invoice.id, false, TEST_ENV, actorToolContext(org.id, { agentId: agent.agentId })),
 			).rejects.toThrow(/posted is frozen: \$deleted is not writable/);
 
 			expect(await readDeletedAt(invoice.id)).toBeNull();
@@ -458,7 +416,7 @@ describe("entity row validation at the physical writer", () => {
 		it("allows deleting a row the rule does not freeze", async () => {
 			const { org, user, invoice } = await seedInvoice("draft");
 
-			await deleteEntity(invoice.id, false, TEST_ENV, ctxFor(org.id, { userId: user.id }));
+			await deleteEntity(invoice.id, false, TEST_ENV, actorToolContext(org.id, { userId: user.id }));
 
 			expect(await readDeletedAt(invoice.id)).not.toBeNull();
 		}, 60_000);
@@ -469,7 +427,7 @@ describe("entity row validation at the physical writer", () => {
 		 */
 		it("is a no-op on an already-tombstoned row", async () => {
 			const { org, user, invoice } = await seedInvoice("draft");
-			const ctx = ctxFor(org.id, { userId: user.id });
+			const ctx = actorToolContext(org.id, { userId: user.id });
 
 			await deleteEntity(invoice.id, false, TEST_ENV, ctx);
 			const first = await readDeletedAt(invoice.id);
@@ -482,7 +440,7 @@ describe("entity row validation at the physical writer", () => {
 		it("allows deleting a row whose type declares no rule", async () => {
 			const { org, user, invoice } = await seedInvoice("posted", null);
 
-			await deleteEntity(invoice.id, false, TEST_ENV, ctxFor(org.id, { userId: user.id }));
+			await deleteEntity(invoice.id, false, TEST_ENV, actorToolContext(org.id, { userId: user.id }));
 
 			expect(await readDeletedAt(invoice.id)).not.toBeNull();
 		}, 60_000);
@@ -496,7 +454,7 @@ describe("entity row validation at the physical writer", () => {
 			const { org, user, doc } = await seedEscalatingDoc();
 
 			await expect(
-				deleteEntity(doc.id, false, TEST_ENV, ctxFor(org.id, { userId: user.id })),
+				deleteEntity(doc.id, false, TEST_ENV, actorToolContext(org.id, { userId: user.id })),
 			).rejects.toThrow(/second pair of eyes \(approval required for \$deleted\)/);
 
 			expect(await readDeletedAt(doc.id)).toBeNull();
@@ -510,7 +468,7 @@ describe("entity row validation at the physical writer", () => {
 		it("honours an approved delete the rule escalated", async () => {
 			const { org, user, doc } = await seedEscalatingDoc();
 
-			await deleteEntity(doc.id, false, TEST_ENV, ctxFor(org.id, { userId: user.id }), {
+			await deleteEntity(doc.id, false, TEST_ENV, actorToolContext(org.id, { userId: user.id }), {
 				approvedFields: ["$deleted"],
 			});
 
@@ -530,7 +488,7 @@ describe("entity row validation at the physical writer", () => {
 				invoice.id,
 				false,
 				TEST_ENV,
-				ctxFor(org.id, { userId: user.id }),
+				actorToolContext(org.id, { userId: user.id }),
 				{ dryRun: true },
 			);
 
@@ -551,7 +509,7 @@ describe("entity row validation at the physical writer", () => {
 				invoice.id,
 				false,
 				TEST_ENV,
-				ctxFor(org.id, { userId: user.id }),
+				actorToolContext(org.id, { userId: user.id }),
 				{ dryRun: true },
 			);
 
@@ -568,7 +526,7 @@ describe("entity row validation at the physical writer", () => {
 		 */
 		it("does not let a delete grant waive an escalate on another field", async () => {
 			const { org, user } = await seedOrg("Escalates elsewhere");
-			await seedType(org.id, "doc", escalateOtherFieldCompiled);
+			await createTestEntityTypeWithRules(org.id, "doc", escalateOtherFieldCompiled);
 			const doc = await createEntity({
 				entity_type: "doc",
 				name: "DOC-OTHER",
@@ -579,7 +537,7 @@ describe("entity row validation at the physical writer", () => {
 
 			// Even WITH the delete card's grant in hand, `status` is not covered.
 			await expect(
-				deleteEntity(doc.id, false, TEST_ENV, ctxFor(org.id, { userId: user.id }), {
+				deleteEntity(doc.id, false, TEST_ENV, actorToolContext(org.id, { userId: user.id }), {
 					approvedFields: ["$deleted"],
 				}),
 			).rejects.toThrow(/status/);
@@ -594,7 +552,7 @@ describe("entity row validation at the physical writer", () => {
 			// The invoice rule DENIES this delete. A grant may not launder a deny —
 			// only an escalate — so the delete still fails with the grant present.
 			await expect(
-				deleteEntity(invoice.id, false, TEST_ENV, ctxFor(org.id, { userId: user.id }), {
+				deleteEntity(invoice.id, false, TEST_ENV, actorToolContext(org.id, { userId: user.id }), {
 					approvedFields: ["$deleted"],
 				}),
 			).rejects.toThrow(/posted is frozen: \$deleted is not writable/);
@@ -615,7 +573,7 @@ describe("entity row validation at the physical writer", () => {
 			const res = (await manageEntity(
 				{ action: "delete", entity_id: doc.id },
 				TEST_ENV,
-				ctxFor(org.id, { userId: user.id }),
+				actorToolContext(org.id, { userId: user.id }),
 			)) as {
 				success: boolean;
 				approval_queued?: boolean;
@@ -685,7 +643,7 @@ describe("entity row validation at the physical writer", () => {
 					},
 				},
 				TEST_ENV,
-				ctxFor(org.id, { userId: user.id }),
+				actorToolContext(org.id, { userId: user.id }),
 			)) as { approval_queued?: boolean; approval_run_id?: number };
 
 			expect(res.approval_queued).toBe(true);
@@ -704,7 +662,7 @@ describe("entity row validation at the physical writer", () => {
 		it("delays delete cleanup until the approval replay", async () => {
 			const sql = getTestDb();
 			const { org, user } = await seedOrg("Escalating member delete");
-			await seedType(org.id, "$member", escalateDeleteCompiled);
+			await createTestEntityTypeWithRules(org.id, "$member", escalateDeleteCompiled);
 			const email = "pending-member@example.com";
 			const member = await createEntity(
 				{
@@ -726,7 +684,7 @@ describe("entity row validation at the physical writer", () => {
 				)
 			`;
 
-			const ctx = ctxFor(org.id, { userId: user.id });
+			const ctx = actorToolContext(org.id, { userId: user.id });
 			const result = (await manageEntity(
 				{ action: "delete", entity_id: member.id },
 				TEST_ENV,
@@ -759,7 +717,7 @@ describe("entity row validation at the physical writer", () => {
 
 		it.each(["human", "agent"] as const)("carries force_delete_tree onto the %s card and refuses a protected tree before queuing", async (principal) => {
 			const { org, user, agent, doc } = await seedEscalatingDoc();
-			const ctx = ctxFor(org.id, principal === "agent"
+			const ctx = actorToolContext(org.id, principal === "agent"
 				? { agentId: agent.agentId }
 				: { userId: user.id });
 
@@ -777,7 +735,7 @@ describe("entity row validation at the physical writer", () => {
 			);
 			expect(proposal.force_delete_tree).toBe(true);
 			await getTestDb().begin(async (tx) => {
-				await applyEntityChangeProposal(proposal as never, ctxFor(org.id, { userId: user.id }), TEST_ENV, tx);
+				await applyEntityChangeProposal(proposal as never, actorToolContext(org.id, { userId: user.id }), TEST_ENV, tx);
 			});
 			expect(await rowExists(doc.id)).toBe(false);
 
@@ -785,7 +743,7 @@ describe("entity row validation at the physical writer", () => {
 				entity_type: "doc", name: "Protected document",
 				organization_id: org.id, created_by: user.id,
 			} as Parameters<typeof createEntity>[0]);
-			await seedType(org.id, "$resource", null);
+			await createTestEntityTypeWithRules(org.id, "$resource", null);
 			await createEntity({
 				entity_type: "$resource", name: "Protected audience", parent_id: protectedDoc.id,
 				organization_id: org.id, created_by: user.id,
@@ -809,7 +767,7 @@ describe("entity row validation at the physical writer", () => {
 		 */
 		it.each([false, true])("does NOT mint a card for an escalate naming another field (force=%s)", async (force) => {
 			const { org, user, agent } = await seedOrg("Escalates elsewhere, tool");
-			await seedType(org.id, "doc", escalateOtherFieldCompiled);
+			await createTestEntityTypeWithRules(org.id, "doc", escalateOtherFieldCompiled);
 			const doc = await createEntity({
 				entity_type: "doc",
 				name: "DOC-OTHER-TOOL",
@@ -822,7 +780,7 @@ describe("entity row validation at the physical writer", () => {
 				manageEntity(
 					{ action: "delete", entity_id: doc.id, force_delete_tree: force },
 					TEST_ENV,
-					ctxFor(org.id, force ? { agentId: agent.agentId } : { userId: user.id }),
+					actorToolContext(org.id, force ? { agentId: agent.agentId } : { userId: user.id }),
 				),
 			).rejects.toThrow(/status/);
 
@@ -832,7 +790,7 @@ describe("entity row validation at the physical writer", () => {
 
 		it.each([false, true])("does NOT mint a card for an escalation with no fields (force=%s)", async (force) => {
 			const { org, user, agent } = await seedOrg("Escalates no fields, tool");
-			await seedType(org.id, "doc", escalateNoFieldsCompiled);
+			await createTestEntityTypeWithRules(org.id, "doc", escalateNoFieldsCompiled);
 			const doc = await createEntity({
 				entity_type: "doc",
 				name: "DOC-NO-FIELDS-TOOL",
@@ -845,7 +803,7 @@ describe("entity row validation at the physical writer", () => {
 				manageEntity(
 					{ action: "delete", entity_id: doc.id, force_delete_tree: force },
 					TEST_ENV,
-					ctxFor(org.id, force ? { agentId: agent.agentId } : { userId: user.id }),
+					actorToolContext(org.id, force ? { agentId: agent.agentId } : { userId: user.id }),
 				),
 			).rejects.toThrow(/review without a field/);
 
@@ -861,7 +819,7 @@ describe("entity row validation at the physical writer", () => {
 				manageEntity(
 					{ action: "delete", entity_id: invoice.id, force_delete_tree: force },
 					TEST_ENV,
-					ctxFor(org.id, force ? { agentId: agent.agentId } : { userId: user.id }),
+					actorToolContext(org.id, force ? { agentId: agent.agentId } : { userId: user.id }),
 				),
 			).rejects.toThrow(/posted is frozen: \$deleted is not writable/);
 
@@ -879,7 +837,7 @@ describe("entity row validation at the physical writer", () => {
 			const { org, user, invoice } = await seedInvoice("posted");
 
 			await expect(
-				deleteEntity(invoice.id, true, TEST_ENV, ctxFor(org.id, { userId: user.id })),
+				deleteEntity(invoice.id, true, TEST_ENV, actorToolContext(org.id, { userId: user.id })),
 			).rejects.toThrow(/posted is frozen: \$deleted is not writable/);
 
 			// The row itself, not its tombstone column: a hard delete would have
@@ -895,9 +853,9 @@ describe("entity row validation at the physical writer", () => {
 		 */
 		it("denies the whole tree when a DESCENDANT is frozen", async () => {
 			const { org, user } = await seedOrg("Frozen child");
-			await seedType(org.id, "folder", null);
-			await seedType(org.id, "invoice", invoiceCompiled);
-			const ctx = ctxFor(org.id, { userId: user.id });
+			await createTestEntityTypeWithRules(org.id, "folder", null);
+			await createTestEntityTypeWithRules(org.id, "invoice", invoiceCompiled);
+			const ctx = actorToolContext(org.id, { userId: user.id });
 
 			const folder = await createEntity({
 				entity_type: "folder",
@@ -934,9 +892,9 @@ describe("entity row validation at the physical writer", () => {
 		/** The complement — the seam must not stop force delete generally. */
 		it("force-deletes a tree the rule does not freeze", async () => {
 			const { org, user } = await seedOrg("Free tree");
-			await seedType(org.id, "folder", null);
-			await seedType(org.id, "invoice", invoiceCompiled);
-			const ctx = ctxFor(org.id, { userId: user.id });
+			await createTestEntityTypeWithRules(org.id, "folder", null);
+			await createTestEntityTypeWithRules(org.id, "invoice", invoiceCompiled);
+			const ctx = actorToolContext(org.id, { userId: user.id });
 
 			const folder = await createEntity({
 				entity_type: "folder",
@@ -970,10 +928,10 @@ describe("entity row validation at the physical writer", () => {
 			const { org, user, doc } = await seedEscalatingDoc();
 
 			await expect(
-				deleteEntity(doc.id, true, TEST_ENV, ctxFor(org.id, { userId: user.id })),
+				deleteEntity(doc.id, true, TEST_ENV, actorToolContext(org.id, { userId: user.id })),
 			).rejects.toThrow(/second pair of eyes \(approval required for \$deleted\)/);
 
-			await deleteEntity(doc.id, true, TEST_ENV, ctxFor(org.id, { userId: user.id }), {
+			await deleteEntity(doc.id, true, TEST_ENV, actorToolContext(org.id, { userId: user.id }), {
 				approvedFields: ["$deleted"],
 			});
 
@@ -985,7 +943,7 @@ describe("entity row validation at the physical writer", () => {
 			const { org, user, invoice } = await seedInvoice("posted");
 
 			await expect(
-				deleteEntity(invoice.id, true, TEST_ENV, ctxFor(org.id, { userId: user.id }), {
+				deleteEntity(invoice.id, true, TEST_ENV, actorToolContext(org.id, { userId: user.id }), {
 					approvedFields: ["$deleted"],
 				}),
 			).rejects.toThrow(/posted is frozen: \$deleted is not writable/);
@@ -1005,7 +963,7 @@ describe("entity row validation at the physical writer", () => {
 				invoice.id,
 				true,
 				TEST_ENV,
-				ctxFor(org.id, { userId: user.id }),
+				actorToolContext(org.id, { userId: user.id }),
 				{ dryRun: true },
 			);
 
@@ -1026,7 +984,7 @@ describe("entity row validation at the physical writer", () => {
 				invoice.id,
 				true,
 				TEST_ENV,
-				ctxFor(org.id, { userId: user.id }),
+				actorToolContext(org.id, { userId: user.id }),
 				{ dryRun: true },
 			);
 
@@ -1039,7 +997,7 @@ describe("entity row validation at the physical writer", () => {
 		it("force-deletes a row whose type declares no rule", async () => {
 			const { org, user, invoice } = await seedInvoice("posted", null);
 
-			await deleteEntity(invoice.id, true, TEST_ENV, ctxFor(org.id, { userId: user.id }));
+			await deleteEntity(invoice.id, true, TEST_ENV, actorToolContext(org.id, { userId: user.id }));
 
 			expect(await rowExists(invoice.id)).toBe(false);
 		}, 60_000);

@@ -1,5 +1,5 @@
 import * as p from "@clack/prompts";
-import { DEFAULT_LOBU_MCP_URL } from "../internal/context.js";
+import { DEFAULT_LOBU_MCP_URL, isLoopbackUrl } from "../internal/context.js";
 import { detectAgents } from "./connect/agent-detect.js";
 import {
   buildConnectPlan,
@@ -13,15 +13,6 @@ import { normalizeMcpUrl } from "./memory/_lib/memory-auth.js";
 export interface ConnectOptions {
   url?: string;
   dryRun?: boolean;
-}
-
-// `url` is always the output of `normalizeMcpUrl`, so it parses. `new URL()`
-// keeps IPv6 hosts bracketed, so `::1` only ever arrives here as `[::1]`.
-function isLocalUrl(url: string): boolean {
-  const hostname = new URL(url).hostname;
-  return (
-    hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]"
-  );
 }
 
 async function chooseTarget(target?: string): Promise<ConnectTargetId | null> {
@@ -67,7 +58,7 @@ export async function connectCommand(
   if (!target) return;
   const mcpUrl = normalizeMcpUrl(options.url || DEFAULT_LOBU_MCP_URL);
 
-  if (isLocalUrl(mcpUrl)) {
+  if (isLoopbackUrl(mcpUrl)) {
     p.note(
       "This endpoint is only reachable from this machine. Use a public URL or tunnel for a remote agent.",
       "Local MCP endpoint"

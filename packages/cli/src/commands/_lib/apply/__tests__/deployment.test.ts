@@ -11,19 +11,7 @@ import {
 } from "../deployment.js";
 import type { DesiredState } from "../desired-state.js";
 import type { DiffRow } from "../diff.js";
-
-function baseState(overrides: Partial<DesiredState> = {}): DesiredState {
-  return {
-    agents: [],
-    prune: false,
-    memorySchema: { entityTypes: [], relationshipTypes: [] },
-    automations: [],
-    connectors: { definitions: [], authProfiles: [], connections: [] },
-    providers: [],
-    requiredSecrets: [],
-    ...overrides,
-  };
-}
+import { emptyState } from "./fixtures.js";
 
 describe("mintApplyId", () => {
   test("matches the server-side x-lobu-apply-id validation pattern", () => {
@@ -35,15 +23,15 @@ describe("mintApplyId", () => {
 
 describe("computeManifestHash", () => {
   test("is deterministic and prefixed", () => {
-    const a = computeManifestHash(baseState());
-    const b = computeManifestHash(baseState());
+    const a = computeManifestHash(emptyState());
+    const b = computeManifestHash(emptyState());
     expect(a).toBe(b);
     expect(a).toMatch(/^sha256:[0-9a-f]{64}$/);
   });
 
   test("secret VALUES never affect the hash; structure does", () => {
     const withKey = (value: string, slug = "z-ai") =>
-      baseState({
+      emptyState({
         providers: [{ slug, kind: "z-ai", apiKey: value, capabilities: {} }],
       });
     // Rotating a secret is not a config change.
@@ -64,9 +52,9 @@ describe("computeManifestHash", () => {
       providerKeys: [{ providerId: "anthropic", value: "sk-ant-real" }],
     } as unknown as DesiredState["agents"][number];
 
-    const one = computeManifestHash(baseState({ agents: [agent] }));
+    const one = computeManifestHash(emptyState({ agents: [agent] }));
     const two = computeManifestHash(
-      baseState({
+      emptyState({
         agents: [
           {
             ...agent,
@@ -87,9 +75,9 @@ describe("computeManifestHash", () => {
         providerKeys: [],
       }) as unknown as DesiredState["agents"][number];
     expect(
-      computeManifestHash(baseState({ agents: [agentWith("github.com")] }))
+      computeManifestHash(emptyState({ agents: [agentWith("github.com")] }))
     ).not.toBe(
-      computeManifestHash(baseState({ agents: [agentWith("pypi.org")] }))
+      computeManifestHash(emptyState({ agents: [agentWith("pypi.org")] }))
     );
   });
 });
@@ -112,7 +100,7 @@ describe("deployment baseline encoding", () => {
     }));
     const pins = { "fixture-one": "1.0.0", "fixture-two": "2.0.0" };
     const manifest = buildDeploymentManifest(
-      baseState({
+      emptyState({
         connectors: { definitions, authProfiles: [], connections: [] },
       }),
       pins
@@ -128,11 +116,11 @@ describe("deployment baseline encoding", () => {
   });
 
   test("distinguishes absent attribution from a recorded empty baseline", () => {
-    const absent = buildDeploymentManifest(baseState(), {});
+    const absent = buildDeploymentManifest(emptyState(), {});
     expect(toBaseline(loadBaselineFromManifest(absent)).recorded).toBe(false);
 
     const recorded = buildDeploymentManifest(
-      baseState(),
+      emptyState(),
       {},
       {
         attribution: {

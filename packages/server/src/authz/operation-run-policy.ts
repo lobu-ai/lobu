@@ -13,6 +13,7 @@ import { ownerReviewAdapter, ownerReviewMatchesClaim, staleReview } from '../ope
 import { connectorApprovalMetadata, REQUEST_TITLE_METADATA_KEY } from '../operations/operation-run-card';
 import { describeReviewTarget } from '../operations/review-target';
 import { type ActionApprovalNotificationContext, notifyActionApprovalNeeded } from '../notifications/triggers';
+import { ToolUserError } from '../utils/errors';
 import { insertEvent } from '../utils/insert-event';
 import { allowlistRefusal, type ConnectorPolicyResult, connectorPolicyNoteSuffix, explainConnectorPolicy, runClearedHold, runsWithoutHold } from './connector-policy';
 import { resolvePolicyPrincipal } from './policy-principal';
@@ -307,7 +308,12 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   // A code condition is re-checked against the conversation as it is now, and
   // a stale result sends the claim back to be evaluated outside the lock.
   const policy = await resolveRunConnectorPolicy({ ...params, destination: { live: false, seen: params.destination?.seen ?? [] },
-    code: { mode: 'claim' } });
+    code: { mode: 'claim' } }).catch((err) => {
+      // A worker runs only the connector's own actions, which need no API
+      // description: one that is missing is gone, not briefly unavailable.
+      if (params.claimedBy === undefined && err instanceof ToolUserError && err.code === 'UPSTREAM_UNAVAILABLE') return unavailable();
+      throw err;
+    });
   if (policy === null) return true;
   let quotaRefusal: string | undefined;
   let quotaCard: QuotaBlock['quota'];

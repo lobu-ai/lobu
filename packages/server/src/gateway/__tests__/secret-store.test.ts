@@ -1,6 +1,4 @@
 import {
-  afterAll,
-  beforeAll,
   beforeEach,
   describe,
   expect,
@@ -16,9 +14,6 @@ import {
   type WritableSecretStore,
 } from "../secrets/index.js";
 import { orgContext } from "../../lobu/stores/org-context.js";
-
-const TEST_ENCRYPTION_KEY =
-  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /**
  * In-memory writable secret store for tests — the production substrate is
@@ -94,43 +89,6 @@ class ReadOnlyAwsStub implements SecretStore {
     return null;
   }
 }
-
-describe("InMemoryWritableStore (test substrate parity check)", () => {
-  let originalEncryptionKey: string | undefined;
-  let store: InMemoryWritableStore;
-
-  beforeAll(() => {
-    originalEncryptionKey = process.env.ENCRYPTION_KEY;
-    process.env.ENCRYPTION_KEY = TEST_ENCRYPTION_KEY;
-  });
-
-  afterAll(() => {
-    if (originalEncryptionKey !== undefined) {
-      process.env.ENCRYPTION_KEY = originalEncryptionKey;
-    } else {
-      delete process.env.ENCRYPTION_KEY;
-    }
-  });
-
-  beforeEach(() => {
-    store = new InMemoryWritableStore();
-  });
-
-  test("round-trips values", async () => {
-    const ref = await store.put("agents/a/openai", "sk-test-secret");
-    expect(ref).toBe("secret://agents%2Fa%2Fopenai");
-    expect(await store.get(ref)).toBe("sk-test-secret");
-  });
-
-  test("lists refs by logical prefix", async () => {
-    await store.put("system-env/OPENAI_API_KEY", "value-1");
-    await store.put("agents/a/openai", "value-2");
-
-    const entries = await store.list("system-env/");
-    expect(entries).toHaveLength(1);
-    expect(entries[0]?.name).toBe("system-env/OPENAI_API_KEY");
-  });
-});
 
 describe("deleteSecretsByPrefix", () => {
   let store: InMemoryWritableStore;

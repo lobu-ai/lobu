@@ -33,10 +33,10 @@ const logger = createLogger("gateway");
  * 4. Gateway calls start() on each platform
  */
 interface GatewayOptions {
-	/** Agent settings + metadata store. Defaults to InMemoryAgentStore. */
-	configStore?: AgentConfigStore;
-	/** Runtime connection store. Defaults to InMemoryAgentStore. */
-	connectionStore?: AgentConnectionStore;
+	/** Agent settings + metadata store. */
+	configStore: AgentConfigStore;
+	/** Runtime connection store. */
+	connectionStore: AgentConnectionStore;
 	/** Provide bundled providers programmatically (skips file loading). */
 	providerRegistry?: ProviderRegistryEntry[];
 	/** Override the default secret-store registry (embedded mode). */
@@ -59,16 +59,16 @@ export class Gateway {
 	private isRunning = false;
 
 	constructor(
-		private readonly config: GatewayConfig,
-		options?: GatewayOptions,
+		config: GatewayConfig,
+		options: GatewayOptions,
 	) {
 		this.coreServices = new CoreServices(config, {
-			configStore: options?.configStore,
-			connectionStore: options?.connectionStore,
-			providerRegistry: options?.providerRegistry,
-			secretStore: options?.secretStore,
-			providerCredentialResolver: options?.providerCredentialResolver,
-			isReadOnlyLobuTool: options?.isReadOnlyLobuTool,
+			configStore: options.configStore,
+			connectionStore: options.connectionStore,
+			providerRegistry: options.providerRegistry,
+			secretStore: options.secretStore,
+			providerCredentialResolver: options.providerCredentialResolver,
+			isReadOnlyLobuTool: options.isReadOnlyLobuTool,
 		});
 	}
 
@@ -152,8 +152,7 @@ export class Gateway {
 		await this.unifiedConsumer.start();
 
 		// 6. Start the turn-liveness deadline sweep — the cross-replica backstop
-		// that fails a turn whose worker hung or whose pod died (the fast path in
-		// DeploymentManager covers an observed crash instantly).
+		// that fails a turn whose worker hung or whose pod died.
 		startTurnTimeoutSweep();
 
 		this.isRunning = true;
@@ -196,23 +195,6 @@ export class Gateway {
 
 		this.isRunning = false;
 		logger.info("✅ Gateway stopped");
-	}
-
-	/**
-	 * Get gateway status
-	 */
-	getStatus(): {
-		isRunning: boolean;
-		platforms: string[];
-		config: Partial<GatewayConfig>;
-	} {
-		return {
-			isRunning: this.isRunning,
-			platforms: Array.from(this.platforms.keys()),
-			config: {
-				queues: this.config.queues,
-			},
-		};
 	}
 
 	/**

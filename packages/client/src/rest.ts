@@ -76,6 +76,8 @@ export class LobuRestClient {
     let done = options.signal?.aborted === true;
     let pumpDone = false;
     let pumpError: unknown;
+    let failedAttempts = 0;
+    const maxAttempts = options.maxRetryAttempts ?? 1;
     let wake: (() => void) | undefined;
 
     const wakeReader = () => {
@@ -112,11 +114,14 @@ export class LobuRestClient {
       // failed stream NEVER terminates and the async iterator below hangs
       // indefinitely. Cap the attempts and surface the error so callers reject
       // instead of hanging. An aborted signal already breaks the loop cleanly.
-      sseMaxRetryAttempts: options.maxRetryAttempts ?? 1,
+      sseMaxRetryAttempts: maxAttempts,
       onSseError: (error) => {
         // Don't treat a caller-initiated abort as a stream failure — that path
         // is a clean shutdown, not an error to propagate.
         if (controller.signal.aborted) return;
+        // Called for every failed attempt; only the last one ends the stream.
+        failedAttempts += 1;
+        if (failedAttempts < maxAttempts) return;
         if (pumpError === undefined) pumpError = error;
         wakeReader();
       },

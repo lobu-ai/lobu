@@ -26,7 +26,6 @@ export async function buildIssueRepair(
   const run = `(ctx, client, dryRun) => (${module}).runIssueTracker(ctx, client, dryRun, ${JSON.stringify(scope)})`;
   return {
     reaction: `export default (ctx, client) => (${run})(ctx, client, false);`,
-    preview: `export default (ctx, client) => (${run})({window:{automation_id:0,run_id:0}}, client, true);`,
     prompt: issueRepairPrompt(scope.workspaces),
   };
 }

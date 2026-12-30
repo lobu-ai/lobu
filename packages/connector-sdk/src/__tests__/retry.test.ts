@@ -2,17 +2,23 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { HttpStatusError } from '../http-client.js';
 import { withHttpRetry } from '../retry.js';
 
-// Speed up tests: p-retry honors minTimeout but tests can still take a few hundred ms.
-// We keep retry counts low by either succeeding fast or aborting.
-
 describe('withHttpRetry', () => {
   const originalLogLevel = process.env.LOG_LEVEL;
+  const originalSetTimeout = globalThis.setTimeout;
+  // Backoff waits are recorded and fire at once.
+  let delays: number[];
 
   beforeEach(() => {
     process.env.LOG_LEVEL = 'silent';
+    delays = [];
+    globalThis.setTimeout = ((handler: () => void, delay?: number) => {
+      delays.push(delay ?? 0);
+      return originalSetTimeout(handler, 0);
+    }) as typeof setTimeout;
   });
 
   afterEach(() => {
+    globalThis.setTimeout = originalSetTimeout;
     if (originalLogLevel === undefined) delete process.env.LOG_LEVEL;
     else process.env.LOG_LEVEL = originalLogLevel;
   });
@@ -81,7 +87,17 @@ describe('withHttpRetry', () => {
     expect(result).toBe('recovered');
     expect(fn).toHaveBeenCalledTimes(2);
     expect(onRetry).toHaveBeenCalledTimes(1);
-  }, 30000);
+  });
+
+  test('gives up after five retries, waiting 1s to 16s with jitter between them', async () => {
+    const fn = mock(async () => {
+      throw new Error('Service unavailable 503');
+    });
+    await expect(withHttpRetry(fn)).rejects.toThrow(/503/);
+    expect(fn).toHaveBeenCalledTimes(6);
+    // Full jitter multiplies each base by [1, 2).
+    expect(delays.map((delay, i) => Math.floor(delay / (1000 * 2 ** i)))).toEqual([1, 1, 1, 1, 1]);
+  });
 
   test('retries on rate limit error then succeeds', async () => {
     let attempt = 0;
@@ -93,7 +109,7 @@ describe('withHttpRetry', () => {
     const result = await withHttpRetry(fn);
     expect(result).toBe('ok');
     expect(fn).toHaveBeenCalledTimes(2);
-  }, 30000);
+  });
 
   test('retries on server error (503) then succeeds', async () => {
     let attempt = 0;
@@ -105,7 +121,7 @@ describe('withHttpRetry', () => {
     const result = await withHttpRetry(fn);
     expect(result).toBe('ok');
     expect(fn).toHaveBeenCalledTimes(2);
-  }, 30000);
+  });
 
   test('retries a database error by its SQLSTATE, not its wording', async () => {
     let attempt = 0;
@@ -119,7 +135,7 @@ describe('withHttpRetry', () => {
     const result = await withHttpRetry(fn);
     expect(result).toBe('ok');
     expect(fn).toHaveBeenCalledTimes(2);
-  }, 30000);
+  });
 
   test('does not retry a permanent SQLSTATE even when its text sounds transient', async () => {
     const fn = mock(async () => {
@@ -167,7 +183,7 @@ describe('withHttpRetry', () => {
       });
       expect(await withHttpRetry(fn)).toBe('ok');
       expect(fn).toHaveBeenCalledTimes(2);
-    }, 30000);
+    });
   }
 
   test('does not retry a 404 even when its body sounds transient', async () => {
@@ -203,5 +219,5 @@ describe('withHttpRetry', () => {
     });
     expect(await withHttpRetry(fn, { repeatable: false })).toBe('ok');
     expect(fn).toHaveBeenCalledTimes(2);
-  }, 30000);
+  });
 });

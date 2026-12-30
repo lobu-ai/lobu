@@ -569,6 +569,8 @@ describe("POST /api/v1/agents — automation_run intent verification", () => {
       const created = await first.json() as { agentId: string; token: string; expiresAt: number };
       const claims = verifyWorkerToken(created.token)!;
       expect(claims).not.toBeNull();
+      // The egress proxy's per-tenant gates read the org from this claim.
+      expect(claims.organizationId).toBe(ORG_ID);
       expect(created.expiresAt).toBe(claims.timestamp + ttl);
 
       clock = spyOn(Date, "now").mockReturnValue(claims.timestamp + ttl + 1);

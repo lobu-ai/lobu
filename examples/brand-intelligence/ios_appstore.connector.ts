@@ -70,7 +70,7 @@ export default class IOSAppStoreConnector extends ConnectorRuntime {
     key: "ios_appstore",
     name: "iOS App Store",
     description: "Fetches app reviews from the Apple App Store via RSS feeds.",
-    version: "1.1.0",
+    version: "1.1.1",
     faviconDomain: "apple.com",
     authSchema: {
       methods: [{ type: "none" }],
@@ -143,12 +143,12 @@ export default class IOSAppStoreConnector extends ConnectorRuntime {
         break;
       }
 
+      const text = await response.text();
       let rssData: RSSFeed;
       try {
-        rssData = await response.json();
+        rssData = JSON.parse(text);
       } catch {
         if (page === 1) {
-          const text = await response.text();
           throw new Error(
             `RSS feed returned invalid JSON: ${text.substring(0, 100)}`
           );

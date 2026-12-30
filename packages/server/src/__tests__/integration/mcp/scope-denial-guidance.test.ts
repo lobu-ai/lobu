@@ -17,7 +17,6 @@ import {
   createTestOrganization,
   createTestPAT,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { ensureMcpSession, mcpRequest, post } from '../../setup/test-helpers';
 
@@ -33,7 +32,6 @@ describe('MCP scope denial guidance', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Scope Guidance Org', slug: ORG_SLUG });
     owner = await createTestUser({ email: 'scope-owner@test.example.com' });
     member = await createTestUser({ email: 'scope-member@test.example.com' });

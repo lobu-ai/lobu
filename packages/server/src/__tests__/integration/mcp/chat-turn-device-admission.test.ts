@@ -4,10 +4,8 @@
  * from signed chat evidence. No device worker executes these runs.
  */
 
-import { mintGatewayMcpToken, type MessagePayload } from '@lobu/core';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
-import { mintTurnToken } from '../../../gateway/orchestration/agent-turn-producer';
 import { resolveRunDeciderUserId } from '../../../tools/admin/run-decider';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -18,8 +16,8 @@ import {
   createTestOrganization,
   createTestUser,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
+import { type ChatEvidence, chatTurnGatewayToken, DIRECT_AUTH, openTurnSession, slackChatMessage } from '../../setup/chat-turn';
 import { post } from '../../setup/test-helpers';
 
 const AGENT_ID = 'device-admission-agent';
@@ -28,59 +26,14 @@ const DEVICE_OWNER_PLATFORM_ID = 'U0DEVOWNER';
 const OTHER_MEMBER_PLATFORM_ID = 'U0OTHERMEMBER';
 const COWORKER_PLATFORM_ID = 'U0COWORKER';
 const CONNECTOR = 'demo.device.chat_admission';
-const DIRECT_AUTH = { 'X-Lobu-Memory-Direct-Auth': '1' };
+const THREAD = { agentId: AGENT_ID, teamId: TEAM_ID, channel: 'C0DEVADMIT', threadId: '1787292000.000901', connectionId: 'slackinst-device-admission' };
 
-interface Evidence {
-  isDirect?: boolean;
-  senderVouched?: boolean;
-}
-
-function slackChatMessage(organizationId: string, sender: string, evidence: Evidence): MessagePayload {
-  return {
-    userId: sender,
-    conversationId: 'slack:C0DEVADMIT:1787292000.000901',
-    messageId: '1787292000.000901',
-    channelId: 'slack:C0DEVADMIT',
-    teamId: `slack:${TEAM_ID}`,
-    agentId: AGENT_ID,
-    organizationId,
-    botId: 'slack',
-    platform: 'slack',
-    messageText: 'run it on the laptop',
-    platformMetadata: {
-      connectionId: 'slackinst-device-admission',
-      teamId: TEAM_ID,
-      senderId: sender,
-      responseThreadId: 'slack:C0DEVADMIT:1787292000.000901',
-      ...(evidence.isDirect !== undefined ? { isDirect: evidence.isDirect } : {}),
-      ...(evidence.senderVouched ? { senderVouched: true } : {}),
-    },
-    agentOptions: {},
-  } as MessagePayload;
-}
-
-async function chatTurnToken(organizationId: string, sender: string, evidence: Evidence): Promise<string> {
-  const token = mintGatewayMcpToken(await mintTurnToken(slackChatMessage(organizationId, sender, evidence), 1));
-  if (!token) throw new Error('chat turn token did not verify');
-  return token;
-}
+const chatTurnToken = (organizationId: string, sender: string, evidence: ChatEvidence) =>
+  chatTurnGatewayToken(slackChatMessage(THREAD, organizationId, sender, evidence));
 
 async function executeAsChatTurn(orgSlug: string, token: string, connectionId: number, key: string) {
-  const init = await post(`/mcp/${orgSlug}`, {
-    body: {
-      jsonrpc: '2.0', method: 'initialize', id: 0,
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'chat-turn', version: '1.0.0' } },
-    },
-    token,
-    headers: DIRECT_AUTH,
-  });
-  expect(init.status).toBe(200);
-  const sessionId = init.headers.get('mcp-session-id') as string;
-  await post(`/mcp/${orgSlug}`, {
-    body: { jsonrpc: '2.0', method: 'notifications/initialized' },
-    token,
-    headers: { ...DIRECT_AUTH, 'mcp-session-id': sessionId },
-  });
+  const session = await openTurnSession(orgSlug, token);
+  expect(session.status).toBe(200);
   const response = await post(`/mcp/${orgSlug}`, {
     body: {
       jsonrpc: '2.0', id: 1, method: 'tools/call',
@@ -93,7 +46,7 @@ async function executeAsChatTurn(orgSlug: string, token: string, connectionId: n
       },
     },
     token,
-    headers: { ...DIRECT_AUTH, 'mcp-session-id': sessionId },
+    headers: { ...DIRECT_AUTH, 'mcp-session-id': session.sessionId as string },
   });
   expect(response.status).toBe(200);
   const body = (await response.json()) as { result?: { structuredContent?: { run_id?: number } } };
@@ -122,7 +75,6 @@ describe('chat-turn admission to device-pinned connections', () => {
 
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Device Admission Org' });
     const admin = await createTestUser({ email: 'device-admission-admin@example.test' });
     const deviceOwner = await createTestUser({ email: 'device-admission-owner@example.test' });

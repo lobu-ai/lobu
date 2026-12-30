@@ -50,37 +50,12 @@ class InMemoryWritableStore implements WritableSecretStore {
 
 function minimalGatewayConfig(): GatewayConfig {
   return {
-    agentDefaults: {},
-    sessionTimeoutMinutes: 5,
-		logLevel: "INFO",
-    queues: {
-			connectionString: "postgres://test",
-			directMessage: "direct_message",
-			messageQueue: "message_queue",
-      retryLimit: 3,
-      retryDelay: 1,
-      expireInHours: 24,
-    },
-    anthropicProxy: { enabled: true },
-    orchestration: {
-      queues: {
-				connectionString: "postgres://test",
-        retryLimit: 3,
-        retryDelay: 1,
-        expireInSeconds: 3600,
-      },
-      worker: {
-        startupTimeoutSeconds: 90,
-        idleCleanupMinutes: 60,
-        maxDeployments: 100,
-      },
-      cleanup: { initialDelayMs: 1000, intervalMs: 60000, veryOldDays: 7 },
-    },
+    anthropicProxy: {},
 		mcp: { publicGatewayUrl: "http://localhost:8080" },
     auth: {},
 
     secrets: { aws: {} },
-  } as GatewayConfig;
+  };
 }
 
 export interface RealClaudeAuthStack {

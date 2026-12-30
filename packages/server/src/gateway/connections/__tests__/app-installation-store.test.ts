@@ -90,6 +90,7 @@ describe("AppInstallationStore", () => {
 
   test("a second active install for the same tenant tuple is rejected by the unique index", async () => {
     await seedAgentRow("org-a-agent", { organizationId: "org-a" });
+    await seedAgentRow("org-b-agent", { organizationId: "org-b" });
     const sql = getDb();
 
     await sql`
@@ -102,8 +103,8 @@ describe("AppInstallationStore", () => {
       )
     `;
 
-    // A raw second active row for the same tuple must violate the partial unique
-    // index — this is the invariant the store leans on.
+    // A raw second active row for the same tuple, owned by ANOTHER org, must
+    // violate the partial unique index — the invariant the store leans on.
     let threw = false;
     try {
       await sql`
@@ -111,7 +112,7 @@ describe("AppInstallationStore", () => {
           organization_id, provider, provider_instance, provider_app_id,
           external_tenant_id, status
         ) VALUES (
-          'org-a', ${GH.provider}, ${GH.providerInstance}, ${GH.providerAppId},
+          'org-b', ${GH.provider}, ${GH.providerInstance}, ${GH.providerAppId},
           'inst-dup', 'active'
         )
       `;

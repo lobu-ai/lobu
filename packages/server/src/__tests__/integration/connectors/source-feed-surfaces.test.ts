@@ -559,7 +559,7 @@ describe('explicit feed source reads', () => {
       expect(result.content?.map((item) => item.id)).toContain(localNoteId);
       expect(result.suggestion?.split('Live source-backed records were not searched')).toHaveLength(2);
       expect(result.suggestion).not.toMatch(/retry the search/i);
-      expect(formatToolResult('search_memory', result, { includeRawJson: false })).toContain('client.entitySchema.listTypes()');
+      expect(formatToolResult('search_memory', result)).toContain('client.entitySchema.listTypes()');
     }, 60_000);
   });
 

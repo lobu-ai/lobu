@@ -26,13 +26,11 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import { Hono } from 'hono';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createAuthorizationIntent } from '../../../auth/oauth/authorization-intent';
 import { hashToken } from '../../../auth/oauth/utils';
-import type { Env } from '../../../index';
-import { oauthRoutes } from '../../../auth/oauth/routes';
 import { initWorkspaceProvider } from '../../../workspace';
+import { buildApp, call, TEST_ENV, verifyDeviceCode, ORIGIN } from '../../setup/oauth-app';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -41,66 +39,8 @@ import {
   createTestUser,
 } from '../../setup/test-fixtures';
 
-const TEST_ENV = {
-  ENVIRONMENT: 'test',
-  DATABASE_URL: process.env.DATABASE_URL,
-  JWT_SECRET: 'test-jwt-secret-for-testing-only',
-  BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
-  RATE_LIMIT_ENABLED: 'false',
-} as unknown as Env;
-
-// The device-approve handler enforces `isAllowedConsentOrigin`: the request
-// must carry an Origin that matches the app's own base URL. The test app is
-// served at http://localhost, so send that as Origin.
-const ORIGIN = 'http://localhost';
-
-function buildApp(): Hono<{ Bindings: Env }> {
-  const app = new Hono<{ Bindings: Env }>();
-  app.route('/', oauthRoutes);
-  return app;
-}
-
-function call(
-  app: Hono<{ Bindings: Env }>,
-  method: string,
-  path: string,
-  opts?: { body?: unknown; headers?: Record<string, string> }
-): Promise<Response> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Origin: ORIGIN,
-    ...opts?.headers,
-  };
-  return app.fetch(
-    new Request(`${ORIGIN}${path}`, {
-      method,
-      headers,
-      ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-    }),
-    TEST_ENV
-  );
-}
-
-async function verifyDeviceCode(
-  app: Hono<{ Bindings: Env }>,
-  userCode: string,
-  cookie: string
-): Promise<void> {
-  const response = await call(
-    app,
-    'GET',
-    `/oauth/device/info?user_code=${encodeURIComponent(userCode)}`,
-    { headers: { Cookie: cookie } }
-  );
-  expect(response.status).toBe(200);
-}
-
 beforeAll(async () => {
   await initWorkspaceProvider();
-});
-
-afterAll(async () => {
-  // nothing to tear down — app is in-process
 });
 
 describe('Stage 1 — login token carries connections:token', () => {

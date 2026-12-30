@@ -3,7 +3,7 @@
  * parameter value containing an HTML comment opener plus an opening script
  * token must not break the handoff embedding. The host sends exactly one
  * opening tool-input, never replayed; the guest must mount with the exact
- * string, query with it, and invoke its action. JSON.parse-only assertions
+ * string and query with it. JSON.parse-only assertions
  * cannot catch HTML tokenization failures, so this drives real Chromium.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -15,22 +15,17 @@ import {
 	viewRuntimeScript,
 } from "../../../views/views";
 
-const EVIL_Q = "<!--<script>";
-
-const SOURCE = `import { defineView, useParams, useScope, useQuery, useAction, tool } from "@lobu/views";
+const SOURCE = `import { defineView, useParams, useScope, useQuery, tool } from "@lobu/views";
 export const view = defineView({
 	key: "probe",
 	attach: [{ record: "deal" }],
 	params: { q: { type: "string", default: "DEFAULT" } },
-	actions: { poke: { emits: "proof.poked" } },
 });
 export default function Probe() {
 	const [params] = useParams();
 	const scope = useScope();
 	const res = useQuery(tool("manage_entity", { action: "list", entity_type: scope.type, search: String(params.q) }));
-	const poke = useAction("poke");
 	void res;
-	void poke;
 	return <div data-testid="probe-state">{params.q}|{String(scope.entity ?? "")}</div>;
 }
 `;
@@ -76,7 +71,6 @@ describe("loader handoff in a real browser", () => {
 							inputs: 0,
 							echoQ: null as unknown,
 							mounted: null as unknown,
-							action: null as unknown,
 						};
 						const opening = {
 							key: "probe",
@@ -129,7 +123,6 @@ describe("loader handoff in a real browser", () => {
 									if (p.name === "manage_entity" && a.action === "list") {
 										out.echoQ = a.search;
 									}
-									if (p.name === "invoke_view_action") out.action = true;
 									send({
 										jsonrpc: "2.0",
 										id: d.id,

@@ -1,14 +1,7 @@
-import { randomBytes } from "node:crypto";
-import {
-  chmod,
-  mkdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { atomicWriteFile } from "@lobu/core";
 
 export const WORKER_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -65,12 +58,7 @@ export async function loadDeviceState(
   }
 }
 
-/** Replace credentials for an already-saved identity without changing its id. */
-export async function updateDeviceState(
-  context: string,
-  platform: string,
-  state: DeviceState
-): Promise<void> {
+function assertValidDeviceState(state: DeviceState): void {
   if (!WORKER_ID_PATTERN.test(state.workerId)) {
     throw new Error(`invalid device worker id '${state.workerId}'`);
   }
@@ -80,6 +68,15 @@ export async function updateDeviceState(
   ) {
     throw new Error("invalid device worker token");
   }
+}
+
+/** Replace credentials for an already-saved identity without changing its id. */
+export async function updateDeviceState(
+  context: string,
+  platform: string,
+  state: DeviceState
+): Promise<void> {
+  assertValidDeviceState(state);
 
   const current = await loadDeviceState(context, platform);
   if (!current || current.workerId !== state.workerId) {
@@ -88,18 +85,10 @@ export async function updateDeviceState(
     );
   }
 
-  const file = statePath(context, platform);
-  const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
-  try {
-    await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, {
-      flag: "wx",
-      mode: 0o600,
-    });
-    await rename(tmp, file);
-  } catch (error) {
-    await rm(tmp).catch(() => undefined);
-    throw error;
-  }
+  await atomicWriteFile(
+    statePath(context, platform),
+    `${JSON.stringify(state, null, 2)}\n`
+  );
 }
 
 /** Persist one completed setup without allowing two first boots to race. */
@@ -108,15 +97,7 @@ export async function saveDeviceState(
   platform: string,
   state: DeviceState
 ): Promise<void> {
-  if (!WORKER_ID_PATTERN.test(state.workerId)) {
-    throw new Error(`invalid device worker id '${state.workerId}'`);
-  }
-  if (
-    state.workerApiToken !== undefined &&
-    !state.workerApiToken.startsWith("owl_pat_")
-  ) {
-    throw new Error("invalid device worker token");
-  }
+  assertValidDeviceState(state);
 
   const dir = devicesDir();
   await mkdir(dir, { recursive: true, mode: 0o700 });

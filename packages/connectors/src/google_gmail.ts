@@ -1066,10 +1066,10 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     inReplyTo?: string;
     references?: string[];
   }): string {
-    const lines = ['MIME-Version: 1.0', `To: ${mail.to}`];
-    if (mail.from) lines.push(`From: ${mail.from}`);
-    if (mail.cc) lines.push(`Cc: ${mail.cc}`);
-    if (mail.bcc) lines.push(`Bcc: ${mail.bcc}`);
+    const lines = ['MIME-Version: 1.0', `To: ${encodeAddresses(mail.to)}`];
+    if (mail.from) lines.push(`From: ${encodeAddresses(mail.from)}`);
+    if (mail.cc) lines.push(`Cc: ${encodeAddresses(mail.cc)}`);
+    if (mail.bcc) lines.push(`Bcc: ${encodeAddresses(mail.bcc)}`);
     lines.push(`Subject: ${encodeHeaderText(mail.subject)}`);
     if (mail.inReplyTo) lines.push(`In-Reply-To: ${mail.inReplyTo}`);
     // One id per folded line: a long conversation's chain would otherwise pass
@@ -1500,6 +1500,19 @@ function encodeHeaderText(text: string): string {
   }
   if (word) words.push(word);
   return words.map((part) => `=?UTF-8?B?${Buffer.from(part, 'utf-8').toString('base64')}?=`).join('\r\n ');
+}
+/**
+ * An address list with its non-ASCII display names encoded; an address itself
+ * must stay plain. Commas inside a quoted name do not separate addresses.
+ */
+function encodeAddresses(list: string): string {
+  if (encodeHeaderText(list) === list) return list;
+  return (list.match(/(?:"(?:\\.|[^"\\])*"|[^,])+/g) ?? []).map((entry) => {
+    const named = entry.match(/^\s*(.*?)\s*(<[^<>]*>)\s*$/s);
+    if (!named || encodeHeaderText(named[1]) === named[1]) return entry.trim();
+    const name = named[1].replace(/^"(.*)"$/s, '$1').replace(/\\(.)/gs, '$1');
+    return `${encodeHeaderText(name)} ${named[2]}`;
+  }).join(', ');
 }
 const normalizeEmail = (email: string | null | undefined): string =>
   (email ?? '').trim().toLowerCase();

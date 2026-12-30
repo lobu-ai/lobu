@@ -12,29 +12,23 @@
  * reaction, and clearing a sole-source reaction is rejected.
  */
 import { beforeAll, describe, expect, it } from "vitest";
-import type { Env } from "../../../index";
 import type { AuthContext } from "../../../tools/execute";
-import { executeTool, toToolContext } from "../../../tools/execute";
+import { executeTool } from "../../../tools/execute";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase } from "../../setup/test-db";
 import {
 	addUserToOrganization,
 	createTestAgent,
 	createTestEntity,
+	createTestEnv,
 	createTestOrganization,
 	createTestUser,
 	createTestWorkspaceSkill,
+	ownerAuthContext,
 } from "../../setup/test-fixtures";
 import { getTestDb } from "../../setup/test-db";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 
 const TURN_TRIGGER = {
 	kind: "event",
@@ -57,22 +51,7 @@ describe("manage_automations — instruction-presence rule", () => {
 		orgId = org.id;
 		const owner = await createTestUser({ email: "ir-owner@test.com" });
 		await addUserToOrganization(owner.id, org.id, "owner");
-		ownerCtx = {
-			organizationId: orgId,
-			tokenOrganizationId: orgId,
-			userId: owner.id,
-			memberRole: "owner",
-			agentId: null,
-			requestedAgentId: null,
-			isAuthenticated: true,
-			clientId: null,
-			scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-			tokenType: "oauth",
-			requestUrl: `http://localhost/api/${orgId}`,
-			baseUrl: "",
-			scopedToOrg: true,
-			allowCrossOrg: false,
-		};
+		ownerCtx = ownerAuthContext(orgId, owner.id);
 		const agent = await createTestAgent({
 			organizationId: orgId,
 			agentId: "ir-agent",

@@ -10,6 +10,7 @@ import {
   isExternalDatabaseUrl,
   isPortFree,
   resolveEmbeddedDataRoot,
+  resolveRunEnv,
 } from "./dev.js";
 import { readProjectEnvFile } from "../internal/env-file.js";
 import { MIN_NODE_MAJOR, checkNodeSupport } from "../internal/node-version.js";
@@ -197,7 +198,7 @@ async function checkProviderKeys(
       if (!envVar || seen.has(envVar)) continue;
       seen.add(envVar);
 
-      const value = env[envVar] ?? process.env[envVar];
+      const value = env[envVar];
       checks.push({
         name: `provider:${provider.id}`,
         status: value ? "ok" : "fail",
@@ -235,7 +236,7 @@ export async function doctorCommand(
   }
 
   const cwd = options.cwd ?? process.cwd();
-  const env = await readProjectEnvFile(cwd);
+  const env = await resolveRunEnv(await readProjectEnvFile(cwd));
   const checks: Check[] = [];
 
   checks.push(checkNodeVersion());
@@ -243,7 +244,7 @@ export async function doctorCommand(
   const sharp = checkInstalledNativeModule("sharp");
   if (sharp) checks.push(sharp);
 
-  const databaseUrl = env.DATABASE_URL ?? process.env.DATABASE_URL;
+  const databaseUrl = env.DATABASE_URL?.trim();
   if (databaseUrl && isExternalDatabaseUrl(databaseUrl)) {
     checks.push(...(await checkDatabaseAndPgvector(databaseUrl)));
   } else if (databaseUrl) {

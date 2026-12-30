@@ -77,7 +77,7 @@ describe('provider alias isolation over HTTP and Postgres', () => {
       const gateway = new Hono();
       gateway.use('*', createLobuAuthBridge());
       gateway.use('*', createLobuOrgContextMiddleware());
-      gateway.route('/', createGatewayApp({ secretProxy: proxy, workerGateway: null, mcpProxy: null }));
+      gateway.route('/', createGatewayApp({ secretProxy: proxy, mcpProxy: null }));
       const wrapper = buildWrapperApp({ ENVIRONMENT: 'test', RATE_LIMIT_ENABLED: 'false',
         BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only' } as Env, gateway);
       const server = serve({ fetch: wrapper.fetch, port: 0, hostname: '127.0.0.1' });

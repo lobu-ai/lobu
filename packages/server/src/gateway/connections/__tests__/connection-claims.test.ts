@@ -247,6 +247,54 @@ describe("connection_claims lease (exclusive transports)", () => {
     expect(manager.exclusiveFailures.get("conn-vary")!.attempts).toBe(2);
   });
 
+  test("a tick loads only platforms that can poll, and still drops a lease its row no longer needs", async () => {
+    const { getDb } = await import("../../../db/client.js");
+    const { runtimeConnectionIdToSlug } = await import(
+      "../../../lobu/stores/connections-projection.js"
+    );
+    const { manager, connectionStore } = await buildReplica();
+    manager.publicGatewayUrl = "https://gateway.example.com";
+    for (const id of ["conn-kept", "conn-to-webhook", "conn-deleted"]) {
+      await seedTelegramPolling(connectionStore, "org-scan", "agent-scan", id);
+    }
+    await getDb()`
+      INSERT INTO connections (organization_id, agent_id, connector_key, slug,
+                               credential_mode, config, status)
+      SELECT 'org-scan', 'agent-scan', 'slack', 'slack-' || n, 'byo', '{}'::jsonb, 'active'
+      FROM generate_series(1, 20) n
+    `;
+    const loaded = new Set<string>();
+    const list = connectionStore.listConnections.bind(connectionStore);
+    connectionStore.listConnections = async (filter: any) => {
+      const rows = await list(filter);
+      for (const row of rows) loaded.add(row.platform);
+      return rows;
+    };
+
+    await manager.exclusiveTick();
+    expect([...manager.instances.keys()].sort()).toEqual([
+      "conn-deleted",
+      "conn-kept",
+      "conn-to-webhook",
+    ]);
+    expect([...loaded]).toEqual(["telegram"]);
+
+    await getDb()`
+      UPDATE connections SET config = jsonb_set(config, '{mode}', '"webhook"')
+      WHERE slug = ${runtimeConnectionIdToSlug("conn-to-webhook")}
+    `;
+    await getDb()`
+      UPDATE connections SET deleted_at = now()
+      WHERE slug = ${runtimeConnectionIdToSlug("conn-deleted")}
+    `;
+    await manager.exclusiveTick();
+    expect([...manager.instances.keys()]).toEqual(["conn-kept"]);
+    const claims = await getDb()<{ connection_id: string }>`
+      SELECT connection_id FROM connection_claims
+    `;
+    expect(claims.map((row) => row.connection_id)).toEqual(["conn-kept"]);
+  });
+
   test("removeConnection deletes the connection_claims lease row (no orphan)", async () => {
     const { getDb } = await import("../../../db/client.js");
     const { manager, connectionStore } = await buildReplica();

@@ -57,27 +57,6 @@ interface ThreadGroup {
 }
 
 /**
- * Formatting options for content markdown
- */
-interface ContentFormatOptions {
-  /** Include classification badges after content (default: true) */
-  includeClassifications?: boolean;
-  /** Include URLs (default: true for MCP, false for LLM prompts) */
-  includeUrls?: boolean;
-  /** Max content length before truncation (default: 300) */
-  maxContentLength?: number;
-  /** Include score in metadata line (default: true) */
-  includeScore?: boolean;
-}
-
-const DEFAULT_CONTENT_FORMAT_OPTIONS: Required<ContentFormatOptions> = {
-  includeClassifications: true,
-  includeUrls: true,
-  maxContentLength: 300,
-  includeScore: true,
-};
-
-/**
  * Group content by thread (root_origin_id) and sort by hierarchy
  */
 function groupContentByThread(items: FormattableContent[]): ThreadGroup[] {
@@ -126,21 +105,12 @@ function groupContentByThread(items: FormattableContent[]): ThreadGroup[] {
 /**
  * Format content as markdown with proper thread hierarchy
  */
-function formatContentAsMarkdown(
-  items: FormattableContent[],
-  options?: ContentFormatOptions
-): string {
-  const opts = { ...DEFAULT_CONTENT_FORMAT_OPTIONS, ...options };
-
-  if (items.length === 0) {
-    return '*No events found.*';
-  }
-
+function formatContentAsMarkdown(items: FormattableContent[]): string {
   const threads = groupContentByThread(items);
   const parts: string[] = [];
 
   for (const thread of threads) {
-    parts.push(formatThread(thread, opts));
+    parts.push(formatThread(thread));
   }
 
   return parts.join('\n\n---\n\n');
@@ -149,14 +119,14 @@ function formatContentAsMarkdown(
 /**
  * Format a single thread
  */
-function formatThread(thread: ThreadGroup, opts: Required<ContentFormatOptions>): string {
+function formatThread(thread: ThreadGroup): string {
   const lines: string[] = [];
 
   const title = thread.title || 'Untitled Thread';
   lines.push(`## Thread: ${title}`);
 
   for (const item of thread.items) {
-    lines.push(formatContentItem(item, opts));
+    lines.push(formatContentItem(item));
   }
 
   return lines.join('\n');
@@ -165,7 +135,7 @@ function formatThread(thread: ThreadGroup, opts: Required<ContentFormatOptions>)
 /**
  * Format a single content item
  */
-function formatContentItem(item: FormattableContent, opts: Required<ContentFormatOptions>): string {
+function formatContentItem(item: FormattableContent): string {
   const lines: string[] = [];
   const indent = '  '.repeat(item.depth);
 
@@ -176,7 +146,7 @@ function formatContentItem(item: FormattableContent, opts: Required<ContentForma
   const date = formatDate(item.occurred_at);
   let metaLine = `${indent}[ID: ${item.id}] ${label} by ${author} • ${item.platform} • ${date}`;
 
-  if (opts.includeScore && item.score != null) {
+  if (item.score != null) {
     metaLine += ` • Score: ${item.score.toFixed(2)}`;
   }
 
@@ -189,7 +159,7 @@ function formatContentItem(item: FormattableContent, opts: Required<ContentForma
     lines.push(`${indent}*↳ Replying to ${parentAuthor}: "${parentExcerpt}"*`);
   }
 
-  const content = truncateContent(item.text_content || item.title || '', opts.maxContentLength);
+  const content = truncateContent(item.text_content || item.title || '', 300);
   if (content) {
     const quotedContent = content
       .split('\n')
@@ -198,14 +168,14 @@ function formatContentItem(item: FormattableContent, opts: Required<ContentForma
     lines.push(quotedContent);
   }
 
-  if (opts.includeClassifications && item.classifications) {
+  if (item.classifications) {
     const badges = formatClassificationBadges(item.classifications);
     if (badges) {
       lines.push(`${indent}${badges}`);
     }
   }
 
-  if (opts.includeUrls && item.source_url) {
+  if (item.source_url) {
     lines.push(`${indent}${item.source_url}`);
   }
 
@@ -275,39 +245,22 @@ function formatDate(dateStr: string): string {
 // MCP Tool Result Formatters
 // ============================================
 
-interface FormatterOptions {
-  includeRawJson?: boolean; // Include raw JSON at the end
-  compact?: boolean; // More compact formatting
-}
-
 /**
  * Format any tool result as markdown
  */
-export function formatToolResult(
-  toolName: string,
-  result: any,
-  options: FormatterOptions = {}
-): string {
-  const formatters: Record<string, (result: any, options: FormatterOptions) => string> = {
+export function formatToolResult(toolName: string, result: any): string {
+  const formatters: Record<string, (result: any) => string> = {
     search_memory: formatSearchResult,
     save_memory: formatSaveMemoryResult,
     get_automation: formatGetAutomationResult,
     read_knowledge: formatGetContentResult,
-    manage_automations: formatManageAutomationsResult,
     query_sql: formatQuerySqlResult,
     get_approval: formatLobuViewResult,
   };
 
   const formatter = formatters[toolName];
   if (formatter) {
-    const markdown = formatter(result, options);
-
-    // Optionally append raw JSON
-    if (options.includeRawJson) {
-      return `${markdown}\n\n---\n\n<details>\n<summary>Raw JSON</summary>\n\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\`\n\n</details>`;
-    }
-
-    return markdown;
+    return formatter(result);
   }
 
   // Fallback: pretty-print JSON
@@ -383,7 +336,7 @@ function formatLobuViewResult(result: any): string {
 /**
  * Format unified search result
  */
-function formatSearchResult(result: any, options: FormatterOptions): string {
+function formatSearchResult(result: any): string {
   const { entity, matches, suggestion } = result;
   const hasContent = result.content?.length > 0;
   const hasConversation = result.conversation_messages?.length > 0;
@@ -396,31 +349,8 @@ function formatSearchResult(result: any, options: FormatterOptions): string {
     md = '# 🔍 Search Results\n\n';
   } else if (!entity && matches.length === 0) {
     md = `# ❌ No Results Found\n\n${suggestion || 'No matching entities found.'}\n\n`;
-  } else if (entity?.parent_id != null) {
-    md = formatSearchChildEntityResult(
-      {
-        matches,
-        selected: entity,
-        metadata: result.metadata,
-      },
-      options
-    );
   } else {
-    md = formatSearchRootEntityResult(
-      {
-        matches,
-        selected: entity,
-        created: false,
-        suggestion,
-        metadata: result.metadata,
-        feed_candidates: {
-          existing: result.feeds || [],
-          discovered: {},
-          status: 'complete',
-        },
-      },
-      options
-    );
+    md = formatSearchEntityResult(entity, matches, suggestion);
   }
 
   // Append recall sources if present.
@@ -550,180 +480,38 @@ function formatContentSnippets(content: any[]): string {
 }
 
 /**
- * Format search results for root entities
+ * Format search results that contain entity matches
  */
-function formatSearchRootEntityResult(result: any, _options: FormatterOptions): string {
-  const { matches, created, selected, scheduled_feeds, feed_candidates, suggestion, metadata } =
-    result;
-
-  let md = '';
-
-  // Header
-  if (created) {
-    md += '# ✅ Entity Created\n\n';
-  } else if (matches.length > 0) {
-    md += '# 🔍 Search Results\n\n';
-  } else {
-    md += '# ❌ No Results Found\n\n';
-
-    // Show feed candidates if present
-    if (feed_candidates) {
-      md += formatFeedCandidates(feed_candidates);
-    }
-
-    // Show suggestion text
-    if (suggestion) {
-      md += `## 💡 Next Steps\n\n${suggestion}\n\n`;
-    }
-
-    if (metadata?.feed_discovery) {
-      md += formatFeedDiscovery(metadata.feed_discovery);
-    }
-    return md;
-  }
+function formatSearchEntityResult(
+  selected: Entity | null,
+  matches: Entity[],
+  suggestion?: string
+): string {
+  let md = '# 🔍 Search Results\n\n';
 
   // Selected entity (most relevant)
   if (selected) {
     md += '## Selected Entity\n\n';
     md += formatEntityCard(selected);
     md += '\n\n';
-
-    // Show active feeds for the selected entity
-    if (
-      feed_candidates?.existing &&
-      Array.isArray(feed_candidates.existing) &&
-      feed_candidates.existing.length > 0
-    ) {
-      md += `## 🤖 Active Feeds (${feed_candidates.existing.length})\n\n`;
-      md += formatTable(feed_candidates.existing, {
-        excludeFields: ['config', 'checkpoint'], // Too verbose for summary view
-        fieldOrder: [
-          'feed_id',
-          'type',
-          'status',
-          'content_count',
-          'sync_count',
-          'last_sync_at',
-          'next_run_at',
-        ],
-        formatters: {
-          status: (val) => {
-            const statusIcon = val === 'active' ? '✅' : val === 'in_review' ? '⏳' : '⏸️';
-            return `${statusIcon} ${val}`;
-          },
-        },
-      });
-    }
-
-    // Show suggestion text
-    if (suggestion) {
-      md += `## 💡 Suggestion\n\n${suggestion}\n\n`;
-    }
   }
 
-  // Additional matches
-  if (matches.length > 1) {
-    md += `## Other Matches (${matches.length - 1})\n\n`;
-    matches.slice(1).forEach((match: Entity, idx: number) => {
-      md += `### ${idx + 2}. ${match.name}\n\n`;
+  // Show suggestion text
+  if (suggestion) {
+    md += `## 💡 Suggestion\n\n${suggestion}\n\n`;
+  }
+
+  // Matches not shown above. A name tie across workspaces selects none of them.
+  const others = selected ? matches.slice(1) : matches;
+  if (others.length > 0) {
+    md += `## ${selected ? 'Other Matches' : 'Matches'} (${others.length})\n\n`;
+    others.forEach((match, idx) => {
+      md += `### ${idx + (selected ? 2 : 1)}. ${match.name}\n\n`;
       md += formatEntityCard(match);
       md += '\n\n';
     });
   }
 
-  // Discovered feeds
-  if (scheduled_feeds && scheduled_feeds.length > 0) {
-    md += `## 🤖 Discovered Feeds (${scheduled_feeds.length})\n\n`;
-    md += '| Type | Status | Confidence | URL |\n';
-    md += '|------|--------|------------|-----|\n';
-    scheduled_feeds.forEach((feed: any) => {
-      const statusIcon = feed.status === 'active' ? '✅' : '⏳';
-      const url = feed.url || 'N/A';
-      const urlShort = url.length > 50 ? `${url.substring(0, 47)}...` : url;
-      md += `| ${feed.type} | ${statusIcon} ${feed.status} | ${feed.confidence}% | ${urlShort} |\n`;
-    });
-    md += '\n';
-  }
-
-  // Feed discovery metadata
-  if (metadata?.feed_discovery) {
-    md += formatFeedDiscovery(metadata.feed_discovery);
-  }
-
-  return md;
-}
-
-/**
- * Format feed candidates
- */
-function formatFeedCandidates(candidates: Record<string, any[]>): string {
-  let md = '## 🤖 Feed Candidates\n\n';
-
-  const platforms = Object.entries(candidates).filter(
-    ([_, results]) => Array.isArray(results) && results.length > 0
-  );
-
-  if (platforms.length === 0) {
-    md += 'No feed candidates found.\n\n';
-    return md;
-  }
-
-  platforms.forEach(([platform, results]) => {
-    md += `### ${platform.charAt(0).toUpperCase() + platform.slice(1)} (${results.length})\n\n`;
-
-    results.slice(0, 5).forEach((result, idx) => {
-      md += `${idx + 1}. `;
-
-      // Platform-specific formatting
-      if (result.title || result.name) {
-        md += `**${result.title || result.name}**`;
-      }
-
-      if (result.url) {
-        md += ` - ${result.url}`;
-      }
-
-      if (result.subscribers) {
-        md += ` (${result.subscribers.toLocaleString()} subscribers)`;
-      }
-
-      if (result.reviews) {
-        md += ` (${result.reviews.toLocaleString()} reviews)`;
-      }
-
-      if (result.rating) {
-        md += ` ⭐ ${result.rating}/5`;
-      }
-
-      md += '\n';
-    });
-
-    if (results.length > 5) {
-      md += `\n_...and ${results.length - 5} more_\n`;
-    }
-
-    md += '\n';
-  });
-
-  return md;
-}
-
-/**
- * Format feed discovery metadata
- */
-function formatFeedDiscovery(discovery: any): string {
-  let md = '## 🔎 Feed Discovery\n\n';
-  md += `- **Platforms searched**: ${discovery.platforms_searched.length} (${discovery.platforms_searched.join(', ')})\n`;
-  md += `- **Platforms with results**: ${discovery.platforms_with_results.length}`;
-  if (discovery.platforms_with_results.length > 0) {
-    md += ` (${discovery.platforms_with_results.join(', ')})`;
-  }
-  md += '\n';
-  md += `- **Total candidates**: ${discovery.total_candidates}\n`;
-  if (discovery.error_message) {
-    md += `- ⚠️ ${discovery.error_message}\n`;
-  }
-  md += '\n';
   return md;
 }
 
@@ -780,37 +568,9 @@ function formatEntityCard(entity: Entity): string {
 }
 
 /**
- * Format search results for child entities
- */
-function formatSearchChildEntityResult(result: any, _options: FormatterOptions): string {
-  const { matches, selected } = result;
-
-  let md = '';
-
-  if (matches.length > 0) {
-    md += '# 🔍 Search Results\n\n';
-  } else {
-    md += '# ❌ No Results Found\n\n';
-    return md;
-  }
-
-  if (selected) {
-    md += formatEntityCard(selected);
-  } else {
-    matches.forEach((match: Entity, idx: number) => {
-      md += `## ${idx + 1}. ${match.name}\n\n`;
-      md += formatEntityCard(match);
-      md += '\n\n';
-    });
-  }
-
-  return md;
-}
-
-/**
  * Format get_automation result (window-based)
  */
-function formatGetAutomationResult(result: any, _options: FormatterOptions): string {
+function formatGetAutomationResult(result: any): string {
   const { windows, warnings, pending_analysis, automation } = result;
 
   // No windows found - show diagnostic info
@@ -941,134 +701,6 @@ function formatExtractedData(data: any, indent: number = 0): string {
   return md;
 }
 
-/**
- * Format manage_automations result
- */
-function formatManageAutomationsResult(result: any, _options: FormatterOptions): string {
-  const { action, summary, automations, results } = result;
-
-  let md = `# 📊 Automation Management: ${action}\n\n`;
-
-  if (Array.isArray(result.templates)) {
-    md += `## Templates (${result.templates.length})\n\n`;
-    if (result.templates.length === 0) {
-      md += '*No templates found.*\n';
-      return md;
-    }
-
-    for (const template of result.templates) {
-      md += `### ${template.name || template.slug}\n`;
-      if (template.template_id) md += `- **ID**: \`${template.template_id}\`\n`;
-      if (template.slug) md += `- **Slug**: ${template.slug}\n`;
-      if (template.current_version) md += `- **Current Version**: ${template.current_version}\n`;
-      if (template.version) md += `- **Version**: ${template.version}\n`;
-      if (template.automations_count !== undefined) {
-        md += `- **Automations**: ${template.automations_count}\n`;
-      }
-      if (template.installed !== undefined) {
-        md += `- **Installed**: ${template.installed ? 'Yes' : 'No'}\n`;
-      }
-      if (template.description) md += `- **Description**: ${template.description}\n`;
-      md += '\n';
-    }
-
-    return md;
-  }
-
-  if (action === 'create' && result.template_id && !result.automation_id) {
-    md += '## New Template Created\n\n';
-    md += `- **ID**: \`${result.template_id}\`\n`;
-    md += `- **Slug**: ${result.slug}\n`;
-    md += `- **Version**: ${result.version}\n`;
-    return md;
-  }
-
-  if (action === 'install' && result.template_id) {
-    md += '## Template Installed\n\n';
-    md += `- **ID**: \`${result.template_id}\`\n`;
-    md += `- **Slug**: ${result.slug}\n`;
-    md += `- **Version**: ${result.version}\n`;
-    md += `- **Updated**: ${result.updated ? 'Yes' : 'No'}\n`;
-    if (result.message) md += `- **Message**: ${result.message}\n`;
-    return md;
-  }
-
-  if (action === 'set_reaction_script') {
-    md += '## Reaction Script\n\n';
-    md += `- **Automation ID**: \`${result.automation_id}\`\n`;
-    md += `- **Installed**: ${result.has_script ? 'Yes' : 'No'}\n`;
-    if (result.message) md += `- **Message**: ${result.message}\n`;
-    return md;
-  }
-
-  if (summary) {
-    md += '## Summary\n\n';
-    md += `- **Total**: ${summary.total}\n`;
-    md += `- **Successful**: ✅ ${summary.successful}\n`;
-    md += `- **Failed**: ❌ ${summary.failed}\n\n`;
-  }
-
-  // Show detailed results for operations that return them (delete, upgrade)
-  if (results && results.length > 0 && action === 'delete') {
-    const failedResults = results.filter((r: any) => !r.success);
-    const successfulResults = results.filter((r: any) => r.success);
-
-    if (failedResults.length > 0) {
-      md += '## ❌ Failed Operations\n\n';
-      for (const r of failedResults) {
-        md += `- **Automation ID**: \`${r.automation_id}\`\n`;
-        md += `  - **Error**: ${r.message}\n\n`;
-      }
-    }
-
-    if (successfulResults.length > 0) {
-      md += '## ✅ Successful Operations\n\n';
-      for (const r of successfulResults) {
-        md += `- **Automation ID**: \`${r.automation_id}\`\n`;
-        md += `  - **Status**: ${r.message}\n\n`;
-      }
-    }
-  }
-
-  if (action === 'create' && result.automation_id) {
-    md += '## New Automation Created\n\n';
-    md += `- **ID**: \`${result.automation_id}\`\n`;
-    md += `- **Template Version**: ${result.template_version}\n`;
-    md += `- **Status**: ${result.status}\n`;
-    if (result.view_url) {
-      md += `- **View**: [${result.view_url}](${result.view_url})\n`;
-    }
-  }
-
-  if (action === 'complete_window') {
-    md += '## ✅ Window Completed\n\n';
-    md += `- **Automation ID**: \`${result.automation_id}\`\n`;
-    md += `- **Run ID**: \`${result.run_id}\`\n`;
-    md += `- **Period**: ${result.window_start?.substring(0, 10)} - ${result.window_end?.substring(0, 10)}\n`;
-    md += `- **Content Linked**: ${result.content_linked}\n`;
-  }
-
-  if (action === 'list' && automations && automations.length > 0) {
-    md += `## Automations (${automations.length})\n\n`;
-    for (const automation of automations) {
-      md += `### ${automation.name || automation.template_slug}\n`;
-      md += `- **ID**: \`${automation.automation_id}\`\n`;
-      md += `- **Template**: ${automation.template_slug} (v${automation.template_version})\n`;
-      md += `- **Status**: ${automation.status}\n`;
-      md += `- **Entity**: ${automation.entity_name} (${automation.entity_type})\n`;
-      if (automation.schedule) {
-        md += `- **Schedule**: ${automation.schedule}\n`;
-      }
-      md += `- **Pending Content**: ${automation.pending_content_count ?? 'N/A'}\n`;
-      md += '\n';
-    }
-  } else if (action === 'list') {
-    md += '*No Automations found.*\n';
-  }
-
-  return md;
-}
-
 /** Format query_sql rows or, for an empty page, the returned column metadata. */
 function formatQuerySqlResult(result: any): string {
   const { rows, columns, total_count, execution_time_ms } = result;
@@ -1142,25 +774,21 @@ function escapeCsvValue(value: any): string {
 function formatTable(
   items: any[],
   options: {
-    excludeFields?: string[];
     fieldOrder?: string[];
     maxCellLength?: number;
-    formatters?: Record<string, (value: any) => string>;
   } = {}
 ): string {
   if (!items || items.length === 0) {
     return 'No items to display.\n\n';
   }
 
-  const { excludeFields = [], fieldOrder = [], maxCellLength = 50, formatters = {} } = options;
+  const { fieldOrder = [], maxCellLength = 50 } = options;
 
   // Get all unique field names from all items
   const allFields = new Set<string>();
   items.forEach((item) => {
     Object.keys(item).forEach((key) => {
-      if (!excludeFields.includes(key)) {
-        allFields.add(key);
-      }
+      allFields.add(key);
     });
   });
 
@@ -1183,17 +811,7 @@ function formatTable(
 
   // Create table rows
   items.forEach((item) => {
-    const cells = orderedFields.map((field) => {
-      const value = item[field];
-
-      // Use custom formatter if provided
-      if (formatters[field]) {
-        return formatters[field](value);
-      }
-
-      // Default formatting
-      return formatCellValue(value, maxCellLength);
-    });
+    const cells = orderedFields.map((field) => formatCellValue(item[field], maxCellLength));
     md += `| ${cells.join(' | ')} |\n`;
   });
 
@@ -1259,7 +877,7 @@ function formatCellValue(value: any, maxLength: number): string {
 /**
  * Format get_content result as markdown with thread hierarchy
  */
-function formatGetContentResult(result: any, _options: FormatterOptions): string {
+function formatGetContentResult(result: any): string {
   const {
     content,
     total,
@@ -1374,11 +992,7 @@ function formatGetContentResult(result: any, _options: FormatterOptions): string
     depth: f.depth || 0,
   }));
 
-  md += formatContentAsMarkdown(formattableContent, {
-    includeClassifications: true,
-    includeUrls: true,
-    maxContentLength: 300,
-  });
+  md += formatContentAsMarkdown(formattableContent);
 
   return md;
 }

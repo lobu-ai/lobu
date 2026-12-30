@@ -13,24 +13,6 @@ import { ArtifactStore } from "../files/artifact-store.js";
 
 export { MockMessageQueue } from "@lobu/core/testing";
 
-/** Env vars every gateway test expects to be present. */
-const mockEnvVars = {
-  WORKER_STALE_TIMEOUT_MINUTES: "10",
-  PUBLIC_GATEWAY_URL: "https://test-gateway.example.com",
-};
-
-export function setupTestEnv(): void {
-  for (const [key, value] of Object.entries(mockEnvVars)) {
-    process.env[key] = value;
-  }
-}
-
-export function cleanupTestEnv(): void {
-  for (const key of Object.keys(mockEnvVars)) {
-    delete process.env[key];
-  }
-}
-
 /**
  * Boilerplate-free `ArtifactStore` test fixture: creates a fresh on-disk
  * artifact dir, sets a deterministic ENCRYPTION_KEY for signed-URL HMAC,

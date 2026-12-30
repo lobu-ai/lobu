@@ -715,14 +715,6 @@ function mapAutomation(automation: Automation): DesiredAutomation {
       );
     }
     if (connection === undefined) return normalizedEventTrigger;
-    if (
-      typeof connection !== "string" &&
-      connectorKey(connection.connector) !== trigger.connector_key
-    ) {
-      throw new ValidationError(
-        `Automation "${automation.slug}" trigger is ${trigger.connector_key}, but connection "${connection.slug}" uses ${connectorKey(connection.connector)}`
-      );
-    }
     const connectionSlug =
       typeof connection === "string" ? connection : connection.slug;
     return { ...normalizedEventTrigger, connectionSlug };
@@ -964,8 +956,9 @@ function isHostedConnection(connection: Connection): boolean {
 /**
  * Translate an authoring project into the apply `DesiredState`. When `only` is
  * set, connector definitions/connections/auth-profiles are skipped (and their
- * secrets not collected), matching the TOML loader's `--only` automation so
- * `lobu apply --only agents` doesn't demand connector secrets.
+ * secrets not collected), so `lobu apply --only agents` doesn't demand connector
+ * secrets. `--only memory` still maps the agents, because the deployment
+ * snapshot records them, but never pushes a provider key and so demands none.
  */
 export function mapProjectToDesiredState(
   project: Project,
@@ -974,7 +967,10 @@ export function mapProjectToDesiredState(
 ): DesiredState {
   const required = new Set<string>();
 
-  const agents = project.agents.map((agent) => mapAgent(agent, env, required));
+  const agentSecrets = only === "memory" ? new Set<string>() : required;
+  const agents = project.agents.map((agent) =>
+    mapAgent(agent, env, agentSecrets)
+  );
   const entityTypes = (project.entities ?? []).map(mapEntityType);
   const relationshipTypes = (project.relationships ?? []).map(
     mapRelationshipType

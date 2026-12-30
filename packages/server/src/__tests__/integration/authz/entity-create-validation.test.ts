@@ -29,6 +29,7 @@ import {
 	createTestAgent,
 	createTestOrganization,
 	createTestUser,
+	actorToolContext,
 } from "../../setup/test-fixtures";
 
 /**
@@ -85,24 +86,6 @@ const TOOL_ENV: Env = {
 
 let invoiceCompiled: string;
 let bigInvoiceCompiled: string;
-
-function ctxFor(
-	organizationId: string,
-	opts: { userId?: string | null; agentId?: string | null },
-): ToolContext {
-	return {
-		organizationId,
-		userId: opts.userId ?? null,
-		memberRole: "owner",
-		agentId: opts.agentId ?? null,
-		isAuthenticated: true,
-		clientId: null,
-		scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-		tokenType: "oauth",
-		scopedToOrg: true,
-		allowCrossOrg: false,
-	} as unknown as ToolContext;
-}
 
 async function seedOrg(rules: string = invoiceCompiled) {
 	const sql = getTestDb();
@@ -207,7 +190,7 @@ describe("creates reach the validation seam", () => {
 				invoice.id,
 				{ metadata: { status: "posted", einvoice_uuid: "uuid-1" } },
 				TEST_ENV,
-				ctxFor(org.id, { userId: user.id, agentId: agent.agentId }),
+				actorToolContext(org.id, { userId: user.id, agentId: agent.agentId }),
 			),
 		).rejects.toThrow(/cannot move draft -> posted/);
 

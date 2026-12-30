@@ -11,12 +11,6 @@
       "bun": "./src/index.ts",
       "import": "./dist/index.js",
       "require": "./dist/index.js"
-    },
-    "./portable": {
-      "types": "./dist/portable.d.ts",
-      "bun": "./src/portable.ts",
-      "import": "./dist/portable.js",
-      "require": "./dist/portable.js"
     }
   },
   "scripts": {

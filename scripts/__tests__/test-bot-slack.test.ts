@@ -30,6 +30,11 @@ const args = process.argv.slice(2);
 const url = args.find(arg => arg.startsWith("http")) || "";
 const method = url.split("/").pop();
 appendFileSync(process.env.CALL_LOG, method + "\\n");
+if (method === "messages" && process.env.GATEWAY_BODIES) {
+  appendFileSync(process.env.GATEWAY_BODIES, args[args.indexOf("-d") + 1].replace(/\\s+/g, " ") + "\\n");
+  console.log(JSON.stringify({ success: true, messageId: crypto.randomUUID(), queued: true }));
+  process.exit(0);
+}
 if (!url.startsWith("https://slack.com/api/")) process.exit(22);
 let result;
 if (method === "auth.test") {
@@ -51,29 +56,30 @@ console.log(JSON.stringify(result));
 
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  function run(replies: unknown, overrides: Record<string, string> = {}) {
-    const result = Bun.spawnSync(
-      ["bash", script, `<@U_TARGET> Reply exactly ${marker}`],
-      {
-        cwd: dir,
-        env: {
-          PATH: `${join(dir, "bin")}:${process.env.PATH}`,
-          HOME: process.env.HOME,
-          TEST_PLATFORM: "slack",
-          TEST_CHANNEL: "C_TEST",
-          TEST_TIMEOUT: "2",
-          TEST_AUTH_TOKEN: "synthetic-lobu-token",
-          QA_SLACK_USER_TOKEN: "qa-token",
-          QA_SLACK_TARGET_USER_ID: "U_TARGET",
-          TEST_EXPECT_RESPONSE: marker,
-          CALL_LOG: join(dir, "calls"),
-          SLACK_REPLIES: JSON.stringify(replies),
-          ...overrides,
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-      }
-    );
+  function run(
+    replies: unknown,
+    overrides: Record<string, string> = {},
+    messages = [`<@U_TARGET> Reply exactly ${marker}`]
+  ) {
+    const result = Bun.spawnSync(["bash", script, ...messages], {
+      cwd: dir,
+      env: {
+        PATH: `${join(dir, "bin")}:${process.env.PATH}`,
+        HOME: process.env.HOME,
+        TEST_PLATFORM: "slack",
+        TEST_CHANNEL: "C_TEST",
+        TEST_TIMEOUT: "2",
+        TEST_AUTH_TOKEN: "synthetic-lobu-token",
+        QA_SLACK_USER_TOKEN: "qa-token",
+        QA_SLACK_TARGET_USER_ID: "U_TARGET",
+        TEST_EXPECT_RESPONSE: marker,
+        CALL_LOG: join(dir, "calls"),
+        SLACK_REPLIES: JSON.stringify(replies),
+        ...overrides,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     return {
       code: result.exitCode,
       output: result.stdout.toString() + result.stderr.toString(),
@@ -182,6 +188,26 @@ console.log(JSON.stringify(result));
     );
     expect(result.code).toBe(1);
     expect(result.output).toContain("No platform detected");
-    expect(result.calls).toEqual(["test-targets", "test-targets"]);
+    expect(result.calls).toEqual(["test-targets"]);
+  });
+
+  it("never sends a gateway message id as the Slack thread", () => {
+    const bodies = join(dir, "bodies");
+    const result = run(
+      {},
+      {
+        QA_SLACK_USER_TOKEN: "",
+        TEST_EXPECT_RESPONSE: "",
+        TEST_AGENT_ID: "synthetic-agent",
+        GATEWAY_BODIES: bodies,
+      },
+      ["first", "second"]
+    );
+    expect(result.code).toBe(0);
+    const sent = readFileSync(bodies, "utf8").trim().split("\n");
+    expect(sent.map((body) => JSON.parse(body).slack)).toEqual([
+      { channel: "C_TEST" },
+      { channel: "C_TEST" },
+    ]);
   });
 });

@@ -12,6 +12,7 @@ import {
   batchSize,
   decodeHtml,
   type LocalTakeoutConfig,
+  localTakeoutSchema,
   maxEventCursor,
   parseCsv,
   parseDate,
@@ -68,7 +69,7 @@ export default class GoogleTakeoutConnector extends ConnectorRuntime<
     // version, so shipping new semantics under 1.0.0 would overwrite the
     // existing artifact and leave version-pinned runs and rollback pointing at
     // code that no longer matches.
-    version: "1.2.0",
+    version: "1.2.1",
     description:
       "Ingests local Google Takeout exports for YouTube history, Keep notes, " +
       "and Maps saved places, lists, and reviews.",
@@ -430,31 +431,9 @@ function parseGoogleTakeoutTimestamp(input: string): Date | undefined {
   const match = normalized.match(
     /^(.*\d{1,2}:\d{2}:\d{2}\s*[AP]M) ([A-Z]{2,4})$/
   );
-  if (!match) return parseDateOrUndefined(normalized);
+  if (!match) return parseDate(normalized);
 
   const [, datePart, zone] = match;
   const offset = zone ? GOOGLE_TZ_OFFSETS[zone] : undefined;
-  return parseDateOrUndefined(offset ? `${datePart} GMT${offset}` : datePart);
-}
-
-function parseDateOrUndefined(input: string | undefined): Date | undefined {
-  if (!input) return undefined;
-  const date = new Date(input);
-  return Number.isNaN(date.getTime()) ? undefined : date;
-}
-
-function localTakeoutSchema(description: string): Record<string, unknown> {
-  return {
-    type: "object",
-    properties: {
-      takeout_dir: { type: "string", description },
-      batch_size: {
-        type: "integer",
-        minimum: 1,
-        maximum: 5000,
-        default: 1000,
-        description: "Maximum events to emit per sync run.",
-      },
-    },
-  };
+  return parseDate(offset ? `${datePart} GMT${offset}` : datePart);
 }

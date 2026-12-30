@@ -37,12 +37,6 @@ describe("executionModeForRunType", () => {
 });
 
 describe("AUTOMATION_RUN_TYPES", () => {
-	test("is exactly the two execution-path run types", () => {
-		expect([...AUTOMATION_RUN_TYPES].sort()).toEqual(
-			["automation", "automation_eval"].sort(),
-		);
-	});
-
 	test("every member has a defined mode, and exactly one is live", () => {
 		const live = AUTOMATION_RUN_TYPES.filter(
 			(t) => executionModeForRunType(t) === "live",

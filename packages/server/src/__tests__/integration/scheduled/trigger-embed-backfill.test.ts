@@ -12,7 +12,6 @@ import {
   createTestConnectorDefinition,
   createTestEntity,
   createTestOrganization,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 
@@ -39,7 +38,6 @@ describe('triggerEmbedBackfill outbox query', () => {
     process.env.EMBEDDINGS_MODEL = MODEL;
 
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const org = await createTestOrganization({ name: 'Backfill Scan Org' });
     orgId = org.id;
@@ -211,7 +209,6 @@ describe('triggerEmbedBackfill org-per-tick cap (serialize)', () => {
     process.env.EMBEDDINGS_MODEL = MODEL;
 
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     for (let i = 0; i < 3; i++) {
       const org = await createTestOrganization({ name: `Cap Org ${i}` });
@@ -335,10 +332,13 @@ async function claimRun(): Promise<ClaimedRun> {
  * report vectors for the first `embedCount` events (default: all), with an
  * optional error for the rest.
  */
+let completionInFlight = false;
+
 async function completeRun(
   run: ClaimedRun,
   options: { embedCount?: number; errorMessage?: string } = {}
 ): Promise<void> {
+  completionInFlight = true;
   const fetched = await post('/api/workers/fetch-events', {
     body: { event_ids: run.eventIds },
     token: FLEET_TOKEN,
@@ -393,10 +393,13 @@ describe('embed backfill drains continuously through the worker lane', () => {
     // A completion's dispatch runs after the response. Let one still in flight
     // finish (it holds the dispatch lock) before the next test truncates the
     // tables under it.
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    await getTestDb().begin(
-      (tx) => tx`SELECT pg_advisory_xact_lock(hashtext('lobu:embed_backfill'), hashtext('dispatch'))`
-    );
+    if (completionInFlight) {
+      completionInFlight = false;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await getTestDb().begin(
+        (tx) => tx`SELECT pg_advisory_xact_lock(hashtext('lobu:embed_backfill'), hashtext('dispatch'))`
+      );
+    }
     if (originalModel === undefined) delete process.env.EMBEDDINGS_MODEL;
     else process.env.EMBEDDINGS_MODEL = originalModel;
     if (originalBatch === undefined) delete process.env.EMBED_BACKFILL_BATCH_SIZE;

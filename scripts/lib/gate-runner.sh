@@ -85,14 +85,14 @@ gate_require_docker() {
 
 gate_unit() {
   bun test packages/core packages/cli --timeout 30000 || return 1
-  bun test packages/plugin-api packages/plugin-host packages/plugin-toolkit packages/plugin-memory packages/plugin-conversations packages/plugin-media packages/plugin-mcp --timeout 30000 || return 1
+  bun test packages/plugin-api packages/plugin-host packages/plugin-toolkit packages/plugin-memory packages/plugin-conversations packages/plugin-media --timeout 30000 || return 1
   bun test packages/server/src/__tests__/unit --timeout 30000 || return 1
   bun test packages/server/src/auth/__tests__/system-provider-resolution.test.ts --timeout 30000 || return 1
   bun test packages/server/src/utils/__tests__/device-pin-tombstones.test.ts packages/server/src/tools/admin/manage_operations/__tests__/activity-feed-collapse.test.ts --timeout 30000 || return 1
   bun test packages/server/src/utils/__tests__/catalog-connectors-compile.test.ts packages/server/src/utils/__tests__/compiler-core.test.ts packages/server/src/utils/__tests__/build-catalog-manifests-exit.test.ts --timeout 30000 || return 1
   bun test packages/connector-worker --timeout 30000 || return 1
   bun test packages/client packages/promptfoo-provider --timeout 30000 || return 1
-  bun test packages/connector-sdk --timeout 30000 || return 1
+  bun test packages/connector-sdk packages/device-connectors --timeout 30000 || return 1
   bun test packages/connectors --timeout 30000 || return 1
   bun test packages/embeddings --timeout 30000 || return 1
   bun test examples/personal-agent --timeout 30000 || return 1
@@ -134,7 +134,6 @@ gate_server_integration_bun() {
   done
   [ "$rc" -eq 0 ] || return 1
   bun test packages/server/src/lobu/__tests__ packages/server/src/scheduled packages/server/src/workspace/__tests__ packages/server/src/tools/admin/__tests__ packages/server/src/auth/oauth/__tests__ packages/server/src/utils/__tests__/deployment-pause.test.ts --timeout 30000 || return 1
-  bun test packages/connector-worker/integration-tests || return 1
   GATE_RAN_BUN=1
 }
 
@@ -194,11 +193,10 @@ gate_typecheck() {
 
 gate_migrations() {
   # Local-fallback safety: applying migrations mutates whatever DATABASE_URL
-  # points at (a developer's DB: ALTER SYSTEM + dbmate ledger) and the
-  # workspace (scratch node_modules/postgres). The sandbox sets
+  # points at (a developer's DB: ALTER SYSTEM + dbmate ledger). The sandbox sets
   # GATE_APPLY_MIGRATIONS=1 in gate-provision; locally it must be explicit.
   if [ "${GATE_APPLY_MIGRATIONS:-0}" != "1" ]; then
-    gate_skip "migrations mutate the target DB + workspace — set GATE_APPLY_MIGRATIONS=1 to run locally (the sandbox sets it automatically)"
+    gate_skip "migrations mutate the target DB — set GATE_APPLY_MIGRATIONS=1 to run locally (the sandbox sets it automatically)"
     return 77
   fi
   gate_require_db || return 77
@@ -221,15 +219,6 @@ gate_migrations() {
   # Apply with the SAME runner production uses (scripts/migrate-up.mjs), NOT
   # dbmate up: migrate-up splits top-level statements so transaction:false
   # migrations with CREATE INDEX CONCURRENTLY apply outside a transaction.
-  # Its only runtime dep is the postgres npm package; install it in a
-  # scratch dir (npm can't install the workspace root) and expose it via a
-  # top-level node_modules entry the ESM loader resolves.
-  local tmp
-  tmp="$(mktemp -d)"
-  (cd "$tmp" && npm init -y >/dev/null && npm install --no-audit --no-fund postgres@^3.4.7 >/dev/null) || return 1
-  mkdir -p node_modules || return 1
-  cp -r "$tmp/node_modules/postgres" node_modules/postgres || return 1
-  rm -rf "$tmp" || return 1
   node scripts/migrate-up.mjs || return 1
   # Ledger verify + pending-check contract (only with dbmate on PATH).
   if command -v dbmate >/dev/null 2>&1; then
@@ -283,13 +272,11 @@ gate_cli_command_smoke() {
 
 gate_sdk_cli_e2e() {
   # ci.yml's sdk-cli-e2e is a needs: fan-in over the three deep smokes; mirror
-  # that so the default job list does not run them twice. Local errexit means
-  # a failure aborts THIS job only.
-  set -e
-  [ "$GATE_RAN_SDK_BUILD" -eq 1 ] || gate_sdk_cli_build
-  [ "$GATE_RAN_SDK_LIFECYCLE" -eq 1 ] || gate_sdk_lifecycle_e2e
-  [ "$GATE_RAN_SDK_ERROR" -eq 1 ] || gate_sdk_error_taxonomy_e2e
-  [ "$GATE_RAN_CLI_SMOKE" -eq 1 ] || gate_cli_command_smoke
+  # that so the default job list does not run them twice.
+  [ "$GATE_RAN_SDK_BUILD" -eq 1 ] || gate_sdk_cli_build || return 1
+  [ "$GATE_RAN_SDK_LIFECYCLE" -eq 1 ] || gate_sdk_lifecycle_e2e || return 1
+  [ "$GATE_RAN_SDK_ERROR" -eq 1 ] || gate_sdk_error_taxonomy_e2e || return 1
+  [ "$GATE_RAN_CLI_SMOKE" -eq 1 ] || gate_cli_command_smoke || return 1
 }
 
 gate_dead_code_report() {

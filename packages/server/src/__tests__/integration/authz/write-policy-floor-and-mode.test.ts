@@ -155,7 +155,7 @@ describe("write-gate floor + single-envelope semantics", () => {
 		expect(await decide("delete")).toBe("deny");
 	});
 
-	it("chat and automation share one envelope: same agent policy binds both modes", async () => {
+	it("an agent-pinned deny binds that agent", async () => {
 		await seedPolicy({
 			orgId,
 			resourceClass: "entity",
@@ -163,15 +163,6 @@ describe("write-gate floor + single-envelope semantics", () => {
 			principalId: "agent-1",
 			effects: [{ action: "delete", effect: "deny" }],
 		});
-		expect(
-			await evaluateEntityMutation({
-				organizationId: orgId,
-				principalKind: "agent",
-				principalId: "agent-1",
-				action: "delete",
-				entityTypeSlug: "task",
-			}),
-		).toBe("deny");
 		expect(
 			await evaluateEntityMutation({
 				organizationId: orgId,

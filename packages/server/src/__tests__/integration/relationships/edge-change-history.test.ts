@@ -150,6 +150,7 @@ describe('edge change history', () => {
     await workspace.owner.entities.updateLink({
       relationship_id: relationshipId,
       confidence: 0.7,
+      source: 'llm',
     });
 
     // Audit rows are idempotency-keyed on originId. Without a per-occurrence
@@ -159,6 +160,7 @@ describe('edge change history', () => {
     expect(rows.map((r) => r.metadata.op)).toEqual(['link', 'update_link', 'update_link']);
     expect(changeFor(rows[1], 'confidence')).toMatchObject({ old: 0.5, new: 0.6 });
     expect(changeFor(rows[2], 'confidence')).toMatchObject({ old: 0.6, new: 0.7 });
+    expect(changeFor(rows[2], 'source')).toMatchObject({ old: 'feed', new: 'llm' });
   });
 
   it('serializes concurrent updates so their pre-images form one chain', async () => {
@@ -218,26 +220,6 @@ describe('edge change history', () => {
     expect(changeFor(removal, 'source')?.old).toBe('feed');
     expect(changeFor(removal, 'confidence')?.old).toBe(0.5);
     expect(changeFor(removal, 'metadata')?.old).toEqual({ origin: 'erp' });
-  });
-
-  it('keeps the full history of one edge across its lifetime', async () => {
-    const { relationshipId } = await seedEdge('Lifetime');
-    await waitForEdgeChanges(relationshipId, 1);
-
-    await workspace.owner.entities.updateLink({
-      relationship_id: relationshipId,
-      source: 'llm',
-    });
-    await waitForEdgeChanges(relationshipId, 2);
-    await workspace.owner.entities.unlink({
-      relationship_id: relationshipId,
-    });
-
-    const rows = await waitForEdgeChanges(relationshipId, 3);
-    expect(rows.map((r) => r.metadata.op)).toEqual(['link', 'update_link', 'unlink']);
-    // The source transition is readable end to end: feed → llm → gone.
-    expect(changeFor(rows[1], 'source')).toMatchObject({ old: 'feed', new: 'llm' });
-    expect(changeFor(rows[2], 'source')?.old).toBe('llm');
   });
 
   it('distinguishes relationship changes from entity-field changes', async () => {

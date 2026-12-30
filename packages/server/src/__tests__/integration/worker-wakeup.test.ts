@@ -20,10 +20,10 @@ const SLOW_FALLBACK_MS = 5000;
 const WAKE_DEADLINE_MS = 1000;
 let restoreInterval: string | undefined;
 let intervalPinned = false;
-function pinSlowFallback() {
+function pinFallback(ms = SLOW_FALLBACK_MS) {
   restoreInterval = process.env.WORKER_HOLD_RECHECK_MS;
   intervalPinned = true;
-  process.env.WORKER_HOLD_RECHECK_MS = String(SLOW_FALLBACK_MS);
+  process.env.WORKER_HOLD_RECHECK_MS = String(ms);
 }
 afterEach(() => {
   for (const controller of controllers.splice(0)) controller.abort();
@@ -36,7 +36,7 @@ afterEach(() => {
 describe('Postgres worker wake hints', () => {
   it('does not lose a notification arriving between an empty claim and its wait', async () => {
     const sql = getTestDb();
-    pinSlowFallback();
+    pinFallback();
     let attempts = 0;
     let firstClaim!: () => void;
     const claimed = new Promise<void>((resolve) => { firstClaim = resolve; });
@@ -60,7 +60,7 @@ describe('Postgres worker wake hints', () => {
   });
 
   it('keeps sibling requests subscribed when one is cancelled', async () => {
-    pinSlowFallback();
+    pinFallback();
     const first = signal();
     const second = signal();
     let ready = false;
@@ -82,6 +82,7 @@ describe('Postgres worker wake hints', () => {
   });
 
   it('rechecks durable work without a notification and expires empty waits', async () => {
+    pinFallback(50);
     let attempts = 0;
     expect(await waitForWorkerWork({ waitMs: 2000, signal: signal().signal, stopped: () => false,
       claim: async () => ++attempts === 2 ? 'scheduled' : null,
@@ -105,7 +106,7 @@ describe('Postgres worker wake hints', () => {
   });
 
   it('gives up the hold once the process starts draining', async () => {
-    pinSlowFallback();
+    pinFallback();
     let draining = false;
     let claims = 0;
     // A hold far longer than the HTTP drain budget teardown allows in-flight

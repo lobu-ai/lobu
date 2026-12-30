@@ -1,12 +1,9 @@
 /**
- * Agent history routes — proxy session data from worker HTTP server,
- * with direct session-file fallback for embedded dev mode, plus
- * per-thread list/message endpoints for the web-panel chat UI.
+ * Agent history routes — session data from the stored transcript snapshots,
+ * plus per-thread list/message endpoints for the web-panel chat UI.
  * Auth: settings session cookie (verifySettingsSession).
  */
 
-import { readdir, readFile, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
 import type { AgentConfigStore, ParsedMessage } from "@lobu/core";
 import {
 	AGENT_ERRORS,
@@ -233,50 +230,14 @@ function isSafeAgentId(id: string): boolean {
 	return SAFE_AGENT_ID.test(id);
 }
 
-function isSafeThreadId(id: string): boolean {
-	return SAFE_THREAD_ID.test(id);
+/** The `limit` query parameter; the default unless it is a whole number above zero. */
+function pageLimit(c: Context, fallback: number, max: number): number {
+	const limit = Number(c.req.query("limit"));
+	return Number.isInteger(limit) && limit > 0 ? Math.min(limit, max) : fallback;
 }
 
-async function findSessionFile(agentId: string): Promise<string | null> {
-	if (!isSafeAgentId(agentId)) return null;
-	const workspacesRoot = resolve("workspaces");
-	const workspaceDir = resolve(workspacesRoot, agentId);
-	if (!workspaceDir.startsWith(`${workspacesRoot}/`)) return null;
-
-	const directPath = join(workspaceDir, ".lobu", "session.jsonl");
-	try {
-		await stat(directPath);
-		return directPath;
-	} catch {
-		// Not found
-	}
-
-	try {
-		const search = async (
-			dir: string,
-			depth: number
-		): Promise<string | null> => {
-			if (depth > 3) return null;
-			const entries = await readdir(dir, { withFileTypes: true });
-			for (const entry of entries) {
-				if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-				const sessionPath = join(dir, entry.name, ".lobu", "session.jsonl");
-				try {
-					await stat(sessionPath);
-					return sessionPath;
-				} catch {
-					const deeper = await search(join(dir, entry.name), depth + 1);
-					if (deeper) return deeper;
-				}
-			}
-			return null;
-		};
-		return await search(workspaceDir, 0);
-	} catch {
-		// Workspace dir doesn't exist
-	}
-
-	return null;
+function isSafeThreadId(id: string): boolean {
+	return SAFE_THREAD_ID.test(id);
 }
 
 async function readSessionMessages(
@@ -285,21 +246,14 @@ async function readSessionMessages(
 	limit: number,
 	organizationId: string | undefined
 ) {
-	let content: string | null = await readLatestSnapshotJsonl(
-		agentId,
-		organizationId
-	);
+	const content = await readLatestSnapshotJsonl(agentId, organizationId);
 	if (content === null) {
-		const sessionPath = await findSessionFile(agentId);
-		if (!sessionPath) {
-			return {
-				messages: [],
-				nextCursor: null,
-				hasMore: false,
-				sessionId: "none",
-			};
-		}
-		content = await readFile(sessionPath, "utf-8");
+		return {
+			messages: [],
+			nextCursor: null,
+			hasMore: false,
+			sessionId: "none",
+		};
 	}
 	const { entries, sessionId } = parseSessionEntries(content);
 
@@ -331,23 +285,16 @@ async function readSessionStats(
 	agentId: string,
 	organizationId: string | undefined
 ) {
-	let content: string | null = await readLatestSnapshotJsonl(
-		agentId,
-		organizationId
-	);
+	const content = await readLatestSnapshotJsonl(agentId, organizationId);
 	if (content === null) {
-		const sessionPath = await findSessionFile(agentId);
-		if (!sessionPath) {
-			return {
-				sessionId: "none",
-				messageCount: 0,
-				userMessages: 0,
-				assistantMessages: 0,
-				totalInputTokens: 0,
-				totalOutputTokens: 0,
-			};
-		}
-		content = await readFile(sessionPath, "utf-8");
+		return {
+			sessionId: "none",
+			messageCount: 0,
+			userMessages: 0,
+			assistantMessages: 0,
+			totalInputTokens: 0,
+			totalOutputTokens: 0,
+		};
 	}
 	const { entries, sessionId } = parseSessionEntries(content);
 
@@ -553,27 +500,15 @@ export function createAgentHistoryRoutes(deps: {
 		};
 	}
 
-
-	/**
-	 * Read a transcript view for an agent.
-	 *
-	 * This used to try the worker's own HTTP server first and fall back to the
-	 * session file. That proxy arm is gone with the subprocess lane's worker SSE
-	 * channel: nothing has registered a worker connection since
-	 * `WorkerGateway.handleStreamConnection` was deleted, so the lookup could
-	 * only ever return `undefined` and every call already took the fallback.
-	 */
+	/** Read a transcript view, or null when the stored snapshot is unreadable. */
 	async function readTranscript<T>(
 		agentId: string,
-		fallback: (agentId: string) => Promise<T>
-	): Promise<{ data: T } | null> {
+		read: () => Promise<T>
+	): Promise<T | null> {
 		try {
-			return { data: await fallback(agentId) };
+			return await read();
 		} catch (e) {
-			logger.debug("Session file fallback failed", {
-				error: e,
-				agentId,
-			});
+			logger.debug("Transcript read failed", { error: e, agentId });
 			return null;
 		}
 	}
@@ -624,7 +559,7 @@ export function createAgentHistoryRoutes(deps: {
 		}
 
 		const cursor = c.req.query("cursor") || "";
-		const limit = Math.min(parseInt(c.req.query("limit") || "200", 10), 200);
+		const limit = pageLimit(c, 200, 200);
 
 		const data = await readThreadMessages({
 			agentId: scope.agentId,
@@ -653,11 +588,11 @@ export function createAgentHistoryRoutes(deps: {
 			);
 		}
 
-		// Replay durable interaction cards the transcript doesn't carry (today the
-		// manage_agents write-gate approval). Reconstruct the session
-		// conversationId the worker stamped (same parts), then read the still-
-		// pending approval events. Self-cleaning: a resolved approval is
-		// superseded out of current_event_records. Without this the interactive
+		// Replay the approval cards the transcript doesn't carry. Reconstruct the
+		// session conversationId stamped when the change was held (same
+		// parts; see `webChatCardTarget`), then read the still-pending approval
+		// events. Self-cleaning: a resolved approval is superseded out of
+		// current_event_records. Without this the interactive
 		// approval card is lost on reload — only the model's text + link survive.
 		let interactions: HistoryInteraction[] = [];
 		if (scope.organizationId) {
@@ -792,7 +727,7 @@ export function createAgentHistoryRoutes(deps: {
 		}
 
 		const cursor = c.req.query("cursor") || "";
-		const limit = Math.min(parseInt(c.req.query("limit") || "200", 10), 200);
+		const limit = pageLimit(c, 200, 200);
 
 		const data = await readConversationMessages({
 			agentId: scope.agentId,
@@ -838,7 +773,7 @@ export function createAgentHistoryRoutes(deps: {
 		if (!Number.isFinite(automationId)) {
 			return errorResponse(c, "Invalid automation id", 400);
 		}
-		const limit = Math.min(parseInt(c.req.query("limit") || "20", 10), 50);
+		const limit = pageLimit(c, 20, 50);
 		const runIdRaw = c.req.query("run_id");
 		const runId =
 			runIdRaw != null && runIdRaw !== "" ? Number(runIdRaw) : undefined;
@@ -876,22 +811,15 @@ export function createAgentHistoryRoutes(deps: {
 		const scope = await getAuthorizedAgentScope(c);
 		if (!scope) return errorResponse(c, "Unauthorized", 401);
 
-		const resolvedAgentId = scope.agentId;
+		const snapshot = await readLatestSnapshotJsonl(
+			scope.agentId,
+			scope.organizationId
+		);
 
-		let hasSessionFile =
-			(await readLatestSnapshotJsonl(resolvedAgentId, scope.organizationId)) !==
-			null;
-		if (!hasSessionFile) {
-			hasSessionFile = !!(await findSessionFile(resolvedAgentId));
-		}
-
-		// `hasHttpServer` and `deploymentCount` described the subprocess lane's
-		// worker SSE channel. Nothing has registered a worker connection since
-		// `WorkerGateway.handleStreamConnection` was deleted, so both answers were
-		// already constant on every request. They stay in the response as the
-		// constants they had become rather than changing this route's shape.
+		// `hasHttpServer` and `deploymentCount` are constants kept so this route's
+		// response shape does not change.
 		return c.json({
-			connected: hasSessionFile,
+			connected: snapshot !== null,
 			hasHttpServer: false,
 			deploymentCount: 0,
 		});
@@ -909,10 +837,10 @@ export function createAgentHistoryRoutes(deps: {
 		}
 
 		const cursor = c.req.query("cursor") || "";
-		const limit = Math.min(parseInt(c.req.query("limit") || "50", 10), 200);
+		const limit = pageLimit(c, 50, 200);
 
-		const result = await readTranscript(scope.agentId, (resolved) =>
-			readSessionMessages(resolved, cursor, limit, scope.organizationId)
+		const result = await readTranscript(scope.agentId, () =>
+			readSessionMessages(scope.agentId, cursor, limit, scope.organizationId)
 		);
 
 		if (!result) {
@@ -928,7 +856,7 @@ export function createAgentHistoryRoutes(deps: {
 			);
 		}
 
-		return c.json(result.data);
+		return c.json(result);
 	});
 
 	app.get("/session/stats", async (c) => {
@@ -939,15 +867,15 @@ export function createAgentHistoryRoutes(deps: {
 			return errorResponse(c, "Unauthorized", 401);
 		}
 
-		const result = await readTranscript(scope.agentId, (resolved) =>
-			readSessionStats(resolved, scope.organizationId)
+		const result = await readTranscript(scope.agentId, () =>
+			readSessionStats(scope.agentId, scope.organizationId)
 		);
 
 		if (!result) {
 			return c.json({ error: "Agent offline", connected: false }, 503);
 		}
 
-		return c.json(result.data);
+		return c.json(result);
 	});
 
 	return app;

@@ -17,7 +17,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const EMBEDDING_DIM = 768;
@@ -49,7 +48,6 @@ async function createOrgFixture(name: string) {
 describe('searchContentByText > exact org-wide score semantics', () => {
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
   });
 
   it('scores each event embedding once', async () => {

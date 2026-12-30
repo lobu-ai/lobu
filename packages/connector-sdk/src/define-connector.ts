@@ -117,74 +117,36 @@ export interface ConnectorSpec
 /** Constructor shape the connector-worker's isolate guest detects and instantiates. */
 export type ConnectorClass = new () => ConnectorRuntime;
 
-/** Build the executable runtime definition; metadata extraction strips handlers. */
+/**
+ * Build the executable runtime definition; metadata extraction strips handlers.
+ * Everything but the handlers is passed through, so a field added to
+ * {@link ConnectorDefinition}, a feed or an action cannot be lost here.
+ */
 function buildDefinition(spec: ConnectorSpec): RuntimeConnectorDefinition {
-  const definition: RuntimeConnectorDefinition = {
-    key: spec.key,
-    name: spec.name,
-    version: spec.version,
-    description: spec.description,
-    authSchema: spec.authSchema,
-    optionsSchema: spec.optionsSchema,
-    queryCapabilities: spec.queryCapabilities,
-    faviconDomain: spec.faviconDomain,
-    mcpConfig: spec.mcpConfig,
-    openapiConfig: spec.openapiConfig,
-    requiredCapability: spec.requiredCapability,
-    browser: spec.browser,
-    runtime: spec.runtime,
-    webhook: spec.webhook,
-    automationEvents: spec.automationEvents,
-  };
+  const {
+    feeds,
+    actions,
+    authenticate: _authenticate,
+    query: _query,
+    reflectMetrics: _reflectMetrics,
+    registerWebhook: _registerWebhook,
+    unregisterWebhook: _unregisterWebhook,
+    ...metadata
+  } = spec;
+  const definition: RuntimeConnectorDefinition = metadata;
 
-  if (spec.feeds) {
+  if (feeds) {
     definition.feeds = Object.fromEntries(
-      Object.entries(spec.feeds).map(([key, feed]) => [
-        key,
-        {
-          key,
-          name: feed.name,
-          description: feed.description,
-          requiredScopes: feed.requiredScopes,
-          displayNameTemplate: feed.displayNameTemplate,
-          configSchema: feed.configSchema,
-          userManaged: feed.userManaged,
-          webhook: feed.webhook,
-          eventKinds: feed.eventKinds,
-          sync: feed.sync,
-          read: feed.read,
-          observe: feed.observe,
-          readWindowAxis: feed.readWindowAxis,
-          matchPaths: feed.matchPaths,
-        },
-      ]),
+      Object.entries(feeds).map(([key, feed]) => [key, { ...feed, key }]),
     );
   }
 
-  if (spec.actions) {
+  if (actions) {
     definition.actions = Object.fromEntries(
-      Object.entries(spec.actions).map(
-        ([key, action]): [string, ActionDefinition] => [
-          key,
-          {
-            key,
-            name: action.name,
-            description: action.description,
-            // `kind` and `requiredScopes` are semantic policy inputs (read/write
-            // classification and the per-action scope gate). Dropping them here
-            // would silently publish scoped/observational actions with neither,
-            // so a defineConnector() action would bypass the scope gate that a
-            // raw ActionDefinition enforces.
-            kind: action.kind,
-            requiredScopes: action.requiredScopes,
-            annotations: action.annotations,
-            inputSchema: action.inputSchema,
-            outputSchema: action.outputSchema,
-            ...(action.delivery ? { delivery: action.delivery } : {}),
-            ...(action.outputFiles ? { outputFiles: action.outputFiles } : {}),
-          },
-        ],
-      ),
+      Object.entries(actions).map(([key, { execute: _execute, ...action }]) => [
+        key,
+        { ...action, key },
+      ]),
     );
   }
 

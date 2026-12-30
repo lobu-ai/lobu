@@ -22,10 +22,10 @@ import type { Env } from '../../../index';
 import { createAuthorizationIntent } from '../../../auth/oauth/authorization-intent';
 import { mcpAuth } from '../../../auth/middleware';
 import { OAuthProvider } from '../../../auth/oauth/provider';
-import { oauthRoutes } from '../../../auth/oauth/routes';
 import { hashToken } from '../../../auth/oauth/utils';
 import { parsePgTextArray } from '../../../db/client';
 import { initWorkspaceProvider } from '../../../workspace';
+import { buildApp, call, ORIGIN, TEST_ENV, type OAuthApp } from '../../setup/oauth-app';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -33,19 +33,6 @@ import {
   createTestSession,
   createTestUser,
 } from '../../setup/test-fixtures';
-
-const TEST_ENV = {
-  ENVIRONMENT: 'test',
-  DATABASE_URL: process.env.DATABASE_URL,
-  JWT_SECRET: 'test-jwt-secret-for-testing-only',
-  BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
-  RATE_LIMIT_ENABLED: 'false',
-} as unknown as Env;
-
-// The consent handler enforces `isAllowedConsentOrigin`: the request must carry
-// an Origin matching the app's own base URL. The test app is served at
-// http://localhost, so send that as Origin.
-const ORIGIN = 'http://localhost';
 
 function signAuthorizationRequest(params: {
   client_id: string;
@@ -62,35 +49,8 @@ function signAuthorizationRequest(params: {
   );
 }
 
-function buildApp(): Hono<{ Bindings: Env }> {
-  const app = new Hono<{ Bindings: Env }>();
-  app.route('/', oauthRoutes);
-  return app;
-}
-
-function call(
-  app: Hono<{ Bindings: Env }>,
-  method: string,
-  path: string,
-  opts?: { body?: unknown; headers?: Record<string, string>; env?: Partial<Env> }
-): Promise<Response> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Origin: ORIGIN,
-    ...opts?.headers,
-  };
-  return app.fetch(
-    new Request(`${ORIGIN}${path}`, {
-      method,
-      headers,
-      ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-    }),
-    { ...TEST_ENV, ...opts?.env }
-  );
-}
-
 async function authorizeCodeGrant(params: {
-  app: Hono<{ Bindings: Env }>;
+  app: OAuthApp;
   clientId: string;
   redirectUri: string;
   resource: string;

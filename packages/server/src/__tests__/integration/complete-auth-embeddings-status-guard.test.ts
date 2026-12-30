@@ -22,7 +22,7 @@
  * reason: 'already_finalized' }.
  *
  * Also covers completeAuthRun's success side effects on the claimant path:
- * linked paused feeds reactivate only below the failure pause threshold, and an
+ * linked paused feeds are left exactly as they were, and an
  * `interactive` profile's structured SESSION STATE (e.g. Baileys creds) is
  * stored verbatim — only flat bearer credentials (env, oauth_account) are
  * wrapped in `secret://` refs, since secret-ref'ing session state would strip
@@ -37,32 +37,14 @@
  */
 
 import { parseSecretRef } from '@lobu/core';
-import type { Context } from 'hono';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { feedBackoff } from '../../connectors/feed-backoff';
-import type { Env } from '../../index';
 import { resolveAuthCredentials } from '../../utils/auth-credential-secrets';
 import { completeAuthRun, completeEmbeddings } from '../../worker-api';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import { createTestConnection, createTestOrganization } from '../setup/test-fixtures';
+import { mockWorkerCtx } from '../setup/worker-ctx';
 
 const WORKER_ID = 'worker-late';
-
-function mockWorkerCtx(body: unknown): {
-  ctx: Context<{ Bindings: Env }>;
-  result: () => { body: unknown; status: number };
-} {
-  let captured: { body: unknown; status: number } = { body: undefined, status: 200 };
-  const ctx = {
-    req: { json: async () => body },
-    var: {},
-    json: (b: unknown, status?: number) => {
-      captured = { body: b, status: status ?? 200 };
-      return captured as unknown as Response;
-    },
-  } as unknown as Context<{ Bindings: Env }>;
-  return { ctx, result: () => captured };
-}
 
 async function insertPendingAuthProfile(
   organizationId: string,
@@ -456,14 +438,12 @@ describe('completeEmbeddings status guard (late-completion-after-timeout)', () =
   });
 });
 
-describe('completeAuthRun feed reactivation', () => {
+describe('completeAuthRun linked feeds', () => {
   beforeEach(async () => {
     await cleanupTestDatabase();
   });
 
-  it.each([
-    0, feedBackoff.pauseThreshold - 1, feedBackoff.pauseThreshold, feedBackoff.pauseThreshold + 1,
-  ])('leaves a paused feed with %s failures unchanged after auth succeeds', async (failures) => {
+  it('leaves a paused feed unchanged after auth succeeds', async () => {
     const org = await createTestOrganization();
     const profileId = await insertPendingAuthProfile(org.id, { connectorKey: 'github' });
     const runId = await insertRunningAuthRun(org.id, profileId);
@@ -481,9 +461,7 @@ describe('completeAuthRun feed reactivation', () => {
     await sql`
       UPDATE feeds
       SET status = 'paused', schedule = '*/5 * * * *', next_run_at = NULL,
-          consecutive_failures = ${failures},
-          first_failure_at = ${failures > 0 ? new Date('2026-01-01T00:00:00Z') : null},
-          last_error = ${failures > 0 ? 'sync failed' : null}
+          consecutive_failures = 1, first_failure_at = '2026-01-01T00:00:00Z', last_error = 'sync failed'
       WHERE connection_id = ${connection.id}
     `;
     const [before] = await sql`

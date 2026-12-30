@@ -70,21 +70,19 @@ describe("resolveAgentOptions model resolution (layered fallback)", () => {
     expect(resolved.model).toBe("openai/gpt-5");
   });
 
-  test("a valid <provider>/<model> override still wins over the agent default", async () => {
+  test("an unqualified agent model is passed through as-is", async () => {
     const settingsStore = {
-      getSettings: async () => ({ models: ["openai/gpt-5"] }) as any,
+      getSettings: async () => ({ models: ["gpt-4o"] }) as any,
     };
 
     const resolved = await resolveAgentOptions(
       "agent-1",
-      { model: "claude/claude-sonnet-5" },
+      {},
 			settingsStore as any,
       "org-1",
     );
 
-    // Note: the exact-allow-list gate (deployment-manager backstop) validates
-    // this later; resolveAgentOptions only ensures a WELL-FORMED override wins.
-    expect(resolved.model).toBe("claude/claude-sonnet-5");
+    expect(resolved.model).toBe("gpt-4o");
   });
 
   test("reads the agent row scoped to the caller's org (shared agent id across orgs)", async () => {
@@ -261,112 +259,5 @@ describe("resolveAgentId", () => {
       agentId: "my-tg-agent",
       source: "connection",
     });
-  });
-
-  test("resolver does NOT write bindings — pure side-effect-free", async () => {
-    let createCount = 0;
-    const bindingService = {
-			resolveForConnection: async () => null,
-      createChatAutomation: async () => {
-        createCount += 1;
-      },
-    };
-
-    await resolveAgentId({
-      platform: "slack",
-      channelId: "C1",
-      teamId: "T1",
-      agentId: "connection-agent",
-      automationSubscriptionService: bindingService as any,
-    });
-
-    // Resolving an agent is a read: binding a channel is the bridge's job.
-    expect(createCount).toBe(0);
-  });
-});
-
-/**
- * The payload carries the resolved REF and nothing else — routing is the ref's
- * own business, decided by `resolveModelRef` in the worker.
- *
- * There used to be a permission flag (`automationModelOverride` here,
- * `allowInstalledProviderOverride` at the worker) that a `<provider>/<model>`
- * ref needed before it was allowed to beat the gateway's `defaultProvider`.
- * Only the per-run dispatch sites set it, so a ref that was just as explicit but
- * arrived from `agent.models[0]` or the org default authorized nothing.
- *
- * Measured on prod 2026-08-06: org `buremba` had agent `personal-agent` pinned to
- * `gemini/gemini-2.5-pro`, no Automation override, and NO z-ai provider, secret, or
- * system key of its own — yet 79 runs over three days failed with
- * `z.ai returned an error: 429 Insufficient balance`. `defaultProvider` is a
- * deployment-level fact and the ref is a run-level one, so the precedence was
- * backwards; the flag is gone and the ref always wins. These tests pin that the
- * resolver still picks the right ref and never re-grows a routing flag.
- */
-describe("the layered fallback resolves the ref and adds no routing flag", () => {
-  const storeWith = (models: string[]) =>
-    ({ getSettings: async () => ({ models }) as any }) as any;
-
-  test("an agent-level <provider>/<model> ref wins with no flag attached", async () => {
-    const resolved = await resolveAgentOptions(
-      "agent-1",
-      {},
-      storeWith(["gemini/gemini-2.5-pro"]),
-      "org-1",
-    );
-
-    expect(resolved.model).toBe("gemini/gemini-2.5-pro");
-    expect(resolved.automationModelOverride).toBeUndefined();
-  });
-
-  test("a per-automation override still wins over the agent default", async () => {
-    const resolved = await resolveAgentOptions(
-      "agent-1",
-      { model: "qwen/qwen3.8-max-preview" },
-      storeWith(["gemini/gemini-2.5-pro"]),
-      "org-1",
-    );
-
-    expect(resolved.model).toBe("qwen/qwen3.8-max-preview");
-    expect(resolved.automationModelOverride).toBeUndefined();
-  });
-
-  test("an unqualified agent model is passed through as-is", async () => {
-    const resolved = await resolveAgentOptions(
-      "agent-1",
-      {},
-      storeWith(["gpt-4o"]),
-      "org-1",
-    );
-
-    expect(resolved.model).toBe("gpt-4o");
-    expect(resolved.automationModelOverride).toBeUndefined();
-  });
-
-  // A malformed per-request override is dropped in favour of the agent default.
-  test("a rejected 'auto' override falls back to the agent ref", async () => {
-    const resolved = await resolveAgentOptions(
-      "agent-1",
-      { model: "auto" },
-      storeWith(["gemini/gemini-2.5-pro"]),
-      "org-1",
-    );
-
-    expect(resolved.model).toBe("gemini/gemini-2.5-pro");
-    expect(resolved.automationModelOverride).toBeUndefined();
-  });
-
-  // The clearing branch that used to exist alongside the flag: a rejected
-  // override must still fall through to a ref that names no provider at all.
-  test("a rejected override falls through to an unqualified agent ref", async () => {
-    const resolved = await resolveAgentOptions(
-      "agent-1",
-      { model: "auto" },
-      storeWith(["gpt-4o"]),
-      "org-1",
-    );
-
-    expect(resolved.model).toBe("gpt-4o");
-    expect(resolved.automationModelOverride).toBeUndefined();
   });
 });

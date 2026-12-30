@@ -4,10 +4,6 @@ import type { ThreadSession } from "../session.js";
 
 const logger = createLogger("conversation-state-store");
 
-interface SessionThreadIndex {
-  sessionKey: string;
-}
-
 export interface HistoryEntry {
   role: "user" | "assistant";
   content: string;
@@ -72,10 +68,6 @@ function sessionKey(sessionId: string): string {
   return `session:${sessionId}`;
 }
 
-function threadIndexKey(channelId: string, threadTs: string): string {
-  return `conversation_index:${channelId}:${threadTs}`;
-}
-
 /**
  * Unified conversation-scoped state backed by the Chat SDK StateAdapter.
  * Owns both sliding-window history and thread session metadata so chat
@@ -93,38 +85,11 @@ export class ConversationStateStore {
     session: ThreadSession,
     ttlMs: number = SESSION_TTL_MS
   ): Promise<void> {
-    await Promise.all([
-      this.state.set(sessionKey(sessionId), session, ttlMs),
-      this.state.set(
-        threadIndexKey(session.channelId, session.conversationId),
-        { sessionKey: sessionId } satisfies SessionThreadIndex,
-        ttlMs
-      ),
-    ]);
+    await this.state.set(sessionKey(sessionId), session, ttlMs);
   }
 
   async deleteSession(sessionId: string): Promise<void> {
-    const session = await this.getSession(sessionId);
     await this.state.delete(sessionKey(sessionId));
-
-    if (session?.conversationId) {
-      await this.state.delete(
-        threadIndexKey(session.channelId, session.conversationId)
-      );
-    }
-  }
-
-  async getSessionByThread(
-    channelId: string,
-    threadTs: string
-  ): Promise<ThreadSession | null> {
-    const index = await this.state.get<SessionThreadIndex>(
-      threadIndexKey(channelId, threadTs)
-    );
-    if (!index?.sessionKey) {
-      return null;
-    }
-    return this.getSession(index.sessionKey);
   }
 
   async getHistory(
@@ -183,19 +148,6 @@ export class ConversationStateStore {
       this.state.delete(historyKey(connectionId, channelId, conversationId)),
       this.removeHistoryScope(connectionId, channelId, conversationId),
     ]);
-  }
-
-  async hasHistory(
-    connectionId: string,
-    channelId: string,
-    conversationId: string = channelId
-  ): Promise<boolean> {
-    const entries = await this.getEntries(
-      connectionId,
-      channelId,
-      conversationId
-    );
-    return entries.length > 0;
   }
 
   /**

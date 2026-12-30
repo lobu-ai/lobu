@@ -14,10 +14,12 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import type { RemoteAutomation } from "../../apply/client.js";
@@ -375,6 +377,31 @@ function fullOrgRoutes(): Record<
 }
 
 describe("lobu init --from-org", () => {
+  test("keeps the files an existing repo already has", async () => {
+    const dir = mkFixtureDir();
+    const own: Record<string, string> = {
+      "AGENTS.md": "# My agent rules\n",
+      "TESTING.md": "# My tests\n",
+      ".env.example": "MINE=\n",
+      "skills/triage/SKILL.md": "my own skill\n",
+    };
+    mkdirSync(join(dir, "skills", "triage"), { recursive: true });
+    for (const [name, body] of Object.entries(own)) {
+      writeFileSync(join(dir, name), body);
+    }
+    writeFileSync(join(dir, ".gitignore"), "dist\n");
+    await initFromOrg({
+      targetDir: dir,
+      fetchImpl: buildFetch(fullOrgRoutes()),
+    });
+    for (const [name, body] of Object.entries(own)) {
+      expect(readFileSync(join(dir, name), "utf-8")).toBe(body);
+    }
+    expect(readFileSync(join(dir, ".gitignore"), "utf-8")).toBe(
+      "dist\n.env\n.lobu/\nnode_modules/\n"
+    );
+  });
+
   test("bootstraps a project that round-trips through loadDesiredStateFromConfig", async () => {
     const dir = mkFixtureDir();
     const stdout = spyOn(process.stdout, "write");
@@ -991,7 +1018,10 @@ describe("lobu init --from-org", () => {
               { slug: "contact", name: "Contact" },
               { slug: "company", name: "Company" },
             ],
-            relationship_types: [{ slug: "works-at", name: "Works at" }],
+            relationship_types: [
+              { slug: "works-at", name: "Works at" },
+              { slug: "same_record", name: "Same record", purpose: "identity" },
+            ],
           };
         },
         manage_auth_profiles: () => ({ auth_profiles: [] }),
@@ -1012,64 +1042,11 @@ describe("lobu init --from-org", () => {
       (r) => r.slug === "works-at"
     );
     expect(rel?.rules).toEqual([{ source: "contact", target: "company" }]);
-  });
-
-  test("identity relationship purpose survives exported config reload", async () => {
-    const dir = mkFixtureDir();
-    await initFromOrg({
-      targetDir: dir,
-      fetchImpl: buildFetch({
-        "/oauth/userinfo": () => ({
-          organizations: [{ id: "org-1", slug: "acme", name: "Acme Inc" }],
-        }),
-        "/agents/lone/config": () => ({ updatedAt: 0 }),
-        "/agents": () => ({ agents: [{ agentId: "lone", name: "Lone" }] }),
-        "automations?include_details": () => ({ automations: [] }),
-        // The REAL server `list` action omits rules (only `list_rules` returns
-        // them). Branch on the action so this mirrors production: list → no
-        // rules; list_rules → the rule rows in the server's snake_case shape.
-        manage_entity_schema: (body) => {
-          if (body.action === "list_rules") {
-            return {
-              rules: [
-                {
-                  id: 1,
-                  source_entity_type_slug: "contact",
-                  target_entity_type_slug: "contact",
-                },
-              ],
-            };
-          }
-          return {
-            entity_types: [
-              { slug: "contact", name: "Contact" },
-              { slug: "company", name: "Company" },
-            ],
-            relationship_types: [
-              { slug: "same_record", name: "Same record", purpose: "identity" },
-            ],
-          };
-        },
-        manage_auth_profiles: () => ({ auth_profiles: [] }),
-        manage_connections: () => ({ connections: [] }),
-      }),
-    });
-
-    const source = readFileSync(join(dir, "lobu.config.ts"), "utf-8");
-    // The rule was hydrated from list_rules and emitted, using the entity
-    // handles (not raw slugs) — proving the round-trip isn't lossy.
-    expect(source).toMatch(/rules:\s*\[/);
-    expect(source).toContain("source:");
-    expect(source).toContain("target:");
-
-    // Round-trips: the rule survives back into DesiredState.
-    const { state } = await loadDesiredStateFromConfig({ cwd: dir });
-    const rel = state.memorySchema.relationshipTypes.find(
+    expect(source).toContain('purpose: "identity"');
+    const identity = state.memorySchema.relationshipTypes.find(
       (r) => r.slug === "same_record"
     );
-    expect(rel?.purpose).toBe("identity");
-    expect(source).toContain('purpose: "identity"');
-    expect(rel?.rules).toEqual([{ source: "contact", target: "contact" }]);
+    expect(identity?.purpose).toBe("identity");
   });
 
   test("public/cross-org + system types are NOT declared (only owned ones)", async () => {

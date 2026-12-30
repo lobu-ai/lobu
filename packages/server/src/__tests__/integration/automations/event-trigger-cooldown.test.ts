@@ -477,10 +477,10 @@ describe("min_cooldown_seconds debounces event-triggered Automations", () => {
 			await lockAutomationForActivation(tx, fixture.automationId);
 			await tx`
 				UPDATE automations
-				SET last_event_activation_at = now()
+				SET last_event_activation_at = now() - interval '0.95 seconds'
 				WHERE id = ${fixture.automationId}
 			`;
-			await tx`SELECT pg_sleep(1.1)`;
+			await tx`SELECT pg_sleep(0.1)`;
 			expect(await claimAutomationCooldown(tx, fixture.automationId)).toBe(true);
 		});
 	});

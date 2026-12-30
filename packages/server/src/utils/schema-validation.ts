@@ -7,7 +7,7 @@
 
 import { getDb } from '../db/client';
 import type { ToolContext } from '../tools/registry';
-import { formatAjvError, getAjv } from './ajv-singleton';
+import { compileSchema, formatAjvError } from './ajv-singleton';
 import { exceedsValidationLimits } from './metadata-limits';
 
 // ============================================
@@ -151,10 +151,11 @@ export async function validateEntityMetadata(
   // Validate metadata against schema, ignoring platform provenance keys —
   // they are stamped by automation promotion outside this validator and would
   // otherwise fail every round-trip under additionalProperties: false.
-  const ajv = getAjv();
-  const validate = ajv.compile(schema);
+  const validate = compileSchema(schema);
   let candidate = withoutAutomationProvenanceKeys(metadata);
   let isValid = validate(candidate);
+  // The validator is shared, so keep its errors across the lookup below.
+  let ajvErrors = validate.errors;
   // Old promotion stamped this exact marker even when source was not a domain
   // field. Only an update of an existing promoted row may ignore it, and only
   // when the schema does not define source as domain data.
@@ -164,7 +165,7 @@ export async function validateEntityMetadata(
     candidate !== metadata &&
     candidate.source === 'automation_promotion' &&
     !schemaMayDefineSource(schema) &&
-    validate.errors?.some(
+    ajvErrors?.some(
       (error) => error.instancePath === '' &&
         error.keyword === 'additionalProperties' &&
         error.params.additionalProperty === 'source'
@@ -183,10 +184,11 @@ export async function validateEntityMetadata(
       candidate = { ...candidate };
       delete candidate.source;
       isValid = validate(candidate);
+      ajvErrors = validate.errors;
     }
   }
   if (candidate !== metadata) {
-    // The AJV singleton runs with coerceTypes, mutating the validated object
+    // The validator runs with coerceTypes, mutating the validated object
     // in place — callers persist those coercions. When we validated a stripped
     // copy, propagate its top-level coercions back (nested objects are shared
     // by reference, so deeper coercions already landed).
@@ -200,7 +202,7 @@ export async function validateEntityMetadata(
   }
 
   // Format errors for client consumption
-  const errors: ValidationError[] = (validate.errors ?? []).map((err) => ({
+  const errors: ValidationError[] = (ajvErrors ?? []).map((err) => ({
     path: err.instancePath || '/',
     message: formatAjvError(err),
   }));

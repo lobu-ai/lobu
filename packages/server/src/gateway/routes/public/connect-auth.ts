@@ -1,10 +1,8 @@
-import { randomBytes } from "node:crypto";
 import { Hono } from "hono";
-import { getDb } from "../../../db/client.js";
 import { escapeHtml } from "../../../utils/html.js";
 import { renderLobuPage } from "../../auth/oauth-templates.js";
 import type { ExternalAuthClient } from "../../auth/external/client.js";
-import { resolvePublicUrl } from "../../utils/public-url.js";
+import { OAuthStateStore } from "../../auth/oauth/state-store.js";
 import {
   setSettingsSessionCookie,
   verifySettingsSession,
@@ -58,41 +56,6 @@ function renderPage(title: string, message: string) {
   });
 }
 
-async function loadOauthState<T>(
-  scope: string,
-  id: string
-): Promise<T | null> {
-  const sql = getDb();
-  const rows = await sql`
-    SELECT payload FROM oauth_states
-    WHERE id = ${id} AND scope = ${scope} AND expires_at > now()
-  `;
-  return ((rows[0] as { payload: T } | undefined)?.payload ?? null) as T | null;
-}
-
-async function saveOauthState<T>(
-  scope: string,
-  id: string,
-  value: T,
-  ttlSeconds: number
-): Promise<void> {
-  const sql = getDb();
-  const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
-  await sql`
-    INSERT INTO oauth_states (id, scope, payload, expires_at)
-    VALUES (${id}, ${scope}, ${sql.json(value as object)}, ${expiresAt})
-    ON CONFLICT (id) DO UPDATE SET
-      scope = EXCLUDED.scope,
-      payload = EXCLUDED.payload,
-      expires_at = EXCLUDED.expires_at
-  `;
-}
-
-async function deleteOauthState(scope: string, id: string): Promise<void> {
-  const sql = getDb();
-  await sql`DELETE FROM oauth_states WHERE id = ${id} AND scope = ${scope}`;
-}
-
 /**
  * Browser-based OAuth handoff used to claim a settings session via a bot
  * link or to sign in to the agent settings UI through the external IdP.
@@ -105,11 +68,11 @@ async function deleteOauthState(scope: string, id: string): Promise<void> {
 export function createConnectAuthRoutes(config: ConnectAuthRoutesConfig): Hono {
   const router = new Hono();
 
-  async function loadConnectState(
-    state: string
-  ): Promise<ConnectOauthState | null> {
-    return loadOauthState<ConnectOauthState>(SCOPE_CONNECT, state);
-  }
+  const oauthStates = new OAuthStateStore<ConnectOauthState>(
+    SCOPE_CONNECT,
+    "connect-oauth-state",
+    { ttlSeconds: CONNECT_OAUTH_TTL_SECONDS }
+  );
 
   router.get("/connect/oauth/login", async (c) => {
     if (!config.externalAuthClient) {
@@ -139,18 +102,10 @@ export function createConnectAuthRoutes(config: ConnectAuthRoutesConfig): Hono {
     }
 
     try {
-      const state = randomBytes(24).toString("base64url");
       const codeVerifier = config.externalAuthClient.generateCodeVerifier();
-      await saveOauthState<ConnectOauthState>(
-        SCOPE_CONNECT,
-        state,
-        { returnUrl, codeVerifier },
-        CONNECT_OAUTH_TTL_SECONDS
-      );
+      const state = await oauthStates.create({ returnUrl, codeVerifier });
 
-      const redirectUri = resolvePublicUrl("/connect/oauth/callback", {
-        requestUrl: c.req.url,
-      });
+      const redirectUri = new URL("/connect/oauth/callback", c.req.url).toString();
       const authUrl = await config.externalAuthClient.buildAuthUrl(
         state,
         codeVerifier,
@@ -222,8 +177,7 @@ export function createConnectAuthRoutes(config: ConnectAuthRoutesConfig): Hono {
       );
     }
 
-    const connectState = await loadConnectState(state);
-    await deleteOauthState(SCOPE_CONNECT, state);
+    const connectState = await oauthStates.consume(state);
     if (!connectState) {
       return c.html(
         renderPage(
@@ -235,9 +189,7 @@ export function createConnectAuthRoutes(config: ConnectAuthRoutesConfig): Hono {
     }
 
     try {
-      const redirectUri = resolvePublicUrl("/connect/oauth/callback", {
-        requestUrl: c.req.url,
-      });
+      const redirectUri = new URL("/connect/oauth/callback", c.req.url).toString();
       const credentials = await config.externalAuthClient.exchangeCodeForToken(
         code,
         connectState.codeVerifier,

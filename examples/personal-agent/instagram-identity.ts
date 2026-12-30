@@ -2,9 +2,7 @@
  * Instagram connector identity namespaces and normalization.
  *
  * Single source of truth for the Instagram identity vocabulary in the example
- * package. The takeout connector (instagram-takeout.connector.ts) imports from
- * here; a server wiring the example package would assemble `instagramIdentityModule`
- * into its ingest normalizer chain — mirroring x-identity.ts.
+ * package, used by the takeout connector (instagram-takeout.connector.ts).
  *
  * Unlike X (immutable numeric `x_user_id`) or LinkedIn (member id from the live
  * Voyager feed), the Instagram TAKEOUT exposes NO stable numeric id anywhere —
@@ -17,8 +15,6 @@
  * connector to fuse with, so the namespace string is scoped to this package.
  */
 
-import type { ConnectorIdentityModule } from "./connector-identity-module.ts";
-
 /** Connector-owned identity namespaces (not SDK-global). */
 export const INSTAGRAM_IDENTITY = {
   /**
@@ -30,9 +26,6 @@ export const INSTAGRAM_IDENTITY = {
    */
   USERNAME: "ig_username",
 } as const;
-
-export type InstagramIdentityNamespace =
-  (typeof INSTAGRAM_IDENTITY)[keyof typeof INSTAGRAM_IDENTITY];
 
 /**
  * Normalize an Instagram username. Lowercase, strip a leading `@`, and require
@@ -89,28 +82,3 @@ export function usernameFromProfileUrl(
   const match = url.match(/instagram\.com\/([^/?#]+)/i);
   return match ? normalizeInstagramUsername(match[1]) : null;
 }
-
-/**
- * Normalize an Instagram identity namespace value. Returns `undefined` when the
- * namespace is not IG-owned (caller falls back to generic hygiene).
- */
-export function normalizeInstagramIdentityValue(
-  namespace: string,
-  raw: string
-): string | null | undefined {
-  switch (namespace) {
-    case INSTAGRAM_IDENTITY.USERNAME:
-      return normalizeInstagramUsername(raw);
-    default:
-      return undefined;
-  }
-}
-
-/** The Instagram connector's contribution to the server identity wiring. */
-export const instagramIdentityModule: ConnectorIdentityModule = {
-  key: "instagram",
-  // No recall index for ig_username — it is a match/attribution key only, like
-  // linkedin_slug (no idx_events_metadata_ig_username exists).
-  recallNamespaces: [],
-  normalize: normalizeInstagramIdentityValue,
-};

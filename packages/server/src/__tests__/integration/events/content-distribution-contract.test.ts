@@ -22,7 +22,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get } from '../../setup/test-helpers';
 import { REDACTED_SENTINEL } from '../../../utils/connection-config-redaction';
@@ -154,7 +153,6 @@ describe('event counts and the read rule', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Readable Count Org', visibility: 'public' });
     await createTestConnectorDefinition({ key: connector, name: 'Readable Count', organization_id: org.id });
   });

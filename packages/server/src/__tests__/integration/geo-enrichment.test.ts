@@ -20,29 +20,10 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   _resetGeoEnrichmentProbeForTests,
   lookupGeoEnrichment,
-  mergeEnrichedMetadata,
 } from '../../utils/geo-enrichment';
 import { insertEvent } from '../../utils/insert-event';
 import { getTestDb } from '../setup/test-db';
 import { createTestOrganization } from '../setup/test-fixtures';
-
-// Probe once at module load that the geo migration created `geo_lookup`, and
-// gate the suite on it (defensive — a stripped-down DB without the geo
-// migration just skips, rather than erroring). Unit tests in
-// utils/__tests__/geo-enrichment cover the fail-open semantics with stubs.
-//
-// The probe deliberately does NOT swallow query errors: a real DB
-// connection / setup failure should fail the run, not silently skip
-// the suite. Only the boolean result of the EXISTS query gates the
-// suite.
-const probeRows = (await getTestDb()`
-  SELECT EXISTS (
-    SELECT 1 FROM pg_proc p
-    JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE p.proname = 'geo_lookup' AND n.nspname = 'public'
-  ) AS yes
-`) as Array<{ yes: boolean }>;
-const hasGeoSchema = !!probeRows[0]?.yes;
 
 const FIXTURES = {
   countries: [
@@ -141,7 +122,7 @@ async function seedFixture(): Promise<void> {
   }
 }
 
-describe.runIf(hasGeoSchema)('geo enrichment (integration)', () => {
+describe('geo enrichment (integration)', () => {
   // seedFixture TRUNCATEs the geo tables per-test, so we don't need a broader
   // cleanupTestDatabase() here.
   beforeEach(async () => {
@@ -321,16 +302,6 @@ describe.runIf(hasGeoSchema)('geo enrichment (integration)', () => {
       `) as Array<{ metadata: Record<string, unknown> }>;
       expect(rows[0].metadata).not.toHaveProperty('country');
       expect(rows[0].metadata).not.toHaveProperty('place_name');
-    });
-  });
-
-  describe('mergeEnrichedMetadata', () => {
-    it('round-trips through lookup → merge correctly', async () => {
-      const md = { latitude: 48.8566, longitude: 2.3522 } as Record<string, unknown>;
-      const enrichment = await lookupGeoEnrichment(md);
-      const merged = mergeEnrichedMetadata(md, enrichment);
-      expect(merged?.place_name).toBe('Paris');
-      expect(merged?.country).toBe('France');
     });
   });
 });

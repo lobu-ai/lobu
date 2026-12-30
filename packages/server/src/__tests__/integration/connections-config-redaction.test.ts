@@ -8,7 +8,6 @@ import {
 	createTestConnection,
 	createTestConnectorDefinition,
 	createTestEntity,
-	seedSystemEntityTypes,
 } from "../setup/test-fixtures";
 import { TestWorkspace } from "../setup/test-mcp-client";
 
@@ -81,7 +80,6 @@ describe("connection config redaction", () => {
 			name: "Redaction Org",
 			visibility: "public",
 		});
-		await seedSystemEntityTypes();
 
 		entityId = Number(
 			(

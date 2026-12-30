@@ -11,17 +11,18 @@
  * is refused.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { Env } from "../../../index";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
 	createTestAgent,
 	createTestEntity,
+	createTestEnv,
 	createTestEvent,
 	createTestOrganization,
 	createTestSession,
 	createTestUser,
+	ownerAuthContext,
 } from "../../setup/test-fixtures";
 import { publicWorkspaceHomeRedirect } from "../../../public-pages";
 import { get, post } from "../../setup/test-helpers";
@@ -31,14 +32,7 @@ import { viewModule } from "./view-module";
 import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
 import { buildViewsNamespace } from "../../../sandbox/namespaces/views";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 useViewValidator(TEST_ENV);
 
 interface NavResult {
@@ -72,22 +66,7 @@ describe("workspace navigation", () => {
 
 	async function setView(key: string, def: Record<string, unknown>) {
 		const owner = (await getTestDb()`SELECT "userId" FROM member WHERE "organizationId" = ${org.id} AND role = 'owner' LIMIT 1`)[0];
-		const ctx: AuthContext = {
-			organizationId: org.id,
-			tokenOrganizationId: org.id,
-			userId: owner.userId as string,
-			memberRole: "owner",
-			agentId: null,
-			requestedAgentId: null,
-			isAuthenticated: true,
-			clientId: null,
-			scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-			tokenType: "oauth",
-			requestUrl: `http://localhost/api/${org.id}`,
-			baseUrl: "",
-			scopedToOrg: true,
-			allowCrossOrg: false,
-		};
+		const ctx: AuthContext = ownerAuthContext(org.id, owner.userId as string);
 		await executeTool(
 			"manage_views",
 			{ action: "set", source_code: viewModule({ key, ...def }) },

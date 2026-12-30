@@ -245,7 +245,7 @@ describe('Gmail reference ingestion', () => {
       if (url.pathname.endsWith('/profile'))
         return response({ emailAddress: mailbox, historyId: nextRecord });
       if (url.pathname.endsWith('/history')) {
-        expect(url.searchParams.get('maxResults')).toBe('1');
+        expect(url.searchParams.get('maxResults')).toBe('100');
         expect(url.searchParams.get('historyTypes')).toBe('messageAdded');
         if (url.searchParams.get('startHistoryId') === hugeRecord)
           return response({
@@ -297,6 +297,51 @@ describe('Gmail reference ingestion', () => {
     expect(
       calls.filter((url) => /\/messages\//.test(url.pathname)),
     ).toHaveLength(0);
+  });
+
+  test('60 single-message history records cost one history page, and a small budget still resumes inside it', async () => {
+    const { sync, calls } = fixture((url) => {
+      if (url.pathname.endsWith('/profile'))
+        return response({ emailAddress: mailbox, historyId: '160' });
+      const start = Number(url.searchParams.get('startHistoryId'));
+      const left = 160 - start;
+      const count = Math.min(left, Number(url.searchParams.get('maxResults')));
+      return response({
+        history: Array.from({ length: count }, (_, i) => ({
+          id: String(start + i + 1),
+          messagesAdded: ['a', 'b'].slice(0, start + i + 1 === 125 ? 2 : 1).map((part) => ({
+            message: { id: `m${start + i + 1}${part}`, threadId: 't' },
+          })),
+        })),
+        historyId: '160',
+        ...(count < left ? { nextPageToken: `p${start + count}` } : {}),
+      });
+    });
+    const drain = async (config: Record<string, unknown>) => {
+      calls.length = 0;
+      const ids: unknown[] = [];
+      const runs: SyncRun['checkpoint'][] = [];
+      let result: SyncRun;
+      let checkpoint: SyncRun['checkpoint'] = saved();
+      do {
+        result = await sync(checkpoint, config);
+        checkpoint = result.checkpoint;
+        runs.push(checkpoint);
+        ids.push(...result.events.map((event) => event.metadata?.source_id));
+      } while (result.status === 'more');
+      expect(checkpoint).toEqual(saved('160'));
+      return { ids, runs, requests: calls.length };
+    };
+    const whole = await drain({});
+    expect(whole.ids).toHaveLength(61);
+    expect(new Set(whole.ids).size).toBe(61);
+    const small = await drain({ max_results: 25 });
+    expect(small.ids).toEqual(whole.ids);
+    expect(small.runs[0]?.references).toMatchObject({
+      history_id: '124',
+      partial: { record_id: '125', after_message_id: 'm125a' },
+    });
+    expect([whole.requests, small.requests]).toEqual([3, 9]);
   });
 
   for (const change of ['missing', 'changed'] as const)

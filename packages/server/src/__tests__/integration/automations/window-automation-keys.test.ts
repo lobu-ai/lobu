@@ -61,7 +61,6 @@ describe("Automation window vocabulary", () => {
 		await createAutomationResultRun({
 			automationId: automationId,
 			organizationId: org.id,
-			granularity: "day",
 			windowStart,
 			windowEnd: "2026-07-22T00:00:00.000Z",
 			entityIds: [entity.id],

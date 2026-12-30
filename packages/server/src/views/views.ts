@@ -141,6 +141,11 @@ export interface StoredView {
   updated_at: string;
 }
 
+type ProjectedView = Omit<
+  StoredView,
+  'compiled_code' | 'source_code' | 'source_files' | 'dependencies' | 'source_complete' | 'compile_config_hash'
+> & { compiled_bytes: number; source_bytes: number };
+
 export interface SetViewInput {
   key: string;
   name: string;
@@ -219,17 +224,32 @@ export async function getView(
   return rows.length > 0 ? mapViewRow(rows[0]) : null;
 }
 
-export async function listViews(organizationId: string): Promise<StoredView[]> {
+/**
+ * The workspace's views as {@link projectView} shows them. Bodies stay in the
+ * database: a view holds megabytes and the list returns only their sizes. The
+ * one bundle that is read belongs to an older server compiler, because its
+ * digest decides whether the view is a stale build.
+ */
+export async function listViews(organizationId: string): Promise<ProjectedView[]> {
   const sql = getDb();
-  const rows = await sql<ViewRow>`
-    SELECT key, name, description, source_code, compiled_code, content_hash,
-      source_files, dependencies, source_complete, compile_config_hash,
+  const rows = await sql<ViewRow & { source_bytes: number; compiled_bytes: number }>`
+    SELECT key, name, description, '' AS source_code,
+      CASE WHEN source_files IS NOT NULL
+        AND NOT starts_with(compile_config_hash, ${`${viewCompileFingerprint()}:`})
+        THEN compiled_code END AS compiled_code,
+      CASE WHEN source_files IS NOT NULL THEN '{}'::jsonb END AS source_files,
+      octet_length(source_code) AS source_bytes, octet_length(compiled_code) AS compiled_bytes,
+      content_hash, compile_config_hash,
       attach, params, actions, resources, last_writer, updated_at
     FROM views
     WHERE organization_id = ${organizationId}
     ORDER BY key ASC
   `;
-  return rows.map(mapViewRow);
+  return rows.map((row) => ({
+    ...projectView(mapViewRow(row)),
+    source_bytes: Number(row.source_bytes),
+    compiled_bytes: Number(row.compiled_bytes),
+  }));
 }
 
 /**
@@ -327,10 +347,7 @@ export async function removeView(
  * hash invalidates the client cache before the shell is fetched; after a
  * rebuild, the stored content hash identifies the resulting bytes.
  */
-export function projectView(view: StoredView): Omit<
-  StoredView,
-  'compiled_code' | 'source_code' | 'source_files' | 'dependencies' | 'source_complete' | 'compile_config_hash'
-> & { compiled_bytes: number; source_bytes: number } {
+export function projectView(view: StoredView): ProjectedView {
   const {
     compiled_code,
     source_code,

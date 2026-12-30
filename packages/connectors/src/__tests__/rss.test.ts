@@ -89,6 +89,66 @@ test('all feeds healthy → no failure keys in metadata', async () => {
   expect(result.metadata?.fetch_errors).toBeUndefined();
 });
 
+test('a listing longer than the dedupe list emits each item once', async () => {
+  const item = (id: number) =>
+    `<item><title>T${id}</title><guid>g-${id}</guid><description>D${id}</description></item>`;
+  let listed = Array.from({ length: 300 }, (_, i) => i);
+  let down = '';
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const host = new URL(String(input)).hostname;
+    if (host === down) return new Response('boom', { status: 503 });
+    const ids = host === 'a.example.com' ? listed : listed.map((id) => id + 1000);
+    return new Response(`<rss version="2.0"><channel>${ids.map(item).join('')}</channel></rss>`);
+  }) as typeof fetch;
+  const ctx = (checkpoint: unknown) => ({
+    feedKey: 'articles',
+    config: {
+      feed_urls: ['https://a.example.com/feed.xml', 'https://b.example.com/feed.xml'],
+      max_items_per_feed: 1000,
+    },
+    checkpoint,
+    // biome-ignore lint/suspicious/noExplicitAny: minimal SyncContext for unit test
+  }) as any;
+  const emitted: number[] = [];
+  let checkpoint: unknown = null;
+  const sync = async () => {
+    const run = await runSync(new RSSConnector(), ctx(checkpoint));
+    checkpoint = run.checkpoint;
+    emitted.push(run.events.length);
+  };
+  await sync();
+  await sync();
+  listed = [300, ...listed.slice(0, -1)];
+  await sync();
+  // A feed that fails once is not collected again when it comes back.
+  down = 'b.example.com';
+  await sync();
+  down = '';
+  await sync();
+  expect(emitted).toEqual([600, 0, 2, 0, 0]);
+  // Ids no longer listed still age out.
+  listed = Array.from({ length: 10 }, (_, i) => 500 + i);
+  await sync();
+  expect((checkpoint as { last_item_ids: string[] }).last_item_ids).toHaveLength(500);
+});
+
+test('escaped HTML is stored as text, and a literal comparison survives', async () => {
+  const rss = `<rss version="2.0"><channel><item><title>1 &lt; 2 and 3 &gt; 2</title><guid>e</guid>
+<description>&lt;p&gt;Hi &amp;amp; &lt;a href="https://example.com"&gt;welcome&lt;/a&gt;: 1 &amp;lt; 2&lt;/p&gt;</description></item></channel></rss>`;
+  const atom = `<feed xmlns="http://www.w3.org/2005/Atom"><entry><title type="html">Big &lt;b&gt;news&lt;/b&gt;</title><id>a</id>
+<content type="html">&lt;p&gt;Hello&lt;/p&gt;</content></entry><entry><title>T</title><id>b</id><content type="text">1 &lt; 2 and 3 &gt; 2</content></entry></feed>`;
+  const read = async (xml: string) => {
+    globalThis.fetch = (async () => new Response(xml)) as unknown as typeof fetch;
+    const { events } = await runSync(new RSSConnector(), ctxFor(['https://ok.example.com/feed.xml']));
+    return events.map((event) => [event.title, event.payload_text]);
+  };
+  expect(await read(rss)).toEqual([['1 < 2 and 3 > 2', 'Hi & welcome : 1 < 2']]);
+  expect(await read(atom)).toEqual([
+    ['Big news', 'Hello'],
+    ['T', '1 < 2 and 3 > 2'],
+  ]);
+});
+
 // Ranking feeds (GitHub Trending mirrors, charts) re-list the same items every
 // edition, often without <guid> or item dates. Sync dedupes them away, so the
 // only way to see what the feed lists NOW is a source read.

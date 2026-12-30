@@ -78,32 +78,6 @@ function encodeThreadHandle(
   );
 }
 
-interface DecodedHandle {
-  kind: ConversationKind;
-  platform: string;
-  id: string;
-}
-
-/** Decode an opaque handle into its coordinates. Returns null if malformed. */
-function decodeHandle(handle: string): DecodedHandle | null {
-  if (!handle.startsWith(CHANNEL_PREFIX)) return null;
-  try {
-    const decoded = Buffer.from(
-      handle.slice(CHANNEL_PREFIX.length),
-      "base64url"
-    ).toString("utf8");
-    const idx = decoded.indexOf(":");
-    if (idx <= 0) return null;
-    return {
-      kind: "channel",
-      platform: decoded.slice(0, idx),
-      id: decoded.slice(idx + 1),
-    };
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Every channel this agent may read+post to, in binding-creation order.
  * Resolution (incl. the hosted-preview cross-org case) lives in the shared
@@ -144,7 +118,7 @@ export async function resolveAuthorizedTarget(
   handle: string,
   sql: DbClient = getDb()
 ): Promise<AddressableTarget | null> {
-  if (!decodeHandle(handle)) return null;
+  if (!handle.startsWith(CHANNEL_PREFIX)) return null;
   const targets = await resolveAddressableTargets(agentId, organizationId, sql);
   return targets.find((t) => t.handle === handle) ?? null;
 }

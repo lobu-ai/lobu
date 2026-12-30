@@ -14,7 +14,7 @@ import {
 	updateAuthProfile,
 } from "../../utils/auth-profiles";
 import { resolveExecutionAuth } from "../../utils/execution-context";
-import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
+import { cleanupTestDatabase, getTestDb, waitForLockWait } from "../setup/test-db";
 import { createTestConnection } from "../setup/test-fixtures";
 import { TestWorkspace } from "../setup/test-mcp-client";
 
@@ -62,23 +62,6 @@ async function rawAuthData(profileId: number): Promise<Record<string, unknown>> 
     SELECT auth_data FROM auth_profiles WHERE id = ${profileId}
   `;
 	return (rows[0] as { auth_data: Record<string, unknown> }).auth_data ?? {};
-}
-
-async function waitForBlockedSecretWrite(): Promise<void> {
-	const sql = getTestDb();
-	for (let attempt = 0; attempt < 40; attempt++) {
-		const rows = await sql`
-      SELECT 1
-      FROM pg_stat_activity
-      WHERE datname = current_database()
-        AND wait_event_type = 'Lock'
-        AND query ILIKE '%INSERT INTO agent_secrets%'
-      LIMIT 1
-    `;
-		if (rows.length > 0) return;
-		await new Promise((resolve) => setTimeout(resolve, 25));
-	}
-	throw new Error("Legacy convergence did not reach the blocked secret write");
 }
 
 /** Resolve credentials the way BOTH execution paths do. */
@@ -359,7 +342,7 @@ describe("auth_profiles credential storage", () => {
       `;
 
 			migration = migrateLegacyPlaintextAuthData();
-			await waitForBlockedSecretWrite();
+			await waitForLockWait("%INSERT INTO agent_secrets%");
 			await persistAuthCredentials({
 				organizationId: orgId,
 				authProfileId: targetId,

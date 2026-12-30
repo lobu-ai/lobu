@@ -53,23 +53,25 @@ RAW_FILE="$(mktemp /tmp/lobu-ui-review-agent-"${REVIEWER_CLI_SELECTED}".XXXXXX)"
 DIAGNOSTIC_FILE="${RAW_FILE}.stderr"
 trap 'rm -f "$FULL_PROMPT_FILE" "$RAW_FILE" "$DIAGNOSTIC_FILE"' EXIT
 
+# The prompt goes in on stdin: Linux caps one argument at 128 KiB, and this one
+# embeds every patch in the range.
 set +e
 case "$REVIEWER_CLI_SELECTED" in
   claude)
-    claude -p "$(cat "$FULL_PROMPT_FILE")" \
+    claude -p \
       --model "$CLAUDE_REVIEW_MODEL" \
       --effort "$CLAUDE_REVIEW_EFFORT" \
       --json-schema "$(cat "$SCHEMA_FILE")" \
       --output-format text \
       --no-session-persistence \
       --tools Read,Grep,LS \
-      --permission-mode bypassPermissions < /dev/null > "$RAW_FILE" 2> "$DIAGNOSTIC_FILE"
+      --permission-mode bypassPermissions < "$FULL_PROMPT_FILE" > "$RAW_FILE" 2> "$DIAGNOSTIC_FILE"
     ;;
   codex)
     codex_args=(codex exec --sandbox read-only --output-schema "$SCHEMA_FILE" --output-last-message "$RAW_FILE" --ephemeral)
     [ -n "$CODEX_REVIEW_MODEL" ] && codex_args+=(--model "$CODEX_REVIEW_MODEL")
     [ -n "$CODEX_REVIEW_EFFORT" ] && codex_args+=(-c "model_reasoning_effort=\"$CODEX_REVIEW_EFFORT\"")
-    "${codex_args[@]}" "$(cat "$FULL_PROMPT_FILE")" < /dev/null > /dev/null 2> "$DIAGNOSTIC_FILE"
+    "${codex_args[@]}" - < "$FULL_PROMPT_FILE" > /dev/null 2> "$DIAGNOSTIC_FILE"
     ;;
 esac
 REVIEWER_EXIT=$?

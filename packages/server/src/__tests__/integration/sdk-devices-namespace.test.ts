@@ -1,11 +1,9 @@
 /**
  * `client.devices.list()` through the REAL ClientSDK against real Postgres.
  *
- * The unit sibling (sandbox/namespaces/__tests__/devices-namespace.test.ts)
- * mocks the query to pin delegation and the no-principal guard. This one wires
- * the actual surface: buildClientSDK → the namespace → queryDeviceWorkers →
- * Postgres, because a namespace that is never constructed by the real builder
- * is a feature that does not exist.
+ * Wires the actual surface: buildClientSDK → the namespace →
+ * queryDeviceWorkers → Postgres, because a namespace that is never constructed
+ * by the real builder is a feature that does not exist.
  *
  * The property under test is owner scoping. `device_workers` is keyed
  * `(user_id, worker_id)` with a nullable `organization_id` that records where a
@@ -94,12 +92,6 @@ describe('client.devices.list() is owner-scoped', () => {
       label: "Alice's unattached laptop",
       organizationId: null,
     });
-  });
-
-  it('exposes a devices namespace on the real SDK object', () => {
-    // Guards the wiring itself: buildClientSDK must actually construct it.
-    const sdk = sdkFor(aliceId);
-    expect(typeof sdk.devices?.list).toBe('function');
   });
 
   it("returns only the caller's devices, never a colleague's", async () => {

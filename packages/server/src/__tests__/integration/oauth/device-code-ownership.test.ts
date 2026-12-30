@@ -1,9 +1,7 @@
-import { Hono } from 'hono';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { oauthRoutes } from '../../../auth/oauth/routes';
 import { hashToken } from '../../../auth/oauth/utils';
-import type { Env } from '../../../index';
 import { initWorkspaceProvider } from '../../../workspace';
+import { buildApp, call } from '../../setup/oauth-app';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   createTestDeviceCode,
@@ -12,42 +10,7 @@ import {
   createTestUser,
 } from '../../setup/test-fixtures';
 
-const ORIGIN = 'http://localhost';
 const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
-const TEST_ENV = {
-  ENVIRONMENT: 'test',
-  DATABASE_URL: process.env.DATABASE_URL,
-  JWT_SECRET: 'test-jwt-secret-for-testing-only',
-  BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
-  RATE_LIMIT_ENABLED: 'false',
-} as unknown as Env;
-
-function buildApp(): Hono<{ Bindings: Env }> {
-  const app = new Hono<{ Bindings: Env }>();
-  app.route('/', oauthRoutes);
-  return app;
-}
-
-function call(
-  app: Hono<{ Bindings: Env }>,
-  method: string,
-  path: string,
-  options?: { body?: unknown; cookie?: string }
-): Promise<Response> {
-  return app.fetch(
-    new Request(`${ORIGIN}${path}`, {
-      method,
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: ORIGIN,
-        ...(options?.cookie ? { Cookie: options.cookie } : {}),
-      },
-      ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-    }),
-    TEST_ENV
-  );
-}
-
 async function createPendingCode() {
   const client = await createTestOAuthClient({
     grant_types: [DEVICE_GRANT, 'refresh_token'],

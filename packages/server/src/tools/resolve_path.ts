@@ -638,6 +638,7 @@ async function _resolvePath(
         JOIN entity_types et ON et.id = e.entity_type_id
         WHERE e.organization_id = ${workspace.id}
           AND e.parent_id = ${resolvedEntity.id}
+          AND e.deleted_at IS NULL
         ORDER BY e.name ASC
       `,
       sql`
@@ -646,6 +647,7 @@ async function _resolvePath(
         JOIN entity_types et ON et.id = e.entity_type_id
         WHERE e.organization_id = ${workspace.id}
           AND et.slug = ${resolvedEntity.entity_type}
+          AND e.deleted_at IS NULL
           AND (
             (${resolvedEntity.parent_id}::bigint IS NULL AND e.parent_id IS NULL)
             OR e.parent_id = ${resolvedEntity.parent_id}

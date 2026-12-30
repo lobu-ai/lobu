@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { DbClient } from "../../../db/client";
 import { claimPendingAutomationRun } from "../../../runs/queue-service";
+import { classifyRunOutcome } from "../../../runs/run-outcome";
 import { ApiResponseRenderer } from "../../../gateway/api/response-renderer";
 import { materializeDueAutomationRuns } from "../../../automations/automation";
 import { resolveAutomationRunsByMessageIds } from "../../../automations/run-completion";
@@ -290,8 +291,10 @@ describe("a terminally failed Automation run advances next_run_at", () => {
     await resolveAutomationRunsByMessageIds(["msg-finalize-miss"], { ok: true });
 
     const sql = getTestDb();
-    const [run] = await sql`SELECT status FROM runs WHERE id = ${runId}`;
+    const [run] = await sql`SELECT status, error_message FROM runs WHERE id = ${runId}`;
     expect(run.status).toBe("failed");
+    // Ties the outcome classifier to the message this path really writes.
+    expect(classifyRunOutcome({ status: "failed", errorMessage: run.error_message })).toBe("agent_error");
 
     const after = await cursorOf(automationId);
     expect(after.getTime()).toBeGreaterThan(staleCursor.getTime());
@@ -497,23 +500,4 @@ describe("a terminally failed Automation run advances next_run_at", () => {
       expect(queries).toBe(failAtQuery);
     });
   }
-});
-
-describe("finalize-miss diagnostics", () => {
-  it("reports missing completion without suggesting obsolete MCP grants", async () => {
-    const { sql, runId } = await createDueAutomationWithDispatchedRun({
-      slug: "finalize-miss-no-approval",
-      messageId: "msg-no-approval",
-      nudgeCount: 99,
-    });
-
-    await resolveAutomationRunsByMessageIds(["msg-no-approval"], { ok: true });
-
-    const [run] =
-      await sql`SELECT status, error_message FROM runs WHERE id = ${runId}`;
-    expect(run.status).toBe("failed");
-    expect(run.error_message).toMatch(/finished without calling/);
-    expect(run.error_message).toMatch(/query_sdk \/ run_sdk/);
-    expect(run.error_message).not.toMatch(/grant|approval/);
-  });
 });

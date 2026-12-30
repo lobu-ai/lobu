@@ -1919,8 +1919,8 @@ function isHomeFeedRowNoise(
  * `post_identity`. The scrape-only componentkey never becomes an event origin,
  * and a post without either durable identity is not emitted. Native comments
  * carry their own durable id and point at the stable parent-post origin.
- * Home-feed posts expose no reliable timestamp, so the caller stamps
- * occurred_at with the sync time.
+ * occurred_at is the creation time a post or comment id carries. A groupPost id
+ * carries none, so it falls back to the caller's sync time.
  */
 export function buildHomeFeedEvents(
   rows: HomeFeedRow[],
@@ -1995,6 +1995,9 @@ export function buildHomeFeedEvents(
         normalizeLinkedInPostUrl(
           `urn:li:${nativeIdentity.parentNamespace}:${nativeIdentity.parentId}`
         );
+      const createdAt =
+        linkedInPostedAt(`urn:li:activity:${nativeIdentity.commentId}`) ??
+        linkedInPostedAt(`urn:li:${parentIdentityKey}`);
       const counts = parseHomeFeedEngagement(row);
       const commentMetadata: Record<string, unknown> = {
         ...context.metadata,
@@ -2031,7 +2034,7 @@ export function buildHomeFeedEvents(
         payload_text: body,
         attachments: normalizeHomeFeedMedia(row.comment_media),
         author_name: context.author,
-        occurred_at: occurredAt,
+        occurred_at: createdAt ? new Date(createdAt) : occurredAt,
         origin_type: "comment",
         ...(sourceUrl ? { source_url: sourceUrl } : {}),
         score: homeFeedEngagementScore(counts),
@@ -2045,6 +2048,7 @@ export function buildHomeFeedEvents(
     const originId = homeFeedPostOriginId(identityKey);
     if (seenOrigins.has(originId)) continue;
     seenOrigins.add(originId);
+    const createdAt = linkedInPostedAt(`urn:li:${identityKey}`);
     const counts = parseHomeFeedEngagement(row);
     // The identity key already proved a durable post id, so a canonical URL is
     // always derivable. Deriving it from the key is the normal path now that
@@ -2058,8 +2062,7 @@ export function buildHomeFeedEvents(
       payload_text: body,
       attachments: normalizeHomeFeedMedia(row.post_media),
       author_name: context.author,
-      // Feed posts expose no reliable timestamp; use the sync time.
-      occurred_at: occurredAt,
+      occurred_at: createdAt ? new Date(createdAt) : occurredAt,
       origin_type: "post",
       score: homeFeedEngagementScore(counts),
       // source_url is the durable post handle action callers (prepare_comment)
@@ -2258,8 +2261,7 @@ export function isLinkedInAuthWall(url: string | null | undefined): boolean {
   return (
     lower.includes("/login") ||
     lower.includes("/authwall") ||
-    lower.includes("/checkpoint") ||
-    lower.includes("uas/login")
+    lower.includes("/checkpoint")
   );
 }
 
@@ -2680,7 +2682,12 @@ export function filterPostsSinceCheckpoint(
     if (!post.id || !post.text || seenIds.has(post.id)) continue;
     seenIds.add(post.id);
 
-    if (checkpointPostId && post.id === checkpointPostId) break;
+    if (checkpointPostId && post.id === checkpointPostId) {
+      // A pinned post is listed above newer ones, so its position only marks
+      // the end of the new posts when the checkpoint has no timestamp.
+      if (checkpointTimestamp === null) break;
+      continue;
+    }
     if (
       checkpointTimestamp !== null &&
       post.publishedAt.getTime() <= checkpointTimestamp
@@ -2795,7 +2802,11 @@ export function parseCompanyUpdates(
 
     // Get timestamp
     const metadata = resolve(el["*metadata"] ?? el.metadata);
-    const publishedAt = metadata?.publishedAt ?? el.createdAt ?? Date.now();
+    const publishedAt =
+      metadata?.publishedAt ??
+      el.createdAt ??
+      linkedInPostedAt(`urn:li:activity:${id}`) ??
+      Date.now();
 
     posts.push({
       id,
@@ -4436,11 +4447,12 @@ export default class LinkedInConnector extends ConnectorRuntime<
         responseTimeoutMs: 8000,
       },
       parseResponse: parseCompanyUpdates,
-      checkAuth: (currentUrl) =>
-        !currentUrl.includes("/login") && !currentUrl.includes("/authwall"),
+      checkAuth: (currentUrl) => !isLinkedInAuthWall(currentUrl),
     });
 
-    const posts = filterPostsSinceCheckpoint(result.items, checkpoint);
+    const posts = filterPostsSinceCheckpoint(result.items, checkpoint).sort(
+      (a, b) => b.publishedAt.getTime() - a.publishedAt.getTime()
+    );
     const events: EventEnvelope[] = posts.map((post) => ({
       origin_id: `li_post_${post.id}`,
       payload_text: post.text,
@@ -4469,10 +4481,6 @@ export default class LinkedInConnector extends ConnectorRuntime<
         shares: post.shares,
       },
     }));
-    events.sort(
-      (a, b) =>
-        new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime()
-    );
 
     return {
       events,
@@ -4515,8 +4523,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
         responseTimeoutMs: 8000,
       },
       parseResponse: parseJobListings,
-      checkAuth: (currentUrl) =>
-        !currentUrl.includes("/login") && !currentUrl.includes("/authwall"),
+      checkAuth: (currentUrl) => !isLinkedInAuthWall(currentUrl),
     });
 
     const seenIds = new Set<string>();

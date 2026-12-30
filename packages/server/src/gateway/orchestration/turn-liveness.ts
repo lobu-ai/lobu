@@ -18,26 +18,22 @@
  * atomic and crash-safe (the marker survives a mid-emit crash and a later sweep
  * retries).
  *
- * ## Detection (two paths, one emit)
- *  - Fast path (instant): the owning pod observes `child.once("exit"/"error")`
- *    and calls {@link failTurnsForDeployment}. Covers the common case (bad
- *    provider key, OOM, `exit 1`).
+ * ## Detection
+ *  - A turn that cannot run at all is failed at dispatch by
+ *    {@link failTurnIfPending}.
  *  - Backstop (deadline): {@link sweepExpiredTurns} runs periodically on every
  *    replica and fails markers whose deadline has lapsed. Covers a hung worker
  *    (alive, never replies) and a worker-pod death (the marker outlives the pod
- *    and another replica sweeps it). The deadline is pushed forward by any
- *    worker-driven liveness signal, so a live-but-slow worker is never falsely
- *    failed while a silent one lapses. On the isolate `agent_turn` lane that
- *    signal is the run heartbeat ({@link extendHeartbeatedTurnMarker}, every
- *    `intervals.isolateTurnHeartbeatMs`), which extends to
- *    {@link reaperBackstopDeadlineMs}: there the run reaper
+ *    and another replica sweeps it). The run heartbeat pushes the deadline
+ *    forward ({@link extendHeartbeatedTurnMarker}, every
+ *    `intervals.isolateTurnHeartbeatMs`), so a live-but-slow worker is never
+ *    falsely failed while a silent one lapses. It extends to
+ *    {@link reaperBackstopDeadlineMs}: the run reaper
  *    (`sweepStaleAgentTurnRuns`) detects a dead worker first and decides
  *    between a re-run and WORKER_DIED, and this sweep is its backstop.
- *    Other lanes extend through {@link extendTurnDeadlines} on a status update,
- *    the SSE-ping ACK, or a delivery receipt.
  *
  *    A beat proves the process is ALIVE, not that the turn is PROGRESSING — it
- *    is an unconditional interval either way — so on its own it did NOT cover
+ *    is an unconditional interval — so on its own it did NOT cover
  *    the hung-but-heartbeating worker this backstop names: a turn wedged after
  *    a terminal provider error renewed its own deadline on every beat and hung
  *    the client indefinitely. The gap is closed by {@link markTurnProviderFailed},
@@ -45,9 +41,8 @@
  *    that turn terminally.
  *
  * ## Multi-replica
- * Arming/extending/discharging all happen on the worker's owning pod (worker
- * child, dispatch, and `handleWorkerResponse` are co-located there). The marker
- * + emit live in shared Postgres, so any replica can sweep, and the emitted
+ * The marker and the emit live in shared Postgres, so any replica can arm,
+ * extend, discharge or sweep, and the emitted
  * `thread_response{error}` is owner-gated in `routeToRenderer` to reach the pod
  * that holds the client's SSE.
  */
@@ -62,7 +57,6 @@ import { intervals } from "../../config/intervals.js";
 import { getDb, type DbClient } from "../../db/client.js";
 import type { IMessageQueue } from "../infrastructure/queue/index.js";
 import { TERMINAL_DELIVERY_SEND_OPTS } from "../infrastructure/queue/index.js";
-import { completeAgentRunInputs } from "./agent-run-input.js";
 import { closeAgentTurnShownError, lockAgentTurnForMarker } from "../../runs/agent-turn-inputs.js";
 
 const logger = createLogger("turn-liveness");
@@ -224,9 +218,8 @@ export async function resetTurnAdmissionDeadline(
 
 /**
  * Push the deadline forward for all in-flight turns of a deployment. Called on
- * any worker-driven liveness signal — primarily the worker's 20s status_update,
- * plus the 30s SSE-ping ACK and delivery receipts — so a live but slow worker
- * keeps its markers fresh while a silent one lapses.
+ * the run heartbeat, so a live but slow worker keeps its markers fresh while a
+ * silent one lapses.
  */
 export async function extendTurnDeadlines(
   deploymentName: string,
@@ -246,15 +239,15 @@ export async function extendTurnDeadlines(
         AND queue_name = ${TURN_TIMEOUT_QUEUE}
         AND action_input->>'deploymentName' = ${deploymentName}
         -- A turn whose provider call terminally failed no longer earns an
-        -- extension. Its worker is still heartbeating (the 20s status_update is
-        -- an unconditional setInterval, not a progress signal), so without this
+        -- extension. Its worker is still heartbeating (the heartbeat is an
+        -- unconditional interval, not a progress signal), so without this
         -- predicate the wedged turn renews its own deadline forever and the
         -- sweep -- the very backstop for "alive, never replies" -- can never
         -- fire. See markTurnProviderFailed.
         AND NOT COALESCE((action_input->>'providerFailed')::boolean, false)
     `;
   } catch (err) {
-    // Non-throwing by design (a heartbeat ACK must never fail the worker),
+    // Non-throwing by design (a heartbeat must never fail the worker),
     // but loud: if extends keep failing, the markers' deadlines lapse and the
     // sweep emits a terminal error for a turn whose worker is still alive.
     // Log everything needed to tie a later spurious "worker stopped
@@ -279,9 +272,9 @@ export async function extendTurnDeadlines(
  * **Why this exists.** `pi-ai` collapses a provider failure before the worker
  * runtime sees a status, and in the wedged case the turn never terminalizes at
  * all: exactly one upstream request, a 429, and then the session sits emitting
- * its 20s `status_update` forever. That status_update is an unconditional
- * `setInterval` in `session-runner.ts` — it means "the process is alive", NOT
- * "the turn is progressing" — but `extendTurnDeadlines` treated it as liveness,
+ * its heartbeat forever. That heartbeat is an unconditional interval — it means
+ * "the process is alive", NOT "the turn is progressing" — but
+ * `extendTurnDeadlines` treated it as liveness,
  * so the turn pushed its own 60s deadline out indefinitely and the client hung
  * with no terminal event. Reproduced in prod: 240s and 12 heartbeats after a
  * single 429, still no answer.
@@ -416,206 +409,6 @@ export async function readTurnProviderFailure(
 }
 
 /**
- * Is the SPECIFIC turn `(deploymentName, messageId)` still in-flight?
- *
- * The `internal:turn_timeout` marker (a pending `public.runs` row, armed at
- * dispatch keyed on `deploymentName:messageId`) is the authoritative cross-pod
- * record that a turn is live: every terminalization path deletes it
- * transactionally (first-writer-wins), and any worker-driven liveness signal
- * (primarily the worker's 20s status_update) pushes its `run_at` deadline
- * forward while the turn legitimately runs long — so any replica reads the true
- * state from shared `public.runs`.
- *
- * This is the liveness gate for worker-token refresh. The marker and the per-run
- * token are minted in the same dispatch (MessageConsumer.handleMessage) with the
- * same `messageId`, so a token refreshes only while ITS OWN turn is live — not
- * merely any turn on the deployment. Once the turn terminalizes the marker is
- * gone and refresh is denied: that deletion IS the revocation path, bounding the
- * leak window to how long the turn actually runs rather than an unbounded refresh
- * chain. It is deliberately NOT gated on the dispatching `runs.id` the token was
- * minted for — that `messages`-queue run completes the moment `handleMessage`
- * enqueues, long before the turn finishes.
- *
- * The `run_at > now()` predicate (not a bare `status = 'pending'`) excludes a
- * marker whose deadline has lapsed but which the periodic sweep hasn't deleted
- * yet — otherwise a hung/dead worker's turn would keep authorizing refreshes in
- * that gap, widening the leak past the deadline the heartbeat was meant to hold.
- */
-export async function hasLiveTurnForMessage(
-  deploymentName: string,
-  messageId: string
-): Promise<boolean> {
-  const sql = getDb();
-  // status + run_type + queue_name match the partial predicate / leading column
-  // of `runs_lobu_claim_idx`, so this is an index probe, not a scan of the
-  // 30-day `runs` retention. `run_at > now()` excludes lapsed-but-unswept
-  // markers (see the deadline-predicate note above).
-  const rows = await sql<{ ok: number }>`
-    SELECT 1 AS ok FROM public.runs
-    WHERE status = 'pending'
-      AND run_type = 'internal'
-      AND queue_name = ${TURN_TIMEOUT_QUEUE}
-      AND action_input->>'deploymentName' = ${deploymentName}
-      AND action_input->>'messageId' = ${messageId}
-      AND run_at > now()
-    LIMIT 1
-  `;
-  return rows.length > 0;
-}
-
-/**
- * True when ANY turn is still in flight on `deploymentName`.
- *
- * Deployment-scoped sibling of {@link hasLiveTurnForMessage}, for callers that
- * are about to tear a worker down and must not interrupt a turn already
- * running on it — recycling a deployment for a stale credential must never
- * SIGTERM a live run and cost the user a reply.
- *
- * Postgres-backed rather than pod-local, so it is correct with N replicas: the
- * turn may have been started by a different pod than the one deciding to
- * recycle.
- *
- * Same index probe and same `run_at > now()` deadline predicate as
- * {@link hasLiveTurnForMessage} — a lapsed-but-unswept marker is a dead worker,
- * not a live turn, and must not block a recycle forever.
- *
- * "In flight" here means a turn the worker has actually RECEIVED, and the
- * delivery receipt — a COMPLETED `thread_message_*` job row for the marker's
- * messageId (ack-on-delivery; retained ~30 days, far beyond any turn) — is the
- * only evidence consulted. A marker is armed at dispatch, BEFORE delivery, so
- * an armed-but-still-queued turn has a live marker with no completed row: not
- * in flight (the recycle gate runs while holding one such claimed job, and two
- * queued turns would otherwise each read the other's marker as "a running
- * turn" and defer each other forever). The absence of pending/claimed rows
- * must NOT be read as delivery instead: an SSE reconnect replays the durable
- * input of a still-RUNNING turn onto the queue (`registerWorker`), and that
- * pending replay row would masquerade as "undelivered" and let a recycle
- * SIGTERM the active worker.
- */
-export async function hasLiveTurnForDeployment(
-  deploymentName: string
-): Promise<boolean> {
-  const sql = getDb();
-  const rows = await sql<{ ok: number }>`
-    SELECT 1 AS ok FROM public.runs m
-    WHERE m.status = 'pending'
-      AND m.run_type = 'internal'
-      AND m.queue_name = ${TURN_TIMEOUT_QUEUE}
-      AND m.action_input->>'deploymentName' = ${deploymentName}
-      AND m.run_at > now()
-      AND EXISTS (
-        SELECT 1 FROM public.runs q
-        WHERE q.status = 'completed'
-          AND q.run_type = 'chat_message'
-          AND q.queue_name = ${`thread_message_${deploymentName}`}
-          AND q.action_input->>'messageId' = m.action_input->>'messageId'
-      )
-    LIMIT 1
-  `;
-  return rows.length > 0;
-}
-
-/**
- * Is a sibling job that OUTRANKS `jobRunId` in claim order still pending on
- * the same queue?
- *
- * FIFO fence for the dispatch gate. `claimOne` orders claims by
- * (priority DESC, run_at ASC, id ASC), and a deferral retry pushes `run_at`
- * into the future — so after a recycle, the recycled head job re-enters the
- * queue BEHIND a younger sibling that kept its original `run_at`, and two
- * back-to-back user messages would reach the fresh worker in reversed order.
- * The fence re-derives claim rank from the columns that don't move: a sibling
- * at higher priority, or at the same priority with a smaller id (= enqueued
- * earlier), would have been claimed first were it not sitting out a retry
- * delay, so this job must defer to it. The top-ranked pending job never has
- * such a sibling, so the lane always makes progress.
- *
- * `expires_at` mirrors `claimOne`'s eligibility exactly: an expired row will
- * never be claimed again (cleanup retains it as failed, allowing durable-input
- * replay while its turn marker is live), so it must not fence its
- * siblings forever.
- */
-export async function hasOlderQueuedTurn(jobRunId: number): Promise<boolean> {
-  const sql = getDb();
-  // `me` is a primary-key probe; `sib` matches the partial predicate and
-  // leading columns of `runs_lobu_claim_idx` (status='pending', run_type,
-  // queue_name), so this never scans the 30-day runs retention.
-  const rows = await sql<{ ok: number }>`
-    SELECT 1 AS ok FROM public.runs me
-    JOIN public.runs sib ON sib.queue_name = me.queue_name
-    WHERE me.id = ${jobRunId}
-      AND sib.run_type = 'chat_message'
-      AND sib.status = 'pending'
-      AND (sib.expires_at IS NULL OR sib.expires_at > now())
-      AND (
-        sib.priority > me.priority
-        OR (sib.priority = me.priority AND sib.id < me.id)
-      )
-    LIMIT 1
-  `;
-  return rows.length > 0;
-}
-
-/**
- * Fast path: fail every in-flight turn of a deployment whose worker has just
- * died unexpectedly. Atomic per the `DELETE … RETURNING` election — only this
- * caller gets the rows, and the terminal error is enqueued in the same
- * transaction.
- *
- * @returns the number of turns failed (0 if the worker already replied / was a
- *          deliberate stop with nothing in flight).
- */
-export async function failTurnsForDeployment(
-  deploymentName: string,
-  code: AgentErrorCode
-): Promise<number> {
-  try {
-    const sql = getDb();
-    const markers = await sql<{ id: number; action_input: unknown }>`
-      SELECT id, action_input FROM public.runs
-      WHERE status = 'pending'
-        AND run_type = 'internal'
-        AND queue_name = ${TURN_TIMEOUT_QUEUE}
-        AND action_input->>'deploymentName' = ${deploymentName}
-    `;
-    let failed = 0;
-    for (const marker of markers) {
-      // A marker flagged by the proxy knows WHICH provider failure ended
-      // this turn, so relay that instead of the generic worker verdict —
-      // "quota exhausted on qwen" is actionable, "worker unresponsive" sends
-      // the operator looking at the wrong subsystem. Falls back to `code`
-      // for a genuinely silent/dead worker, and for any unrecognised value
-      // (the column is data, never a code path).
-      const fired = await fireTurnMarker(
-        marker.action_input,
-        (tx) => tx<{ action_input: unknown }>`
-          DELETE FROM public.runs
-          WHERE id = ${marker.id} AND status = 'pending' AND queue_name = ${TURN_TIMEOUT_QUEUE}
-          RETURNING action_input
-        `,
-        (input) => providerFailureCode(input) ?? code,
-        "fast path"
-      );
-      if (fired) failed += 1;
-    }
-    if (failed > 0) {
-      await notifyThreadResponse();
-      logger.info(
-        { deploymentName, failed },
-        "Worker died unexpectedly — emitted terminal error for in-flight turn(s)"
-      );
-    }
-    return failed;
-  } catch (err) {
-    logger.error(
-      { deploymentName, err: String(err) },
-      "Failed to fail turns for dead deployment"
-    );
-    return 0;
-  }
-}
-
-/**
  * Fire ONE turn-liveness marker: win its delete, show the user the terminal
  * error, and, for an isolate-lane turn, close the agent_turn run in the same
  * transaction. Once the user has been shown an error the turn is terminal and
@@ -679,8 +472,9 @@ export async function sweepExpiredTurns(
     `;
     let failed = 0;
     for (const marker of markers) {
-      // Same relay as the fast path: a marker the proxy flagged carries the
-      // classified provider failure, which is what actually ended this turn.
+      // A marker the proxy flagged carries the classified provider failure,
+      // which is what actually ended this turn, so relay that instead of the
+      // generic worker verdict.
       // The delete re-checks the deadline: a heartbeat may have extended it.
       const fired = await fireTurnMarker(
         marker.action_input,
@@ -798,30 +592,22 @@ async function enqueueTerminalError(
     },
     routing.organizationId ?? null
   );
-  await completeAgentRunInputs(
-    tx,
-    routing.organizationId ?? null,
-    routing.deploymentName,
-    [routing.messageId]
-  );
 }
 
 /**
- * Election-gated terminal error for a SINGLE turn, used by pre-spawn deployment
- * failures (`trackFailedDeployment`). Atomically deletes the marker for
+ * Election-gated terminal error for a SINGLE turn, used when dispatch finds
+ * the turn cannot run at all. Atomically deletes the marker for
  * (deploymentName, messageId) and — only if it won the delete (the turn wasn't
  * already answered by a worker that raced) — emits the terminal error in the
  * same transaction. Returns whether it emitted.
  *
- * This is the first-writer-wins guarantee for the startup-failure path: if a
- * still-attached worker already produced a terminal reply (which discharged the
+ * If something else already terminalized the turn (which discharged the
  * marker), this no-ops instead of double-signalling the client.
  *
  * `false` means exactly "election lost — the turn was already terminalized".
- * Infrastructure failures THROW instead of returning false: the dispatch gate
- * completes a held job on the strength of this call, and a swallowed DB error
- * here would let it drop a turn that never got its terminal event. Callers for
- * whom this is best-effort (trackFailedDeployment) catch at their call site.
+ * Infrastructure failures THROW instead of returning false: dispatch completes
+ * the message job on the strength of this call, and a swallowed DB error here
+ * would let it drop a turn that never got its terminal event.
  */
 export async function failTurnIfPending(
   deploymentName: string,
@@ -854,25 +640,21 @@ export async function failTurnIfPending(
 
 /**
  * Retire the turn-liveness markers for `messageIds` inside the caller's
- * transaction, and complete their durable inputs.
+ * transaction.
  *
- * For the isolate lane's TERMINAL delivery only. The marker doubles as the
- * turn's liveness signal for worker token refresh (`hasLiveTurnForMessage`
- * gates `/worker/token/refresh` on it), so it must NOT be retired while a
- * guest is still streaming — doing that denies the refresh mid-turn and the
- * client's reply arrives empty. Both callers of `insertAgentTurnResponse`
- * transition the run to a terminal status in the SAME transaction first, so by
- * the time this runs there is no guest left to refresh.
+ * For TERMINAL delivery only: retiring it while a guest is still streaming
+ * would leave that turn with no backstop. Both callers of
+ * `insertAgentTurnResponse` transition the run to a terminal status in the SAME
+ * transaction first.
  *
- * Unlike `commitTerminalReply` this does not gate delivery on winning the
- * race: the caller already committed its reply in this transaction, so zero
- * deleted just means a sweep or cancel terminalized the turn first.
+ * This does not gate delivery on winning the race: the caller already committed
+ * its reply in this transaction, so zero deleted just means a sweep or cancel
+ * terminalized the turn first.
  */
 export async function dischargeTurnMarkers(
   tx: DbClient,
   deploymentName: string,
-  messageIds: readonly string[],
-  organizationId: string | null
+  messageIds: readonly string[]
 ): Promise<number> {
   let deleted = 0;
   for (const messageId of messageIds) {
@@ -885,43 +667,7 @@ export async function dischargeTurnMarkers(
     `;
     deleted += rows.length;
   }
-  await completeAgentRunInputs(tx, organizationId, deploymentName, [
-    ...messageIds,
-  ]);
   return deleted;
-}
-
-export async function commitTerminalReply(
-  deploymentName: string,
-  messageIds: string[],
-  replyPayload: unknown,
-  organizationId: string | null
-): Promise<boolean> {
-  const sql = getDb();
-  const emitted = await sql.begin(async (tx: DbClient) => {
-    let deleted = 0;
-    for (const messageId of messageIds) {
-      const rows = await tx<{ id: string }>`
-        DELETE FROM public.runs
-        WHERE idempotency_key = ${turnMarkerKey(deploymentName, messageId)}
-          AND status = 'pending'
-          AND queue_name = ${TURN_TIMEOUT_QUEUE}
-        RETURNING id
-      `;
-      deleted += rows.length;
-    }
-    if (deleted === 0) return false; // already terminalized — drop the late reply
-    await completeAgentRunInputs(
-      tx,
-      organizationId,
-      deploymentName,
-      messageIds
-    );
-    await insertThreadResponseRow(tx, replyPayload, organizationId);
-    return true;
-  });
-  if (emitted) await notifyThreadResponse();
-  return emitted;
 }
 
 /** Wake thread_response consumers immediately after committing an emit. */

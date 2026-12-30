@@ -34,16 +34,10 @@ async function restoreFirstRelease(tx: DbClient) {
 describe('physical merge schema retirement', () => {
   beforeEach(cleanupTestDatabase);
 
-  it('has no physical redirect storage or executor while retaining provenance and audit constraints', async () => {
+  it('retains the provenance and audit constraints', async () => {
     const sql = getTestDb();
     const [schema] = await sql`
       SELECT
-        EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'entities'::regclass AND attname = 'merged_into' AND NOT attisdropped) AS redirect_column,
-        to_regclass('idx_entities_merged_into') IS NOT NULL AS redirect_index,
-        to_regclass('idx_merge_rejected_members') IS NOT NULL AS rejected_merge_index,
-        to_regclass('entity_merge_operations_winner_created') IS NOT NULL AS winner_index,
-        to_regprocedure('lobu_resolution_members(jsonb)') IS NOT NULL AS merge_members_function,
-        EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'entities'::regclass AND conname IN ('entities_merged_into_fkey', 'entities_physical_merge_retired')) AS redirect_constraints,
         EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'entity_identities'::regclass AND attname = 'merged_from_entity_id' AND NOT attisdropped) AS provenance_column,
         to_regclass('idx_entity_identities_merged_from') IS NOT NULL AS provenance_index,
         to_regclass('entity_merge_operations_pkey') IS NOT NULL AS audit_primary_key,
@@ -51,13 +45,9 @@ describe('physical merge schema retirement', () => {
         to_regclass('entity_merge_operations_source_run') IS NOT NULL AS audit_source_fk_index
     `;
     expect(schema).toEqual({
-      redirect_column: false, redirect_index: false, rejected_merge_index: false,
-      winner_index: false, merge_members_function: false, redirect_constraints: false,
       provenance_column: true, provenance_index: true, audit_primary_key: true,
       audit_uniqueness: true, audit_source_fk_index: true,
     });
-    const [guard] = await sql`SELECT prosrc FROM pg_proc WHERE oid = 'lobu_guard_identity_members()'::regprocedure`;
-    expect(guard.prosrc).not.toContain('merged_into');
   });
 
   it.each(['entities', 'runs', 'automations', 'entity_types'])('keeps the upgrade preflight compatible with a pre-column %s table', async table => {
@@ -206,23 +196,4 @@ describe('physical merge schema retirement', () => {
       expect(guard.prosrc).toContain('merged_into');
     });
   });
-
-  it('drops the redirect column over 18,001 synthetic rows without a table rewrite', async () => {
-    const org = await createTestOrganization();
-    const seed = await createTestEntity({ name: 'Scale seed', entity_type: 'synthetic-record', organization_id: org.id });
-    await rollbackFixture(async tx => {
-      await restoreFirstRelease(tx);
-      await tx`INSERT INTO entities (organization_id, entity_type_id, created_by, name, slug)
-        SELECT organization_id, entity_type_id, created_by, 'Scale record ' || n, 'scale-record-' || n
-        FROM entities CROSS JOIN generate_series(1, 18000) n WHERE id = ${seed.id}`;
-      const [before] = await tx`SELECT pg_relation_filenode('entities') AS file, count(*)::int AS rows FROM entities`;
-      const started = performance.now();
-      await tx.unsafe(up(columnRetirement));
-      const elapsed = performance.now() - started;
-      const [after] = await tx`SELECT pg_relation_filenode('entities') AS file, count(*)::int AS rows FROM entities`;
-      expect(after).toEqual(before);
-      expect(after.rows).toBe(18001);
-      process.stdout.write(`Redirect column removal: ${elapsed.toFixed(1)}ms over ${after.rows} synthetic rows; no table rewrite\n`);
-    });
-  }, 60_000);
 });

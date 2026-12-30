@@ -118,10 +118,6 @@ export function textResult(text: string): TextResult {
   return { content: [{ type: "text", text }] };
 }
 
-export function jsonResult(payload: Record<string, unknown>): TextResult {
-  return textResult(JSON.stringify(payload));
-}
-
 export function joinTextContent(
   content: Array<{ type: string; text?: string }> | undefined
 ): string {
@@ -203,37 +199,6 @@ export async function gatewayFetch<T>(
     };
   }
   return { data: (await response.json()) as T };
-}
-
-export async function postLinkButton(
-  gateway: GatewayParams,
-  args: {
-    url: string;
-    label: string;
-    linkType?: "settings" | "install" | "oauth";
-    body?: string;
-  }
-): Promise<void> {
-  const { error } = await gatewayFetch<{ id: string }>(
-    gateway,
-    "/internal/interactions/create",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        interactionType: "link_button",
-        url: args.url,
-        label: args.label,
-        linkType: args.linkType ?? "oauth",
-        body: args.body,
-      }),
-    },
-    "Failed to post link button"
-  );
-  if (error) {
-    throw new Error(
-      joinTextContent(error.content) || "Failed to post link button"
-    );
-  }
 }
 
 export function toToolResult(

@@ -19,15 +19,12 @@ import { generateAudio, generateImage } from "./generation";
  *
  * This module is the whole plugin minus the question of what a file is, which
  * is what makes it loadable in an isolate: nothing it imports reaches a Node
- * builtin. Both entry points compose it — the package root with the Node port
- * (`upload.ts`), the isolate lane with a port over its in-memory workspace —
- * so the tools, their schemas and every sentence the model reads are one
- * implementation rather than two.
+ * builtin.
  */
 export interface MediaPluginParams extends GatewayParams {
   workspaceDir: string;
   onFileUploaded: (data: Record<string, unknown>) => Promise<void> | void;
-  /** Where `upload_file` reads a file. Required: there is no default lane. */
+  /** Where `upload_file` reads a file. Required: there is no default. */
   filePort: MediaFilePort;
 }
 

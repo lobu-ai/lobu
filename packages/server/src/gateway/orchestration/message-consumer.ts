@@ -4,7 +4,6 @@ import {
 	ErrorCode,
 	extractTraceId,
 	generateTraceId,
-	generateWorkerToken,
 	getErrorMessage,
 	getTraceparent,
 	type MessagePayload,
@@ -25,7 +24,6 @@ import {
   TERMINAL_DELIVERY_SEND_OPTS,
 } from "../infrastructure/queue/index.js";
 import { armTurnTimeout, failTurnIfPending } from "./turn-liveness.js";
-import { recordAgentRunInput } from "./agent-run-input.js";
 import {
   type AgentTurnDeps,
   enqueueAgentTurn,
@@ -36,7 +34,6 @@ import {
   type DeploymentManager,
   generateDeploymentName,
 } from "./deployment-manager.js";
-import { buildWorkerTokenClaims } from "./worker-token-claims.js";
 import { getConfiguredPublicGatewayUrl } from "../../utils/public-origin.js";
 import { resolvePinnedSelection } from "../../lobu/stores/sandbox-store.js";
 import { threadIdFromApiConversationId } from "../services/api-conversation-id.js";
@@ -50,86 +47,20 @@ import { resolveAgentToolingDeclaration } from "../agent-tooling/resolver.js";
 
 const logger = createLogger("orchestrator");
 
-/**
- * Mint the per-run worker JWT the worker uses as its PRIMARY gateway auth
- * (`session-runner`: `runJobToken || WORKER_TOKEN`). Extracted as a pure,
- * exported function so the claim set is exercised by a regression test that
- * pins parity with the consumer requirements — the #1274 P0 (this mint
- * omitted `connectionId`, so every chat `ask_user` 500'd at
- * `assertRoutableInteraction`) shipped precisely because no test drove the
- * mint code. Any claim a downstream consumer reads off the verified worker
- * token (connectionId, source, platform, teamId, agentId, organizationId,
- * runId, …) MUST be set here; the test asserts that so the next omitted
- * claim fails red instead of in prod.
- */
-export function buildRunJobToken(args: {
-  userId: string;
-  conversationId: string;
-  deploymentName: string;
-  channelId: string;
-  teamId?: string;
-  agentId: string;
-  organizationId: string;
-  platform: string;
-  platformMetadata: Record<string, unknown>;
-  runId: number;
-  /**
-   * Per-turn binding for token refresh: the turn-timeout marker is armed with
-   * this SAME messageId, so the refresh gate requires a live marker for THIS
-   * turn (deploymentName:messageId), not merely any live turn on the deployment.
-   */
-  messageId: string;
-  /**
-   * Resolved runtime provider + sandbox for this conversation (from its
-   * pinned sandbox). Stamped into the token so the generic runtime route
-   * picks the provider + vault credential. Undefined → local just-bash.
-   */
-  runtimeProviderId?: string;
-  sandboxId?: string;
-  /** Resolved egress allowlist for a remote runtime sandbox (signed claim). */
-  allowedDomains?: string[];
-  /** Resolved egress denylist for a remote runtime sandbox (signed claim). */
-  deniedDomains?: string[];
-  /** Resolved nix package set for a remote runtime sandbox (signed claim). */
-  nixPackages?: string[];
-}): string {
-  return generateWorkerToken(
-    args.userId,
-    args.conversationId,
-    args.deploymentName,
-    {
-      // PRIMARY auth → shared routing claims (channelId, teamId, platform,
-      // agentId, organizationId, connectionId, source) are minted via
-      // `buildWorkerTokenClaims`, kept in lockstep with the deployment-token
-      // mint. connectionId in particular MUST be present or interaction posts
-      // hit `assertRoutableInteraction` and every ask_user 500s (#1274).
-      ...buildWorkerTokenClaims(args),
-      // Per-run-token-specific claims.
-      runId: args.runId,
-      messageId: args.messageId,
-    }
-  );
-}
-
 export class MessageConsumer {
   private queue: IMessageQueue;
   private deploymentManager: DeploymentManager;
-  private isRunning = false;
   private agentSettingsStore?: AgentSettingsStore;
   private agentTurnMcp?: AgentTurnDeps["mcp"];
   private agentTurnArtifacts?: AgentTurnDeps["artifacts"];
   private agentTurnInstructions?: AgentTurnDeps["instructions"];
-  private recordRunInput: typeof recordAgentRunInput;
   constructor(
     deploymentManager: DeploymentManager,
-    // Test seams: production uses the real Postgres-backed queue and durable
-    // input journal. Unit tests can capture either boundary without a database.
+    // Test seam: production uses the real Postgres-backed queue.
     queue: IMessageQueue = new RunsQueue(),
-    recordRunInput: typeof recordAgentRunInput = recordAgentRunInput,
   ) {
     this.deploymentManager = deploymentManager;
     this.queue = queue;
-    this.recordRunInput = recordRunInput;
   }
 
   /**
@@ -164,7 +95,6 @@ export class MessageConsumer {
   async start(): Promise<void> {
     try {
       await this.queue.start();
-      this.isRunning = true;
 
       // Create the messages queue if it doesn't exist
       await this.queue.createQueue("messages");
@@ -190,7 +120,6 @@ export class MessageConsumer {
   }
 
   async stop(): Promise<void> {
-    this.isRunning = false;
     await this.queue.stop();
   }
 
@@ -380,13 +309,6 @@ export class MessageConsumer {
         conversationId: effectiveConversationId,
       });
 
-      // Mint a per-run worker JWT bound to this exact `runs.id` and pass
-      // it to the worker via the message payload. The snapshot route uses
-      // it to enforce `tokenData.runId === body.runId`, so a worker
-      // bearing a same-(org, agent, conv) deployment-lifetime token
-      // cannot POST under a different run's slot. Codex round 2 finding
-      // A on PR #865. Every dispatch is bound to its claimed runs.id.
-
       // Resolve THIS CONVERSATION's pinned runtime provider from its sandbox.
       // The pin is frozen on the first turn and read thereafter, so an agent
       // repoint never moves an existing conversation's sandbox. Undefined →
@@ -402,46 +324,9 @@ export class MessageConsumer {
         conversationId: effectiveConversationId,
       });
 
-      // Stamp the pinned provider onto the payload body so the worker selects its
-      // bash backend per-turn (a warm deployment is reused across conversations
-      // pinned to different realms). The REMOTE runtime route still reads the
-      // provider from the signed runJobToken below, never this body field.
-      data.runtimeProviderId = runtimeSelection.runtimeProviderId;
-
-      // Stamp the resolved tooling fingerprint onto the payload so the
-      // dispatch chokepoint (the owner pod's job router) can compare it
-      // against the fingerprint the target deployment was built with, without
-      // re-resolving per delivery attempt. Resolution failures propagate: a
-      // DB error is not evidence that a worker is fresh, so the outer queue
-      // handler retries instead of delivering on unknown durable state.
-      data.toolingFingerprint = await this.foldConnectorTooling(data);
-
-      data.runJobToken = buildRunJobToken({
-        userId: data.userId,
-        conversationId: effectiveConversationId,
-        deploymentName,
-        channelId: data.channelId,
-        teamId: data.teamId,
-        agentId: data.agentId,
-        organizationId: data.organizationId,
-        platform: data.platform,
-        platformMetadata: data.platformMetadata,
-        runId: data.runId,
-        // Per-turn binding for token refresh: the turn-timeout marker is armed
-        // below with this SAME messageId, so the refresh gate can require a live
-        // marker for THIS turn (deploymentName:messageId) rather than any live
-        // turn on the deployment.
-        messageId: data.messageId,
-        runtimeProviderId: runtimeSelection.runtimeProviderId,
-        sandboxId: runtimeSelection.sandboxId,
-        // Egress allow/deny lists as signed claims (kept in lockstep with the
-        // deployment-token mint) — the runtime route reads them, never the body.
-        allowedDomains: data.networkConfig?.allowedDomains,
-        deniedDomains: data.networkConfig?.deniedDomains,
-        // Same rule for the package set: signed, so the remote runtime never
-        // takes a package list off the wire from the worker.
-        nixPackages: data.nixConfig?.packages,
-      });
+      // Resolution failures propagate: a DB error is not evidence that nothing
+      // contributes, so the outer queue handler retries instead.
+      await this.foldConnectorTooling(data);
 
       logger.info(
         `Conversation routing - effectiveConversationId: ${effectiveConversationId}, canonicalKey: ${canonicalConversationKey}, deploymentName: ${deploymentName}`
@@ -449,28 +334,25 @@ export class MessageConsumer {
 
       // Input-stage guardrails: short-circuit dispatch when an enabled
       // guardrail trips. We surface the trip reason to the user via the
-      // `thread_response` queue (same path `trackFailedDeployment` uses)
-      // and skip both the worker queue enqueue and the deployment ensure.
+      // `thread_response` queue and skip the turn enqueue.
       // The trip is captured here but DELIVERED below (outside the fail-open
       // try-catch) so a delivery failure can't be swallowed into dispatch.
       let inputTrip: { reason: string; guardrail: string } | null = null;
-      if (data.organizationId && data.agentId) {
-        try {
-          inputTrip = await evaluateLoopPolicy({
-            organizationId: data.organizationId,
-            principal: agentLoopPrincipal(
-              data.agentId,
-              platformMetadataString(data.platformMetadata, "source"),
-              effectiveConversationId,
-            ),
-            userId: data.userId,
-            conversationId: effectiveConversationId,
-            hook: "message_in",
-            input: { text: data.messageText ?? "", platform: data.platform },
-          });
-        } catch (err) {
-          logger.warn({ agentId: data.agentId, err: getErrorMessage(err) }, "Message policy check failed — proceeding");
-        }
+      try {
+        inputTrip = await evaluateLoopPolicy({
+          organizationId: data.organizationId,
+          principal: agentLoopPrincipal(
+            data.agentId,
+            platformMetadataString(data.platformMetadata, "source"),
+            effectiveConversationId,
+          ),
+          userId: data.userId,
+          conversationId: effectiveConversationId,
+          hook: "message_in",
+          input: { text: data.messageText ?? "", platform: data.platform },
+        });
+      } catch (err) {
+        logger.warn({ agentId: data.agentId, err: getErrorMessage(err) }, "Message policy check failed — proceeding");
       }
 
       // Deliver a guardrail rejection OUTSIDE the fail-open try-catch above. A
@@ -514,8 +396,8 @@ export class MessageConsumer {
       // it starts no turn and so nothing would ever discharge a marker armed
       // for it — the sweep would blame an unresponsive worker for a
       // cancellation that worked. It also needs none of the turn-only work
-      // below (model policy, grant reconciliation, run input), since no turn
-      // is being dispatched.
+      // below (model policy, grant reconciliation), since no turn is being
+      // dispatched.
       if (await cancelAgentTurn(data)) {
         queueSpan?.setStatus({ code: SpanStatusCode.OK });
         queueSpan?.end();
@@ -526,7 +408,7 @@ export class MessageConsumer {
       // Arm the turn-liveness marker BEFORE the message is deliverable to the
       // worker. The marker is the durable record that this turn owes the client
       // a terminal event; it is discharged on the worker's reply and otherwise
-      // failed (fast path on crash, deadline backstop on hang/pod-death) into a
+      // failed (run reaper on crash, deadline backstop on hang/pod-death) into a
       // terminal `error`. Arming first closes a race where an already-running
       // worker could reply before the marker exists — the discharge would
       // no-op, then a stale marker would be armed and the sweep would emit a
@@ -542,21 +424,14 @@ export class MessageConsumer {
         organizationId: data.organizationId,
       });
 
-      // EXACT-MODEL GATE (enqueue chokepoint — covers cold AND warm/resumed):
-      // BOTH the cold and warm paths funnel through here before
-      // `sendToWorkerQueue` serializes `data.agentOptions.model` into the queue
-      // job that the worker reads verbatim. Deployment-time enforcement is too
-      // late — warm workers never re-run createWorkerDeployment. So enforce the
-      // agent's exact allow-list on the payload model NOW, before it's persisted.
+      // EXACT-MODEL GATE: enforce the agent's exact allow-list on the payload
+      // model before the turn is enqueued with it.
       await this.enforceModelPolicyAtEnqueue(data);
 
-      // Reconcile declared egress domains on every dispatch, cold or warm.
+      // Reconcile declared egress domains on every dispatch.
       // The HTTP proxy reads these grants; reconcile against Postgres so config
       // changes take effect across replicas. Unchanged rows need no writes.
       await this.deploymentManager.syncNetworkConfigGrants(data);
-
-      // Persist before queue delivery so a worker reconnect cannot lose the input.
-      await this.recordRunInput(data, deploymentName);
 
       // The agent turn runs in an isolate, and it is the ONLY execution path:
       // nothing spawns a managed worker for this message any more. Because
@@ -614,66 +489,35 @@ export class MessageConsumer {
   }
 
   /**
-   * Send message to worker queue for the worker to consume
-   */
-  /**
    * Enforce the agent's exact-model allow-list on the OUTBOUND payload model,
    * at enqueue time. This is the authoritative gate: every dispatch lane
    * (direct API, Listen bridge, chat-instance, automation HTTP, scheduled-job
-   * direct enqueue) — cold, warm, or resumed — funnels through `handleMessage`
-   * → here → `sendToWorkerQueue`, which serializes `data.agentOptions.model`
-   * into the queue job the worker reads verbatim. Mutating the model here
-   * guarantees a disallowed/stale/sentinel model can never reach the worker,
-   * regardless of whether a deployment is (re)created.
+   * direct enqueue) funnels through `handleMessage` → here → the agent turn.
    *
    * Uses `resolveDispatchModel` so a disallowed/sentinel request is replaced
    * with the first listed ref that is non-sentinel AND
    * routable, not merely non-sentinel.
    *
    * FAILS CLOSED on a policy-lookup error: a DB/catalog blip must NEVER let a
-   * disallowed or sentinel model reach the worker. Since the warm path never
-   * re-runs createWorkerDeployment, we cannot rely on the deployment-time gate
-   * as a fallback — so when the lookup throws AND a model was requested, we DROP
-   * the model (worker resolves the agent/org default or surfaces
-   * NO_MODEL_CONFIGURED), never leaving the unvalidated requested model in place.
+   * disallowed or sentinel model reach the turn. When the lookup throws AND a
+   * model was requested, we DROP the model (the turn resolves the agent/org
+   * default or surfaces NO_MODEL_CONFIGURED), never leaving the unvalidated
+   * requested model in place.
    */
   private async enforceModelPolicyAtEnqueue(
     data: MessagePayload
   ): Promise<void> {
     const requested = data.agentOptions?.model;
     if (!requested) return;
-    // FAIL CLOSED when we cannot scope/run a policy check for a REQUESTED model:
-    //  - no agentId → can't identify the agent's policy;
-    //  - no catalog → the ProviderCatalogService isn't wired yet (startup, or a
-    //    persisted job drained before wiring). The warm worker would otherwise
-    //    read the unvalidated model verbatim.
-    // In every such case we DROP the model rather than silently pass it.
-    if (!data.agentId) {
-      logger.warn(
-        { requestedModel: requested },
-        "Enqueue-time model gate: missing agentId — dropping the requested model (fail-closed)"
-      );
-      if (data.agentOptions) delete data.agentOptions.model;
-      return;
-    }
+    // FAIL CLOSED when the ProviderCatalogService isn't wired yet (startup, or a
+    // persisted job drained before wiring): the turn would otherwise run the
+    // unvalidated model. `handleMessage` already refused a payload with no
+    // agentId or organizationId, so the policy read below is always org-scoped.
     const catalog = this.deploymentManager.getProviderCatalogService?.();
     if (!catalog) {
       logger.warn(
         { agentId: data.agentId, requestedModel: requested },
         "Enqueue-time model gate: ProviderCatalogService not wired — dropping the requested model (fail-closed)"
-      );
-      if (data.agentOptions) delete data.agentOptions.model;
-      return;
-    }
-    // CROSS-TENANT GUARD: a policy-enforcement read MUST be org-scoped. A
-    // declared agent id (e.g. `lobu-builder`) exists in EVERY org, so an
-    // id-only lookup could enforce another tenant's models list. If the org is
-    // somehow missing here, fail closed (drop the model) rather than risk
-    // gating against the wrong org's policy.
-    if (!data.organizationId) {
-      logger.warn(
-        { agentId: data.agentId, requestedModel: requested },
-        "Enqueue-time model gate: missing organizationId — dropping the requested model (fail-closed, cross-tenant guard)"
       );
       if (data.agentOptions) delete data.agentOptions.model;
       return;
@@ -702,8 +546,8 @@ export class MessageConsumer {
       }
     } catch (err) {
       // FAIL CLOSED: never leave an unvalidated requested model on the payload.
-      // The warm path won't re-gate at deployment time, so a lookup failure must
-      // drop the model rather than let a possibly-disallowed/sentinel model run.
+      // Nothing re-gates it later, so a lookup failure must drop the model
+      // rather than let a possibly-disallowed/sentinel model run.
       logger.warn(
         { agentId: data.agentId, err: getErrorMessage(err) },
         "Enqueue-time model gate: policy lookup FAILED — dropping the requested model (fail-closed)"
@@ -712,14 +556,6 @@ export class MessageConsumer {
     }
   }
 
-
-  /**
-   * Acquire a per-process lock for deployment creation. Prevents two
-   * concurrent message handlers from racing to create the same deployment.
-   * In embedded mode the gateway is single-process; an in-memory Map is
-   * the right primitive here (TTL is not needed because the lock is held
-   * for the duration of the awaited create call and released in finally).
-   */
   /** Test seam around the durable conversation-pin resolver. */
   protected resolveRuntimeSelection(
     args: Parameters<typeof resolvePinnedSelection>[0]
@@ -731,18 +567,17 @@ export class MessageConsumer {
    * Fold the org's connector-contributed packages and domains into the queue
    * payload, in place.
    *
-   * MUST run before the per-run worker token is minted: a remote runtime trusts
+   * MUST run before the turn's worker token is minted: a remote runtime trusts
    * only the signed claim, never the payload body. Packages are folded as well
    * as domains because `syncNetworkConfigGrants` reconciles this payload against
-   * the grant store on the warm path and derives the nix binary-cache hosts from
+   * the grant store on every dispatch and derives the nix binary-cache hosts from
    * `nixConfig.packages` — folding domains alone lets that reconcile revoke the
    * substituter hosts the contributed packages depend on.
    *
    * Infrastructure failures propagate so the queue retries the enclosing
-   * dispatch. Once the fingerprint participates in the delivery gate, a failed
-   * lookup cannot safely mean "no evidence of change."
+   * dispatch rather than running it without its packages and domains.
    */
-  protected async foldConnectorTooling(data: MessagePayload): Promise<string> {
+  protected async foldConnectorTooling(data: MessagePayload): Promise<void> {
     const contribution = await resolveAgentToolingDeclaration({
       organizationId: data.organizationId,
     });
@@ -768,36 +603,6 @@ export class MessageConsumer {
         ],
       };
     }
-    return contribution.fingerprint;
   }
 
-
-
-  /**
-   * Get queue statistics
-   */
-  async getQueueStats(): Promise<{
-    messages?: {
-      waiting: number;
-      active: number;
-      completed: number;
-      failed: number;
-    };
-    isRunning: boolean;
-    error?: string;
-  }> {
-    try {
-      const stats = await this.queue.getQueueStats("messages");
-      return {
-        messages: stats,
-        isRunning: this.isRunning,
-      };
-    } catch (error) {
-      logger.error("Failed to get queue stats:", error);
-      return {
-        isRunning: this.isRunning,
-        error: getErrorMessage(error),
-      };
-    }
-  }
 }

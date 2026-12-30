@@ -10,10 +10,10 @@
  * migrations, fixtures, and assertions are identical either way.
  */
 
-import type { GlobalSetupContext } from 'vitest/node';
+import type { TestProject } from 'vitest/node';
 import { closeDbSingleton } from '../../db/client';
 import { startEmbeddedBackend, stopActiveEmbeddedBackend } from './embedded-postgres-backend';
-import { closeTestDb, setupTestDatabase } from './test-db';
+import { closeTestDb, createWorkerDatabases, setupTestDatabase } from './test-db';
 import { assertNodeVitestRuntime } from './vitest-runtime';
 
 // Make the resolved test DATABASE_URL available to forked test workers via
@@ -28,12 +28,12 @@ declare module 'vitest' {
   }
 }
 
-export async function setup({ provide }: GlobalSetupContext): Promise<void> {
+export async function setup(project: TestProject): Promise<void> {
   assertNodeVitestRuntime();
 
   if (process.env.SKIP_TEST_DB_SETUP === '1') {
     console.log('\n⚠️  Skipping test database setup (SKIP_TEST_DB_SETUP=1).\n');
-    provide('databaseUrl', null);
+    project.provide('databaseUrl', null);
     return;
   }
 
@@ -50,7 +50,7 @@ export async function setup({ provide }: GlobalSetupContext): Promise<void> {
   }
 
   // Authoritative signal for forks (see ProvidedContext augmentation above).
-  provide('databaseUrl', process.env.DATABASE_URL ?? null);
+  project.provide('databaseUrl', process.env.DATABASE_URL ?? null);
 
   // Deterministic 32-byte hex key for AES-256-GCM in tests. Same value the
   // gateway's secret-store test harness uses so the two remain aligned.
@@ -65,6 +65,7 @@ export async function setup({ provide }: GlobalSetupContext): Promise<void> {
   // Close setup-side connections so forked test workers can connect cleanly.
   await closeTestDb();
   await closeDbSingleton();
+  await createWorkerDatabases(process.env.DATABASE_URL as string, Number(project.config.maxWorkers));
 }
 
 export async function teardown(): Promise<void> {

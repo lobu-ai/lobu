@@ -32,7 +32,6 @@ beforeAll(async () => {
   vi.doMock("../../db/client", async (original) => ({
     ...(await original<Record<string, unknown>>()),
     getDb: () => sql,
-    createDbClientFromEnv: () => sql,
   }));
   vi.doMock("../../authz/entity-policy", async (original) => ({
     ...(await original<Record<string, unknown>>()),

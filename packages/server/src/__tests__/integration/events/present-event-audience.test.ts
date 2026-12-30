@@ -29,7 +29,6 @@ import {
   insertAgentTurnRun,
   insertChatConnectionRow,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const AGENT = 'audience-agent';
@@ -63,7 +62,6 @@ describe('the audience of a presented event', () => {
   beforeAll(async () => {
     await cleanupTestDatabase();
     await initWorkspaceProvider();
-    await seedSystemEntityTypes();
     const sql = getTestDb();
     orgId = (await createTestOrganization({ name: 'Audience Org' })).id;
     creatorId = (await createTestUser({ name: 'Audience Creator' })).id;

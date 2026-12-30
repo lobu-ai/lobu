@@ -29,7 +29,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const ATTRIBUTE_VALUES = {
@@ -58,7 +57,6 @@ function automationCtx(organizationId: string): ToolContext {
 describe('an Automation can define and use its own classifier', () => {
   it('creates one with no user identity, then labels with it', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Automation Author Org' });
     const ctx = automationCtx(org.id);
     const sql = getTestDb();
@@ -108,7 +106,6 @@ describe('an Automation can define and use its own classifier', () => {
 
   it('still prefers a real user id when one is available', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Human Author Org' });
     const user = await createTestUser({ email: 'human-author@test.example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');
@@ -145,7 +142,6 @@ describe('an Automation can define and use its own classifier', () => {
 
   it('honours an explicit created_by over both', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Explicit Author Org' });
     const sql = getTestDb();
 

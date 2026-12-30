@@ -17,7 +17,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('notify > semantic_type (kind) payload', () => {
@@ -30,7 +29,6 @@ describe('notify > semantic_type (kind) payload', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Notify Kind Org' });
     user = await createTestUser({ email: 'notify-kind@example.com' });
@@ -77,34 +75,7 @@ describe('notify > semantic_type (kind) payload', () => {
 
     // Register a kind with a bar-chart template so the render tail can resolve it.
     await ensureMemberEntityType(org.id);
-    await sql`
-      UPDATE entity_types
-      SET event_kinds = ${sql.json({
-        funnel_digest: {
-          description: 'Weekly funnel digest',
-          metadataSchema: {
-            type: 'object',
-            properties: {
-              rows: { type: 'array' },
-            },
-            required: ['rows'],
-          },
-          jsonTemplate: {
-            type: 'bar-chart',
-            data: '{{rows}}',
-          },
-        },
-        static_digest: {
-          description: 'Static digest',
-          metadataSchema: { type: 'object' },
-          jsonTemplate: { type: 'bar-chart', data: [] },
-        },
-      })}
-      WHERE slug = '$member'
-        AND organization_id = ${org.id}
-        AND deleted_at IS NULL
-    `;
-    primeMemberEventKinds(org.id, {
+    const kinds = {
       funnel_digest: {
         description: 'Weekly funnel digest',
         metadataSchema: {
@@ -124,7 +95,15 @@ describe('notify > semantic_type (kind) payload', () => {
         metadataSchema: { type: 'object' },
         jsonTemplate: { type: 'bar-chart', data: [] },
       },
-    } as never);
+    };
+    await sql`
+      UPDATE entity_types
+      SET event_kinds = ${sql.json(kinds)}
+      WHERE slug = '$member'
+        AND organization_id = ${org.id}
+        AND deleted_at IS NULL
+    `;
+    primeMemberEventKinds(org.id, kinds as never);
   });
 
   it('writes a kind notification through the event payload columns', async () => {

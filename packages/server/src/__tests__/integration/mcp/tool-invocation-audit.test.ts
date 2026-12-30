@@ -18,7 +18,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { ensureMcpSession, mcpToolsCall, post } from '../../setup/test-helpers';
 
@@ -63,7 +62,6 @@ describe('tool invocation audit coverage', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({
       name: 'Audit Coverage Org',
       slug: 'audit-coverage-org',
@@ -594,6 +592,19 @@ describe('tool invocation audit coverage', () => {
     // `action: 'list'` is one of the tool's own compile-time literals, so it
     // carries no caller content and is readable in the ledger.
     expect(row!.payload_data.args_preview_redacted).toContain('"action":"list"');
+  });
+
+  it('records the action of every declared manage_automations call, and no other', async () => {
+    await executeTool('manage_automations', { action: 'list_due' }, {} as Env, authCtxFor('pat'));
+    const declared = await latestAuditRow(orgId, 'manage_automations');
+    expect(declared!.payload_data.action).toBe('list_due');
+    expect(declared!.metadata.action).toBe('list_due');
+
+    await executeTool('manage_automations', { action: 'pasted text' }, {} as Env, authCtxFor('pat')).catch(() => null);
+    const unknown = await latestAuditRow(orgId, 'manage_automations');
+    expect(unknown!.id).not.toBe(declared!.id);
+    expect(unknown!.payload_data.action).toBeNull();
+    expect(JSON.stringify(unknown!.payload_data)).not.toContain('pasted text');
   });
 
   it('args_sha256 is computed over SANITIZED args — a secret value cannot be verified against the hash', async () => {

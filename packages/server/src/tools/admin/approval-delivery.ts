@@ -15,12 +15,24 @@
  *
  * MCP callers (Claude Code, claude.ai) carry no chat coordinates at all, which
  * is why tier 2 exists: without it those approvals would reach the inbox only.
+ *
+ * A web chat thread is not a notification destination: it draws the approval
+ * card itself, next to the message that asked. `webChatCardTarget` resolves
+ * that thread and `queueWebChatApprovalCard` sends the card to it.
  */
-import { getDb } from "../../db/client";
+import { type DbClient, getDb } from "../../db/client";
+import { buildApiInteractionCard } from "../../gateway/api/interaction-card";
+import { isHeadlessSource } from "../../gateway/automation-run-session";
 import {
 	resolveBoundChannelRows,
 	stripPlatformPrefix,
 } from "../../gateway/channels/bound-channels";
+import { TERMINAL_DELIVERY_SEND_OPTS } from "../../gateway/infrastructure/queue";
+import { insertQueueJob } from "../../gateway/infrastructure/queue/runs-queue";
+import {
+	mapApprovalInteractionRow,
+	resolveApprovalResourceKind,
+} from "../../gateway/services/approval-interaction";
 import {
 	isDeliverableChatPlatform,
 	type ScheduledDeliveryContext,
@@ -124,4 +136,88 @@ export async function resolveApprovalChatOrigin(
 		channelId: delivery.channelId,
 		teamId: delivery.teamId ?? null,
 	};
+}
+
+interface WebChatCardTarget {
+	organizationId: string;
+	/** Stamp it on the approval event as `conversationId`: a reloaded thread redraws the card from it. */
+	conversationId: string;
+	userId: string | undefined;
+	/** The user message the turn answers; the web app hangs the card under it. */
+	turnMessageId: string;
+}
+
+/**
+ * The web chat thread that should draw a held change's card, or null when none
+ * can: the caller is not an interactive web chat turn, or the web app has no
+ * card for this kind of change. Everything comes from the signed turn
+ * credential, and only for the workspace that turn belongs to.
+ */
+export function webChatCardTarget(
+	ctx: ToolContext,
+	card: Parameters<typeof resolveApprovalResourceKind>[0],
+): WebChatCardTarget | null {
+	const { sourceContext, agentTurn } = ctx;
+	if (
+		sourceContext?.platform !== "api" ||
+		isHeadlessSource(sourceContext.source) ||
+		agentTurn?.organizationId !== ctx.organizationId ||
+		resolveApprovalResourceKind(card) === null
+	) {
+		return null;
+	}
+	return {
+		organizationId: ctx.organizationId,
+		conversationId: agentTurn.conversationId,
+		userId: sourceContext.userId,
+		turnMessageId: agentTurn.messageId,
+	};
+}
+
+/**
+ * Queue the live card for a held change, in the transaction that holds it: one
+ * card per hold, and none for a hold that rolls back. The card is a
+ * convenience on top of the durable approval, so a failure here leaves the hold
+ * standing. Answers whether the card is on its way.
+ */
+export async function queueWebChatApprovalCard(
+	tx: DbClient,
+	target: WebChatCardTarget | null,
+	eventId: number,
+): Promise<boolean> {
+	if (!target) return false;
+	try {
+		await tx.savepoint(async (db) => {
+			const [event] = await db<{ run_id: number; metadata: Record<string, any> }>`
+				SELECT run_id, metadata FROM events WHERE id = ${eventId}
+			`;
+			const { action, proposal, current, fields, attribution, resourceKind, reason, tool } = event!.metadata;
+			// The same mapping the history route replays, so both draw one card.
+			const card = mapApprovalInteractionRow({
+				event_id: eventId,
+				run_id: event!.run_id,
+				action: action ?? null,
+				proposal,
+				current,
+				fields,
+				attribution,
+				resource_kind: resourceKind ?? null,
+				reason,
+				tool: tool ?? null,
+			});
+			await insertQueueJob(
+				db,
+				"thread_response",
+				buildApiInteractionCard(target, card.type, { ...card }),
+				TERMINAL_DELIVERY_SEND_OPTS,
+			);
+		});
+		return true;
+	} catch (err) {
+		logger.warn(
+			{ err, organizationId: target.organizationId, eventId },
+			"[Approvals] Web chat card was not queued; the approval link still works",
+		);
+		return false;
+	}
 }

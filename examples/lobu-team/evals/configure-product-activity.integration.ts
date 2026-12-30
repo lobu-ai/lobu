@@ -14,6 +14,7 @@ import {
   getTestDb,
 } from "../../../packages/server/src/__tests__/setup/test-db";
 import {
+  arrivalsSettled,
   createTestAgent,
   createTestConnection,
   createTestEvent,
@@ -668,6 +669,7 @@ test("external live-source migration preserves its executor and commits product 
   /** Claim, complete and react to one window; `retry` reruns its reaction. */
   const deliver = async (digests: unknown[]) => {
     await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 second' WHERE id = ${id}`;
+    await arrivalsSettled();
     const claim = await workspace.owner.automations.claimNextWindow({
       automation_id: id,
     });

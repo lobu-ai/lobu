@@ -13,7 +13,6 @@ import {
   createTestEntity,
   createTestEvent,
   createTestOrganization,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('public knowledge feed > internal-ops exclusion', () => {
@@ -55,7 +54,6 @@ describe('public knowledge feed > internal-ops exclusion', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({
       name: 'Public Internal Ops Org',
       visibility: 'public',
