@@ -126,6 +126,11 @@ const SUBSTRING_RECALL_TIMEOUT_MS = 1200;
 // word in a third of the rows took 4.3s through the index and 20ms this way. The bound
 // is what a common word this workspace or caller never sees costs on top.
 const NEWEST_ROWS = 40_000;
+// A workspace or time window up to this size is read whole for text the trigram
+// index cannot look up. A larger one is read only in its newest rows and reports
+// partial recall. In one process a large production workspace took 0.3s for 40K
+// rows, 0.7-1.0s for 100K and 1.3-1.4s, past the arm's limit, for 200K.
+const WHOLE_READ_ROWS = 150_000;
 // Checking the text of the rows that may hold the query is nearly all of the
 // arm's work, but the planner expects few such rows for a phrase that is not in
 // its statistics. All three costs have to go for it to use parallel workers
@@ -174,6 +179,15 @@ export async function runBoundedRecallQuery(
     recordRecallFailure(error);
     throw error;
   }
+}
+
+// Uses the date index's expression. Both range bounds stay even on one-sided
+// windows: PostgreSQL estimates a lone inequality on this partial index
+// expression at 1/3 of the rows and scans the workspace.
+function effectiveWindowSql(since: string, until: string): string {
+  return `AND f.occurred_at IS NOT NULL AND ${EFFECTIVE_AT_SQL}
+             BETWEEN COALESCE(${since}::timestamptz, '-infinity'::timestamptz)
+                 AND COALESCE(${until}::timestamptz, 'infinity'::timestamptz)`;
 }
 
 async function readSubstringCandidates<T extends { id: string } = { id: string }>(
@@ -299,23 +313,31 @@ const QUERY_WORD_FREQUENCY_SQL = `
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE s.schemaname = n.nspname AND s.tablename = c.relname AND s.attname = 'search_tsv'
   ),
-  words AS (
-    SELECT t.token, tsvector_to_array(to_tsvector('english', t.token)) AS lexemes
-    FROM unnest($1::text[]) AS t(token)
-  )
+  listed AS MATERIALIZED (
+    SELECT elem, freq FROM stats CROSS JOIN unnest(stats.elems, stats.freqs) AS s(elem, freq)
+  ),
+  words AS MATERIALIZED (
+    SELECT t.token, t.place, tsvector_to_array(to_tsvector('english', t.token)) AS lexemes
+    FROM unnest($1::text[]) WITH ORDINALITY AS t(token, place)
+  ),
+  -- One join for all words: a search of the list per word made a query of 20,000
+  -- words take two seconds.
+  found AS (
+    SELECT w.place, sum(l.freq) AS freq, count(l.freq) < count(*) AS unlisted
+    FROM words w CROSS JOIN unnest(w.lexemes) AS x(lexeme)
+    LEFT JOIN listed l ON l.elem = x.lexeme
+    GROUP BY w.place
+  ),
+  -- tsvector element frequencies are followed by their minimum and maximum.
+  floor AS (SELECT freqs[cardinality(elems) + 1] AS freq FROM stats)
   SELECT w.token, to_json(w.lexemes) AS lexemes,
     -- A word's spellings are separate elements, so their matches add up. Those
     -- missing from the list count together once, as in selectCandidateWords.
-    (SELECT sum(e.freq) + CASE WHEN count(e.freq) < count(*)
-        THEN min(stats.freqs[cardinality(stats.elems) + 1]) / 2 ELSE 0 END
-      FROM stats CROSS JOIN unnest(w.lexemes) AS l(lexeme)
-      LEFT JOIN LATERAL (
-        SELECT freq FROM unnest(stats.elems, stats.freqs) AS s(elem, freq) WHERE s.elem = l.lexeme
-      ) e ON true) AS frequency,
-    -- tsvector element frequencies are followed by their minimum and maximum.
-    (SELECT stats.freqs[cardinality(stats.elems) + 1] FROM stats) AS floor_frequency,
+    f.freq + CASE WHEN f.unlisted THEN (SELECT freq FROM floor) / 2 ELSE 0 END AS frequency,
+    (SELECT freq FROM floor) AS floor_frequency,
     (SELECT c.reltuples FROM pg_class c WHERE c.oid = 'events'::regclass) AS total_rows
-  FROM words w`;
+  FROM words w LEFT JOIN found f ON f.place = w.place
+  ORDER BY w.place`;
 
 /** The tsquery strings a search binds, each null when it has no words. */
 export interface QueryTsqueries {
@@ -403,6 +425,53 @@ export async function selectQueryTsqueries(
     commonWord: tokens[0] === queryText.toLowerCase() &&
       (frequencies[0]?.frequency ?? 0) * NEWEST_ROWS >= 2 * CANDIDATE_VECTOR_LIMIT,
   };
+}
+
+/**
+ * Whether the trigram index has nothing to look the literal query up by. The
+ * index holds only what the cluster's locale calls a letter or digit, which
+ * under C is ASCII. For `кофейне понимания` or `合同编号` it returns every row of
+ * the workspace: on a large one the arm spent its whole budget on two scans,
+ * found nothing and reported partial recall, on every retry. PostgreSQL decides,
+ * so a cluster whose locale has those letters keeps its index lookup. The first
+ * character is left out because a lone one there follows the pattern's wildcard
+ * and makes no trigram.
+ */
+async function hasNoTrigrams(
+  query: string,
+  rankedWords: string | null,
+  read: BoundedSearchRead
+): Promise<boolean> {
+  const isAscii = Buffer.byteLength(query) === query.length;
+  if (isAscii && rankedWords !== null) return false;
+  const [row] = (await read(`SELECT show_trgm(substr($1::text, 2)) = '{}' AS none`, [
+    query,
+  ])) as Array<{ none: boolean }>;
+  return row?.none === true;
+}
+
+/**
+ * Whether a workspace, or its time window, has more rows than the literal check
+ * can read. Counted apart from that check: on a large production workspace the
+ * count took up to 0.6s, which would come out of the check's own time limit.
+ */
+async function exceedsWholeRead(
+  organizationId: string,
+  window: { since: Date | null; until: Date | null },
+  read: BoundedSearchRead
+): Promise<boolean> {
+  const windowed = window.since != null || window.until != null;
+  const [row] = (await read(
+    `SELECT COUNT(*) > ${WHOLE_READ_ROWS} AS large FROM (
+      SELECT 1 FROM current_event_records f
+      WHERE f.organization_id = $1::text ${windowed ? effectiveWindowSql('$2', '$3') : ''}
+      LIMIT ${WHOLE_READ_ROWS + 1}
+    ) counted`,
+    windowed
+      ? [organizationId, window.since?.toISOString() ?? null, window.until?.toISOString() ?? null]
+      : [organizationId]
+  )) as Array<{ large: boolean }>;
+  return row?.large === true;
 }
 
 /** Most of a query's characters read for a preview: their words fit in one tsvector. */
@@ -552,6 +621,8 @@ export async function searchContentBySingleQuery(
     read,
   });
   const fulltextTsquery = queryTsqueries.candidates;
+  const noTrigrams = hasSubstringCandidates && !queryTsqueries.phraseWords &&
+    await hasNoTrigrams(trimmedQuery, queryTsqueries.ranked, read);
   const collapseIdentical =
     options.collapse_identical_content === true &&
     !useDateFeed &&
@@ -576,6 +647,10 @@ export async function searchContentBySingleQuery(
     options.feed_ids && options.feed_ids.length > 0 ? options.feed_ids : null;
   const runIdsArray =
     options.run_ids && options.run_ids.length > 0 ? options.run_ids : null;
+
+  // Older rows the literal check will not read.
+  const skipsOlderRows = noTrigrams &&
+    await exceedsWholeRead(options.organization_id!, { since: sinceDate, until: untilDate }, read);
 
   const needClassifications =
     options.include_classifications ||
@@ -718,13 +793,8 @@ export async function searchContentBySingleQuery(
   const rowWindowSql = `AND ($4::timestamptz IS NULL OR f.occurred_at >= $4::timestamptz)
           AND ($5::timestamptz IS NULL OR f.occurred_at <= $5::timestamptz)`;
   // A statement that must read the window uses the date index's expression.
-  // Keep both range bounds even on one-sided windows: PostgreSQL estimates a
-  // lone inequality on this partial index expression at 1/3 of the rows and
-  // scans the workspace.
   const windowSql = entityId == null && orgScope.sql && (sinceDate || untilDate)
-    ? `AND f.occurred_at IS NOT NULL AND ${EFFECTIVE_AT_SQL}
-             BETWEEN COALESCE($4::timestamptz, '-infinity'::timestamptz)
-                 AND COALESCE($5::timestamptz, 'infinity'::timestamptz)`
+    ? effectiveWindowSql('$4', '$5')
     : rowWindowSql;
   const filtersSql = (window: string) => `${entityFilterSQL}
           AND ${connectionCondition}
@@ -1179,20 +1249,29 @@ export async function searchContentBySingleQuery(
           ? `WITH ${vectorScopeCtes('f.id')}
           ${textCandidates('f.id::text', match, 'f.id + 0 DESC')}`
           : indexSource('f.id::text AS id', match, candidateTail('f.id + 0 DESC'));
-        // The newest rows holding the word are the arm's answer once they reach
-        // its cap. Otherwise the index lookup runs as it does for any query. A
-        // time window can hold older rows only, so it always uses the lookup.
-        // OFFSET 0 keeps the word from being checked in rows the caller cannot
+        // OFFSET 0 keeps the text from being checked in rows the caller cannot
         // see, which costs far more than the filters that drop them.
-        if (queryTsqueries.commonWord && !windowed) {
-          substringCandidateSql = `WITH newest AS MATERIALIZED (
-            SELECT f.id FROM (${indexSource('f.id, f.payload_text', 'TRUE', ' ORDER BY f.id DESC OFFSET 0', `(
-              SELECT f.* FROM current_event_records f WHERE TRUE ${orgScope.sql}
-              ORDER BY f.id DESC LIMIT ${NEWEST_ROWS}
+        const newestHits = (idSql: string, window = '', newestFirst = 'f.id', rows = NEWEST_ROWS) => `
+            SELECT ${idSql} FROM (${indexSource('f.id, f.payload_text', 'TRUE', ' ORDER BY f.id DESC OFFSET 0', `(
+              SELECT f.* FROM current_event_records f WHERE TRUE ${orgScope.sql} ${window}
+              ORDER BY ${newestFirst} DESC LIMIT ${rows}
             )`)}) f
             WHERE ${match}
             ORDER BY f.id DESC
-            LIMIT ${CANDIDATE_VECTOR_LIMIT}
+            LIMIT ${CANDIDATE_VECTOR_LIMIT}`;
+        if (noTrigrams && windowed) {
+          // The lookup above would read the whole workspace, not just the window.
+          substringCandidateSql = newestHits(
+            'f.id::text', windowSql, EFFECTIVE_AT_SQL, skipsOlderRows ? NEWEST_ROWS : WHOLE_READ_ROWS
+          );
+        } else if (skipsOlderRows) {
+          // The word index and the vectors still search the workspace whole.
+          substringCandidateSql = newestHits('f.id::text');
+        } else if (queryTsqueries.commonWord && !windowed) {
+          // The newest rows holding the word are the arm's answer once they reach
+          // its cap. Otherwise the index lookup runs as it does for any query. A
+          // time window can hold older rows only, so it always uses the lookup.
+          substringCandidateSql = `WITH newest AS MATERIALIZED (${newestHits('f.id')}
           )
           SELECT id::text FROM newest WHERE (SELECT COUNT(*) FROM newest) = ${CANDIDATE_VECTOR_LIMIT}
           UNION ALL
@@ -1451,7 +1530,8 @@ export async function searchContentBySingleQuery(
   let partialRecall = false;
   if (substringCandidateSql && recallSignal) {
     const words = queryTsqueries.phraseWords;
-    let ids = await options.federatedPhrase?.candidates(
+    // The shared lookup reads the trigram index too.
+    let ids = noTrigrams ? undefined : await options.federatedPhrase?.candidates(
       sql, trimmedQuery, options.organization_id!, words, recallSignal
     );
     if (ids === undefined) {
@@ -1462,7 +1542,10 @@ export async function searchContentBySingleQuery(
       );
       ids = rows?.map(row => row.id) ?? null;
     }
-    partialRecall = ids === null;
+    // The arm keeps the newest matches, so once those fill its cap the older rows
+    // could not have added one. A window reads by date, where they still could.
+    partialRecall = ids === null || (skipsOlderRows &&
+      (sinceDate != null || untilDate != null || ids.length < CANDIDATE_VECTOR_LIMIT));
     queryParams.push(pgTextArray(ids ?? []));
   }
 

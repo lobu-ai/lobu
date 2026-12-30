@@ -86,7 +86,7 @@ export async function readAutomationChanges(sql: DbClient, args: GetContentArgs,
       JOIN connections c ON c.organization_id = $1 AND c.connector_key = selector.connector_key
         AND (selector.connection_id IS NULL OR c.id = selector.connection_id)
       CROSS JOIN LATERAL (SELECT c.id AS connection_id, '{}'::bigint[] AS entity_ids,
-        'none'::text AS interaction_type) v
+        'none'::text AS interaction_type, NULL::jsonb AS metadata) v
       WHERE c.deleted_at IS NULL ${connection.sql} ${resource.sql}`;
   const sources = denyUnlinked ? [] : await sql.unsafe(sourceQuery + ' ORDER BY c.id, selector.event_type', scopeParams);
   const fingerprint = createHash('sha256').update(JSON.stringify([

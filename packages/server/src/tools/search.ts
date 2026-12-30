@@ -414,7 +414,8 @@ const QUERY_EMBEDDING_UNAVAILABLE_SUGGESTION =
   'Search returned partial results ranked on text only: the query embedding was unavailable, so semantic matches may be missing. Retry the search.';
 
 const PARTIAL_RECALL_SUGGESTION =
-  'Search returned partial results. Some memory or entity matches may be missing. Retry the search.';
+  'Search returned partial results. Some memory or entity matches may be missing. Retry the search. ' +
+  'If it stays partial, older text was not fully searched: read a shorter period with `client.knowledge.read({ query, since, until })`.';
 
 // Deliberately generic: every tenant-specific value (workspace, type slug)
 // reaches the client only through the structured coverage entries, never

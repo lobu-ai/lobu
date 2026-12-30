@@ -233,6 +233,7 @@ export function connectorSdkMock() {
       parseResponse: (url: string, json: unknown) => unknown[];
       config?: {
         maxScrolls?: number;
+        maxBodyBytes?: number;
         interceptPatterns?: Array<string | { regex: string; flags?: string }>;
       };
       triggerNextPage?: (
@@ -268,6 +269,8 @@ export function connectorSdkMock() {
       let apiCallCount = responses.length;
       for (const response of responses) {
         if (!response.body) continue;
+        // Chrome cuts oversized captures mid-JSON, so they never reach the parser.
+        if (Buffer.byteLength(response.body) > (opts.config?.maxBodyBytes ?? 1024 * 1024)) continue;
         items.push(
           ...opts.parseResponse(
             response.url ?? opts.url,

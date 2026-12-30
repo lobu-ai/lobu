@@ -3145,6 +3145,7 @@ describe("LinkedInConnector feed dispatch", () => {
     const def = new LinkedInConnector().definition;
     expect(Object.keys(def.feeds).sort()).toEqual([
       "company_updates",
+      "connections",
       "direct_messages",
       "home_feed",
       "jobs",
@@ -3572,7 +3573,7 @@ describe("prepare_comment helpers", () => {
     expect(action?.inputSchema?.properties).not.toHaveProperty(
       "browser_connection_id"
     );
-    expect(c.definition.version).toBe("3.29.2");
+    expect(c.definition.version).toBe("3.30.0");
     expect(String(action?.description ?? "")).toMatch(
       /NEVER opens a tab or submits/i
     );

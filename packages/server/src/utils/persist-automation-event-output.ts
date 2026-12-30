@@ -1,4 +1,9 @@
-import { inheritEventAccess, requireReadableEvent } from '../authz/event-inheritance';
+import {
+  inheritEventAccess,
+  loadRunSourceAccess,
+  requireReadableEvent,
+} from '../authz/event-inheritance';
+import { SOURCE_CONNECTIONS } from '../authz/resource-visibility';
 import { eventReadScopeFromToolContext } from '../authz/event-read-scope';
 import type { DbClient } from '../db/client';
 import type { ToolContext } from '../tools/registry';
@@ -42,7 +47,10 @@ export interface PersistAutomationEventOutputParams {
   organizationId: string;
   runId: number;
   boundEntityIds: number[];
+  /** Stored events this run read. Every output takes on their combined access. */
   validContentIds: Set<number>;
+  /** Window-wide access including live feeds, resolved once at completion. */
+  sourceAccess?: Awaited<ReturnType<typeof loadRunSourceAccess>>;
   occurredAt: string;
   createdBy?: string | null;
 }
@@ -91,6 +99,11 @@ async function recoverIdempotencyWinner(
   return winner;
 }
 
+interface KeyedHead {
+  id: number;
+  automation_id: number | null;
+}
+
 /**
  * The current head event for a keyed event output, by stable identity.
  *
@@ -124,9 +137,9 @@ async function findCurrentHeadByIdentity(
   tx: DbClient,
   organizationId: string,
   identityKey: string
-): Promise<number | null> {
-  const rows = await tx<{ id: number }>`
-    SELECT id
+): Promise<KeyedHead | null> {
+  const rows = await tx<KeyedHead>`
+    SELECT id, automation_id
     FROM events
     WHERE organization_id = ${organizationId}
       AND identity_ns = ${AUTOMATION_EVENT_IDENTITY_NS}
@@ -134,7 +147,7 @@ async function findCurrentHeadByIdentity(
       AND superseded_by IS NULL
     LIMIT 1
   `;
-  return rows[0]?.id ?? null;
+  return rows[0] ?? null;
 }
 
 /**
@@ -164,6 +177,9 @@ export async function persistAutomationEventOutput(
     automationReadPrincipalId: params.ctx.actingAutomationId === params.automationId
       ? params.createdBy : params.ctx.automationReadPrincipalId,
   });
+  const sources = params.sourceAccess ?? await loadRunSourceAccess(
+    params.tx, params.organizationId, [...params.validContentIds], []
+  );
   const seenIdempotencyKeys = new Set<string>();
   const keyFields = params.output.key ?? null;
   const seenKeyValues = new Set<string>();
@@ -187,6 +203,7 @@ export async function persistAutomationEventOutput(
     const draft = params.rows[index] as EventDraft;
     const metadata = { ...(draft.metadata ?? {}) };
     delete metadata._lobu_idempotency_key;
+    delete metadata[SOURCE_CONNECTIONS];
 
     // The key and the persisted row must use the same server-owned scope.
     // A generated automation_id must never select another Automation's head.
@@ -199,7 +216,7 @@ export async function persistAutomationEventOutput(
     // shows why, having drifted from `x:taste` to `x_taste` between two runs of
     // the same Automation. A duplicate key within one array would double-supersede
     // the same head, so it is rejected up front.
-    let supersedesEventId: number | null = null;
+    let currentHead: KeyedHead | null = null;
     let identityKey: string | null = null;
     if (keyFields) {
       // computeStableKey enforces the whole field contract — present, non-blank,
@@ -223,7 +240,7 @@ export async function persistAutomationEventOutput(
         );
       }
       seenKeyValues.add(identityKey);
-      supersedesEventId = await findCurrentHeadByIdentity(
+      currentHead = await findCurrentHeadByIdentity(
         params.tx,
         params.organizationId,
         identityKey
@@ -322,12 +339,19 @@ export async function persistAutomationEventOutput(
       automation_id: params.automationId,
       automation_output: params.outputName,
     };
-    const writeEvent = async (headId: number | null) => {
+    const writeEvent = async (head: KeyedHead | null) => {
       // The key belongs to this Automation: a read block on a record its own
       // previous output links must not stop it from updating that output.
-      const predecessor = headId == null
-        ? undefined : await requireReadableEvent(params.tx, { ...eventRead, restrictions: [] }, headId);
-      const access = inheritEventAccess(entityIds, parent, predecessor);
+      const predecessor = head == null ? undefined
+        : await requireReadableEvent(params.tx, { ...eventRead, restrictions: [] }, head.id).catch((error) => {
+            // Nor must losing sight of that output, as when its source connection
+            // is deleted. This run cannot have used what it cannot read, so only
+            // its own sources limit the new version.
+            if (Number(head.automation_id) === params.automationId
+              && error instanceof ToolUserError && error.code === 'NOT_FOUND') return undefined;
+            throw error;
+          });
+      const access = await inheritEventAccess(params.tx, params.organizationId, entityIds, parent, predecessor, sources);
       return params.tx.savepoint((sp) =>
         insertEvent(
           {
@@ -342,9 +366,9 @@ export async function persistAutomationEventOutput(
             occurredAt: draft.occurred_at ?? params.occurredAt,
             semanticType: params.output.event,
             originType: params.output.event,
-            metadata: eventMetadata,
+            metadata: { ...eventMetadata, ...access.metadata },
             parentOriginId: parent?.origin_id,
-            supersedesEventId: headId,
+            supersedesEventId: head?.id ?? null,
             identity: identityKey
               ? { ns: AUTOMATION_EVENT_IDENTITY_NS, key: identityKey }
               : null,
@@ -353,13 +377,13 @@ export async function persistAutomationEventOutput(
             automationVersionId: params.versionId,
             createdBy: params.createdBy ?? null,
           },
-          { sql: sp }
+          { sql: sp, accessResolved: true }
         )
       );
     };
 
     try {
-      inserted.push(await writeEvent(supersedesEventId));
+      inserted.push(await writeEvent(currentHead));
     } catch (error) {
       // A concurrent run committed a head for this identity between our probe
       // and our insert. The unique index rejected us rather than letting both

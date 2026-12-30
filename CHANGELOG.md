@@ -26,6 +26,23 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [29.4.0](https://github.com/lobu-ai/lobu/compare/lobu-v29.3.0...lobu-v29.4.0) (2026-12-29)
+
+
+### Features
+
+* **connectors:** store the text of PDFs in a Drive sync ([#5768](https://github.com/lobu-ai/lobu/issues/5768)) ([3fd4364](https://github.com/lobu-ai/lobu/commit/3fd4364723ec657d2b764b655697ed79237bc0f8))
+* **search:** find accented words typed without accents ([#5773](https://github.com/lobu-ai/lobu/issues/5773)) ([afb4075](https://github.com/lobu-ai/lobu/commit/afb4075b542814626701098387a011d30fcf9784))
+* **server:** keep the caller's heading on every operation card ([#5771](https://github.com/lobu-ai/lobu/issues/5771)) ([32a4ce5](https://github.com/lobu-ai/lobu/commit/32a4ce52b30840f2f9cc0791d7afd77e6f1a24ec))
+* **server:** show the page and a picture of it on a held Chrome request ([#5779](https://github.com/lobu-ai/lobu/issues/5779)) ([95f8d7e](https://github.com/lobu-ai/lobu/commit/95f8d7e150154aa60fbcd41c747177349b8f2687))
+* **server:** take whole-page screenshots with Chrome extension 0.9.27 ([#5753](https://github.com/lobu-ai/lobu/issues/5753)) ([1d678ed](https://github.com/lobu-ai/lobu/commit/1d678ed42b71345a626514fff475279669005378))
+
+
+### Bug Fixes
+
+* **auth:** give an email domain back when its workspace is deleted ([#5772](https://github.com/lobu-ai/lobu/issues/5772)) ([01d2b77](https://github.com/lobu-ai/lobu/commit/01d2b77015ee4b13541e492728201e37f8f95856))
+* **server:** open the exact request from an approval link ([#5770](https://github.com/lobu-ai/lobu/issues/5770)) ([3a4fb3f](https://github.com/lobu-ai/lobu/commit/3a4fb3fe54fb8ede55673ae94f99c2ecdfbb8b05))
+
 ## [29.3.0](https://github.com/lobu-ai/lobu/compare/lobu-v29.2.0...lobu-v29.3.0) (2026-12-29)
 
 

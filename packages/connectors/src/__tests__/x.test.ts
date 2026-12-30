@@ -2286,6 +2286,19 @@ describe("XConnector home_feed", () => {
 		expect(props.use_existing_tab).toBeUndefined();
 	});
 
+	test("reads posts from a home timeline larger than the default capture limit", async () => {
+		const browser = homeTimelineBrowser([
+			homeEntry({
+				...tweetResult("111", "alice", "a home timeline post"),
+				...HOME_AUTHOR,
+				padding: "x".repeat(1150000),
+			}),
+		]);
+
+		const res = await syncHomeFeed(browser);
+		expect(res.events.map((event) => event.origin_id)).toEqual(["111"]);
+	});
+
 	test("reads counts, author and media from the page's own timeline response", async () => {
 		const browser = homeTimelineBrowser([
 			homeEntry({

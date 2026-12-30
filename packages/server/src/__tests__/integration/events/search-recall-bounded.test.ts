@@ -163,7 +163,8 @@ describe('recall query budget', () => {
       // kilobytes of text. Every row is ranked against the query's words, and
       // that ranking must not grow with the prompt.
       const org = await createTestOrganization({ name: 'Recall Long Query Org' });
-      const fillers = Array.from({ length: 200 }, (_, i) => `fillerword${i}`);
+      // As many words as the column statistics can list.
+      const fillers = Array.from({ length: 1_000 }, (_, i) => `fillerword${i}`);
       const occurredAt = new Date('2026-01-01T00:00:00Z');
       const seed = (key: string, content: string) =>
         insertEvent({
@@ -182,9 +183,16 @@ describe('recall query budget', () => {
 
       // The rare word comes last, after the prompt's repeated boilerplate.
       const prompt = `${Array.from({ length: 16 }, () => fillers.join(' ')).join('\n')} quillrarefinding`;
+      // A pasted document: looking its words up must not cost words times statistics.
+      const pasted = `quillrarefinding ${Array.from({ length: 100_000 }, (_, i) => `pastedword${i}`).join(' ')}`;
       // Recall and exact search each read the word statistics under their own bound.
-      for (const recall of [true, false]) {
-        const result = await searchContentByText(prompt, {
+      for (const [text, recall] of [
+        [prompt, true],
+        [prompt, false],
+        [pasted, true],
+        [pasted, false],
+      ] as const) {
+        const result = await searchContentByText(text, {
           read_restrictions: [],
           organization_id: org.id,
           limit: 5,
