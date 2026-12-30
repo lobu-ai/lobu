@@ -93,32 +93,3 @@ export async function refuseDraftInOpeningBrowser(
 		  AND activated_by_device_worker_id IS NOT NULL
 	`;
 }
-
-/**
- * A draft refused by the browser that opened it waits again for the others.
- * False: this run was not refused, so its failure stands.
- */
-export async function returnRefusedDraft(
-	sql: DbClient,
-	params: { runId: number; workerId: string },
-): Promise<boolean> {
-	const rows = await sql`
-		UPDATE runs
-		SET status = 'pending',
-		    claimed_by = NULL,
-		    claimed_at = NULL,
-		    last_heartbeat_at = NULL,
-		    executed_by_device_worker_id = NULL,
-		    activated_at = NULL,
-		    activated_by_device_worker_id = NULL,
-		    activation_tab_id = NULL,
-		    run_metadata = run_metadata - 'page_activation_url' - 'browser_verified'
-		WHERE id = ${params.runId}
-		  AND claimed_by = ${params.workerId}
-		  AND status = 'running'
-		  AND activation_kind = 'page_visit'
-		  AND run_metadata->${PAGE_ACTIVATION_REFUSED_BY_KEY}::text ? activated_by_device_worker_id::text
-		RETURNING id
-	`;
-	return rows.length > 0;
-}

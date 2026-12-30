@@ -410,18 +410,27 @@ describe("page-activated operation runs", () => {
 		const [bound] = await sql`SELECT c.status, c.device_worker_id, ap.status AS profile FROM connections c JOIN auth_profiles ap ON ap.id = c.auth_profile_id WHERE ap.id = ${profileId}`;
 		expect(bound).toEqual({ status: "active", device_worker_id: mini.id, profile: "active" });
 
-		const completion = await post("/api/workers/complete-action", { body: { run_id: seeded.run.id, worker_id: "fleet-draft",
+		const complete = () => post("/api/workers/complete-action", { body: { run_id: seeded.run.id, worker_id: "fleet-draft",
 			...(filled ? { status: "success", action_output: { prepared: true } } : { status: "failed", error_message: result.error_message }) } });
-		expect(completion.status).toBe(200);
+		expect((await complete()).status).toBe(200);
 		const [run] = await sql`SELECT status, activated_at, activated_by_device_worker_id, claimed_by FROM runs WHERE id = ${seeded.run.id}`;
 		if (filled) return expect(run).toMatchObject({ status: "completed", activated_by_device_worker_id: book.id });
 
-		// Nothing was typed: the draft waits again, for every browser but the refused one.
-		expect(run).toEqual({ status: "pending", activated_at: null, activated_by_device_worker_id: null, claimed_by: null });
+		// Nothing was typed: the draft waits again as a new run, for every browser but the refused one.
+		expect(run).toMatchObject({ status: "failed", activated_by_device_worker_id: book.id });
+		const [target] = await sql`SELECT browser_run_id FROM notification_targets WHERE user_id = ${seeded.user.id}`;
+		const again = Number(target.browser_run_id);
+		expect(again).not.toBe(seeded.run.id);
 		expect((await pollAs("chrome-book")).page_activations).toEqual([]);
-		expect(await (await request(app, "chrome-book", seeded.run.id, "https://x.com/ada/status/123")).json()).toEqual({ status: "unavailable" });
-		expect((await pollAs("chrome-mini")).page_activations).toEqual([hint]);
-		expect(await (await request(app, "chrome-mini", seeded.run.id, "https://x.com/ada/status/123")).json()).toEqual({ status: "activated" });
+		expect(await (await request(app, "chrome-book", again, "https://x.com/ada/status/123")).json()).toEqual({ status: "unavailable" });
+		expect((await pollAs("chrome-mini")).page_activations).toEqual([{ ...hint, run_id: again }]);
+		expect(await (await request(app, "chrome-mini", again, "https://x.com/ada/status/123")).json()).toEqual({ status: "activated" });
+
+		// The refused attempt's report, delivered twice, does not settle the next one.
+		const next = await (await post("/api/workers/poll", { body: { worker_id: "fleet-draft", capabilities: {} } })).json() as { run_id?: number };
+		expect(next.run_id).toBe(again);
+		expect((await complete()).status).toBe(200);
+		expect(await sql`SELECT status FROM runs WHERE id = ${again}`).toEqual([{ status: "running" }]);
 	});
 
 	it("retires lossy pending state repeat-safely and refuses recreation from its stripped target", async () => {

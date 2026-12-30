@@ -56,8 +56,8 @@ import { eventArtifactBinding } from "../gateway/files/artifact-store";
 import { emit } from "../events/emitter";
 import { parseJsonBody } from "../gateway/routes/shared/helpers";
 import type { Env } from "../index";
+import { reofferRefusedDraft } from "../notifications/browser-handoff";
 import { type DeviceGrantRequest, notifyBrowserAuthExpired, notifyDeviceGrantNeeded, readDeviceGrant } from "../notifications/triggers";
-import { returnRefusedDraft } from "../runs/page-activation";
 import { supersedeActionEvent } from "../tools/admin/approval-events";
 import {
 	type AuthProfileKind,
@@ -2761,10 +2761,6 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		if (denied) return denied;
 
 		const sql = getDb();
-		if (req.status === "failed" && await returnRefusedDraft(sql, { runId: req.run_id, workerId: req.worker_id })) {
-			logger.info({ run_id: req.run_id }, "[completeActionRun] draft waits for another browser");
-			return c.json({ success: true });
-		}
 		const { browser: isBrowserAction, sourceRead, temporaryQuery } = await readRunCompletionFlags(sql, req.run_id);
 		if (isBrowserAction) {
 			req.action_output = sanitizeBrowserActionOutput(req.action_output);
@@ -2903,6 +2899,7 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		}
 		// The action waited for a grant only the device's owner can make.
 		const deviceGrant = finalized.status === "failed" ? readDeviceGrant(actionOutput) : null;
+		if (finalized.status === "failed") await reofferRefusedDraft(finalized.organization_id, finalized.id);
 		if (deviceGrant) await remindDeviceOwner(finalized.organization_id, finalized.id, deviceGrant);
 
 		// The transaction committed; from here these artifacts are durable run output.

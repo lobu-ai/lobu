@@ -6,10 +6,11 @@ import { runClearedHold, runsWithoutHold } from "../authz/connector-policy";
 import { resolveRunConnectorPolicy } from "../authz/operation-run-policy";
 import { getOperationForConnection } from "../operations/connector-operations";
 import { validateOperationInput } from "../operations/input-validation";
-import { DEFAULT_PAGE_ACTIVATION_SECONDS } from "../runs/page-activation";
+import { DEFAULT_PAGE_ACTIVATION_SECONDS, PAGE_ACTIVATION_REFUSED_BY_KEY } from "../runs/page-activation";
 import { createConnectorOperationRun } from "../runs/queue-service";
 import { supersedeActionEvent } from "../tools/admin/approval-events";
-import { ToolUserError } from "../utils/errors";
+import { errorMessage, ToolUserError } from "../utils/errors";
+import logger from "../utils/logger";
 
 type HandoffSource = {
 	event_id: number;
@@ -145,13 +146,14 @@ export async function withdrawUnopenedDraft(
  * Recreate an expired page-activation run from the exact notification the
  * signed-in owner clicked. The target row is the serialization point: two app
  * replicas racing the same click either reuse the newly-ready run or converge
- * through the per-old-run idempotency key.
+ * through the per-old-run idempotency key. The owner asking again offers it to
+ * every browser; `keepRefusals` leaves out those that use another account.
  */
 export async function recreateBrowserHandoff(
 	organizationId: string,
 	userId: string,
 	eventId: number,
-	attempt = 0,
+	{ attempt = 0, keepRefusals = false }: { attempt?: number; keepRefusals?: boolean } = {},
 ): Promise<{
 	browser_url: string;
 	browser_handoff: {
@@ -235,6 +237,9 @@ export async function recreateBrowserHandoff(
 		throw new ToolUserError("This draft has no page-activation target.", 409);
 	}
 
+	const runMetadata = { ...newDraftMetadata(source.run_metadata) };
+	if (!keepRefusals) delete runMetadata[PAGE_ACTIVATION_REFUSED_BY_KEY];
+
 	const sql = getDb();
 	const result = await sql.begin(async (tx) => {
 		const locked = await tx<{
@@ -270,7 +275,7 @@ export async function recreateBrowserHandoff(
 			policyPrincipalId: source.policy_principal_id,
 			automationId: source.automation_id,
 			parentRunId: source.parent_run_id,
-			runMetadata: newDraftMetadata(source.run_metadata),
+			runMetadata,
 			idempotencyKey: `notification-browser-handoff:${eventId}:retry:${source.browser_run_id}`,
 			db: tx,
 		});
@@ -301,7 +306,7 @@ export async function recreateBrowserHandoff(
 				409,
 			);
 		}
-		return recreateBrowserHandoff(organizationId, userId, eventId, attempt + 1);
+		return recreateBrowserHandoff(organizationId, userId, eventId, { attempt: attempt + 1, keepRefusals });
 	}
 	emit(organizationId, { keys: ["notifications", "activity-feed"] });
 	return {
@@ -313,4 +318,31 @@ export async function recreateBrowserHandoff(
 			error_message: null,
 		},
 	};
+}
+
+/**
+ * A draft refused by the browser that opened it waits again for its owner's
+ * others, as a run of its own: a late report of the refused attempt can then
+ * never settle the next one. Without a notification, or when policy or the
+ * connector changed meanwhile, the draft stays failed.
+ */
+export async function reofferRefusedDraft(organizationId: string, runId: number): Promise<void> {
+	try {
+		const [refused] = await getDb()<{ event_id: number; user_id: string }>`
+			SELECT t.event_id, t.user_id
+			FROM runs r
+			JOIN notification_targets t ON t.browser_run_id = r.id AND t.user_id = r.created_by_user_id
+			WHERE r.id = ${runId}
+			  AND r.organization_id = ${organizationId}
+			  AND r.status = 'failed'
+			  AND r.activation_kind = 'page_visit'
+			  AND r.run_metadata->${PAGE_ACTIVATION_REFUSED_BY_KEY}::text ? r.activated_by_device_worker_id::text
+			ORDER BY t.event_id DESC
+			LIMIT 1
+		`;
+		if (refused) await recreateBrowserHandoff(organizationId, refused.user_id, Number(refused.event_id), { keepRefusals: true });
+	} catch (error) {
+		// The refused run is already settled; its notification still offers a retry.
+		logger.warn({ run_id: runId, error: errorMessage(error) }, "[reofferRefusedDraft] draft not offered to another browser");
+	}
 }
