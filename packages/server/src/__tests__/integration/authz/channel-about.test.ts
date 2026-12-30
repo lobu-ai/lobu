@@ -8,10 +8,7 @@ import {
 	slackChannelKey,
 	slackChannelsToResources,
 } from "@lobu/connectors/slack-identity";
-import {
-	listChannelEntitiesAboutBusinessEntity,
-	setManualChannelAboutEdges,
-} from "../../../authz/channel-about";
+import { setManualChannelAboutEdges } from "../../../authz/channel-about";
 import { buildAccessGraph } from "../../../authz/access-graph";
 import { EDGE_SOURCE_MANUAL } from "../../../utils/relationship-validation";
 import { clearEntityLinkRulesCache } from "../../../utils/entity-link-upsert";
@@ -140,43 +137,6 @@ describe("channel about edges", () => {
 		expect((await aboutEdges(org.id)).map((edge) => Number(edge.to_entity_id))).toEqual([linked, live]);
 	});
 
-	it("reverse lookup lists channel entities about a business entity", async () => {
-		const org = await createTestOrganization({ name: "Reverse Org" });
-		const user = await createTestUser();
-		await addUserToOrganization(user.id, org.id, "owner");
-		await ensureEntityType(org.id, "company", "Company");
-
-		const company = await createTestEntity({
-			name: "Beta Co",
-			entity_type: "company",
-			organization_id: org.id,
-			created_by: user.id,
-		});
-		const connection = await createTestConnection({
-			organization_id: org.id,
-			connector_key: "slack",
-			created_by: user.id,
-			createDefaultFeed: false,
-		});
-
-		await setManualChannelAboutEdges({
-			organizationId: org.id,
-			connectionId: connection.id,
-			connectorKey: "slack",
-			channelId: CHANNEL,
-			teamId: TEAM,
-			aboutEntityIds: [company.id],
-		});
-
-		const channels = await listChannelEntitiesAboutBusinessEntity({
-			organizationId: org.id,
-			businessEntityId: company.id,
-		});
-		expect(channels).toHaveLength(1);
-		expect(channels[0].connectionId).toBe(String(connection.id));
-		expect(channels[0].channelKey).toBe(slackChannelKey(TEAM, CHANNEL));
-	});
-
 	it("retracts only one connection's claim from a shared about edge", async () => {
 		const org = await createTestOrganization({ name: "Shared About Org" });
 		const user = await createTestUser();
@@ -228,12 +188,5 @@ describe("channel about edges", () => {
 				channel_key: slackChannelKey(TEAM, CHANNEL),
 			},
 		});
-		const channels = await listChannelEntitiesAboutBusinessEntity({
-			organizationId: org.id,
-			businessEntityId: company.id,
-		});
-		expect(channels).toHaveLength(1);
-		expect(channels[0].connectionId).toBe(String(connections[0].id));
-		expect(channels[0].channelKey).toBe(slackChannelKey(TEAM, CHANNEL));
 	});
 });

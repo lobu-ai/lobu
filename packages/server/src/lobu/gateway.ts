@@ -7,8 +7,6 @@
  */
 
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import type { Hono } from "hono";
 import { Hono as HonoApp } from "hono";
 import { createAuth } from "../auth";
@@ -83,22 +81,6 @@ let chatInstanceManager: any = null;
 let coreServices: any = null;
 let orchestrator: any = null;
 let filteringProxyStarted = false;
-
-function ensureEmbeddedWorkerLauncher(): void {
-	const shimDir = path.resolve("scripts/runtime-shims");
-	const bunShim = path.join(shimDir, "bun");
-	if (!fs.existsSync(bunShim)) return;
-
-	const currentPath = process.env.PATH || "";
-	const pathSegments = currentPath.split(":").filter(Boolean);
-	if (!pathSegments.includes(shimDir)) {
-		process.env.PATH = [shimDir, ...pathSegments].join(":");
-		logger.info(
-			{ shimDir },
-			"[Lobu] Prepended embedded worker launcher shim to PATH",
-		);
-	}
-}
 
 function ensureEmbeddedGatewaySecrets(): void {
 	if (!process.env.ENCRYPTION_KEY) {
@@ -198,7 +180,7 @@ export function createLobuAuthBridge() {
 		// 2. Better Auth path — cookie or Better-Auth bearer session-token.
 		//    Only runs when the request did NOT present an owl_pat_* bearer.
 		try {
-			const auth = await createAuth(c.env, c.req.raw);
+			const auth = await createAuth(c.env);
 			const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
 			if (session?.user && session.session) {
 				c.set("user", session.user);
@@ -327,7 +309,6 @@ export async function initLobuGateway(options?: {
 		return null;
 	}
 	ensureEmbeddedGatewaySecrets();
-	ensureEmbeddedWorkerLauncher();
 	try {
 		const publicWebUrl =
 			getConfiguredPublicOrigin() ||

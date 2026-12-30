@@ -18,8 +18,6 @@ export interface AuthzScope {
   personalMemoryPrincipal?: string | null;
   /** The durable agent identity when the read happens inside an agent run. */
   agentId?: string | null;
-  /** Policy snapshot the read is compiled against. Reserved for M2+/M6. */
-  policyVersion?: number | null;
 }
 
 /**

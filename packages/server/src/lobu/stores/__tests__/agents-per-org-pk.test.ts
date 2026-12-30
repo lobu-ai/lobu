@@ -12,11 +12,8 @@
  * user-agent associations are independent; and writes scope by org.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import {
-	cleanupTestDatabase,
-	getTestDb,
-} from "../../../__tests__/setup/test-db";
+import { beforeEach, describe, expect, it } from "vitest";
+import { cleanupTestDatabase } from "../../../__tests__/setup/test-db";
 import { createTestOrganization } from "../../../__tests__/setup/test-fixtures";
 import { UserAgentsStore } from "../../../gateway/auth/user-agents-store";
 import { GrantStore } from "../../../gateway/permissions/grant-store";
@@ -34,11 +31,6 @@ describe("agents per-org PK — same agent id in two orgs", () => {
 		const b = await createTestOrganization({ name: "Org B" });
 		orgA = a.id;
 		orgB = b.id;
-	});
-
-	afterEach(async () => {
-		const db = getTestDb();
-		await db`TRUNCATE agents CASCADE`;
 	});
 
 	it('lets two orgs each own an agent named "shared-id" without colliding', async () => {

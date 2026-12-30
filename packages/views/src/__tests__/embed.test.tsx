@@ -3,38 +3,16 @@
  * the child itself, shows the host's refusal or lack of support in place, and
  * passes keyboard focus into and back out of the host-mounted child.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { JSDOM } from "jsdom";
+import { describe, expect, test } from "bun:test";
 import { act, useState } from "react";
-import { createRoot, type Root } from "react-dom/client";
 import { defineView, Provider } from "../api.js";
-import { ViewBridge } from "../bridge.js";
 import { EmbeddedView } from "../embed.js";
-
-class FakeParent {
-  posted: Array<Record<string, unknown>> = [];
-  postMessage(message: unknown): void {
-    this.posted.push(message as Record<string, unknown>);
-  }
-}
+import { fakeHost } from "./host-harness.js";
 
 const DEF = defineView({ key: "dashboard", attach: [] });
 
-let dom: JSDOM;
-let root: Root | null = null;
-let bridge: ViewBridge | null = null;
-let parent: FakeParent;
-let container: HTMLElement;
+const host = fakeHost({ animationFrames: true, settle: frames });
 let setRegion: (region: string) => void = () => undefined;
-
-function hostSend(data: unknown): void {
-  const w = (globalThis as unknown as { window: Window }).window;
-  const Ctor = (w as unknown as { MessageEvent: typeof MessageEvent })
-    .MessageEvent;
-  const ev = new Ctor("message", { data });
-  Object.defineProperty(ev, "source", { value: w });
-  w.dispatchEvent(ev);
-}
 
 async function frames(): Promise<void> {
   await new Promise((r) => setTimeout(r, 40));
@@ -53,83 +31,29 @@ function Dashboard() {
   );
 }
 
-beforeEach(() => {
-  dom = new JSDOM("<!doctype html><html><body></body></html>", {
-    url: "https://views.test/",
-    pretendToBeVisual: true,
-  });
-  const g = globalThis as unknown as Record<string, unknown>;
-  g.window = dom.window;
-  g.document = dom.window.document;
-  g.navigator = dom.window.navigator;
-  g.MessageEvent = dom.window.MessageEvent;
-  g.requestAnimationFrame = dom.window.requestAnimationFrame.bind(dom.window);
-  g.cancelAnimationFrame = dom.window.cancelAnimationFrame.bind(dom.window);
-  g.IS_REACT_ACT_ENVIRONMENT = true;
-  parent = new FakeParent();
-  bridge = new ViewBridge(parent as unknown as Window, null, {
-    requestTimeoutMs: 10_000,
-  });
-  container = dom.window.document.createElement("div");
-  dom.window.document.body.appendChild(container);
-  root = createRoot(container);
-});
-
-afterEach(async () => {
-  await act(async () => {
-    root?.unmount();
-  });
-  root = null;
-  bridge?.close();
-  bridge = null;
-  const g = globalThis as unknown as Record<string, unknown>;
-  for (const key of [
-    "window",
-    "document",
-    "navigator",
-    "MessageEvent",
-    "requestAnimationFrame",
-    "cancelAnimationFrame",
-    "IS_REACT_ACT_ENVIRONMENT",
-  ])
-    delete g[key];
-  dom.window.close();
-});
-
 async function connect(): Promise<void> {
-  await act(async () => {
-    root?.render(
-      <Provider def={DEF} bridge={bridge ?? undefined}>
-        <Dashboard />
-      </Provider>
-    );
-    await frames();
-  });
-  const init = parent.posted.find((m) => m.method === "ui/initialize") as {
-    id: number;
-  };
-  await act(async () => {
-    hostSend({ jsonrpc: "2.0", id: init.id, result: { hostContext: {} } });
-    await frames();
-  });
+  await host.connect(
+    <Provider def={DEF} bridge={host.bridge}>
+      <Dashboard />
+    </Provider>
+  );
 }
 
 type Sync = {
   id: number;
   params: { embeds: Array<Record<string, unknown>> };
 };
-const syncs = () =>
-  parent.posted.filter((m) => m.method === "lobu/embeds/sync") as Sync[];
+const syncs = () => host.sent("lobu/embeds/sync") as Sync[];
 
 async function answer(request: { id: number }, result: unknown) {
   await act(async () => {
-    hostSend({ jsonrpc: "2.0", id: request.id, result });
+    host.send({ jsonrpc: "2.0", id: request.id, result });
     await frames();
   });
 }
 
 const slot = (id: string) =>
-  container.querySelector(`[data-lobu-embed="${id}"]`) as HTMLElement;
+  host.container.querySelector(`[data-lobu-embed="${id}"]`) as HTMLElement;
 
 describe("EmbeddedView", () => {
   test("reports every slot as its own instance and follows the host's answer", async () => {
@@ -146,7 +70,7 @@ describe("EmbeddedView", () => {
       height: expect.any(Number),
     });
     // Nothing of the child renders in this frame.
-    expect(container.querySelector("iframe")).toBeNull();
+    expect(host.container.querySelector("iframe")).toBeNull();
 
     await answer(first, {
       embeds: [
@@ -158,7 +82,7 @@ describe("EmbeddedView", () => {
     expect(slot("right").textContent).toContain("already contains it");
 
     await act(async () => {
-      hostSend({
+      host.send({
         jsonrpc: "2.0",
         method: "lobu/notifications/embed-size",
         params: { id: "left", height: 312 },
@@ -184,7 +108,7 @@ describe("EmbeddedView", () => {
     await connect();
     const request = syncs().at(-1)!;
     await act(async () => {
-      hostSend({
+      host.send({
         jsonrpc: "2.0",
         id: request.id,
         error: { code: -32601, message: "Method not found" },
@@ -218,26 +142,26 @@ describe("EmbeddedView", () => {
       enter.focus();
       await frames();
     });
-    const focus = parent.posted.filter((m) => m.method === "lobu/embeds/focus");
+    const focus = host.sent("lobu/embeds/focus");
     expect(focus.map((m) => m.params)).toEqual([
       { id: "left", direction: "forward" },
     ]);
 
     await act(async () => {
-      hostSend({
+      host.send({
         jsonrpc: "2.0",
         method: "lobu/notifications/embed-focus",
         params: { id: "left", direction: "forward" },
       });
       await frames();
     });
-    const doc = dom.window.document;
+    const doc = host.dom.window.document;
     expect(slot("left").contains(doc.activeElement)).toBe(true);
     expect(doc.activeElement?.getAttribute("tabindex")).toBe("-1");
 
     // Backward lands on the slot's entry without re-entering the child.
     await act(async () => {
-      hostSend({
+      host.send({
         jsonrpc: "2.0",
         method: "lobu/notifications/embed-focus",
         params: { id: "left", direction: "backward" },
@@ -245,8 +169,6 @@ describe("EmbeddedView", () => {
       await frames();
     });
     expect(doc.activeElement).toBe(enter);
-    expect(
-      parent.posted.filter((m) => m.method === "lobu/embeds/focus")
-    ).toHaveLength(1);
+    expect(host.sent("lobu/embeds/focus")).toHaveLength(1);
   });
 });

@@ -30,7 +30,6 @@ export const WAKE_AGENT_TASK = 'wake_agent';
 export const ADMISSION_RETRY_METADATA_KEY = 'admission_retry';
 /** Re-admit an approved gateway run whose usage-limit counters stayed busy. */
 export const OPERATION_ADMISSION_RETRY_TASK = 'operation-admission-retry';
-const OPERATION_ADMISSION_RETRY_TASK_QUEUE = `task:${OPERATION_ADMISSION_RETRY_TASK}`;
 /**
  * Minutes before each re-admission of an approved gateway run whose
  * usage-limit counters stayed busy through every lock retry.
@@ -44,12 +43,8 @@ export interface AdmissionRetryTaskPayload {
 }
 /** Anonymous daily install ping (telemetry/install-ping.ts). */
 export const INSTALL_PING_TASK = 'install-telemetry-ping';
-const INSTALL_PING_TASK_QUEUE = `task:${INSTALL_PING_TASK}`;
 /** Daily cleanup of OAuth tokens that ended more than 30 days ago. */
 export const SWEEP_ENDED_OAUTH_TOKENS_TASK = 'sweep-ended-oauth-tokens';
-const SWEEP_ENDED_OAUTH_TOKENS_TASK_QUEUE = `task:${SWEEP_ENDED_OAUTH_TOKENS_TASK}`;
-const WORKSPACE_PURGE_TASK_QUEUE = `task:${WORKSPACE_PURGE_TASK}`;
-const SOURCE_FEED_LISTENER_TASK_QUEUE = `task:${SOURCE_FEED_LISTENER_TASK}`;
 export const AUTOMATION_REACTION_TASK_QUEUE =
   `task:${AUTOMATION_REACTION_TASK}`;
 export const AUTOMATION_DIGEST_TASK_QUEUE =
@@ -63,36 +58,22 @@ export const AUTOMATION_SCRIPT_TASK_QUEUE =
  * otherwise claim an unknown task name, consuming its genuine-failure budget
  * during a rolling deploy. Existing task names stay on the shared lane.
  */
+const OWN_LANE_TASKS = new Set([
+  AUTOMATION_PREPARATION_TASK,
+  ENTITY_APPROVAL_TASK,
+  SOURCE_FEED_LISTENER_TASK,
+  NOTIFICATION_DELIVERY_TASK,
+  AUTOMATION_SCRIPT_TASK,
+  AUTOMATION_DIGEST_TASK,
+  WORKSPACE_PURGE_TASK,
+  INSTALL_PING_TASK,
+  SWEEP_ENDED_OAUTH_TOKENS_TASK,
+  OPERATION_ADMISSION_RETRY_TASK,
+  AUTOMATION_REACTION_TASK,
+]);
+
 export function taskQueueName(name: string): string {
-  if (name === AUTOMATION_PREPARATION_TASK) return `task:${AUTOMATION_PREPARATION_TASK}`;
-  if (name === ENTITY_APPROVAL_TASK) return `task:${ENTITY_APPROVAL_TASK}`;
-  if (name === SOURCE_FEED_LISTENER_TASK) {
-    return SOURCE_FEED_LISTENER_TASK_QUEUE;
-  }
-  if (name === NOTIFICATION_DELIVERY_TASK) {
-    return NOTIFICATION_DELIVERY_TASK_QUEUE;
-  }
-  if (name === AUTOMATION_SCRIPT_TASK) {
-    return AUTOMATION_SCRIPT_TASK_QUEUE;
-  }
-  if (name === AUTOMATION_DIGEST_TASK) {
-    return AUTOMATION_DIGEST_TASK_QUEUE;
-  }
-  if (name === WORKSPACE_PURGE_TASK) {
-    return WORKSPACE_PURGE_TASK_QUEUE;
-  }
-  if (name === INSTALL_PING_TASK) {
-    return INSTALL_PING_TASK_QUEUE;
-  }
-  if (name === SWEEP_ENDED_OAUTH_TOKENS_TASK) {
-    return SWEEP_ENDED_OAUTH_TOKENS_TASK_QUEUE;
-  }
-  if (name === OPERATION_ADMISSION_RETRY_TASK) {
-    return OPERATION_ADMISSION_RETRY_TASK_QUEUE;
-  }
-  return name === AUTOMATION_REACTION_TASK
-    ? AUTOMATION_REACTION_TASK_QUEUE
-    : 'task';
+  return OWN_LANE_TASKS.has(name) ? `task:${name}` : 'task';
 }
 
 export function isTransactionalTaskName(name: string): boolean {

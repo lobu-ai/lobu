@@ -242,6 +242,8 @@ describe("chat identity link routes", () => {
     const res = await routesAs(member).request(pageUrl(token));
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
+    // no-referrer would make the form navigation send Origin: null, which the
+    // POST refuses. strict-origin keeps Origin and strips the token.
     expect(res.headers.get("referrer-policy")).toBe("strict-origin");
     const html = await res.text();
     expect(html).toContain("Acme Synthetic");

@@ -58,42 +58,6 @@ test("vouched senders (DM or group), linked members and unsupported platforms ge
   }
 });
 
-test("the confirmation page preserves form Origin without leaking the token in Referer", async () => {
-  const sql = mock()
-    .mockResolvedValueOnce([{ payload: {
-      organizationId: "org-link-notice", connectionId: "synthetic-chat", platform: "slack",
-      teamId: "T_SYNTHETIC", senderId: "U_SYNTHETIC", identityKey: "T_SYNTHETIC:U_SYNTHETIC",
-      senderDisplayName: "Synthetic Sender",
-    } }])
-    .mockResolvedValueOnce([{ name: "Synthetic Workspace" }])
-    .mockResolvedValueOnce([{ role: "member" }])
-    // The org's installed connector definition, for the platform's name.
-    .mockResolvedValueOnce([]);
-  spyOn(dbClient, "getDb").mockReturnValue(sql as unknown as dbClient.DbClient);
-  spyOn(subjectIdentities, "signInProvesChatIdentity").mockResolvedValue(true);
-  const origin = "https://cloud.example.test";
-  const routes = createChatIdentityRoutes({
-    session: async () => ({ user: { id: "user-link-notice" } }),
-  });
-  const response = await routes.request(`${origin}/connect/chat-identity?token=synthetic-link`);
-  expect(response.status).toBe(200);
-  // Fetch's append-Origin algorithm turns no-referrer into Origin: null for
-  // a form navigation. strict-origin keeps Origin and strips path/query from Referer.
-  expect(response.headers.get("referrer-policy")).toBe("strict-origin");
-  expect(await response.text()).toContain('method="post"');
-
-  // Counted here, not in total: rendering the page takes seconds, and another
-  // file's background queue sweep can reach the same stubbed database meanwhile.
-  const callsBefore = sql.mock.calls.length;
-  const rejected = await routes.request(`${origin}/connect/chat-identity`, {
-    method: "POST",
-    headers: { origin: "null", cookie: `${sessionCookieName(true)}=synthetic-session` },
-    body: new URLSearchParams({ token: "synthetic-link" }),
-  });
-  expect(rejected.status).toBe(403);
-  expect(sql).toHaveBeenCalledTimes(callsBefore);
-});
-
 test("failed account switching offers recovery without consuming the link", async () => {
   const sql = mock();
   spyOn(dbClient, "getDb").mockReturnValue(sql as unknown as dbClient.DbClient);

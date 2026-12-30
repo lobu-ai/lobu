@@ -8,7 +8,7 @@
  * DATABASE_URL set).
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { cleanupTestDatabase, getTestDb } from "../../../__tests__/setup/test-db";
 import {
   createTestAgent,
@@ -66,11 +66,6 @@ async function readPin(
 describe("resolvePinnedSelection", () => {
   beforeEach(async () => {
     await cleanupTestDatabase();
-  });
-
-  afterEach(async () => {
-    const sql = getTestDb();
-    await sql`TRUNCATE conversations, sandboxes CASCADE`;
   });
 
   it("pins a provider sandbox on the first turn and returns it", async () => {

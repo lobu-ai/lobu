@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createLogger } from "@lobu/core";
+import { stableStringify } from "@lobu/core/contracts/tools/view-content-hash";
 import {
 	Actions,
 	Button,
@@ -51,19 +52,6 @@ import {
 
 const logger = createLogger("chat-interaction-bridge");
 
-function canonicalJson(value: unknown): string {
-	if (value === null || typeof value !== "object") {
-		return JSON.stringify(value) ?? "null";
-	}
-	if (Array.isArray(value)) {
-		return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
-	}
-	return `{${Object.entries(value as Record<string, unknown>)
-		.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-		.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
-		.join(",")}}`;
-}
-
 /**
  * Exact webhook retries must converge on one Automation delivery id. Platforms
  * normally put a per-delivery timestamp/id in `raw`, so intentional taps with
@@ -77,7 +65,7 @@ export function interactionDeliveryId(event: any): string {
 	if (!event?.raw) return `interaction-${randomUUID()}`;
 	const digest = createHash("sha256")
 		.update(
-			canonicalJson({
+			stableStringify({
 				actionId: event.actionId,
 				messageId: event.messageId,
 				userId: event.user?.userId,

@@ -36,7 +36,6 @@ export function resolveMigrationsDir(startDir: string): string {
 
 const TEST_SEED_USER_ID = 'test-seed-user';
 const TEST_SEED_USER_EMAIL = 'test-seed-user@example.com';
-const SKIP_ON_FRESH_SETUP = new Set<string>();
 
 let sql: postgres.Sql | null = null;
 
@@ -73,16 +72,6 @@ export function assertSafeTestDatabaseUrl(url: string): void {
         `database, set LOBU_ALLOW_DESTRUCTIVE_TEST_DB=1 to override.`
     );
   }
-}
-
-function pgBool(value: unknown): boolean {
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    return normalized === 't' || normalized === 'true' || normalized === '1';
-  }
-  if (typeof value === 'number') return value !== 0;
-  return false;
 }
 
 /**
@@ -191,15 +180,9 @@ export async function setupTestDatabase(): Promise<void> {
   }
 
   for (const file of migrationFiles) {
-    if (SKIP_ON_FRESH_SETUP.has(file)) {
-      continue;
-    }
-
     // Baseline migration comes from pg_dump and sets search_path to ''.
     // Reset it before each migration so follow-up files can use unqualified names.
     await db`SET search_path TO public`;
-
-    await ensureSeedUserIfPossible(db);
 
     const loaded = loadMigrationUp(migrationsDir, file);
     // When the connection user doesn't own schema `public` (PG15+ fresh
@@ -221,6 +204,15 @@ export async function setupTestDatabase(): Promise<void> {
         console.error(`Migration failed for ${file}:`, err);
         throw err;
       }
+    }
+    // The baseline creates "user"; later backfills pick any user as `created_by`.
+    if (file === migrationFiles[0]) {
+      await db`
+        INSERT INTO public."user" (id, name, email, username, "emailVerified", "createdAt", "updatedAt")
+        VALUES
+          (${TEST_SEED_USER_ID}, 'Test Seed User', ${TEST_SEED_USER_EMAIL}, 'test-seed-user', true, NOW(), NOW()),
+          ('system', 'System', 'system@localhost', 'system', true, NOW(), NOW())
+      `;
     }
   }
 }
@@ -308,82 +300,6 @@ async function resetPublicSchema(db: postgres.Sql): Promise<boolean> {
  */
 function stripOwnerOnlyComments(sql: string): string {
   return sql.replace(/^\s*COMMENT ON (?:SCHEMA|EXTENSION)\b[^;]*;\s*$/gim, '');
-}
-
-async function ensureSeedUserIfPossible(db: postgres.Sql): Promise<void> {
-  // Some migrations backfill `created_by` by selecting any user. Tests start with
-  // an empty DB, so we seed one deterministic user once the auth table exists.
-  try {
-    const userTableRows = await db.unsafe<{ exists: boolean }[]>(
-      `
-        SELECT EXISTS (
-          SELECT 1
-          FROM information_schema.tables
-          WHERE table_schema = 'public'
-            AND table_name = 'user'
-        ) AS exists
-      `
-    );
-    if (!pgBool(userTableRows[0]?.exists)) return;
-
-    const usernameColRows = await db.unsafe<{ exists: boolean }[]>(
-      `
-        SELECT EXISTS (
-          SELECT 1
-          FROM information_schema.columns
-          WHERE table_schema = 'public'
-            AND table_name = 'user'
-            AND column_name = 'username'
-        ) AS exists
-      `
-    );
-    const hasUsernameColumn = pgBool(usernameColRows[0]?.exists);
-
-    if (hasUsernameColumn) {
-      // Insert both the test seed user and the 'system' user that migrations reference
-      await db.unsafe(
-        `
-          INSERT INTO "user" (
-            "id",
-            "name",
-            "email",
-            "username",
-            "emailVerified",
-            "createdAt",
-            "updatedAt"
-          ) VALUES
-            ($1, $2, $3, $4, true, NOW(), NOW()),
-            ('system', 'System', 'system@localhost', 'system', true, NOW(), NOW())
-          ON CONFLICT (id) DO NOTHING
-        `,
-        [TEST_SEED_USER_ID, 'Test Seed User', TEST_SEED_USER_EMAIL, 'test-seed-user']
-      );
-    } else {
-      await db.unsafe(
-        `
-          INSERT INTO "user" (
-            "id",
-            "name",
-            "email",
-            "emailVerified",
-            "createdAt",
-            "updatedAt"
-          ) VALUES
-            ($1, $2, $3, true, NOW(), NOW()),
-            ('system', 'System', 'system@localhost', true, NOW(), NOW())
-          ON CONFLICT (id) DO NOTHING
-        `,
-        [TEST_SEED_USER_ID, 'Test Seed User', TEST_SEED_USER_EMAIL]
-      );
-    }
-  } catch (error: unknown) {
-    // The auth table may not exist yet when early migrations run.
-    const code = (error as { code?: string } | null)?.code;
-    if (code === '42P01' || code === '42703') {
-      return;
-    }
-    throw error;
-  }
 }
 
 /**
@@ -510,7 +426,8 @@ async function describeNonIdleDbSessions(db: postgres.Sql): Promise<string> {
 export async function truncateAllTables(
   db: postgres.Sql,
   quotedTables: string,
-  canDisableTriggers: boolean
+  canDisableTriggers: boolean,
+  lockTimeoutMs = TRUNCATE_LOCK_TIMEOUT_MS
 ): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -519,7 +436,7 @@ export async function truncateAllTables(
       // connection's session state. TRUNCATE is transactional in Postgres, so
       // wrapping the non-trigger branch changes nothing about its effect.
       await db.begin(async (tx) => {
-        await tx.unsafe(`SET LOCAL lock_timeout = ${TRUNCATE_LOCK_TIMEOUT_MS}`);
+        await tx.unsafe(`SET LOCAL lock_timeout = ${lockTimeoutMs}`);
         if (canDisableTriggers) {
           // Disable triggers for faster truncation, but ONLY via `SET LOCAL`.
           // `SET LOCAL` is scoped to the transaction and reverts on COMMIT, and
@@ -554,7 +471,7 @@ export async function truncateAllTables(
         const activity = await describeNonIdleDbSessions(db);
         throw Object.assign(
           new Error(
-            `cleanup TRUNCATE waited ${TRUNCATE_LOCK_TIMEOUT_MS}ms for a conflicting lock. ` +
+            `cleanup TRUNCATE waited ${lockTimeoutMs}ms for a conflicting lock. ` +
               `Non-idle database sessions:\n  ${activity}`
           ),
           { code, cause: err }

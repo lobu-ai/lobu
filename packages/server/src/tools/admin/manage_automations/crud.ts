@@ -187,34 +187,17 @@ export async function handleCreate(
     sources,
   });
 
-  interface EntityRow {
-    entity_type: string;
-    parent_id: number | null;
-    slug: string;
-    organization_id: string | null;
-    parent_slug: string | null;
-    parent_entity_type: string | null;
-  }
-  let entityRow: EntityRow | null = null;
   let organizationId: string | null = ctx.organizationId ?? null;
   let organizationSlug: string | null = null;
 
   if (entityId) {
     const entityResult = await sql`
-      SELECT
-        e.id, et.slug AS entity_type, e.parent_id, e.slug, e.organization_id,
-        parent.slug as parent_slug, pet.slug as parent_entity_type
-      FROM entities e
-      JOIN entity_types et ON et.id = e.entity_type_id
-      LEFT JOIN entities parent ON e.parent_id = parent.id
-      LEFT JOIN entity_types pet ON pet.id = parent.entity_type_id
-      WHERE e.id = ${entityId}
+      SELECT organization_id FROM entities WHERE id = ${entityId}
     `;
     if (entityResult.length === 0) {
       throw new ToolUserError(`Entity with ID ${entityId} not found`, 404);
     }
-    entityRow = entityResult[0] as EntityRow;
-    organizationId = entityRow.organization_id;
+    organizationId = entityResult[0].organization_id as string | null;
     organizationSlug = await getOrganizationSlug(organizationId);
   } else {
     if (!organizationId) {
@@ -550,8 +533,7 @@ export async function handleUpdate(
   // undefined = unchanged and null = clear the pin both pass without a lookup.
   await assertDeviceWorkerAccess(sql, args.device_worker_id, ctx);
 
-  // Org-scoped existence replaces the unfenced requireExists oracle: a
-  // cross-org id reads as not-found here and can never drive the UPDATE.
+  // A cross-org id reads as not-found here and can never drive the UPDATE.
   const currentRows = await sql`
     SELECT w.id, w.name, w.status, w.organization_id, w.managed_agent_id, w.schedule, w.timezone, w.triggers,
            w.device_worker_id::text AS device_worker_id, w.agent_kind,
@@ -1157,15 +1139,7 @@ export async function handleCreateFromVersion(
   // Audit/lifecycle payloads are collected inside the transaction and emitted
   // only after it commits — a rollback must not leak "created" events for
   // automations that never landed (events is append-only; we can't take them back).
-  const auditPayloads: Array<{
-    entityId: number;
-    automationId: number;
-    automationName: string;
-    automationSlug: string;
-    sources: unknown;
-    sharedVersionId: number;
-    groupId: number;
-  }> = [];
+  const auditPayloads: Array<{ automationId: number; automationName: string; automationSlug: string }> = [];
 
   // The whole fan-out runs in ONE transaction. Two reasons:
   //  1. getNextNumericId relies on pg_advisory_xact_lock, which only serializes
@@ -1267,15 +1241,7 @@ export async function handleCreateFromVersion(
           entity_id: entityId,
           name: automationName,
         });
-        auditPayloads.push({
-          entityId,
-          automationId,
-          automationName,
-          automationSlug,
-          sources: clonedSources,
-          sharedVersionId,
-          groupId,
-        });
+        auditPayloads.push({ automationId, automationName, automationSlug });
         await insertToolConfigChange(ctx, {
           organizationId,
           resourceKind: 'automation',

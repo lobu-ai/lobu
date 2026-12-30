@@ -352,15 +352,6 @@ jobs:
           DIGESTS: ${{ toJSON(needs.build-app-platform.outputs) }}
         run: bash scripts/assemble-image-candidate.sh
 
-      - name: Make image public
-        run: |
-          curl -L -X PATCH \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            https://api.github.com/user/packages/container/lobu-app/visibility \
-            -d '{"visibility":"public"}' || true
-
   # Smoke the immutable candidate before any deployable app tag exists.
   # Promotion re-tags this same digest; it never rebuilds the tested image.
   app-image-smoke:
@@ -635,15 +626,6 @@ jobs:
           DIGESTS: ${{ toJSON(needs.build-worker-platform.outputs) }}
         run: bash scripts/assemble-image-candidate.sh
 
-      - name: Make image public
-        run: |
-          curl -L -X PATCH \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            https://api.github.com/user/packages/container/lobu-worker/visibility \
-            -d '{"visibility":"public"}' || true
-
   build-embeddings-service-platform:
     name: build-embeddings-service-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
@@ -721,15 +703,6 @@ jobs:
           PLATFORMS: ${{ needs.generate-tag.outputs.platforms }}
           DIGESTS: ${{ toJSON(needs.build-embeddings-service-platform.outputs) }}
         run: bash scripts/assemble-image-candidate.sh
-
-      - name: Make image public
-        run: |
-          curl -L -X PATCH \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            https://api.github.com/user/packages/container/lobu-embeddings/visibility \
-            -d '{"visibility":"public"}' || true
 
   # Observe cancellations as well as failures, including prerequisites that
   # stop before generate-tag can emit should_publish. Filter unrelated releases

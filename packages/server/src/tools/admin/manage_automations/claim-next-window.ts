@@ -95,26 +95,17 @@ export function isExternalAutomationClaimOwner(value: string): boolean {
     }
     const record = identity as Record<string, unknown>;
     const keys = ['user_id', 'agent_id', 'client_id'];
-    // Rows claimed before `mcp_session_id` left the identity still carry it.
-    // They can no longer be completed (the owner will not match), but they must
-    // still READ as external so `trigger` routes them to the external lane
-    // instead of mistaking them for a worker claim.
-    const optional = ['mcp_session_id'];
     if (
       !keys.every(
         (key) =>
           Object.hasOwn(record, key) &&
           (record[key] == null || typeof record[key] === 'string')
       ) ||
-      Object.keys(record).some((key) => !keys.includes(key) && !optional.includes(key)) ||
-      optional.some((key) => Object.hasOwn(record, key) && record[key] != null && typeof record[key] !== 'string')
+      Object.keys(record).some((key) => !keys.includes(key))
     ) {
       return false;
     }
-    // `optional` counts here too: a legacy row whose only non-null field was
-    // `mcp_session_id` is still an external claim, and must read as one so
-    // `trigger` does not mistake it for a worker claim.
-    return [...keys, ...optional].some((key) => record[key] != null);
+    return keys.some((key) => record[key] != null);
   } catch {
     return false;
   }

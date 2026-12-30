@@ -1,4 +1,3 @@
-import { defineLobuPlugin, type LobuPlugin } from "@lobu/plugin-api";
 import {
   defineGatewayTool,
   toolLogger,
@@ -101,19 +100,4 @@ export function createMediaTools(params: MediaPluginParams): ToolDefinition[] {
       run: (args) => generateAudio(gateway, args),
     }),
   ];
-}
-
-export function createMediaPlugin(
-  params: MediaPluginParams
-): LobuPlugin<ToolDefinition> {
-  return defineLobuPlugin<ToolDefinition>({
-    manifest: {
-      name: "lobu-media",
-      version: "1.0.0",
-      apiVersion: 1,
-      description:
-        "File delivery, image generation, and audio generation tools",
-    },
-    tools: () => createMediaTools(params),
-  });
 }

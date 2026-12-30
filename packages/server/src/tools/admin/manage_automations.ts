@@ -601,14 +601,6 @@ function buildAutomationApprovalInputSchema(fields: Record<string, unknown>): Re
     // change. readOnly makes the form render the proposed value as inspectable
     // text without pretending it can be edited.
     const base = { title, readOnly: true } as const;
-    // Structured values (execution_config, model_config, sources, arrays of
-    // objects) have no nested schema, so the generic form would coerce them to
-    // "[object Object]". Serialize to a JSON string so the reviewer sees the
-    // actual proposed configuration.
-    if (typeof value === 'object' && value !== null) {
-      properties[key] = { ...base, type: 'string' };
-      continue;
-    }
     if (typeof value === 'number') {
       properties[key] = { ...base, type: 'number' };
       continue;

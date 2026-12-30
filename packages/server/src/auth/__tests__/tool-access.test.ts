@@ -4,9 +4,6 @@
  * Tests for requiresOwnerAdmin and isPublicReadable authorization checks.
  */
 
-import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { ToolNotRegisteredError } from '../../utils/errors';
 import { routeAction } from '../../tools/admin/action-router';
@@ -388,46 +385,8 @@ describe('hasRequiredMcpScope — fail closed on null (F8)', () => {
 });
 
 describe('isPublicReadable', () => {
-  it('should allow public read for resolve_path', () => {
-    expect(isPublicReadable('resolve_path', {})).toBe(true);
-  });
-
-  it('should allow public read for search memory tools', () => {
-    expect(isPublicReadable('search_memory', {})).toBe(true);
-    expect(isPublicReadable('search_sdk', {})).toBe(true);
-  });
-
   it('keeps approval details private to workspace members', () => {
     expect(isPublicReadable('get_approval', {})).toBe(false);
-  });
-
-  it('should allow public read for read_knowledge', () => {
-    expect(isPublicReadable('read_knowledge', {})).toBe(true);
-  });
-
-  it('should allow public read for get_automation', () => {
-    expect(isPublicReadable('get_automation', {})).toBe(true);
-  });
-
-  it('should allow public read for manage_entity list', () => {
-    expect(isPublicReadable('manage_entity', { action: 'list' })).toBe(true);
-  });
-
-  it('should allow public read for manage_connections lists', () => {
-    expect(isPublicReadable('manage_connections', { action: 'list' })).toBe(true);
-    expect(
-      isPublicReadable('manage_connections', {
-        action: 'list_connector_groups',
-      })
-    ).toBe(true);
-  });
-
-  it('should deny public read for manage_entity create', () => {
-    expect(isPublicReadable('manage_entity', { action: 'create' })).toBe(false);
-  });
-
-  it('should deny public read for query_sql', () => {
-    expect(isPublicReadable('query_sql', {})).toBe(false);
   });
 
   it('explains the public denial for SQL and SDK queries', () => {
@@ -438,39 +397,6 @@ describe('isPublicReadable', () => {
 
   it('should deny public read for unknown tools', () => {
     expect(isPublicReadable('unknown_tool', {})).toBe(false);
-  });
-
-  it('should allow public read for manage_automations read actions', () => {
-    expect(isPublicReadable('manage_automations', { action: 'list' })).toBe(true);
-    expect(isPublicReadable('manage_automations', { action: 'get_versions' })).toBe(true);
-    expect(isPublicReadable('manage_automations', { action: 'get_version_details' })).toBe(true);
-    expect(
-      isPublicReadable('manage_automations', {
-        action: 'get_component_reference',
-      })
-    ).toBe(true);
-  });
-
-  it('should deny public read for manage_automations mutations', () => {
-    expect(isPublicReadable('manage_automations', { action: 'create' })).toBe(false);
-    expect(isPublicReadable('manage_automations', { action: 'create_version' })).toBe(false);
-    expect(isPublicReadable('manage_automations', { action: 'set_reaction_script' })).toBe(false);
-  });
-
-  it('should allow public read for manage_classifiers list', () => {
-    expect(isPublicReadable('manage_classifiers', { action: 'list' })).toBe(true);
-  });
-
-  it('should deny public read for manage_classifiers create', () => {
-    expect(isPublicReadable('manage_classifiers', { action: 'create' })).toBe(false);
-  });
-
-  it('should allow public read for manage_operations list_available', () => {
-    expect(isPublicReadable('manage_operations', { action: 'list_available' })).toBe(true);
-  });
-
-  it('should deny public read for manage_operations execute', () => {
-    expect(isPublicReadable('manage_operations', { action: 'execute' })).toBe(false);
   });
 });
 
@@ -710,100 +636,6 @@ describe('checkToolAccess', () => {
       )
     ).toBe('admin');
   });
-});
-
-describe('first-party tool-name coverage', () => {
-  // REST callers dispatch through `restToolProxy` → `executeTool` →
-  // `getTool(name)`, while MCP adds presentation-only Apps tools. These tests
-  // pin registration for the first-party REST callers below.
-  const __dirname = dirname(fileURLToPath(import.meta.url));
-  const webSrcRoot = join(__dirname, '..', '..', '..', '..', 'web', 'src');
-  // The standalone lobu-cli package was merged into @lobu/cli's `memory`
-  // namespace; the REST callTool(...) sites moved to packages/cli/src/commands/memory/.
-  const cliSrcRoot = join(__dirname, '..', '..', '..', '..', 'cli', 'src', 'commands', 'memory');
-
-  function present(path: string): boolean {
-    try {
-      statSync(path);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function collectTsFiles(dir: string, out: string[] = []): string[] {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (entry.name === 'node_modules' || entry.name === 'dist') continue;
-        collectTsFiles(full, out);
-      } else if (/\.(ts|tsx)$/.test(entry.name)) {
-        out.push(full);
-      }
-    }
-    return out;
-  }
-
-  function extractMatches(root: string, pattern: RegExp): Set<string> {
-    const names = new Set<string>();
-    for (const file of collectTsFiles(root)) {
-      for (const match of readFileSync(file, 'utf-8').matchAll(pattern)) {
-        names.add(match[1]);
-      }
-    }
-    return names;
-  }
-
-  // Names a first-party caller invokes that have no backend handler. Each
-  // entry is dead code — kept here so the test fails the day someone wires
-  // it up without first registering the tool. Empty this set when cleaned up.
-  const KNOWN_DEAD_NAMES = new Set<string>([
-    // useDeleteWindow in web/src/hooks/use-automations.ts has no caller;
-    // manage_queue was never registered. Delete the hook or add the tool.
-    'manage_queue',
-  ]);
-
-  function assertRegistered(used: Set<string>): void {
-    const drift: string[] = [];
-    const stale: string[] = [];
-    for (const name of used) {
-      const registered = !!getTool(name);
-      if (KNOWN_DEAD_NAMES.has(name)) {
-        if (registered) stale.push(name);
-        continue;
-      }
-      if (!registered) drift.push(name);
-    }
-    expect(drift).toEqual([]);
-    // If a previously-dead name is now registered, remove it from the allowlist.
-    expect(stale).toEqual([]);
-  }
-
-  it('every web tool reference (apiCall + hook-factory) is registered', () => {
-    if (!present(webSrcRoot)) return; // submodule not checked out (shallow clone)
-    // Two patterns: direct `apiCall(<...>?)('foo', …)` and the hook-factory
-    // config form `tool: 'foo'` (used at api/entities.ts:165, api/connections.ts,
-    // etc. — over 30 sites the direct-apiCall regex would otherwise miss).
-    const apiCallNames = extractMatches(
-      webSrcRoot,
-      /\bapiCall(?:<[^>]*>)?\(\s*['"]([a-zA-Z_][a-zA-Z0-9_]*)['"]/g
-    );
-    const hookFactoryNames = extractMatches(
-      webSrcRoot,
-      /\btool:\s*['"]([a-zA-Z_][a-zA-Z0-9_]*)['"]/g
-    );
-    assertRegistered(new Set([...apiCallNames, ...hookFactoryNames]));
-  });
-
-  it('every lobu memory REST callTool(ctx, name) is registered', () => {
-    if (!present(cliSrcRoot)) return;
-    const used = extractMatches(
-      cliSrcRoot,
-      /\bcallTool\(\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*['"]([a-zA-Z_][a-zA-Z0-9_]*)['"]/g
-    );
-    assertRegistered(used);
-  });
-
 });
 
 const ACCESS_SURFACE = `

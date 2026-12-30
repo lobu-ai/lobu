@@ -3,7 +3,6 @@ import {
 	getErrorMessage,
 	type WorkerTokenData,
 } from "@lobu/core";
-import type { Context } from "hono";
 import { Hono } from "hono";
 import { agentLoopPrincipal } from "../../guardrails/loop-policy.js";
 import { evaluatePreToolGuardrails } from "../../guardrails/pre-tool.js";
@@ -11,7 +10,6 @@ import {
 	listAllMcpTools,
 	parseJsonRpcResponse,
 } from "../../../mcp-proxy/http-response.js";
-import type { AgentSettingsStore } from "../settings/agent-settings-store.js";
 import { handleProxyRequest } from "./proxy-forward.js";
 import {
 	handleCallTool,
@@ -49,9 +47,6 @@ async function waitForMcpRetry(delayMs: number, signal?: AbortSignal): Promise<v
 export class McpProxy {
 	private app: Hono;
 	private readonly toolCache?: McpToolCache;
-	/** @internal Used by the route-handler modules (proxy-forward, proxy-rest-routes). */
-	readonly agentSettingsStore?: AgentSettingsStore;
-	/** @internal Used by the route-handler modules (proxy-forward, proxy-rest-routes). */
 	/**
 	 * @internal The tool registry's authorization read-only classifier for the
 	 * embedded Lobu server, used by `recordAgentTurnToolCall`. Absent means no
@@ -65,15 +60,12 @@ export class McpProxy {
 		readonly configService: McpConfigSource,
 		options: {
 			toolCache?: McpToolCache;
-			/** Resolves the workspace of legacy deployment tokens. */
-			agentSettingsStore?: AgentSettingsStore;
 			/** See `isReadOnlyLobuTool`. */
 			isReadOnlyLobuTool?: (toolName: string) => boolean;
 		},
 	) {
 		this.isReadOnlyLobuTool = options.isReadOnlyLobuTool;
 		this.toolCache = options.toolCache;
-		this.agentSettingsStore = options.agentSettingsStore;
 		this.upstream = new McpUpstreamClient();
 		this.app = new Hono();
 		this.setupRoutes();
@@ -82,14 +74,6 @@ export class McpProxy {
 
 	getApp(): Hono {
 		return this.app;
-	}
-
-	/**
-	 * Check if this request is an MCP proxy request (has X-Mcp-Id header)
-	 * Used by gateway to determine if root path requests should be handled by MCP proxy
-	 */
-	isMcpRequest(c: Context): boolean {
-		return !!c.req.header("x-mcp-id");
 	}
 
 	/**
@@ -291,27 +275,15 @@ export class McpProxy {
 			userId: string;
 			conversationId?: string;
 			source?: string;
-			organizationId?: string;
+			organizationId: string;
 		},
 		toolName: string,
 		toolArgs: Record<string, unknown>,
 		namespace: string,
 	): Promise<boolean> {
 		try {
-			// Policies are per workspace. Per-job tokens carry the org; legacy
-			// deployment-lifetime tokens may not, so fall back to the agent's org.
-			const organizationId =
-				tokenData.organizationId ??
-				(await this.agentSettingsStore?.getMetadata(agentId))?.organizationId;
-			if (!organizationId) {
-				logger.warn(
-					{ agentId, toolName },
-					"Pre-tool guardrail check skipped: no organization for the agent",
-				);
-				return false;
-			}
 			const tripped = await evaluatePreToolGuardrails({
-				organizationId,
+				organizationId: tokenData.organizationId,
 				principal: agentLoopPrincipal(agentId, tokenData.source, tokenData.conversationId),
 				namespace,
 				userId: tokenData.userId,

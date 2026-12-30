@@ -1660,11 +1660,14 @@ export class ChatInstanceManager {
     };
   }
 
+  /** `platform` is the connection's, when the caller already read the row. */
   async handleWebhook(
     connectionId: string,
 		request: Request,
+		platform?: string,
   ): Promise<Response> {
-    const stored = await this.resolveStored(connectionId);
+    const mayRoute = !platform || getPlatformDescriptor(platform)?.routeWebhook;
+    const stored = mayRoute ? await this.resolveStored(connectionId) : null;
     if (stored && stored.status !== "stopped") {
       const routed = await getPlatformDescriptor(stored.platform)?.routeWebhook?.(
         stored, request, this.runtimeDeps(),
@@ -1698,11 +1701,10 @@ export class ChatInstanceManager {
     //   - teams    → Bot Framework bearer-JWT validation in `bridgeAdapter`
     // Each adapter returns 401/403 on failure, so a forged payload never
     // reaches the message pipeline below.
-    const { platform } = instance.connection;
-    const webhookHandler = instance.chat.webhooks?.[platform];
+    const webhookHandler = instance.chat.webhooks?.[instance.connection.platform];
     if (!webhookHandler) {
       logger.warn(
-        { connectionId, platform },
+        { connectionId, platform: instance.connection.platform },
 				"No webhook handler found for platform",
       );
       return new Response("No webhook handler", { status: 404 });
@@ -1716,16 +1718,6 @@ export class ChatInstanceManager {
 
   getServices(): CoreServices {
     return this.services;
-  }
-
-  async findSlackConnectionByTeamId(
-		teamId: string,
-  ): Promise<PlatformConnection | null> {
-    return this.slackCoordinator.findConnectionByTeamId(teamId);
-  }
-
-  async getDefaultSlackConnection(): Promise<PlatformConnection | null> {
-    return this.slackCoordinator.getDefaultConnection();
   }
 
   /**
@@ -2116,18 +2108,6 @@ export class ChatInstanceManager {
       persistConnection: (c) => this.persistConnection(c),
       getStoredConnection: (id) => this.connectionStore.getConnection(id),
     });
-  }
-
-  /**
-   * Back-compat name for `ensurePlatformWebhookSecret` — existing gateway
-   * tests drive the Telegram backfill through this method directly. (Not
-   * `private`: nothing inside the class calls it, and `noUnusedLocals`
-   * rejects unused private members.)
-   */
-  async ensureTelegramWebhookSecret(
-		connection: PlatformConnection,
-  ): Promise<void> {
-    return this.ensurePlatformWebhookSecret(connection);
   }
 
   /**

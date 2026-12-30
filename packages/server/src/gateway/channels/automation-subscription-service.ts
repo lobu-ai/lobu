@@ -13,6 +13,7 @@ import {
 import { requireOrgId } from "../../lobu/stores/org-context.js";
 import { chatPlatformLabel } from "../connections/platform-label.js";
 import { getNextNumericId } from "../../tools/admin/helpers/db-helpers.js";
+import { stripPlatformPrefix } from "./bound-channels.js";
 import {
 	resolveChannelFeedId,
 	softDeleteChannelFeed,
@@ -154,13 +155,6 @@ function rowToSubscription(
 	};
 }
 
-function nativeChannelId(platform: string, channelId: string): string {
-	const prefix = `${platform}:`;
-	return channelId.startsWith(prefix)
-		? channelId.slice(prefix.length)
-		: channelId;
-}
-
 function nativeChannelIdFromAny(channelId: string): string {
 	const separator = channelId.indexOf(":");
 	return separator >= 0 ? channelId.slice(separator + 1) : channelId;
@@ -179,7 +173,7 @@ function eventTrigger(args: {
 		connection_id: args.connectionId,
 		event_types: ["message.created"],
 		match: {
-			channel_id: nativeChannelId(args.platform, args.channelId),
+			channel_id: stripPlatformPrefix(args.platform, args.channelId),
 			...(args.teamId ? { team_id: args.teamId } : {}),
 		},
 		execution: "turn",
@@ -423,7 +417,7 @@ export class AutomationSubscriptionService {
 		if (!realTeamId.trim()) return;
 		const sql = getDb();
 		const slug = runtimeConnectionIdToSlug(connectionId);
-		const native = nativeChannelId("slack", channelId);
+		const native = stripPlatformPrefix("slack", channelId);
 		await sql`
 			UPDATE automations w
 			SET triggers = (
@@ -567,7 +561,7 @@ export class AutomationSubscriptionService {
 			? `Messages in ${label.channel} (${label.source})`
 			: `Messages in ${channelId}`;
 
-		const native = nativeChannelId(platform, channelId);
+		const native = stripPlatformPrefix(platform, channelId);
 		const write = async (tx: DbClient): Promise<ChatLinkResult> => {
 			// Serialize concurrent create/relink/move for the same connection+channel
 			// across every workspace: a chat is linked in at most one of them.

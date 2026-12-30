@@ -86,6 +86,20 @@ async function waitForBlockedQueries(table: 'account' | 'auth_profiles' | 'conne
   throw new Error(`Expected ${count} blocked ${table} queries`);
 }
 
+const invalidGrant = () => Response.json({ error: 'invalid_grant' }, { status: 400 });
+
+/** Answer the provider's token endpoint and, given a user, its userinfo endpoint. Other requests go out unchanged. */
+function stubProvider(
+  token: object | ((init?: RequestInit) => Response | Promise<Response>), user?: object, origin = 'https://provider.example'
+) {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url === `${origin}/token`) return typeof token === 'function' ? token(init) : Response.json(token);
+    if (user && url === `${origin}/userinfo`) return Response.json(user);
+    return originalFetch(input, init);
+  }) as typeof fetch;
+}
+
 describe('OAuth reconnect preserves the existing connection until consent', () => {
   beforeAll(async () => { await cleanupTestDatabase(); await initWorkspaceProvider(); });
   afterEach(() => { globalThis.fetch = originalFetch; delete process.env.LOBU_MANAGED_AUTH_ORGS; });
@@ -272,12 +286,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const result = await s.client.connect({ connector_key: longKey, app_auth_profile_slug: app.slug }) as
       { connection_id: number; connect_url: string };
     const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-long-token', scope: BASE });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-long-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-long-token', scope: BASE }, { id: 'synthetic-long-user' });
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-long-code`, {}, {} as Env);
     expect(response.headers.get('location')).toContain('auth_result=connected');
     const [row] = await sql`SELECT c.status, ap.slug FROM connections c
@@ -309,19 +318,14 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const result = await s.client.connect({ connector_key: offlineKey, app_auth_profile_slug: app.slug }) as
       { connection_id: number; connect_url: string };
     const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
-    const provider = (grantRefreshToken: string | undefined) => (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') {
-        return Response.json({ access_token: 'synthetic-offline-token', scope: BASE, ...(grantRefreshToken ? { refresh_token: grantRefreshToken } : {}) });
-      }
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-offline-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    const grantOffline = (grantRefreshToken: string | undefined) => stubProvider(
+      { access_token: 'synthetic-offline-token', scope: BASE, ...(grantRefreshToken ? { refresh_token: grantRefreshToken } : {}) },
+      { id: 'synthetic-offline-user' });
     const returned = (response: Response, param: string) =>
       new URL(response.headers.get('location')!, 'https://gateway.example').searchParams.get(param);
     const outcome = async () => (await sql`SELECT c.status, c.error_message, ap.status AS profile_status FROM connections c
       JOIN auth_profiles ap ON ap.id = c.auth_profile_id WHERE c.id = ${result.connection_id}`)[0];
-    globalThis.fetch = provider(refreshToken);
+    grantOffline(refreshToken);
     const callback = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-offline-code`, {}, {} as Env);
     expect(callback.status).toBe(302);
     expect(returned(callback, 'auth_result')).toBe(expected === 'active' ? 'connected' : 'failed');
@@ -334,11 +338,11 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
       // The same connection gets a fresh link, and a sign-in that completes clears the error.
       const retry = await s.client.reauthenticate(result.connection_id) as { connection_id: number; connect_url: string };
       expect(retry.connection_id).toBe(result.connection_id);
-      globalThis.fetch = provider('synthetic-refresh-token');
+      grantOffline('synthetic-refresh-token');
       const retried = await connectRoutes.request(`/oauth/callback?state=${new URL(retry.connect_url).pathname.split('/').at(-3)}&code=synthetic-retry-code`, {}, {} as Env);
       expect(returned(retried, 'auth_result')).toBe('connected');
       expect(await outcome()).toEqual({ status: 'active', error_message: null, profile_status: 'active' });
-      globalThis.fetch = provider(refreshToken);
+      grantOffline(refreshToken);
     }
 
     // A standalone account sign-in, bound to no connection, reports its profile's outcome.
@@ -407,12 +411,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     if (target === 'profile') await sql`UPDATE auth_profiles SET created_by = ${other.id} WHERE id = ${s.profile.id}`;
     if (target === 'grant') await sql`UPDATE account SET "userId" = ${other.id} WHERE id = ${s.profile.account_id}`;
     const before = await state(s.connection.id);
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-stale-owner-token', scope: [BASE, OLD].join(' ') });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-stale-owner-token', scope: [BASE, OLD].join(' ') }, { id: 'synthetic-provider-user' });
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-stale-code`, {}, {} as Env);
     expect(response.headers.get('location')).toContain('auth_result=failed');
     expect(await state(s.connection.id)).toEqual(before);
@@ -426,15 +425,10 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
       : await manageAuthProfiles({ action: 'create_auth_profile', connector_key: KEY, profile_kind: 'oauth_account',
           display_name: 'Synthetic late account', app_auth_profile_slug: s.app.slug }, {} as Env, s.ctx)) as { connect_url: string };
     const token = new URL(connect_url).pathname.split('/').at(-3)!;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') {
-        await requestWorkspaceDeletion(sql, { organizationId: s.org.id, requestedBy: s.user.id, actorSource: 'ui' });
-        return Response.json({ access_token: 'synthetic-late-token', refresh_token: 'synthetic-late-refresh', scope: [BASE, OLD].join(' ') });
-      }
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider(async () => {
+      await requestWorkspaceDeletion(sql, { organizationId: s.org.id, requestedBy: s.user.id, actorSource: 'ui' });
+      return Response.json({ access_token: 'synthetic-late-token', refresh_token: 'synthetic-late-refresh', scope: [BASE, OLD].join(' ') });
+    }, { id: 'synthetic-provider-user' });
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-late-code`, {}, {} as Env);
     expect(response.status).toBe(302);
     expect(response.headers.get('location')).toMatch(/(auth_result|error)=failed/);
@@ -451,12 +445,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const before = await state(s.connection.id);
     const result = await s.client.reauthenticate(s.connection.id) as { connect_url: string };
     const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-different-account-token', scope: [BASE, OLD].join(' ') });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-different-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-different-account-token', scope: [BASE, OLD].join(' ') }, { id: 'synthetic-different-user' });
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-different-code`, {}, {} as Env);
     expect(response.headers.get('location')).toContain('auth_result=failed');
     expect(await state(s.connection.id)).toEqual(before);
@@ -553,18 +542,13 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const authorizedScopes = consent === 'legacy' || scopeResponse === 'empty'
       ? [] : completedAuthorization.searchParams.get('scope')!.split(' ');
     let exchanged = false;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') {
-        exchanged = true;
-        const verifier = new URLSearchParams(String(init?.body)).get('code_verifier');
-        if (!verifier || generateCodeChallenge(verifier) !== challenge) return Response.json({ error: 'invalid_grant' }, { status: 400 });
-        return Response.json({ access_token: 'synthetic-concurrent-token',
-          ...(scopeResponse === 'omitted' ? {} : { scope: authorizedScopes.join(' ') }) });
-      }
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-concurrent-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider((init) => {
+      exchanged = true;
+      const verifier = new URLSearchParams(String(init?.body)).get('code_verifier');
+      if (!verifier || generateCodeChallenge(verifier) !== challenge) return Response.json({ error: 'invalid_grant' }, { status: 400 });
+      return Response.json({ access_token: 'synthetic-concurrent-token',
+        ...(scopeResponse === 'omitted' ? {} : { scope: authorizedScopes.join(' ') }) });
+    }, { id: 'synthetic-concurrent-user' });
     if (scopeResponse === 'explicit') {
       for (const invalidState of [`${token}.unknown-attempt`, `${token}.`, `${completedAuthorization.searchParams.get('state')}.extra`]) {
         const rejected = await connectRoutes.request(`/oauth/callback?state=${invalidState}&code=synthetic-concurrent-code`, {}, {} as Env);
@@ -678,12 +662,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     expect(authorization.origin).toBe(providerOrigin);
     expect(authorization.searchParams.get('client_id')).toBe(target !== 'account' ? 'synthetic-other-client' : 'synthetic-selected-client');
     expect(authorization.searchParams.get('scope')?.split(' ')).toEqual(expect.arrayContaining(target === 'provider' ? [BASE, EXTRA] : [BASE, OLD, EXTRA]));
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === `${providerOrigin}/token`) return Response.json({ access_token: 'synthetic-rebound-token', scope: [BASE, OLD, EXTRA].join(' ') });
-      if (url === `${providerOrigin}/userinfo`) return Response.json({ id: 'synthetic-rebound-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-rebound-token', scope: [BASE, OLD, EXTRA].join(' ') }, { id: 'synthetic-rebound-user' }, providerOrigin);
     const token = authorization.searchParams.get('state');
     const callback = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-rebound-code`, {}, {} as Env);
     expect(callback.headers.get('location')).not.toContain('auth_result=failed');
@@ -816,12 +795,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     await sql`UPDATE connections SET status = 'pending_auth' WHERE id = ${s.connection.id}`;
     const initial = await s.client.reauthenticate(s.connection.id) as { connect_url: string };
     const token = new URL(initial.connect_url).pathname.split('/').at(-3)!;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-completed-token', scope: [BASE, OLD].join(' ') });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-completed-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-completed-token', scope: [BASE, OLD].join(' ') }, { id: 'synthetic-completed-user' });
     let release!: () => void;
     let ready!: () => void;
     const held = new Promise<void>(resolve => { ready = resolve; });
@@ -987,12 +961,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
     // Simulate a pre-fix link issued with a conflicting app choice.
     await getTestDb()`UPDATE connect_tokens SET auth_config = auth_config || ${getTestDb().json({ appAuthProfileId: s.otherApp.id })}::jsonb WHERE token = ${token}`;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-wrong-app-token', scope: [BASE, EXTRA].join(' ') });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-wrong-app-token', scope: [BASE, EXTRA].join(' ') }, { id: 'synthetic-provider-user' });
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-stale-code`, {}, {} as Env);
     expect(response.status).toBe(302);
     expect(response.headers.get('location')).toContain('auth_result=failed');
@@ -1016,12 +985,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const beforeProfile = await sql`SELECT * FROM auth_profiles WHERE id = ${s.profile.id}`;
     const beforeAccount = await sql`SELECT * FROM account WHERE id = ${s.profile.account_id}`;
     const beforeFeeds = await sql`SELECT * FROM feeds WHERE connection_id = ${s.connection.id} ORDER BY id`;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-stale-token', scope: [BASE, OLD, EXTRA].join(' ') });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-stale-token', scope: [BASE, OLD, EXTRA].join(' ') }, { id: 'synthetic-provider-user' });
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-stale-code`, {}, {} as Env);
     expect(response.status).toBe(302);
     expect(response.headers.get('location')).toContain('auth_result=failed');
@@ -1042,12 +1006,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
     const page = await connectRoutes.request(`/${token}`, { headers: { accept: 'application/json' } }, {} as Env);
     expect(await page.json()).toMatchObject({ connector_key: KEY, connector_name: 'Own connector' });
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-named-token', scope: [BASE, OLD, EXTRA].join(' ') });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user', name: 'Synthetic user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-named-token', scope: [BASE, OLD, EXTRA].join(' ') }, { id: 'synthetic-provider-user', name: 'Synthetic user' });
     await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-code`, {}, {} as Env);
     const [row] = await sql`SELECT display_name FROM connections WHERE id = ${s.connection.id}`;
     expect(row.display_name).toBe('Own connector (Synthetic user)');
@@ -1073,12 +1032,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
   it('successful return updates the same records and preserves an operator-paused feed', async () => {
     const s = await seed();
     const before = await state(s.connection.id);
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-upgraded-token', refresh_token: 'synthetic-refresh', scope: [BASE, OLD, EXTRA].join(' '), expires_in: 3600 });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user', name: 'Synthetic user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-upgraded-token', refresh_token: 'synthetic-refresh', scope: [BASE, OLD, EXTRA].join(' '), expires_in: 3600 }, { id: 'synthetic-provider-user', name: 'Synthetic user' });
     const result = await s.client.reauthenticate(s.connection.id, { requested_scopes: [EXTRA] }) as { connect_url: string };
     const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-code`, {}, {} as Env);
@@ -1104,12 +1058,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const ids = [s.connection.id, second.connection_id];
     await sql`UPDATE connections SET status = 'revoked' WHERE id IN (${ids[0]}, ${ids[1]})`;
     let grantedScopes = [OLD];
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-renewed-token', refresh_token: 'synthetic-renewed-refresh', scope: grantedScopes.join(' '), expires_in: 3600 });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider(() => Response.json({ access_token: 'synthetic-renewed-token', refresh_token: 'synthetic-renewed-refresh', scope: grantedScopes.join(' '), expires_in: 3600 }), { id: 'synthetic-provider-user' });
     const partial = await s.client.reauthenticate(s.connection.id) as { connect_url: string };
     const failed = await connectRoutes.request(`/oauth/callback?state=${new URL(partial.connect_url).pathname.split('/').at(-3)}&code=synthetic-partial-code`, {}, {} as Env);
     expect(new URL(failed.headers.get('location')!).searchParams.get('auth_result')).toBe('failed');
@@ -1178,11 +1127,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
   it('failed token exchange preserves the working grant and returns to the exact connection', async () => {
     const s = await seed();
     const before = await state(s.connection.id);
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ error: 'invalid_grant' }, { status: 400 });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider(invalidGrant);
     const result = await s.client.reauthenticate(s.connection.id, { requested_scopes: [EXTRA] }) as { connect_url: string };
     const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-failed`, {}, {} as Env);
@@ -1191,11 +1136,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
   });
   it('attributes a callback to the connect token workspace and user, so its failures count who they hit', async () => {
     const s = await seed();
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ error: 'invalid_grant' }, { status: 400 });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider(invalidGrant);
     const result = await s.client.reauthenticate(s.connection.id) as { connect_url: string };
     const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
     const exporter = new InMemorySpanExporter();
@@ -1232,13 +1173,11 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const before = await state(s.connection.id);
     const accounts = await sql`SELECT * FROM account WHERE id = ${s.profile.account_id}`;
     const profiles = await sql`SELECT * FROM auth_profiles WHERE id = ${s.profile.id}`;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url !== 'https://provider.example/token') return originalFetch(input, init);
+    stubProvider(() => {
       return status === 200
         ? Response.json({ access_token: 'synthetic-rotated-token', refresh_token: 'synthetic-rotated-refresh', expires_in: 3600 })
         : Response.json({ error: 'invalid_grant' }, { status });
-    }) as typeof fetch;
+    });
 
     await expect(s.client.connect({ connector_key: KEY, auth_profile_slug: s.profile.slug,
       app_auth_profile_slug: s.app.slug })).rejects.toThrow();
@@ -1259,11 +1198,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
       WHERE id = ${second.id}`;
     await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
       WHERE id = ${s.profile.account_id}`;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ error: 'invalid_grant' }, { status: 400 });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider(invalidGrant);
 
     for (let attempt = 0; attempt < 2; attempt++) {
       await expect(s.client.connect({ connector_key: KEY })).rejects.toThrow(/multiple connections/);
@@ -1281,18 +1216,13 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const [original] = await sql`SELECT slug FROM connections WHERE id = ${s.connection.id}`;
     await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
       WHERE id = ${s.profile.account_id}`;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') {
-        if (new URLSearchParams(String(init?.body)).get('grant_type') === 'refresh_token') {
-          return Response.json({ error: 'invalid_grant' }, { status: 400 });
-        }
-        return Response.json({ access_token: 'synthetic-renewed-token', refresh_token: 'synthetic-renewed-refresh',
-          scope: [BASE, OLD].join(' '), expires_in: 3600 });
+    stubProvider((init) => {
+      if (new URLSearchParams(String(init?.body)).get('grant_type') === 'refresh_token') {
+        return Response.json({ error: 'invalid_grant' }, { status: 400 });
       }
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+      return Response.json({ access_token: 'synthetic-renewed-token', refresh_token: 'synthetic-renewed-refresh',
+        scope: [BASE, OLD].join(' '), expires_in: 3600 });
+    }, { id: 'synthetic-provider-user' });
     const request = { connector_key: KEY, ...(selectSlug ? { slug: original.slug } : {}) };
     const result = await s.client.connect(request) as { connection_id: number; connect_url: string };
     expect(result.connection_id).toBe(s.connection.id);
@@ -1324,13 +1254,11 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     await sql`UPDATE connections SET deleted_at = NOW() WHERE id = ${s.connection.id}`;
     await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
       WHERE id = ${s.profile.account_id}`;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url !== 'https://provider.example/token') return originalFetch(input, init);
+    stubProvider(() => {
       return status === 200
         ? Response.json({ access_token: 'synthetic-refreshed-token', expires_in: 3600 })
         : Response.json({ error: status === 400 ? 'invalid_grant' : 'temporarily_unavailable' }, { status });
-    }) as typeof fetch;
+    });
 
     const result = await s.client.connect({ connector_key: KEY, app_auth_profile_slug: s.app.slug }) as
       { connection_id: number; status: string; connect_url?: string };
@@ -1354,16 +1282,14 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
       WHERE id = ${s.profile.account_id}`;
     let expectedRefresh = 'synthetic-first-refresh';
     let generation = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url !== 'https://provider.example/token') return originalFetch(input, init);
+    stubProvider((init) => {
       if (new URLSearchParams(String(init?.body)).get('refresh_token') !== expectedRefresh) {
         return Response.json({ error: 'invalid_grant' }, { status: 400 });
       }
       generation++;
       expectedRefresh = `synthetic-rotated-${generation}`;
       return Response.json({ access_token: `synthetic-access-${generation}`, refresh_token: expectedRefresh, expires_in: 3600 });
-    }) as typeof fetch;
+    });
     const service = new CredentialService(sql);
     const config = { tokenUrl: 'https://provider.example/token', clientId: 'synthetic-selected-client' };
     for (let step = 1; step <= 2; step++) {
@@ -1385,12 +1311,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '1 hour'
       WHERE id = ${s.profile.account_id}`;
     let tokenResponse = () => Response.json({ error }, { status });
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return tokenResponse();
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider(() => tokenResponse(), { id: 'synthetic-provider-user' });
     const oauthConfig = { tokenUrl: 'https://provider.example/token', clientId: 'synthetic-selected-client',
       clientSecret: 'synthetic-selected-secret' };
     const tokens = await new CredentialService(sql).getConnectionTokens(s.connection.id, s.profile.account_id!, oauthConfig);
@@ -1416,11 +1337,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const sql = getTestDb();
     await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '1 hour'
       WHERE id = ${s.profile.account_id}`;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ error: 'invalid_grant' }, { status: 400 });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider(invalidGrant);
     await new CredentialService(sql).getConnectionTokens(s.connection.id, s.profile.account_id!, {
       tokenUrl: 'https://provider.example/token', clientId: 'synthetic-selected-client', clientSecret: 'synthetic-selected-secret',
     }, { rejectedAccessToken: 'synthetic-original-token' });
@@ -1435,11 +1352,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const sql = getTestDb();
     await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '1 hour'
       WHERE id = ${s.profile.account_id}`;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ error: 'invalid_grant' }, { status: 400 });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider(invalidGrant);
     await new CredentialService(sql).getConnectionTokens(s.connection.id, s.profile.account_id!, {
       tokenUrl: 'https://provider.example/token', clientId: 'synthetic-selected-client', clientSecret: 'synthetic-selected-secret',
     }, { rejectedAccessToken: 'synthetic-original-token' });
@@ -1458,11 +1371,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const sql = getTestDb();
     await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '1 hour'
       WHERE id = ${s.profile.account_id}`;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ error: 'invalid_grant' }, { status: 400 });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider(invalidGrant);
     // The reconnect callback locks the account profile first, then the connection.
     let lockConnection!: () => void;
     const mayLockConnection = new Promise<void>((resolve) => { lockConnection = resolve; });
@@ -1590,13 +1499,11 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     let release!: () => void;
     const providerCalled = new Promise<void>((resolve) => { started = resolve; });
     const providerAnswers = new Promise<void>((resolve) => { release = resolve; });
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url !== 'https://provider.example/token') return originalFetch(input, init);
+    stubProvider(async () => {
       started();
       await providerAnswers;
       return Response.json({ error: 'invalid_grant' }, { status: 400 });
-    }) as typeof fetch;
+    });
     // The refresh holds the account lock while it waits for the provider.
     const refresh = new CredentialService(sql).getConnectionTokens(s.connection.id, s.profile.account_id!, {
       tokenUrl: 'https://provider.example/token', clientId: 'synthetic-selected-client', clientSecret: 'synthetic-selected-secret',
@@ -1660,12 +1567,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
 
   it('partial consent retains connected state and reports only the missing capability scopes', async () => {
     const s = await seed();
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-partial-token', scope: [BASE, OLD].join(' '), expires_in: 3600 });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-partial-token', scope: [BASE, OLD].join(' '), expires_in: 3600 }, { id: 'synthetic-provider-user' });
     const before = await state(s.connection.id);
     const result = await s.client.reauthenticate(s.connection.id, { requested_scopes: [EXTRA] }) as { connect_url: string };
     const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
@@ -1736,12 +1638,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const started = await connectRoutes.request(new URL(next.connect_url).pathname.replace('/lobu/connect', ''), {}, {} as Env);
     expect(started.status).toBe(302);
     expect(new URL(started.headers.get('location')!).searchParams.get('client_id')).toBe('synthetic-selected-client');
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-recovered-token', scope: [BASE, OLD, EXTRA].join(' ') });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-recovered-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-recovered-token', scope: [BASE, OLD, EXTRA].join(' ') }, { id: 'synthetic-recovered-user' });
     const callback = await connectRoutes.request(`/oauth/callback?state=${next.connect_token}&code=synthetic-recovered-code`, {}, {} as Env);
     expect(callback.status).toBe(302);
     expect(callback.headers.get('location')).not.toContain('auth_result=failed');
@@ -1865,12 +1762,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
       requested_scopes: [EXTRA] }, {} as Env, s.ctx) as { connect_url: string; auth_profile: { slug: string } };
     const started = await connectRoutes.request(new URL(created.connect_url).pathname.replace('/lobu/connect', ''), {}, {} as Env);
     expect(new URL(started.headers.get('location')!).searchParams.get('client_id')).toBe('synthetic-selected-client');
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-standalone-token', scope: [BASE, EXTRA].join(' ') });
-      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-standalone-user' });
-      return originalFetch(input, init);
-    }) as typeof fetch;
+    stubProvider({ access_token: 'synthetic-standalone-token', scope: [BASE, EXTRA].join(' ') }, { id: 'synthetic-standalone-user' });
     const token = new URL(created.connect_url).pathname.split('/').at(-3)!;
     const completed = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-code`, {}, {} as Env);
     expect(completed.status).toBe(302);

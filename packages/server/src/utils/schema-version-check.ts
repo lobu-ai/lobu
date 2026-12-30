@@ -53,33 +53,6 @@ export function readExpectedSchemaVersion(migrationsDir: string): string | null 
   return readExpectedSchemaVersions(migrationsDir).at(-1) ?? null;
 }
 
-interface SchemaVersionMismatch {
-  kind: 'mismatch';
-  expected: string;
-  applied: string | null;
-}
-
-interface SchemaVersionOk {
-  kind: 'ok';
-  expected: string | null;
-  applied: string | null;
-}
-
-/**
- * Compare expected (from disk) vs applied (from DB). Returns a discriminated
- * union the caller can branch on, instead of throwing — keeps tests cheap.
- */
-export function compareSchemaVersions(
-  expected: string | null,
-  applied: string | null
-): SchemaVersionOk | SchemaVersionMismatch {
-  if (expected === null) return { kind: 'ok', expected, applied };
-  if (applied !== null && applied >= expected) {
-    return { kind: 'ok', expected, applied };
-  }
-  return { kind: 'mismatch', expected, applied };
-}
-
 /**
  * Boot-time assertion: throws if the database is behind the image's
  * migrations directory. Call once during server startup, before opening the

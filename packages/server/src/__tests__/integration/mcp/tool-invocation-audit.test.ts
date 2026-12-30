@@ -747,72 +747,17 @@ describe('tool invocation audit coverage', () => {
     });
   });
 
-  it('fully redacts secrets embedded in NON-secret string fields (quoted values, Basic auth, comma-delimited)', async () => {
-    // deepRedactSecrets only covers denylisted KEYS; secrets pasted into free
-    // text (a note, a script arg) rely on the text patterns, which must consume
-    // the complete credential — not stop at the first space, comma, or scheme
-    // word and leak the remainder into the preview.
-    await recordToolInvocationAudit({
-      toolName: 'probe_freetext_redaction',
-      args: {
-        // token= sits BEFORE authorization: the header pattern consumes the
-        // rest of the value, so a later position would not prove the
-        // comma-delimited assignment branch on its own.
-        note: [
-          'token=part1,part2',
-          'password="my secret value"',
-          'authorization: Basic dXNlcjpwYXNz',
-          'curl --token sk-live-1234567890',
-          'the token is sk-live-abcdef',
-        ].join(' | '),
-        digest_header:
-          'authorization: Digest username="mufasa", realm="testrealm", nonce="dcd98b7102dd", response="6629fae49393"',
-        bare_digest: 'Digest username="scar", uri="/dir/index.html", response="abc9f8de77"',
-      },
-      result: { ok: true },
-      durationMs: 3,
-      ctx: {
-        organizationId: orgId,
-        userId: ownerId,
-        memberRole: 'owner',
-        isAuthenticated: true,
-        tokenType: 'pat',
-        scopedToOrg: false,
-        allowCrossOrg: false,
-      } as never,
-    });
-
-    const row = await latestAuditRow(orgId, 'probe_freetext_redaction');
-    expect(row).not.toBeNull();
-    const preview = String(row!.payload_data.args_preview_redacted);
-    expect(preview).not.toContain('my secret value');
-    expect(preview).not.toContain('secret value');
-    expect(preview).not.toContain('dXNlcjpwYXNz');
-    expect(preview).not.toContain('part2');
-    // Digest parameters are credential material end to end — none of the
-    // quoted values may survive, with or without the authorization: prefix.
-    for (const fragment of [
-      'mufasa',
-      'testrealm',
-      'dcd98b7102dd',
-      '6629fae49393',
-      'scar',
-      'abc9f8de77',
-      'sk-live-1234567890',
-      'sk-live-abcdef',
-    ]) {
-      expect(preview).not.toContain(fragment);
-    }
-  });
-
   it('query_sql preview redaction consumes complete credentials (the pattern path the generic sentinel does not cover)', async () => {
     // The generic path sentinels everything before the regexes run; query_sql
     // and run_sdk previews are where pattern redaction still carries the load.
+    // The header comes last: its pattern consumes the rest of the line and would
+    // hide whether the other patterns work.
     const sql = [
       "SELECT /* redaction-probe */ 'password=\"my secret value\"',",
-      "'authorization: Basic dXNlcjpwYXNz',",
+      "'token=part1,part2',",
       '\'Digest username="mufasa", realm="testrealm", response="6629fae49393"\',',
-      "'token=part1,part2' FROM events",
+      "'curl --token sk-live-1234567890', 'the token is sk-live-abcdef',",
+      "'authorization: Basic dXNlcjpwYXNz' FROM events",
     ].join(' ');
     await executeTool('query_sql', { sql, limit: 1 }, {} as Env, authCtxFor('oauth'));
 
@@ -835,6 +780,8 @@ describe('tool invocation audit coverage', () => {
       'testrealm',
       '6629fae49393',
       'part2',
+      'sk-live-1234567890',
+      'sk-live-abcdef',
     ]) {
       expect(preview).not.toContain(fragment);
     }

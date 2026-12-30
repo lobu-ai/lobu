@@ -101,9 +101,10 @@ describe('event totals follow the reader', () => {
       expect({
         list: await list({}),
         sorted: await list({ sort_by: 'total_content' }),
+        sortedByOther: await list({ sort_by: 'active_connections' }),
         search: found.entity.stats.content_count,
         child: parent.children.map((row: { content_count: number }) => row.content_count),
-      }, reader).toEqual({ list: [total], sorted: [total], search: total, child: [total] });
+      }, reader).toEqual({ list: [total], sorted: [total], sortedByOther: [total], search: total, child: [total] });
     }
   });
 

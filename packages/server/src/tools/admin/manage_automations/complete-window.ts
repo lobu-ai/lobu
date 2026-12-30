@@ -26,7 +26,6 @@ import logger from '../../../utils/logger';
 import { promoteAutomationEntityOutput } from '../../../utils/promote-keyed-entities';
 import type { DeferredMutation } from '../../../authz/entity-mutation-gate';
 import { insertEvent } from '../../../utils/insert-event';
-import { isUniqueViolation } from '../../../utils/pg-errors';
 import { inheritEventAccess, loadRunSourceAccess } from '../../../authz/event-inheritance';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { validateStableKeyComponents } from '../../../utils/stable-keys';
@@ -781,83 +780,47 @@ export async function handleCompleteWindow(
       const updatedCount = entityChanges.filter((c) => c.kind === 'updated').length;
       const deniedCount = entityChanges.filter((c) => c.kind === 'denied').length;
       const deniedSuffix = deniedCount > 0 ? ` + ${deniedCount} denied` : '';
-      const changeSetIdempotencyKey = automationChangeSetIdempotencyKey(
-        Number(automationId),
-        runId
+      // The digest quotes this event. Protect its stored copy as well. A denial
+      // can carry no entity (a refused CREATE never got an id), so the timeline
+      // links only the rows that exist.
+      const access = await inheritEventAccess(
+        tx, automationOrgId, entityChanges.map((c) => c.entityId).filter((id) => id > 0),
+        undefined, undefined, sourceAccess,
       );
-      const findChangeSet = () => tx<{ id: number }>`
-        SELECT id FROM events
-        WHERE organization_id = ${automationOrgId}
-          AND metadata ? '_lobu_idempotency_key'
-          AND metadata->>'_lobu_idempotency_key' = ${changeSetIdempotencyKey}
-        LIMIT 1
-      `;
-      const existingChangeSet = await findChangeSet();
-      if (existingChangeSet.length === 0) {
-        try {
-          // The digest quotes this event. Protect its stored copy as well.
-          const access = await inheritEventAccess(
-            tx, automationOrgId, entityChanges.map(c => c.entityId).filter(id => id > 0),
-            undefined, undefined, sourceAccess,
-          );
-          const changeSet = await tx.savepoint((sp) =>
-            insertEvent(
-              {
-                // A denial can carry no entity (a refused CREATE never got an
-                // id), so the timeline links only the rows that exist.
-                ...access,
-                organizationId: automationOrgId,
-                originId: `run_${runId}_changeset`,
-                title: `Automation applied ${createdCount} new + ${updatedCount} updated${deniedSuffix}`,
-                content: `This run created ${createdCount} and updated ${updatedCount} entities${
-                  deniedCount > 0 ? `; ${deniedCount} denied` : ''
-                }.`,
-                semanticType: 'change_set',
-                runId,
-                automationId: Number(automationId),
-                automationVersionId: resolvedVersionId,
-                metadata: {
-                  ...access.metadata,
-                  _lobu_idempotency_key: changeSetIdempotencyKey,
-                  kind: 'automation_change_set',
-                  automation_id: Number(automationId),
-                  created_count: createdCount,
-                  updated_count: updatedCount,
-                  denied_count: deniedCount,
-                  changes: entityChanges,
-                },
-                createdBy: automationCreatedBy,
-              },
-              { sql: sp }
-            )
-          );
-          eventsPersisted.push({
-            id: Number(changeSet.id),
-            semantic_type: 'change_set',
-            change: changeSet.change,
-          });
-        } catch (error) {
-          if (!isUniqueViolation(error, 'idx_events_org_idempotency_key')) throw error;
-          // The failed INSERT was savepoint-isolated, so the outer completion
-          // transaction is still usable. Confirm the concurrent winner before
-          // treating this replay as complete.
-          const [winner] = await findChangeSet();
-          if (!winner) throw error;
-          eventsPersisted.push({
-            id: Number(winner.id),
-            semantic_type: 'change_set',
-            change: 'unchanged',
-          });
-        }
-      } else {
-        // Idempotent replay: adopt the existing head so the result still names
-        // what this window stands behind.
-        eventsPersisted.push({
-          id: Number(existingChangeSet[0].id),
-          semantic_type: 'change_set',
-          change: 'unchanged',
-        });
-      }
+      // The run row is locked and this insert commits with its completion, so no
+      // earlier attempt can have written this run's change set.
+      const changeSet = await insertEvent(
+        {
+          ...access,
+          organizationId: automationOrgId,
+          originId: `run_${runId}_changeset`,
+          title: `Automation applied ${createdCount} new + ${updatedCount} updated${deniedSuffix}`,
+          content: `This run created ${createdCount} and updated ${updatedCount} entities${
+            deniedCount > 0 ? `; ${deniedCount} denied` : ''
+          }.`,
+          semanticType: 'change_set',
+          runId,
+          automationId: Number(automationId),
+          automationVersionId: resolvedVersionId,
+          metadata: {
+            ...access.metadata,
+            _lobu_idempotency_key: automationChangeSetIdempotencyKey(Number(automationId), runId),
+            kind: 'automation_change_set',
+            automation_id: Number(automationId),
+            created_count: createdCount,
+            updated_count: updatedCount,
+            denied_count: deniedCount,
+            changes: entityChanges,
+          },
+          createdBy: automationCreatedBy,
+        },
+        { sql: tx }
+      );
+      eventsPersisted.push({
+        id: Number(changeSet.id),
+        semantic_type: 'change_set',
+        change: changeSet.change,
+      });
     }
 
     // With no model named, the executor comes from how the run was dispatched:

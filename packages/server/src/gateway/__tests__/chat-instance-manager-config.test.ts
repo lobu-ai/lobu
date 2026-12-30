@@ -195,7 +195,7 @@ describe("ChatInstanceManager — Telegram webhook secret (finding #2)", () => {
     );
   });
 
-  test("ensureTelegramWebhookSecret backfills + persists a token for an existing no-token connection", async () => {
+  test("ensurePlatformWebhookSecret backfills + persists a token for an existing no-token connection", async () => {
     const orgId = "org-tg-backfill";
     const agentId = "agent-tg-backfill";
     const { manager, connectionStore, orgContext } = await buildManager(
@@ -235,7 +235,7 @@ describe("ChatInstanceManager — Telegram webhook secret (finding #2)", () => {
       updatedAt: Date.now(),
     };
     await orgContext.run({ organizationId: orgId }, () =>
-      manager.ensureTelegramWebhookSecret(runtimeConnection)
+      (manager as any).ensurePlatformWebhookSecret(runtimeConnection)
     );
 
     // In-memory config now carries a strong plaintext token (so this boot's
@@ -259,7 +259,7 @@ describe("ChatInstanceManager — Telegram webhook secret (finding #2)", () => {
       config: { platform: "telegram", botToken: "123456:fake-token" },
     };
     await orgContext.run({ organizationId: orgId }, () =>
-      manager.ensureTelegramWebhookSecret(secondConnection)
+      (manager as any).ensurePlatformWebhookSecret(secondConnection)
     );
     expect(secondConnection.config.secretToken).toBe(token);
   });
@@ -309,7 +309,7 @@ describe("ChatInstanceManager — Telegram webhook secret (finding #2)", () => {
     const replicas = Array.from({ length: 2 }, makeRuntime);
     await orgContext.run({ organizationId: orgId }, () =>
       Promise.all(
-        replicas.map((r) => manager.ensureTelegramWebhookSecret(r))
+        replicas.map((r) => (manager as any).ensurePlatformWebhookSecret(r))
       )
     );
 

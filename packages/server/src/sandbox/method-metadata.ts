@@ -1,6 +1,6 @@
 /**
  * ClientSDK method metadata, keyed by dotted path. Drives the `search_sdk` MCP
- * tool, the read-only SDK filter (`access`), and the BANNED_PATHS guard.
+ * tool and the read-only SDK filter (`access`).
  */
 
 export type MethodAccess = "read" | "write" | "external" | "admin";
@@ -1295,10 +1295,3 @@ export default async (_ctx, client) => {
 		cost: "cheap",
 	},
 };
-
-/** Paths that must never appear as SDK methods. Enforced by the coverage test. */
-export const BANNED_PATHS = [
-	"execute",
-	"client.execute",
-	"sdk.execute",
-] as const;

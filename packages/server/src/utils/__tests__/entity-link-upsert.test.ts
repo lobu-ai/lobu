@@ -61,19 +61,7 @@ async function installRule(
   originType: string,
   rule: TestAttributionRule
 ) {
-  await createTestConnectorDefinition({
-    key: connectorKey,
-    name: connectorKey,
-    organization_id: orgId,
-    feeds_schema: {
-      [FEED_KEY]: {
-        eventKinds: {
-          [originType]: { attributions: [toAttribution(rule)] },
-        },
-      },
-    },
-  });
-  clearEntityLinkRulesCache();
+  await installAttributionRule(orgId, connectorKey, originType, toAttribution(rule));
 }
 
 async function installAttributionRule(

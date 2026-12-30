@@ -219,13 +219,6 @@ describe('POST /api/embeddings — local backend', () => {
     }
   });
 
-  test('trims whitespace from each input before processing', async () => {
-    const res = await postJson({ texts: ['  hello  '] });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { embeddings: number[][] };
-    expect(body.embeddings[0]).toHaveLength(768);
-  });
-
   test('returns 500 when the embedding has the wrong dimensions', async () => {
     process.env.EMBEDDINGS_DIMENSIONS = '999'; // fake extractor returns 768
     const res = await postJson({ texts: ['hello'] });

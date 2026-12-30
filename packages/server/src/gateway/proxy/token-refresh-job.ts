@@ -14,12 +14,7 @@ const logger = createLogger("token-refresh-job");
 
 const EXPIRY_BUFFER_MS = 5 * 60 * 1000; // Refresh tokens expiring within 5 minutes
 
-/**
- * Anything that can swap a refresh token for fresh credentials. Both the
- * Claude `OAuthClient` (authorization-code flow) and the ChatGPT
- * `ChatGPTDeviceCodeClient` (device-code flow) implement this, so both can be
- * registered as refreshable providers.
- */
+/** Anything that can swap a refresh token for fresh credentials. */
 export interface TokenRefresher {
   refreshToken(refreshToken: string): Promise<OAuthCredentials>;
 }

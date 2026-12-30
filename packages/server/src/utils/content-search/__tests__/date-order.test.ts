@@ -69,7 +69,6 @@ describe('buildDateCursorClause', () => {
 describe('buildDateCandidateSetSql', () => {
   it('is one ordered, LIMITed scan carrying the org-wide range bound', () => {
     const sql = buildDateCandidateSetSql({
-      joinSql: '',
       whereExpr: 'TRUE AND f.organization_id = $9::text',
       cursorSql: 'AND x',
       rangeSql: 'AND RANGE_BOUND',
@@ -83,7 +82,6 @@ describe('buildDateCandidateSetSql', () => {
 
   it('sorts ascending for an after cursor', () => {
     const sql = buildDateCandidateSetSql({
-      joinSql: '',
       whereExpr: 'TRUE',
       cursorSql: 'AND x',
       rangeSql: '',

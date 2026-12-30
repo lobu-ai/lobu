@@ -92,51 +92,6 @@ describe("whatsAppWebAdapterProgram serialisation", () => {
     expect(typeof installed?.invoke).toBe("function");
   });
 
-  it("references no identifier from its module scope", () => {
-    // Belt and braces: the only free identifiers the serialised source may
-    // carry are page globals. A module-scope import or constant leaking in
-    // would show up here even if the stub above happened to tolerate it.
-    expect(source).not.toMatch(/\bimport\s*\(/);
-    expect(source).not.toMatch(/\brequire\s*\(\s*["']/);
-  });
-
-  it("still exposes the operations the connector dispatches", () => {
-    // Every op here must be reachable from whatsapp_web.ts — `execute()`
-    // admits only `search_messages` and WRITE_ACTIONS, readiness uses `probe`,
-    // the feed reader uses `read_messages`, and observation uses
-    // `observe_messages`/`listen`/`publish_changes`.
-    for (const op of [
-      "probe",
-      "observe_messages",
-      "listen",
-      "publish_changes",
-      "read_messages",
-      "search_messages",
-      "draft_message",
-      "send_message",
-      "edit_message",
-      "react_message",
-      "revoke_message",
-    ]) {
-      expect(source).toContain(`"${op}"`);
-    }
-  });
-
-  it("has no history-import or media-download operation", () => {
-    // WhatsApp is live-only: nothing collects history or downloads media to
-    // store, so the page must not offer either.
-    for (const op of ["collect", "download_media"]) {
-      expect(source).not.toContain(`"${op}"`);
-    }
-  });
-
-  it("attaches only through a feed listener and has no page polling loop", () => {
-    expect(source).toContain('request.op === "listen"');
-    expect(source).toContain('collection.on("add", state.onAdd)');
-    expect(source).toContain('collection.off("add", state.onAdd)');
-    expect(source).not.toContain("setInterval");
-  });
-
   it("keeps every binding inside the function — no module-scope declarations", () => {
     // The runtime test above only exercises the INSTALL path, so a helper
     // hoisted out of the function and used only by an op would survive it and

@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { DbClient } from '../../db/client';
 import {
   assertSchemaUpToDate,
-  compareSchemaVersions,
   readExpectedSchemaVersion,
 } from '../schema-version-check';
 
@@ -62,40 +61,6 @@ describe('readExpectedSchemaVersion', () => {
     expect(() => readExpectedSchemaVersion(dir)).toThrow(
       /duplicate migration version 20260803140000/i
     );
-  });
-});
-
-describe('compareSchemaVersions', () => {
-  it('returns ok when applied >= expected', () => {
-    expect(compareSchemaVersions('20260516200000', '20260516200000')).toEqual({
-      kind: 'ok',
-      expected: '20260516200000',
-      applied: '20260516200000',
-    });
-    expect(compareSchemaVersions('20260516200000', '20260517000000')).toMatchObject({
-      kind: 'ok',
-    });
-  });
-
-  it('returns mismatch when applied is behind expected', () => {
-    expect(compareSchemaVersions('20260516200000', '20260516120000')).toEqual({
-      kind: 'mismatch',
-      expected: '20260516200000',
-      applied: '20260516120000',
-    });
-  });
-
-  it('returns mismatch when no version is applied yet', () => {
-    expect(compareSchemaVersions('20260516200000', null)).toEqual({
-      kind: 'mismatch',
-      expected: '20260516200000',
-      applied: null,
-    });
-  });
-
-  it('returns ok when expected is null (dev fallback / no migrations on disk)', () => {
-    expect(compareSchemaVersions(null, null)).toMatchObject({ kind: 'ok' });
-    expect(compareSchemaVersions(null, '20260516200000')).toMatchObject({ kind: 'ok' });
   });
 });
 

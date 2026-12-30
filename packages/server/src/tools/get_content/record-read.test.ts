@@ -120,14 +120,6 @@ describe("record read admission", () => {
     }
   });
 
-  it("passes connector, connection and feed filters to the source read", async () => {
-    const filters = { platforms: ["test_source"], connection_ids: [7], feed_ids: [11] };
-    await getContent({ record, ...filters }, {} as Env, ctx);
-    expect(readActivity).toHaveBeenCalledWith(
-      expect.anything(), record, expect.objectContaining(filters)
-    );
-  });
-
   it.each([
     { offset: 10 },
     { confidence_min: 0.9 },

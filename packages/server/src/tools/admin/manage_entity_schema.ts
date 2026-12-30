@@ -92,14 +92,12 @@ export type { ManageEntitySchemaProposal };
 // Main Function (Action Router)
 // ============================================
 
+// Reads only: a mutation goes through governEntitySchemaMutation.
 const runEntityTypeActions = defineFlatActionTool<ManageEntitySchemaArgs, ManageEntitySchemaResult>(
   'manage_entity_schema',
   {
     list: flatAction(etHandleList),
     get: flatAction((args, ctx) => etHandleGet(args.slug, ctx)),
-    create: flatAction((args, ctx) => etHandleCreate(args, ctx)),
-    update: flatAction((args, ctx) => etHandleUpdate(args, ctx)),
-    delete: flatAction((args, ctx) => etHandleDelete(args.slug, ctx)),
     audit: flatAction((args, ctx) => etHandleAudit(args.slug, ctx)),
   }
 );
@@ -110,11 +108,6 @@ const runRelationshipTypeActions = defineFlatActionTool<
 >('manage_entity_schema', {
   list: flatAction(rtHandleList),
   get: flatAction(rtHandleGet),
-  create: flatAction((args, ctx) => rtHandleCreate(args, ctx)),
-  update: flatAction((args, ctx) => rtHandleUpdate(args, ctx)),
-  delete: flatAction((args, ctx) => rtHandleDelete(args, ctx)),
-  add_rule: flatAction((args, ctx) => rtHandleAddRule(args, ctx)),
-  remove_rule: flatAction((args, ctx) => rtHandleRemoveRule(args, ctx)),
   list_rules: flatAction(rtHandleListRules),
 });
 
@@ -1312,7 +1305,7 @@ async function prepareEntityTypeCreate(
 async function etHandleCreate(
   args: ManageEntitySchemaArgs,
   ctx: ToolContext,
-  db: DbClient = getDb()
+  db: DbClient
 ): Promise<ManageEntitySchemaResult> {
   const { slug, rulesCompiled } = await prepareEntityTypeCreate(args, ctx, db);
   const sql = db;
@@ -1410,7 +1403,7 @@ async function etHandleCreate(
 async function etHandleUpdate(
   args: ManageEntitySchemaArgs,
   ctx: ToolContext,
-  db: DbClient = getDb()
+  db: DbClient
 ): Promise<ManageEntitySchemaResult> {
   if (!args.slug) throw new ToolUserError('slug is required for update action', 400);
   if (!ctx.userId && !isInProcessSystemCall(ctx)) {
@@ -1584,7 +1577,7 @@ async function etHandleUpdate(
 async function etHandleDelete(
   rawSlug: string | undefined,
   ctx: ToolContext,
-  db: DbClient = getDb()
+  db: DbClient
 ): Promise<ManageEntitySchemaResult> {
   if (!rawSlug) throw new ToolUserError('slug is required for delete action', 400);
   const slug = normalizeEntityTypeSlug(rawSlug);
@@ -1920,7 +1913,7 @@ async function rtHandleGet(
 async function rtHandleCreate(
   args: ManageEntitySchemaArgs,
   ctx: ToolContext,
-  db: DbClient = getDb()
+  db: DbClient
 ): Promise<ManageEntitySchemaResult> {
   if (!args.slug) throw new ToolUserError('slug is required for create action', 400);
   if (!args.name) throw new ToolUserError('name is required for create action', 400);
@@ -2042,7 +2035,7 @@ async function rtHandleCreate(
 async function rtHandleUpdate(
   args: ManageEntitySchemaArgs,
   ctx: ToolContext,
-  db: DbClient = getDb()
+  db: DbClient
 ): Promise<ManageEntitySchemaResult> {
   const { typeId, sql } = await requireRelationshipType(args.slug, 'update', ctx, 'write', db);
 
@@ -2148,7 +2141,7 @@ async function rtHandleUpdate(
 async function rtHandleDelete(
   args: ManageEntitySchemaArgs,
   ctx: ToolContext,
-  db: DbClient = getDb()
+  db: DbClient
 ): Promise<ManageEntitySchemaResult> {
   const { typeId, sql } = await requireRelationshipType(args.slug, 'delete', ctx, 'write', db);
 
@@ -2210,7 +2203,7 @@ async function rtHandleDelete(
 async function rtHandleAddRule(
   args: ManageEntitySchemaArgs,
   ctx: ToolContext,
-  db: DbClient = getDb()
+  db: DbClient
 ): Promise<ManageEntitySchemaResult> {
   if (!args.source_entity_type_slug)
     throw new ToolUserError('source_entity_type_slug is required for add_rule action', 400);
@@ -2284,7 +2277,7 @@ async function rtHandleAddRule(
 async function rtHandleRemoveRule(
   args: ManageEntitySchemaArgs,
   ctx: ToolContext,
-  db: DbClient = getDb()
+  db: DbClient
 ): Promise<ManageEntitySchemaResult> {
   if (!args.rule_id) throw new ToolUserError('rule_id is required for remove_rule action', 400);
 

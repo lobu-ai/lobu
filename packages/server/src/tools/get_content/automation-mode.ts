@@ -434,7 +434,10 @@ async function queryContentData(
   // read that column directly instead of serializing every row (a 5MB
   // payload_text included) through to_jsonb. Custom SQL keeps the to_jsonb
   // shape, which safely counts 0 when the source projects no payload_text.
-  const statsEventSources = normalizedSources.filter((source) => source.kind === 'event' && !params.sourcePage);
+  // A fingerprint read never uses the totals.
+  const statsEventSources = params.sourcePage || params.fingerprintMode
+    ? []
+    : normalizedSources.filter((source) => source.kind === 'event');
   let totalCount = 0;
   let totalCountChars = 0;
   if (statsEventSources.length > 0) {
@@ -1138,8 +1141,8 @@ export async function handleAutomationMode(
   // the entity's full event history. Bucketed and bounded on `created_at` —
   // arrival order is what windows claim on (window_axis: 'created_at'), so a
   // backfilled old event counts in its arrival month, not its source month.
-  let unprocessedRanges: UnprocessedRange[] | undefined;
-  if (!args.since && !args.until) {
+  let unprocessedRanges: UnprocessedRange[] | undefined = !args.since && !args.until ? [] : undefined;
+  if (unprocessedRanges && sourceEntityIds.length > 0) {
     const UNPROCESSED_RANGES_LOOKBACK_DAYS = 90;
     const lookbackIso = new Date(
       Date.now() - UNPROCESSED_RANGES_LOOKBACK_DAYS * 24 * 60 * 60 * 1000

@@ -5,7 +5,7 @@
  * Postgres. Tests are written once and verified under both paths.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { cleanupTestDatabase, getTestDb } from '../../../__tests__/setup/test-db';
 import { PostgresSecretStore } from '../postgres-secret-store';
 
@@ -15,12 +15,6 @@ describe('PostgresSecretStore', () => {
   beforeEach(async () => {
     await cleanupTestDatabase();
     store = new PostgresSecretStore();
-  });
-
-  afterEach(async () => {
-    // Leave the table empty for the next test, even if one failed mid-run.
-    const db = getTestDb();
-    await db`TRUNCATE agent_secrets`;
   });
 
   describe('put', () => {

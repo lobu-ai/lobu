@@ -171,7 +171,7 @@ export class PersonalAccessTokenService {
         : Number.MAX_SAFE_INTEGER,
       tokenType: 'pat',
       tokenName: pat.name,
-      workerId: (pat as unknown as { worker_id?: string | null }).worker_id ?? null,
+      workerId: pat.worker_id,
     };
   }
 
@@ -238,50 +238,6 @@ export class PersonalAccessTokenService {
       SET revoked_at = NOW(), updated_at = NOW()
       WHERE id = ${id}
         AND organization_id = ${organizationId}
-        AND revoked_at IS NULL
-      RETURNING id
-    `;
-
-    return result.length > 0;
-  }
-
-  /**
-   * Revoke all PATs for a user
-   */
-  async revokeAll(userId: string): Promise<number> {
-    const result = await this.sql`
-      UPDATE personal_access_tokens
-      SET revoked_at = NOW(), updated_at = NOW()
-      WHERE user_id = ${userId}
-        AND revoked_at IS NULL
-      RETURNING id
-    `;
-
-    return result.length;
-  }
-
-  /**
-   * Update PAT metadata
-   */
-  async update(
-    id: number,
-    userId: string,
-    updates: { name?: string; description?: string }
-  ): Promise<boolean> {
-    // If no updates provided, return false
-    if (updates.name === undefined && updates.description === undefined) {
-      return false;
-    }
-
-    // Use COALESCE to keep existing values if not provided
-    const result = await this.sql`
-      UPDATE personal_access_tokens
-      SET
-        name = COALESCE(${updates.name ?? null}, name),
-        description = COALESCE(${updates.description ?? null}, description),
-        updated_at = NOW()
-      WHERE id = ${id}
-        AND user_id = ${userId}
         AND revoked_at IS NULL
       RETURNING id
     `;

@@ -775,12 +775,7 @@ export async function promoteAutomationEntityOutput(
           };
           result.deferred.push(
             deferEntityCreate({
-              entityData: {
-                entity_type: entityTypeSlug,
-                name,
-                parent_id: parentEntityId,
-                metadata,
-              },
+              entityData: createProposal,
               proposal: createProposal,
               attribution: ApprovalAttribution.Automation,
               // A rule-held create carries the rule's own grant and reason: the

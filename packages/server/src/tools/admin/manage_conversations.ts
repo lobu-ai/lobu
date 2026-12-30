@@ -243,7 +243,7 @@ async function handleSend(
     ctx.organizationId,
   );
 
-  await queueProducer.enqueueMessage(
+  const jobId = await queueProducer.enqueueMessage(
     buildMessagePayload({
       platform: "api",
       userId,
@@ -345,6 +345,8 @@ async function handleSend(
         organizationId: ctx.organizationId,
         conversationId,
         messageId,
+        // The queue returns a placeholder instead of an id when it deduplicates.
+        afterRunId: Number(jobId) || undefined,
       }),
     );
     if (done) return done;

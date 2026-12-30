@@ -27,6 +27,13 @@ beforeEach(async () => {
   await resetTestDatabase();
 }, 30_000);
 
+async function orgInstallIds(organizationId: string): Promise<number[]> {
+  const rows = await getDb()`
+    SELECT id FROM app_installations WHERE organization_id = ${organizationId} ORDER BY id
+  `;
+  return rows.map((row) => Number(row.id));
+}
+
 async function buildStore() {
   const { createPostgresAppInstallationStore } = await import(
     "../../../lobu/stores/app-installation-store.js"
@@ -146,7 +153,7 @@ describe("AppInstallationStore", () => {
     expect(b.id).toBe(a.id);
     expect(b.authProfileId).toBe(second);
     expect(b.metadata.v).toBe(2);
-    expect(await store.listByOrg("org-same")).toHaveLength(1);
+    expect(await orgInstallIds("org-same")).toEqual([a.id]);
   });
 
   test("different-org install transfers ownership (old -> suspended, new active)", async () => {
@@ -180,7 +187,7 @@ describe("AppInstallationStore", () => {
   test("A->B->A transfer reuses org A's row — no duplicate (org, tenant) rows", async () => {
     // Regression: a return transfer must REACTIVATE the original org-A row, not
     // insert a second one. Otherwise org A ends up with two rows for the same
-    // install identity and listByOrg returns duplicate ids.
+    // install identity.
     await seedAgentRow("org-ra-agent", { organizationId: "org-ra" });
     await seedAgentRow("org-rb-agent", { organizationId: "org-rb" });
     const store = await buildStore();
@@ -226,13 +233,6 @@ describe("AppInstallationStore", () => {
     `;
     expect(active).toHaveLength(1);
     expect(active[0].organization_id).toBe("org-ra");
-
-    // listByOrg(org-ra) returns a single id — no duplicates.
-    const listed = await store.listByOrg("org-ra");
-    const tenantIds = listed
-      .filter((r) => r.externalTenantId === "inst-aba")
-      .map((r) => r.id);
-    expect(tenantIds).toEqual([a1.id]);
 
     // resolve returns the single active org-A row.
     const resolved = await store.resolveActiveByTenant({
@@ -312,7 +312,7 @@ describe("AppInstallationStore", () => {
     expect(resolved?.id).toBe(Number(active[0].id));
   });
 
-  test("getById and listByOrg return the stored rows", async () => {
+  test("getById returns the stored row", async () => {
     await seedAgentRow("org-list-agent", { organizationId: "org-list" });
     const store = await buildStore();
 
@@ -321,17 +321,8 @@ describe("AppInstallationStore", () => {
       ...GH,
       externalTenantId: "inst-a",
     });
-    const two = await store.upsert({
-      organizationId: "org-list",
-      provider: "slack",
-      providerInstance: "cloud",
-      providerAppId: "lobu-slack-1",
-      externalTenantId: "T-xyz",
-    });
 
     expect((await store.getById(one.id))?.externalTenantId).toBe("inst-a");
-    const listed = await store.listByOrg("org-list");
-    expect(listed.map((r) => r.id).sort()).toEqual([one.id, two.id].sort());
   });
 
   test("external-id helpers resolve/list/set-status/delete by metadata.external_id", async () => {

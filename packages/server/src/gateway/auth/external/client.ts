@@ -3,29 +3,18 @@ import { generateCodeVerifier as pkceCodeVerifier } from "../../../utils/pkce.js
 import { OAuthClient } from "../oauth/client.js";
 import type { OAuthCredentials } from "../oauth/credentials.js";
 import type { OAuthProviderConfig } from "../oauth/providers.js";
-import {
-  DEVICE_CODE_GRANT_TYPE,
-  type DeviceAuthorizationStartResult,
-  GenericDeviceCodeClient,
-} from "./device-code-client.js";
 
 const logger = createLogger("external-auth-client");
 const EXTERNAL_AUTH_CACHE_KEY = "external:auth:client:v3";
 const DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_SCOPE = "profile:read";
+const DEVICE_CODE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 
 interface ExternalAuthConfig {
   issuerUrl: string;
-  clientId?: string;
-  clientSecret?: string;
-  authorizeUrl?: string;
-  tokenUrl?: string;
-  userinfoUrl?: string;
-  deviceAuthorizationUrl?: string;
   redirectUri: string;
   /** Additional redirect URIs to register (e.g. PUBLIC_GATEWAY_URL alongside localhost) */
-  additionalRedirectUris?: string[];
-  scope?: string;
+  additionalRedirectUris: string[];
   cacheStore?: {
     get: (key: string) => Promise<string | null>;
     set: (key: string, value: string, ttlSeconds: number) => Promise<void>;
@@ -83,34 +72,11 @@ interface ResolvedExternalAuthConfig {
   authUrl?: string;
   tokenUrl?: string;
   userinfoUrl?: string;
-  deviceAuthorizationUrl?: string;
-  grantTypesSupported: string[];
   tokenEndpointAuthMethod:
     | "none"
     | "client_secret_post"
     | "client_secret_basic";
 }
-
-interface ExternalAuthCapabilities {
-  browser: boolean;
-  device: boolean;
-}
-
-type ExternalDeviceAuthorizationPollResult =
-  | {
-      status: "pending";
-      interval?: number;
-    }
-  | {
-      status: "error";
-      error: string;
-      errorCode?: string;
-    }
-  | {
-      status: "complete";
-      credentials: OAuthCredentials;
-      user?: UserInfoResponse;
-    };
 
 export class ExternalAuthClient {
   private discoveryCache: {
@@ -203,72 +169,6 @@ export class ExternalAuthClient {
     };
   }
 
-  async getCapabilities(): Promise<ExternalAuthCapabilities> {
-    const resolved = await this.resolveConfig();
-    return {
-      browser: !!(resolved.authUrl && resolved.tokenUrl),
-      device: !!(resolved.deviceAuthorizationUrl && resolved.tokenUrl),
-    };
-  }
-
-  async startDeviceAuthorization(): Promise<DeviceAuthorizationStartResult> {
-    const resolved = await this.resolveConfig();
-    if (!resolved.deviceAuthorizationUrl || !resolved.tokenUrl) {
-      throw new Error("External auth: device authorization is not supported");
-    }
-
-    try {
-      return await this.buildDeviceCodeClient(resolved).requestDeviceCode();
-    } catch (error) {
-      if (
-        this.config.clientId &&
-        error instanceof Error &&
-        error.message.includes("invalid_client")
-      ) {
-        logger.warn(
-          "Static external auth client was rejected for device flow, retrying with dynamic registration"
-        );
-        const dynamicResolved = await this.resolveConfig({
-          forceDynamicClient: true,
-        });
-        return this.buildDeviceCodeClient(dynamicResolved).requestDeviceCode();
-      }
-
-      throw error;
-    }
-  }
-
-  async pollDeviceAuthorization(
-    deviceAuthId: string,
-    intervalSeconds?: number
-  ): Promise<ExternalDeviceAuthorizationPollResult> {
-    const resolved = await this.resolveConfig();
-    if (!resolved.deviceAuthorizationUrl || !resolved.tokenUrl) {
-      throw new Error("External auth: device authorization is not supported");
-    }
-
-    const result = await this.buildDeviceCodeClient(resolved).pollForToken(
-      deviceAuthId,
-      intervalSeconds
-    );
-    if (result.status !== "complete") {
-      return result;
-    }
-
-    const user = resolved.userinfoUrl
-      ? await this.fetchUserInfo(result.credentials.accessToken)
-      : undefined;
-
-    return {
-      ...result,
-      user,
-    };
-  }
-
-  static isConfigured(config?: { issuerUrl?: string | null }): boolean {
-    return !!config?.issuerUrl?.trim();
-  }
-
   static fromConfig(config: {
     issuerUrl?: string | null;
     publicGatewayUrl: string;
@@ -290,48 +190,30 @@ export class ExternalAuthClient {
       issuerUrl,
       redirectUri,
       additionalRedirectUris,
-      scope: DEFAULT_SCOPE,
       cacheStore: config.cacheStore,
     });
   }
 
-  private async resolveConfig(options?: {
-    forceDynamicClient?: boolean;
-  }): Promise<ResolvedExternalAuthConfig> {
+  private async resolveConfig(): Promise<ResolvedExternalAuthConfig> {
     const metadata = await this.discoverMetadata();
-    const dynamicCredentials = await this.getDynamicClientCredentials(
-      metadata,
-      {
-        forceRegistration: options?.forceDynamicClient,
-      }
-    );
-
-    const clientId = dynamicCredentials?.client_id || this.config.clientId;
-    const clientSecret =
-      dynamicCredentials?.client_secret || this.config.clientSecret;
-
-    if (!clientId) {
-      throw new Error(
-        "External auth: client registration failed and no static client ID is configured"
-      );
+    const credentials = await this.getDynamicClientCredentials(metadata);
+    if (!credentials?.client_id) {
+      throw new Error("External auth: client registration failed");
     }
-
-    const authMethods = metadata?.token_endpoint_auth_methods_supported;
-    const tokenEndpointAuthMethod =
-      dynamicCredentials?.token_endpoint_auth_method ||
-      this.selectTokenEndpointAuthMethod(authMethods, clientSecret);
+    const clientSecret = credentials.client_secret || undefined;
 
     return {
-      clientId,
+      clientId: credentials.client_id,
       clientSecret,
-      authUrl: this.config.authorizeUrl || metadata?.authorization_endpoint,
-      tokenUrl: this.config.tokenUrl || metadata?.token_endpoint,
-      userinfoUrl: this.config.userinfoUrl || metadata?.userinfo_endpoint,
-      deviceAuthorizationUrl:
-        this.config.deviceAuthorizationUrl ||
-        metadata?.device_authorization_endpoint,
-      grantTypesSupported: metadata?.grant_types_supported || [],
-      tokenEndpointAuthMethod,
+      authUrl: metadata?.authorization_endpoint,
+      tokenUrl: metadata?.token_endpoint,
+      userinfoUrl: metadata?.userinfo_endpoint,
+      tokenEndpointAuthMethod:
+        credentials.token_endpoint_auth_method ||
+        this.selectTokenEndpointAuthMethod(
+          metadata?.token_endpoint_auth_methods_supported,
+          clientSecret
+        ),
     };
   }
 
@@ -344,7 +226,7 @@ export class ExternalAuthClient {
       authUrl: resolved.authUrl!,
       tokenUrl: resolved.tokenUrl!,
       redirectUri: this.config.redirectUri,
-      scope: this.config.scope || DEFAULT_SCOPE,
+      scope: DEFAULT_SCOPE,
       responseType: "code",
       grantType: "authorization_code",
       grant: "authorization-code",
@@ -353,19 +235,6 @@ export class ExternalAuthClient {
     };
 
     return new OAuthClient(providerConfig);
-  }
-
-  private buildDeviceCodeClient(
-    resolved: ResolvedExternalAuthConfig
-  ): GenericDeviceCodeClient {
-    return new GenericDeviceCodeClient({
-      clientId: resolved.clientId,
-      clientSecret: resolved.clientSecret,
-      tokenUrl: resolved.tokenUrl!,
-      deviceAuthorizationUrl: resolved.deviceAuthorizationUrl!,
-      scope: this.config.scope || DEFAULT_SCOPE,
-      tokenEndpointAuthMethod: resolved.tokenEndpointAuthMethod,
-    });
   }
 
   private async discoverMetadata(): Promise<WellKnownMetadata | null> {
@@ -392,14 +261,11 @@ export class ExternalAuthClient {
         const metadata = (await response.json()) as WellKnownMetadata;
         logger.info("Discovered external auth endpoints", {
           discoveryUrl: wellKnownUrl,
-          authUrl: this.config.authorizeUrl || metadata.authorization_endpoint,
-          tokenUrl: this.config.tokenUrl || metadata.token_endpoint,
-          userinfoUrl:
-            this.config.userinfoUrl || metadata.userinfo_endpoint || null,
+          authUrl: metadata.authorization_endpoint,
+          tokenUrl: metadata.token_endpoint,
+          userinfoUrl: metadata.userinfo_endpoint || null,
           deviceAuthorizationUrl:
-            this.config.deviceAuthorizationUrl ||
-            metadata.device_authorization_endpoint ||
-            null,
+            metadata.device_authorization_endpoint || null,
           registrationEndpoint: metadata.registration_endpoint || null,
         });
         this.discoveryCache = { metadata, resolvedAt: Date.now() };
@@ -434,21 +300,14 @@ export class ExternalAuthClient {
   }
 
   private async getDynamicClientCredentials(
-    metadata: WellKnownMetadata | null,
-    options?: { forceRegistration?: boolean }
+    metadata: WellKnownMetadata | null
   ): Promise<DynamicClientCredentials | null> {
-    if (!options?.forceRegistration) {
-      const cached = await this.getCachedClientCredentials();
-      if (cached) {
-        return cached;
-      }
+    const cached = await this.getCachedClientCredentials();
+    if (cached) {
+      return cached;
     }
 
     if (!metadata?.registration_endpoint) {
-      return null;
-    }
-
-    if (!options?.forceRegistration && this.config.clientId) {
       return null;
     }
 
@@ -477,7 +336,7 @@ export class ExternalAuthClient {
           client_name: "Lobu CLI and Settings",
           redirect_uris: [
             this.config.redirectUri,
-            ...(this.config.additionalRedirectUris || []),
+            ...this.config.additionalRedirectUris,
           ].filter((v, i, a) => a.indexOf(v) === i),
           grant_types: supportsDeviceGrant
             ? ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE]

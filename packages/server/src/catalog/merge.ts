@@ -44,16 +44,7 @@ export function mergeConnectorInstalledWithCatalog(
 	}
 
 	for (const entry of catalog) {
-		const installedItem = merged.get(entry.id);
-		if (installedItem) {
-			if (
-				installedItem.detail.automation_events === undefined &&
-				entry.detail.automation_events !== undefined
-			) {
-				installedItem.detail.automation_events = entry.detail.automation_events;
-			}
-			continue;
-		}
+		if (merged.has(entry.id)) continue;
 		const availableEntry = withConnectorInstallability(entry);
 		const detail = availableEntry.detail;
 		const actionCounts = actionCountsFromSchema(detail.actions_schema);

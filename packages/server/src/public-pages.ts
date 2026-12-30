@@ -652,31 +652,23 @@ async function getRecordType(
 }
 
 async function getPublicEntityTypeList(
-  organizationId: string,
   env: Env,
   ctx: ToolContext,
-  entityTypeSlug: string
+  entityType: PublicEntityTypeDefinition
 ): Promise<PublicEntityListResult> {
-  const sql = getDb();
+  const result = await listEntities(
+    {
+      entity_type: entityType.slug,
+      limit: PUBLIC_LIST_LIMIT,
+      offset: 0,
+      sort_by: 'created_at',
+      sort_order: 'desc',
+    },
+    env,
+    ctx
+  );
 
-  const [result, entityTypeRow] = await Promise.all([
-    listEntities(
-      {
-        entity_type: entityTypeSlug,
-        limit: PUBLIC_LIST_LIMIT,
-        offset: 0,
-        sort_by: 'created_at',
-        sort_order: 'desc',
-      },
-      env,
-      ctx
-    ),
-    sql`SELECT metadata_schema FROM entity_types WHERE slug = ${entityTypeSlug} AND organization_id = ${organizationId} AND deleted_at IS NULL LIMIT 1`.then(
-      (r) => r[0] ?? null
-    ),
-  ]);
-
-  const schema = entityTypeRow?.metadata_schema as Record<string, unknown> | null;
+  const schema = entityType.metadata_schema as Record<string, unknown> | null;
   const relSpecs = (schema?.['x-table-relationships'] ?? []) as RelationshipColumnSpec[];
   const entityIds = result.entities.map((e) => e.id);
   const relMap =
@@ -1341,7 +1333,7 @@ export async function buildPublicPageModel(
       }
       const [ownerResolvedPath, entityList] = await Promise.all([
         resolvePublicPath({ path: `/${organization.slug}`, include_bootstrap: true }, env, toolCtx),
-        getPublicEntityTypeList(organization.id, env, toolCtx, entityTypeDefinition.slug),
+        getPublicEntityTypeList(env, toolCtx, entityTypeDefinition),
       ]);
       const totalCount = entityList.metadata.total_count;
       const entityType: PublicEntityTypeDetails = {

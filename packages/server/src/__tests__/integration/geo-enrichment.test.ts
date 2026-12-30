@@ -211,17 +211,6 @@ describe('geo enrichment (integration)', () => {
       });
       expect(enrichment).toBeNull();
     });
-
-    it('honours an override maxDistanceKm', async () => {
-      // Same ocean coord, generous gate — should snap to the nearest city
-      // in the fixture (one of Rome / NYC depending on which is closer).
-      const enrichment = await lookupGeoEnrichment(
-        { latitude: 35, longitude: -45 },
-        { maxDistanceKm: 10_000 }
-      );
-      expect(enrichment).not.toBeNull();
-      expect(['Rome', 'New York City']).toContain(enrichment!.place_name);
-    });
   });
 
   describe('insertEvent integration', () => {

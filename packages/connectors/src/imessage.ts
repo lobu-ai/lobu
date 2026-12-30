@@ -1,10 +1,10 @@
 import {
   ConnectorRuntime,
   type ActionContext,
-  type ActionDefinition,
   type ActionResult,
   type RuntimeConnectorDefinition,
 } from '@lobu/connector-sdk';
+import { action, quoteShellArg, shellConnection } from './os-shell.js';
 
 /**
  * iMessage/SMS over an existing os.shell connection.
@@ -50,12 +50,6 @@ const SEND_SCRIPT = `on run argv
   return "sent"
 end run
 `;
-
-/** Shell only transports argv; quoting is the injection boundary. */
-export function quoteShellArg(value: string): string {
-  if (value.includes('\0')) throw new Error('Expected a string without NUL bytes');
-  return "'" + value.replaceAll("'", "'\\''") + "'";
-}
 
 // `-readonly` still lets the SQL script run CLI dot-commands (.shell,
 // .system), open other database files, and call readfile()/writefile();
@@ -369,35 +363,6 @@ LIMIT 1;`;
 }
 
 type SendTarget = { kind: 'chat'; chatGuid: string } | { kind: 'recipient'; recipient: string };
-
-function action(
-  key: string,
-  name: string,
-  description: string,
-  kind: 'read' | 'write',
-  properties: Record<string, unknown> = {},
-  required: string[] = [],
-  schemaExtras: Record<string, unknown> = {},
-): ActionDefinition {
-  return {
-    key,
-    name,
-    description,
-    kind,
-    inputSchema: {
-      type: 'object',
-      properties,
-      required,
-      additionalProperties: false,
-      ...schemaExtras,
-    },
-    annotations: {
-      destructiveHint: kind === 'write',
-      openWorldHint: kind === 'write',
-      idempotentHint: kind === 'read',
-    },
-  };
-}
 
 function requiredString(
   input: Record<string, unknown>,
@@ -750,19 +715,9 @@ export default class IMessageConnector extends ConnectorRuntime {
   };
 
   async execute(ctx: ActionContext): Promise<ActionResult> {
-    if (!ctx.operations)
-      return {
-        success: false,
-        error:
-          'This Lobu host does not support connector operation delegation. Update the Lobu server.',
-      };
-    const connectionId = ctx.config.shell_connection_id;
-    if (typeof connectionId !== 'number' || !Number.isSafeInteger(connectionId) || connectionId < 1)
-      return {
-        success: false,
-        error: 'Configure shell_connection_id with an existing os.shell connection.',
-        error_code: 'PRECONDITION_FAILED',
-      };
+    const connection = shellConnection(ctx);
+    if ('success' in connection) return connection;
+    const { connectionId } = connection;
     switch (ctx.actionKey) {
       case 'list_chats':
         return this.listChats(ctx, connectionId);

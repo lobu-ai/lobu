@@ -245,7 +245,8 @@ async function searchLiveConnectorHits(
   if (!ctx.userId) return [];
   if (!ctx.organizationId) {
     if (!ctx.allowCrossOrg || !Array.isArray(ctx.grantedOrganizationIds)) return [];
-    const workspaces = (await deps.listLiveGrantedOrganizations(ctx.userId, ctx.grantedOrganizationIds))
+    const liveGrants = await deps.listLiveGrantedOrganizations(ctx.userId, ctx.grantedOrganizationIds);
+    const workspaces = liveGrants
       .map((workspace) => ({
         workspace,
         workspaceCtx: { ...ctx, organizationId: workspace.id, memberRole: workspace.role },
@@ -254,8 +255,17 @@ async function searchLiveConnectorHits(
     // a block in any of them refuses the whole call (the same rule federated
     // search_memory follows), outside the per-workspace catch below.
     await Promise.all(workspaces.map(({ workspaceCtx }) => enforceInboundPreToolGuardrails(workspaceCtx)));
+    // These depend on the user and the grants only, so every workspace shares one read.
+    const organizations = deps.listOrganizations(ctx.userId).catch(() => []);
+    let publicOrganizations: Promise<OrgInfo[]> | undefined;
+    const sharedDeps: ConnectorDiscoveryDeps = {
+      ...deps,
+      listOrganizations: () => organizations,
+      listLiveGrantedOrganizations: async () => liveGrants,
+      listPublicOrganizations: () => (publicOrganizations ??= deps.listPublicOrganizations()),
+    };
     const matches = await Promise.all(workspaces.map(async ({ workspace, workspaceCtx }) => {
-      const hits = await searchLiveConnectorHits(query, env, workspaceCtx, deps);
+      const hits = await searchLiveConnectorHits(query, env, workspaceCtx, sharedDeps);
       return hits.map((hit) => ({
         line: `Workspace ${workspace.slug}: use await client.org(${JSON.stringify(workspace.slug)}); the lifecycle below assumes that selected client. ${hit.line}`,
         matchedIdentity: hit.matchedIdentity,

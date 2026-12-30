@@ -4,7 +4,6 @@ import {
   buildAutomationUrl,
   buildEntityUrl,
   buildProviderConnectUrl,
-  buildProviderManagementUrl,
   buildRequesterUrl,
   buildResourcePermalink,
   getPublicWebUrl,
@@ -199,6 +198,12 @@ describe('buildProviderConnectUrl', () => {
     );
   });
 
+  // This path is server-rendered into Slack/Telegram buttons, so it must match
+  // the admin UI's actual route. The frontend declares the same path in
+  // owletto's `agent-error-cta.ts` (and resolves it in the
+  // `/$owner/connectors/$connectorKey` file route); nothing links the two repos
+  // at compile time, so pin the exact segments here. A rename on either side
+  // that skips the other ships a 404 button to every chat surface.
   // The prefixed key is one path segment containing `:`, so it MUST ship
   // percent-encoded — a raw colon in the segment is what the SPA router would
   // NOT round-trip. TanStack decodes `%3A` back to `:` on the client (pinned by
@@ -216,45 +221,6 @@ describe('buildProviderConnectUrl', () => {
     expect(await buildProviderConnectUrl(undefined, 'org-1')).toBeNull();
     expect(await buildProviderConnectUrl('https://x', undefined)).toBeNull();
     expect(await buildProviderConnectUrl('https://x', 'unknown-org')).toBeNull();
-  });
-});
-
-describe('buildProviderManagementUrl', () => {
-  stubOrgSlug();
-
-  it('targets the exact existing provider and model', async () => {
-    const url = await buildProviderManagementUrl('https://app.lobu.com/lobu', 'org-1', {
-      provider: 'z-ai',
-      model: 'glm-5.2',
-    });
-    expect(url).toBe(
-      'https://app.lobu.com/acme/connectors/inference-provider%3Az-ai?model=glm-5.2'
-    );
-  });
-
-  it('returns null when org slug or gateway url is missing', async () => {
-    expect(await buildProviderManagementUrl(undefined, 'org-1')).toBeNull();
-    expect(await buildProviderManagementUrl('https://x', undefined)).toBeNull();
-    expect(await buildProviderManagementUrl('https://x', 'unknown-org')).toBeNull();
-  });
-
-  // This path is server-rendered into Slack/Telegram buttons, so it must match
-  // the admin UI's actual route. The frontend declares the same path in
-  // owletto's `agent-error-cta.ts` (and resolves it in the
-  // `/$owner/connectors/$connectorKey` file route); nothing links the two repos
-  // at compile time, so pin the exact segments here. A rename on either side
-  // that skips the other ships a 404 button to every chat surface.
-  it('points at the provider connector detail route, percent-encoded, no stale prefix', async () => {
-    const url = await buildProviderManagementUrl('https://app.lobu.com', 'org-1', {
-      provider: 'z-ai',
-    });
-    expect(new URL(url as string).pathname).toBe('/acme/connectors/inference-provider%3Az-ai');
-    expect(url).not.toContain('infrastructure');
-  });
-
-  it('falls back to the connectors list when no provider is in scope', async () => {
-    const url = await buildProviderManagementUrl('https://app.lobu.com', 'org-1');
-    expect(url).toBe('https://app.lobu.com/acme/connectors');
   });
 });
 

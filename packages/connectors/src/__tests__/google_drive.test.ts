@@ -216,33 +216,6 @@ describe('GoogleDriveConnector full sync', () => {
     expect(result.commits[0].checkpoint?.list_page_token).toBe('p2');
     expect(result.status).toBe('complete');
   });
-
-  test('stops at the first page boundary at or past max_results', async () => {
-    // The cap bounds the RUN, not the page. A page is consumed whole because
-    // Drive's list cursor cannot resume inside one, so overshooting is the
-    // safe direction: the alternative drops the remainder permanently.
-    const connector = new GoogleDriveConnector();
-    const drive = fakeDrive([
-      startToken('T'),
-      filesList([
-        { files: [driveFile('a'), driveFile('b'), driveFile('c')], nextPageToken: 'P2' },
-        { files: [driveFile('d')] },
-      ]),
-    ]);
-    connector.client = () => drive.client;
-
-    const result = await runSync(connector, {
-      feedKey: 'files',
-      config: { include_content: false, max_results: 2 },
-      credentials: { accessToken: 'tok' },
-      checkpoint: {},
-    });
-
-    expect(result.events).toHaveLength(3);
-    expect(result.checkpoint.list_page_token).toBe('P2');
-    expect(result.checkpoint.page_token).toBeUndefined();
-    expect(result.status).toBe('more');
-  });
 });
 
 describe('GoogleDriveConnector incremental sync', () => {
@@ -1388,6 +1361,7 @@ describe('GoogleDriveConnector resumable bootstrap', () => {
     expect(result.checkpoint.pending_page_token).toBe('TOK-1');
     expect(result.checkpoint.list_page_token).toBe('PAGE-2');
     expect(result.metadata?.bootstrap_complete).toBe(false);
+    expect(result.status).toBe('more');
   });
 
   test('a listing stopped by MAX_PAGES parks the token instead of completing', async () => {
@@ -1462,6 +1436,8 @@ describe('GoogleDriveConnector resumable bootstrap', () => {
     expect(result.checkpoint.page_token).toBe('TOK-1');
     expect(result.checkpoint.list_page_token).toBeUndefined();
     expect(result.metadata?.bootstrap_complete).toBe(true);
+    // Nothing is left unread, so an operator must not see the feed as behind.
+    expect(result.metadata?.changes_pending).toBeUndefined();
   });
 
   test('an unfinished bootstrap outranks a stale page_token', async () => {
@@ -1635,6 +1611,7 @@ describe('GoogleDriveConnector bounded incremental sync', () => {
     // Falling back to files.list here would restart the entire bootstrap.
     expect(drive.trace).not.toContain('files.list');
     expect(drive.trace).not.toContain('startPageToken');
+    expect(result.metadata?.changes_pending).toBe(true);
   });
 
   test('a drained change stream clears the pending flag', async () => {
@@ -1740,6 +1717,8 @@ describe('GoogleDriveConnector content failure visibility', () => {
       credentials: { accessToken: 'tok' },
     });
 
+    // One unreadable file must never take down a whole Drive sync.
+    expect(result.events).toHaveLength(1);
     const meta = result.events[0].metadata;
     expect(meta.content_included).toBe(false);
     // A file that never changes again is never revisited, so without this the

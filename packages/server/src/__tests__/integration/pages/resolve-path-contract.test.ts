@@ -196,21 +196,19 @@ describe('resolve_path contract', () => {
     }
   });
 
-  it('keeps identity member URLs exact and omits retired merge undo details', async () => {
+  it('keeps identity member URLs exact', async () => {
     const member = (await resolvePath(fixture, {
       path: `/${fixture.orgSlug}/deal/acme-deal-import`,
     })) as { entity?: { id: number; metadata: unknown }; redirect?: unknown };
     expect(member.entity?.id).toBe(fixture.associatedDealId);
     expect(member.entity?.metadata).toEqual({ source: 'Import', owner: 'Reviewer' });
     expect(member).not.toHaveProperty("redirect");
-    expect(member.entity).not.toHaveProperty('merged_records');
 
     const root = (await resolvePath(fixture, {
       path: `/${fixture.orgSlug}/deal/acme-deal`,
     })) as { entity?: { id: number }; redirect?: unknown };
     expect(root.entity?.id).toBe(fixture.canonicalDealId);
     expect(root).not.toHaveProperty("redirect");
-    expect(root.entity).not.toHaveProperty('merged_records');
 
     const memberView = (await resolvePath(
       fixture,
@@ -218,7 +216,6 @@ describe('resolve_path contract', () => {
       fixture.memberToken
     )) as { entity?: { id: number } };
     expect(memberView.entity?.id).toBe(fixture.associatedDealId);
-    expect(memberView.entity).not.toHaveProperty('merged_records');
   });
 
   it('rejects malformed or missing paths instead of silently falling back', async () => {
@@ -613,19 +610,5 @@ describe('resolve_path workspace counts', () => {
          0, NOW(), NOW())
     `;
     expect((await resolveCounts(fixture)).automations).toBe(1);
-  });
-
-  it('returns counts without include_bootstrap', async () => {
-    // The whole point of moving these out of the bootstrap payload: a page
-    // that only needs to know whether the workspace is empty should not have
-    // to pull entity types, feeds and recent content to find out.
-    const counts = await resolveCounts(fixture, { include_bootstrap: false });
-    expect(counts).toEqual({
-      connections: expect.any(Number),
-      automations: expect.any(Number),
-      agents: expect.any(Number),
-      devices: expect.any(Number),
-      clients: expect.any(Number),
-    });
   });
 });

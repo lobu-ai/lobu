@@ -26,16 +26,10 @@ export type AutomationHealthStatus = 'healthy' | 'degraded';
 
 /**
  * Grace past `next_run_at` before an active automation is judged as having
- * missed a firing. The automation scheduler (reconcileAutomationRuns) runs on a
- * 5-minute cron, so an automation legitimately sits up to one 5-minute cron
- * period past its `next_run_at` between ticks. We add a 60s buffer on top so an
- * automation mid-dispatch (or a tick that just barely slipped) is never
- * false-flagged. Overridable for tests/operators.
+ * missed a firing. The scheduler ticks every minute, so an Automation that is
+ * mid-dispatch or a few ticks late is never flagged.
  */
-function missedFiringMarginMs(): number {
-  const raw = Number(process.env.AUTOMATION_HEALTH_MISSED_FIRING_MARGIN_MS);
-  return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 6 * 60 * 1000;
-}
+const MISSED_FIRING_MARGIN_MS = 6 * 60 * 1000;
 
 /** Parse a simple `<n> <unit>` Postgres interval literal to milliseconds.
  *  Only the units the interval config emits are handled; anything else falls
@@ -216,7 +210,7 @@ export function computeAutomationHealth(
         const overdueMin = Math.round((now - nextRunMs) / 60_000);
         reasons.push(`no external client claimed the due window: next_run_at overdue by ~${overdueMin} min`);
       }
-    } else if (nextRunMs < now - missedFiringMarginMs()) {
+    } else if (nextRunMs < now - MISSED_FIRING_MARGIN_MS) {
       const overdueMin = Math.round((now - nextRunMs) / 60_000);
       reasons.push(`missed firing: next_run_at overdue by ~${overdueMin} min`);
     }

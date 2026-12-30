@@ -26,9 +26,9 @@ interface RecordedCall {
  * Minimal fake postgres.js client. `begin` runs the callback with the same
  * client; `unsafe` records the advisory lock; the tagged-template captures the
  * re-read SELECT and the persist UPDATE. `selectRows` is what the in-lock
- * re-read returns.
+ * re-read returns, `otherRows` what every other query returns.
  */
-function makeFakeDb(selectRows: unknown[]): { db: DbClient; calls: RecordedCall[] } {
+function makeFakeDb(selectRows: unknown[], otherRows: unknown[]): { db: DbClient; calls: RecordedCall[] } {
   const calls: RecordedCall[] = [];
 
   const tagged = (strings: TemplateStringsArray, ..._values: unknown[]) => {
@@ -42,7 +42,7 @@ function makeFakeDb(selectRows: unknown[]): { db: DbClient; calls: RecordedCall[
       return Promise.resolve([]) as never;
     }
     calls.push({ kind: 'other', text });
-    return Promise.resolve([]) as never;
+    return Promise.resolve(otherRows) as never;
   };
 
   const db = Object.assign(tagged, {
@@ -66,11 +66,9 @@ const oauthConfig = {
   tokenUrl: 'https://provider.example/token',
   clientId: 'client-1',
   clientSecret: 'secret-1',
-  accountId: 'acct-1',
-  refreshToken: 'stored-refresh-token',
 };
 
-describe('CredentialService.refreshWithConfig — advisory lock (F5)', () => {
+describe('CredentialService — advisory lock (F5)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
@@ -81,18 +79,34 @@ describe('CredentialService.refreshWithConfig — advisory lock (F5)', () => {
   it('NO-OPS the refresh when the in-lock re-read shows the token already rotated', async () => {
     // The loser acquires the lock AFTER the winner committed: the re-read shows
     // an expiry well in the future, so no fetch and no second persist happen.
-    const { db, calls } = makeFakeDb([
-      {
-        accessToken: 'already-rotated-access',
-        refreshToken: 'rotated-by-winner',
-        expiresAt: new Date(Date.now() + 60 * 60_000), // 1h out — not expiring
-      },
-    ]);
+    const { db, calls } = makeFakeDb(
+      [
+        {
+          accessToken: 'already-rotated-access',
+          refreshToken: 'rotated-by-winner',
+          expiresAt: new Date(Date.now() + 60 * 60_000), // 1h out — not expiring
+        },
+      ],
+      [
+        {
+          provider: 'example',
+          providerId: 'example',
+          profile_provider: 'example',
+          profile_kind: 'oauth_account',
+          userId: 'user-1',
+          created_by: 'user-1',
+          connection_owner: 'user-1',
+          accessToken: 'expired-access',
+          refreshToken: 'stored-refresh-token',
+          expiresAt: new Date(Date.now() - 1000),
+        },
+      ]
+    );
 
     const fetchMock = vi.spyOn(globalThis, 'fetch');
 
     const svc = new CredentialService(db);
-    const result = await svc.refreshWithConfig(oauthConfig);
+    const result = await svc.getConnectionTokens(1, 'acct-1', oauthConfig);
 
     // It returns the now-current access token without refreshing.
     expect(result?.accessToken).toBe('already-rotated-access');
@@ -103,16 +117,16 @@ describe('CredentialService.refreshWithConfig — advisory lock (F5)', () => {
     expect(calls.some((c) => c.kind === 'update_persist')).toBe(false);
   });
 
-  it('returns null when the account has no stored refresh token', async () => {
-    const { db, calls } = makeFakeDb([
-      { accessToken: 'a', refreshToken: null, expiresAt: new Date(Date.now() + 1000) },
-    ]);
+  it('does not call the provider when the account has no stored refresh token', async () => {
+    const { db, calls } = makeFakeDb(
+      [{ accessToken: 'a', refreshToken: null, expiresAt: new Date(Date.now() + 1000) }],
+      [{ rejected: false }]
+    );
     const fetchMock = vi.spyOn(globalThis, 'fetch');
 
     const svc = new CredentialService(db);
-    const result = await svc.refreshWithConfig(oauthConfig);
+    expect(await svc.confirmGrantUsable('acct-1', oauthConfig)).toBe(true);
 
-    expect(result).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
     // Lock was still taken (we only learn there's no token after re-reading).
     expect(calls.some((c) => c.kind === 'advisory_lock')).toBe(true);

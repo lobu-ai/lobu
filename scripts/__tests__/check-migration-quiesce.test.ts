@@ -1,17 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import {
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import {
-  declaresNoQuiesce,
-  migrationUpSection,
-} from "../migration-quiesce.mjs";
+import { declaresNoQuiesce } from "../migration-quiesce.mjs";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const CHECK = join(REPO_ROOT, "scripts/check-migration-quiesce.mjs");
@@ -121,23 +112,6 @@ describe("check-migration-quiesce", () => {
 });
 
 describe("declaresNoQuiesce", () => {
-  // The expression scripts/migrate-up.mjs used before the reader moved here.
-  const PREVIOUS_MARKER = /^--[ \t]*lobu:no-quiesce\b/m;
-
-  it("answers exactly as before for every migration in the repository", () => {
-    const files = readdirSync(MIGRATIONS).filter((file) =>
-      file.endsWith(".sql")
-    );
-    expect(files.length).toBeGreaterThan(300);
-    const disagreements = files.filter((file) => {
-      const up = migrationUpSection(
-        readFileSync(join(MIGRATIONS, file), "utf-8")
-      );
-      return declaresNoQuiesce(up) !== PREVIOUS_MARKER.test(up);
-    });
-    expect(disagreements).toEqual([]);
-  });
-
   it("is not armed by lobu:quiesce", () => {
     expect(declaresNoQuiesce("-- lobu:quiesce drops a column\n")).toBe(false);
   });
@@ -151,13 +125,13 @@ describe("declaresNoQuiesce", () => {
   });
 
   it.each([
-    "--\u00a0lobu:no-quiesce",
-    "--\vlobu:no-quiesce",
-    "--\tlobu:no-quiesce",
-    "-- lobu:no-quiesce_extra",
-    "-- migrate:up\r-- lobu:no-quiesce\rSELECT 1;",
-    "-- migrate:up\r\n-- lobu:no-quiesce\r\nSELECT 1;",
-  ])("preserves the existing marker syntax: %s", (up) => {
-    expect(declaresNoQuiesce(up)).toBe(PREVIOUS_MARKER.test(up));
+    ["--\u00a0lobu:no-quiesce", false],
+    ["--\vlobu:no-quiesce", false],
+    ["--\tlobu:no-quiesce", true],
+    ["-- lobu:no-quiesce_extra", false],
+    ["-- migrate:up\r-- lobu:no-quiesce\rSELECT 1;", true],
+    ["-- migrate:up\r\n-- lobu:no-quiesce\r\nSELECT 1;", true],
+  ])("reads the marker in %j as %p", (up, armed) => {
+    expect(declaresNoQuiesce(up)).toBe(armed);
   });
 });

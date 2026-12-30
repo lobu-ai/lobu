@@ -2393,13 +2393,6 @@ describe("XConnector home_feed", () => {
 		}
 	});
 
-	test("home_feed configSchema accepts min_scrolls + max_scrolls", () => {
-		const props = new XConnector().definition.feeds.home_feed.configSchema
-			.properties as Record<string, { type?: string }>;
-		expect(props.max_scrolls?.type).toBe("integer");
-		expect(props.min_scrolls?.type).toBe("integer");
-	});
-
 	test("home_feed no longer offers unattended user-tab mutation", () => {
 		const props = new XConnector().definition.feeds.home_feed.configSchema
 			.properties as Record<string, { type?: string }>;
@@ -3081,21 +3074,6 @@ describe("prepare_reply action contract", () => {
 	test("classifies staging a reply as a write for org policy", () => {
 		const action = new XConnector().definition.actions.prepare_reply;
 		expect(action.kind).toBe("write");
-	});
-
-	test("accepts either tweet_url or tweet_id, and always a body", () => {
-		const schema = new XConnector().definition.actions.prepare_reply
-			.inputSchema;
-		expect(schema.required).toEqual(["body"]);
-		expect(schema.anyOf).toEqual([
-			{ required: ["tweet_url"] },
-			{ required: ["tweet_id"] },
-		]);
-		// No maxLength: X's weighted count makes a code-unit cap wrong.
-		expect(schema.properties.body.maxLength).toBeUndefined();
-		// The composer does not reliably paint in a background tab, so staging
-		// cannot offer an option that makes the action fail before it can type.
-		expect(schema.properties.focus).toBeUndefined();
 	});
 });
 

@@ -50,41 +50,14 @@ interface WindowTokenPayload {
   exp: number; // expiration
 }
 
-/**
- * Base64url encode a string
- */
-function base64urlEncode(str: string): string {
-  const base64 = btoa(str);
-  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function sign(data: string, secret: string): string {
+  return createHmac('sha256', secret).update(data).digest('base64url');
 }
 
-/**
- * Create HMAC signature using Web Crypto API
- */
-async function createSignature(data: string, secret: string): Promise<string> {
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    'raw',
-    encoder.encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-  const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(data));
-  return base64urlEncode(String.fromCharCode(...new Uint8Array(signature)));
-}
-
-/**
- * Verify HMAC signature using Web Crypto API
- */
-async function verifySignature(data: string, signature: string, secret: string): Promise<boolean> {
-  const expectedSignature = await createSignature(data, secret);
+function verifySignature(data: string, signature: string, secret: string): boolean {
   const sigBuf = Buffer.from(signature);
-  const expectedBuf = Buffer.from(expectedSignature);
-  if (sigBuf.length !== expectedBuf.length) {
-    return false;
-  }
-  return timingSafeEqual(sigBuf, expectedBuf);
+  const expectedBuf = Buffer.from(sign(data, secret));
+  return sigBuf.length === expectedBuf.length && timingSafeEqual(sigBuf, expectedBuf);
 }
 
 /**
@@ -126,7 +99,7 @@ export async function generateWindowToken(
   const headerEncoded = Buffer.from(JSON.stringify(header), 'utf8').toString('base64url');
   const payloadEncoded = Buffer.from(JSON.stringify(fullPayload), 'utf8').toString('base64url');
   const dataToSign = `${headerEncoded}.${payloadEncoded}`;
-  const signature = await createSignature(dataToSign, secret);
+  const signature = sign(dataToSign, secret);
 
   return `${dataToSign}.${signature}`;
 }
@@ -153,9 +126,7 @@ export async function verifyWindowToken(
   const [headerEncoded, payloadEncoded, signature] = parts;
   const dataToVerify = `${headerEncoded}.${payloadEncoded}`;
 
-  // Verify signature
-  const isValid = await verifySignature(dataToVerify, signature, secret);
-  if (!isValid) {
+  if (!verifySignature(dataToVerify, signature, secret)) {
     throw new Error('Invalid token signature');
   }
 

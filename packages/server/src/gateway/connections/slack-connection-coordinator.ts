@@ -263,18 +263,7 @@ export function isSlackUninstallEvent(body: string, contentType: string): boolea
   return t === "app_uninstalled" || t === "app_deleted";
 }
 
-type SlackInstallation = {
-  botToken: string;
-  botUserId?: string;
-  teamName?: string;
-};
-
-type SlackOAuthAdapter = {
-  handleOAuthCallback(request: Request): Promise<{
-    teamId: string;
-    installation: SlackInstallation;
-  }>;
-  deleteInstallation(teamId: string): Promise<void>;
+type SlackWebhookAdapter = {
   handleWebhook(request: Request): Promise<Response>;
 };
 
@@ -535,9 +524,7 @@ export class SlackConnectionCoordinator {
     }
   }
 
-  resolveAdapterConfig(options?: {
-    requireOAuth?: boolean;
-  }): PlatformAdapterConfig {
+  resolveAdapterConfig(): PlatformAdapterConfig {
     const currentConfig = readSlackAppEnvConfig();
     const {
       signingSecret,
@@ -550,24 +537,6 @@ export class SlackConnectionCoordinator {
 
     if (!signingSecret) {
       throw new Error("Slack signing secret is not configured. Set SLACK_SIGNING_SECRET.");
-    }
-
-    if (options?.requireOAuth) {
-      if (!clientId || !clientSecret) {
-        throw new Error(
-          "Slack OAuth is not configured. Set SLACK_CLIENT_ID and SLACK_CLIENT_SECRET."
-        );
-      }
-
-      return {
-        platform: "slack",
-        signingSecret,
-        clientId,
-        clientSecret,
-        ...(encryptionKey ? { encryptionKey } : {}),
-        ...(installationKeyPrefix ? { installationKeyPrefix } : {}),
-        ...(userName ? { userName } : {}),
-      };
     }
 
     const botToken = currentConfig.botToken;
@@ -704,11 +673,11 @@ export class SlackConnectionCoordinator {
     }
   }
 
-  private async createOAuthChat(options?: { requireOAuth?: boolean }) {
+  private async createOAuthChat() {
     const { createSlackAdapter } = await import("@chat-adapter/slack");
 
     const adapter = createSlackAdapter(
-      this.resolveAdapterConfig(options) as any
+      this.resolveAdapterConfig() as any
     );
     const state = await this.deps.createStateAdapter();
 
@@ -720,7 +689,7 @@ export class SlackConnectionCoordinator {
     });
 
     await chat.initialize();
-    return { chat, adapter: adapter as SlackOAuthAdapter };
+    return { chat, adapter: adapter as SlackWebhookAdapter };
   }
 
   private cloneRequestWithBody(request: Request, body: string): Request {

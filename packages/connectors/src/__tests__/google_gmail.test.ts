@@ -232,6 +232,7 @@ describe('Gmail replied signal (promote-on-interaction)', () => {
     expect(events).toHaveLength(1);
     expect(events[0].metadata.replied).toBe(true);
     expect(events[0].metadata.from_email).toBe('alice@example.com');
+    expect(events[0].metadata.person_relevant).toBe(true);
   });
 
   test('an owner-started thread with a counterparty reply is bidirectional and attributes the counterparty', async () => {
@@ -289,10 +290,6 @@ describe('Gmail default person admission', () => {
 });
 
 describe('Gmail person attribution rule', () => {
-  test('bumps the connector version for the changed sync contract', () => {
-    expect(new GmailConnector().definition.version).toBe('1.1.1');
-  });
-
   test('autoCreate requires an explicit positive person verdict without a replied-only fallback', () => {
     const connector = new GmailConnector();
     const rules = connector.definition.feeds.threads.eventKinds.thread.attributions;
@@ -555,21 +552,6 @@ describe('Gmail human_senders_only sync mode', () => {
       { human_senders_only: true }
     );
     expect(events).toHaveLength(0);
-  });
-
-  test('default mode promotes a replied non-role counterparty', async () => {
-    const events = await syncThreads([
-      {
-        id: 't-alice',
-        messages: [
-          { id: 'm1', labelIds: ['INBOX'], from: 'Alice <alice@example.com>' },
-          { id: 'm2', labelIds: ['SENT'], from: 'Me <me@example.com>' },
-        ],
-      },
-    ]);
-    expect(events).toHaveLength(1);
-    expect(events[0].metadata.replied).toBe(true);
-    expect(events[0].metadata.person_relevant).toBe(true);
   });
 
   test('a Gmail plus-tag copy of the mailbox owner is never treated as external', async () => {

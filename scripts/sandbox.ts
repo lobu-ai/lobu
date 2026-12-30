@@ -1453,7 +1453,8 @@ async function mintLoginLink(
  */
 export async function waitReady(
   sandbox: Sandbox,
-  timeoutSec = 900
+  timeoutSec = 900,
+  pollMs = 10_000
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutSec * 1000;
   let lastNote = 0;
@@ -1479,7 +1480,7 @@ export async function waitReady(
       ).catch(() => "");
       console.log(`   still starting… ${tail.trim().split("\n").pop() ?? ""}`);
     }
-    await new Promise((r) => setTimeout(r, 10_000));
+    await new Promise((r) => setTimeout(r, pollMs));
   }
   return false;
 }

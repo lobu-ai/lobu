@@ -19,7 +19,6 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@lobu/plugin-api": "workspace:*",
     "@lobu/plugin-toolkit": "workspace:*",
     "@mariozechner/pi-coding-agent": "^0.73.1",
     "@sinclair/typebox": "^0.34.33"
