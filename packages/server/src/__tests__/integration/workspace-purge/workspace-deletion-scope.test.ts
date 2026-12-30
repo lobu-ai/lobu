@@ -12,8 +12,7 @@
  * workspaces — are untouched.
  *
  * Reader visibility follows in the same test: once deletion is requested,
- * slug lookups and owner resolution stop answering for the workspace,
- * including through the missing-namespace fallback.
+ * slug lookups and owner resolution stop answering for the workspace.
  *
  * Saved credentials go with the request: nothing the workspace signed in with
  * stays decryptable, and a sign-in, worker or install that finishes afterwards
@@ -123,10 +122,6 @@ describe("workspace deletion request scope", () => {
     const sql = getTestDb();
     const provider = new MultiTenantProvider();
     const org = await createTestOrganization({ slug: "deletion-scope-hidden" });
-    await sql`
-      INSERT INTO namespace (slug, type, ref_id)
-      VALUES (${org.slug}, 'organization', ${org.id})
-    `;
     expect(await provider.getOrgSlug(org.id)).toBe(org.slug);
     expect((await provider.getOrgSlugs([org.id])).get(org.id)).toBe(org.slug);
     expect((await provider.resolveOwner(org.slug, "organization"))?.id).toBe(org.id);
@@ -139,30 +134,6 @@ describe("workspace deletion request scope", () => {
 
     expect(await provider.getOrgSlug(org.id)).toBeNull();
     expect((await provider.getOrgSlugs([org.id])).size).toBe(0);
-    expect(await provider.resolveOwner(org.slug, "organization")).toBeNull();
-  });
-
-  it("resolves a missing namespace entry until deletion, then finds nothing", async () => {
-    const sql = getTestDb();
-    const provider = new MultiTenantProvider();
-    const org = await createTestOrganization({ slug: "deletion-scope-fallback" });
-
-    // No namespace row: the fallback reads the organization table directly
-    // and self-heals the entry.
-    expect((await provider.resolveOwner(org.slug, "organization"))?.id).toBe(org.id);
-    const [backfilled] = await sql<{ ref_id: string }[]>`
-      SELECT ref_id FROM namespace WHERE slug = ${org.slug} AND type = 'organization'
-    `;
-    expect(backfilled?.ref_id).toBe(org.id);
-
-    await requestWorkspaceDeletion(sql, {
-      organizationId: org.id,
-      requestedBy: null,
-      actorSource: "ui",
-    });
-
-    // The backfilled row still names the workspace, but the live-org join
-    // and the fallback both filter on the deletion marker now.
     expect(await provider.resolveOwner(org.slug, "organization")).toBeNull();
   });
 

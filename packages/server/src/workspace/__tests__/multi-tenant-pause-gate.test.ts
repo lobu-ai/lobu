@@ -277,19 +277,20 @@ describe('promotions pause is enforced in the auth funnel', () => {
     // very next call, with nothing invalidated anywhere.
     expect((await secondReplica.resolveOwner(renamed, 'organization'))?.id).toBe(ORG);
 
-    // The AUTHORIZATION lookup is the one that must stop answering for the old
-    // slug, and it does — it reads `organization` directly.
+    // Both lookups stop answering for the old slug.
     expect(await getOrgBySlug(renamed)).toMatchObject({ id: ORG });
     expect(await getOrgBySlug(ORG)).toBeNull();
+    expect(await secondReplica.resolveOwner(ORG, 'organization')).toBeNull();
 
-    // `resolveOwner` deliberately keeps answering: it reads `namespace`, which a
-    // rename does not touch, and the very first resolveOwner above self-healed a
-    // namespace row for the old slug. That is a DB fact, not replica staleness,
-    // so no cache change could alter it and this suite must not pretend
-    // otherwise. (Worth its own fix: a slug freed by a rename still resolves to
-    // the previous org, and `ON CONFLICT (slug) DO NOTHING` means whoever claims
-    // that slug next inherits the stale mapping.)
-    expect((await secondReplica.resolveOwner(ORG, 'organization'))?.id).toBe(ORG);
+    // The freed slug belongs to whichever workspace claims it next.
+    const claimant = `${ORG}-claimant`;
+    await sql`
+      INSERT INTO organization (id, name, slug)
+      VALUES (${claimant}, 'Claimant', ${ORG})
+    `;
+    expect((await firstReplica.resolveOwner(ORG, 'organization'))?.id).toBe(claimant);
+    expect((await firstReplica.resolveOwner(renamed, 'organization'))?.id).toBe(ORG);
+    await sql`DELETE FROM organization WHERE id = ${claimant}`;
 
     await sql`DELETE FROM "member" WHERE "organizationId" = ${ORG} AND role = 'owner'`;
     expect((await secondReplica.resolveOwner(renamed, 'organization'))?.id).toBe(ORG);

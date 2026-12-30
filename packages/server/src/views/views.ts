@@ -1173,12 +1173,38 @@ export function renderViewsLoaderShell(): string {
     }
     return tag + html;
   }
+  // Swaps the view into this document. document.open() would clear every
+  // document and window listener, and a host that injects its own script (T3
+  // Code) reads that as the app navigating away and stops it. Parsed scripts
+  // never run, so each is recreated in order, after the stylesheets load, as
+  // the HTML parser would have done.
   function show(html) {
     if (settled) return;
     settled = true;
-    document.open();
-    document.write(injectHandoff(html));
-    document.close();
+    window.removeEventListener("message", onHostMessage);
+    var next = new DOMParser().parseFromString(injectHandoff(html), "text/html");
+    var scripts = Array.from(next.querySelectorAll("script"));
+    var sheets = Array.from(next.querySelectorAll('link[rel="stylesheet"]'));
+    var waiting = sheets.length;
+    function runNext() {
+      var parsed = scripts.shift();
+      if (!parsed) return;
+      var script = document.createElement("script");
+      Array.from(parsed.attributes).forEach(function (attr) { script.setAttribute(attr.name, attr.value); });
+      script.textContent = parsed.textContent;
+      if (script.src) script.onload = script.onerror = runNext;
+      parsed.replaceWith(script);
+      if (!script.src) runNext();
+    }
+    function sheetSettled() {
+      waiting -= 1;
+      if (waiting === 0) runNext();
+    }
+    sheets.forEach(function (sheet) { sheet.onload = sheet.onerror = sheetSettled; });
+    Array.from(next.documentElement.attributes).forEach(function (attr) { document.documentElement.setAttribute(attr.name, attr.value); });
+    document.head.replaceChildren.apply(document.head, Array.from(next.head.childNodes));
+    document.body.replaceChildren.apply(document.body, Array.from(next.body.childNodes));
+    if (!waiting) runNext();
   }
   function fail(text) {
     if (settled) return;
@@ -1219,7 +1245,7 @@ export function renderViewsLoaderShell(): string {
       onDone(null, text);
     });
   }
-  window.addEventListener("message", function (event) {
+  function onHostMessage(event) {
     // Only the host frame may deliver the bundle. Any other source — another
     // frame, an opener, or a stray broadcast — is ignored so untrusted content
     // can never inject HTML into the view.
@@ -1300,7 +1326,8 @@ export function renderViewsLoaderShell(): string {
     if (data.type === "lobu:views-bundle" && typeof data.html === "string") {
       show(data.html);
     }
-  });
+  }
+  window.addEventListener("message", onHostMessage);
   request("ui/initialize", {
     appInfo: { name: "Lobu views", version: "0.0.1" },
     appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },

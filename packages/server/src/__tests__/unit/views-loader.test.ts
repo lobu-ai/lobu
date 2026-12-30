@@ -34,7 +34,19 @@ function runLoader() {
     addEventListener: (type: string, fn: (event: unknown) => void) => {
       (listeners[type] ??= []).push(fn);
     },
+    removeEventListener: (type: string, fn: (event: unknown) => void) => {
+      listeners[type] = (listeners[type] ?? []).filter((added) => added !== fn);
+    },
   };
+  // Records the document the loader mounts. Mounting itself needs a real
+  // parser and is covered by loader-handoff-browser.test.ts.
+  class FakeDOMParser {
+    parseFromString(html: string) {
+      written.push(html);
+      const empty = { childNodes: [], attributes: [] };
+      return { querySelectorAll: () => [], documentElement: empty, head: empty, body: empty };
+    }
+  }
   class Element {
     children: Element[] = [];
     id = ''; value = ''; textContent = ''; className = ''; disabled = false;
@@ -61,14 +73,13 @@ function runLoader() {
       classList: { toggle: (name: string, on: boolean) => on ? classes.add(name) : classes.delete(name) },
       style: { setProperty: (key: string, value: string) => { variables[key] = value; } },
     },
-    open: () => {},
-    write: (chunk: string) => {
-      written.push(chunk);
-    },
-    close: () => {},
+    head: new Element('head'),
+    body: new Element('body'),
     getElementById: (id: string) => root.all().find(el => el.id === id) ?? null,
   };
-  new Function("window", "document", "setTimeout", script)(fakeWindow, fakeDocument, (fn: () => void) => timers.push(fn));
+  new Function("window", "document", "setTimeout", "DOMParser", script)(
+    fakeWindow, fakeDocument, (fn: () => void) => timers.push(fn), FakeDOMParser
+  );
   return { listeners, announced, hostParent, written, root, fakeDocument, classes, variables, timers };
 }
 
