@@ -36,7 +36,8 @@
  */
 
 import { deepRedactSecrets, REDACTED_SENTINEL } from "@lobu/core";
-import { getDb, pgTextArray } from "../db/client";
+import { feedDefinitionSelection } from "../connectors/feed-definition-selection";
+import { getDb, pgBigintArray, pgTextArray } from "../db/client";
 
 export { REDACTED_SENTINEL };
 
@@ -125,57 +126,27 @@ export function feedSecretKeysFromSchema(
 }
 
 /**
- * Batch form: resolve each row's feed-declared secret keys from its own
- * `connector_key` + `feed_key`, in ONE query for the whole page.
- *
- * Rows must carry `feed_key` and `connector_key` (the manage_feeds queries
- * already join the connection for `connector_key`).
+ * Secret keys each feed declares, by feed id, in one query. A feed runs the
+ * connector version `feedDefinitionSelection` picks for it, which can declare
+ * other passwords than the workspace's active one.
  */
 export async function loadFeedSecretKeys(
 	organizationId: string,
-	rows: ReadonlyArray<{ connector_key?: unknown; feed_key?: unknown }>,
-): Promise<Map<string, ConnectorSecretKeys>> {
-	const byConnectorFeed = new Map<string, ConnectorSecretKeys>();
-	const connectorKeys = [
-		...new Set(rows.map((r) => String(r.connector_key ?? "")).filter(Boolean)),
-	];
-	if (connectorKeys.length === 0) return byConnectorFeed;
-
+	feedIds: readonly number[],
+): Promise<Map<number, ConnectorSecretKeys>> {
+	if (feedIds.length === 0) return new Map();
 	const sql = getDb();
-	const definitions = await sql`
-    SELECT DISTINCT ON (key) key, feeds_schema
-    FROM connector_definitions
-    WHERE organization_id = ${organizationId}
-      AND status = 'active'
-      AND key = ANY(${pgTextArray(connectorKeys)}::text[])
-    ORDER BY key, updated_at DESC
+	const rows = await sql<{ id: number; feed_key: string; feeds_schema: unknown }>`
+    SELECT f.id, f.feed_key, d.feeds_schema
+    FROM feeds f
+    JOIN connections c ON c.id = f.connection_id
+    JOIN LATERAL (${feedDefinitionSelection(sql)}) d ON true
+    WHERE f.organization_id = ${organizationId}
+      AND f.id = ANY(${pgBigintArray([...feedIds])}::bigint[])
   `;
-	const schemaByConnector = new Map<string, unknown>(
-		(
-			definitions as unknown as Array<{ key: string; feeds_schema: unknown }>
-		).map((row) => [row.key, row.feeds_schema]),
+	return new Map(
+		rows.map((row) => [Number(row.id), feedSecretKeysFromSchema(row.feeds_schema, row.feed_key)]),
 	);
-
-	for (const row of rows) {
-		const connectorKey = String(row.connector_key ?? "");
-		const feedKey = String(row.feed_key ?? "");
-		if (!connectorKey || !feedKey) continue;
-		const cacheKey = `${connectorKey}\u0000${feedKey}`;
-		if (byConnectorFeed.has(cacheKey)) continue;
-		byConnectorFeed.set(
-			cacheKey,
-			feedSecretKeysFromSchema(schemaByConnector.get(connectorKey), feedKey),
-		);
-	}
-	return byConnectorFeed;
-}
-
-/** Key into the {@link loadFeedSecretKeys} map for a row. */
-export function feedSecretKeyLookup(row: {
-	connector_key?: unknown;
-	feed_key?: unknown;
-}): string {
-	return `${String(row.connector_key ?? "")}\u0000${String(row.feed_key ?? "")}`;
 }
 
 /**

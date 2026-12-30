@@ -69,7 +69,7 @@ import { buildClassificationOrderSql } from "./utils/content-search/classificati
 import logger from "./utils/logger";
 import { enforcePublicReadLimit, getClientIP } from "./utils/rate-limiter";
 import {
-	feedSecretKeysFromSchema,
+	loadFeedSecretKeys,
 	redactConnectionConfig,
 } from "./utils/connection-config-redaction";
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from "./utils/run-statuses";
@@ -1041,6 +1041,10 @@ export async function publicRestGetConnector(c: Context<{ Bindings: Env }>) {
       ORDER BY COALESCE(f.updated_at, f.created_at) DESC
     `;
 
+		const feedSecretKeys = await loadFeedSecretKeys(
+			organizationId,
+			feeds.map((feed) => Number(feed.id)),
+		);
 		const operationsSummary = await getOperationsSummary(
 			organizationId,
 			connector.key,
@@ -1058,10 +1062,7 @@ export async function publicRestGetConnector(c: Context<{ Bindings: Env }>) {
 			},
 			feeds: feeds.map((feed) => ({
 				...feed,
-				config: redactConnectionConfig(
-					feed.config,
-					feedSecretKeysFromSchema(connector.feeds_schema, feed.feed_key),
-				),
+				config: redactConnectionConfig(feed.config, feedSecretKeys.get(Number(feed.id))),
 			})),
 		};
 	});

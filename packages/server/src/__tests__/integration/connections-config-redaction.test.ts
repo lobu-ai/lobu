@@ -289,6 +289,7 @@ describe("connection config redaction", () => {
 describe("feed tools honor schema-declared secrets", () => {
 	let workspace: TestWorkspace;
 	let feedId: number;
+	let pinnedFeedId: number;
 
 	beforeAll(async () => {
 		await cleanupTestDatabase();
@@ -344,25 +345,50 @@ describe("feed tools honor schema-declared secrets", () => {
       RETURNING id
     `;
 		feedId = Number((rows[0] as { id: number }).id);
+
+		// A feed pinned to an older version, whose password the active version
+		// does not declare.
+		await sql`
+      INSERT INTO connector_definitions (key, name, version, feeds_schema, organization_id, status)
+      VALUES ('feeddeclared', 'Feed Declared Secret Connector', '0.9.0', ${sql.json({
+				default: {
+					configSchema: {
+						type: "object",
+						properties: { sealingMaterial: { type: "string", format: "password" } },
+					},
+				},
+			})}, ${workspace.org.id}, 'archived')
+    `;
+		const [pinned] = await sql`
+      INSERT INTO feeds (organization_id, connection_id, feed_key, status, pinned_version, config)
+      VALUES (${workspace.org.id}, ${Number(connection.id)}, 'default', 'active', '0.9.0', ${sql.json({
+				sealingMaterial: "pw-LEAK-feed-pinned",
+				host: "feed.internal",
+			})})
+      RETURNING id
+    `;
+		pinnedFeedId = Number(pinned.id);
 	});
 
 	it("redacts a feed's declared secret through feeds.get()", async () => {
-		const result = await workspace.owner.feeds.get({ feed_id: feedId });
-		expect(
-			JSON.stringify(result).includes("pw-LEAK-feed-declared"),
-			"feeds.get() leaked a configSchema format:password field",
-		).toBe(false);
+		for (const id of [feedId, pinnedFeedId]) {
+			const result = await workspace.owner.feeds.get({ feed_id: id });
+			expect(
+				JSON.stringify(result).includes("pw-LEAK-feed-"),
+				"feeds.get() leaked a configSchema format:password field",
+			).toBe(false);
 
-		// Redaction, not suppression — the non-secret declared field survives.
-		const feed = (result as { feed?: { config?: Record<string, unknown> } })
-			.feed;
-		expect(feed?.config?.host).toBe("feed.internal");
+			// Redaction, not suppression — the non-secret declared field survives.
+			const feed = (result as { feed?: { config?: Record<string, unknown> } })
+				.feed;
+			expect(feed?.config?.host).toBe("feed.internal");
+		}
 	});
 
 	it("redacts a feed's declared secret through feeds.list()", async () => {
 		const result = await workspace.owner.feeds.list({});
 		expect(
-			JSON.stringify(result).includes("pw-LEAK-feed-declared"),
+			JSON.stringify(result).includes("pw-LEAK-feed-"),
 			"feeds.list() leaked a configSchema format:password field",
 		).toBe(false);
 	});
@@ -385,7 +411,7 @@ describe("feed tools honor schema-declared secrets", () => {
 			memberCtx,
 		);
 		expect(
-			JSON.stringify(result).includes("pw-LEAK-feed-declared"),
+			JSON.stringify(result).includes("pw-LEAK-feed-"),
 			"query_sql leaked a feed configSchema format:password field",
 		).toBe(false);
 

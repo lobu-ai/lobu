@@ -183,7 +183,7 @@ const DECLARED_SECRET_KEYS_SUBQUERY =
  * `feeds` carries no `connector_key` of its own, so the definition is reached
  * through `connection_id` → `connections` → `connector_definitions`. Both hops
  * are org-scoped, so another tenant's definition can never decide what this row
- * redacts.
+ * redacts. A feed pinned to a version is read by that version's declaration.
  */
 const FEED_DECLARED_SECRET_KEYS_SUBQUERY =
   // security-allowed: static SQL fragment; %ALIAS% is replaced with a fixed table alias, never user input.
@@ -195,8 +195,8 @@ const FEED_DECLARED_SECRET_KEYS_SUBQUERY =
   `FROM public.connector_definitions cdfeed ` +
   `WHERE cdfeed.key = cfeed.connector_key ` +
   `AND cdfeed.organization_id = cfeed.organization_id ` +
-  `AND cdfeed.status = 'active' ` +
-  `ORDER BY cdfeed.updated_at DESC LIMIT 1` +
+  `AND (cdfeed.status = 'active' OR cdfeed.version = %ALIAS%.pinned_version) ` +
+  `ORDER BY (cdfeed.version = %ALIAS%.pinned_version) DESC NULLS LAST, cdfeed.updated_at DESC LIMIT 1` +
   `) cdf ON TRUE, ` +
   `jsonb_each(cdf.feeds_schema -> %ALIAS%.feed_key -> 'configSchema' -> 'properties') fp ` +
   `WHERE cfeed.id = %ALIAS%.connection_id ` +

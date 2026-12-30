@@ -67,7 +67,6 @@ import { createSyncRun, describeSyncRunSkip } from '../../runs/queue-service';
 import { getAuthProfileById } from '../../utils/auth-profiles';
 import {
   type ConnectorSecretKeys,
-  feedSecretKeyLookup,
   feedSecretKeysFromSchema,
   loadFeedSecretKeys,
   redactConnectionConfig,
@@ -180,19 +179,17 @@ function toPublicFeed<T extends Record<string, unknown>>(
 }
 
 /**
- * Batch form: sanitize a page of feed rows, resolving each one's
- * connector-declared secret keys from its own `connector_key` + `feed_key`.
- * One definition query for the whole page — a per-row lookup would reintroduce
- * an N+1 on the list path.
+ * Batch form: sanitize a page of feed rows with one definition query for the
+ * whole page — a per-row lookup would reintroduce an N+1 on the list path.
  */
 async function toPublicFeeds<T extends Record<string, unknown>>(
   organizationId: string,
   rows: T[],
 ): Promise<Array<T & { store: 'events' | 'channel_messages' }>> {
   if (rows.length === 0) return [];
-  const secretKeys = await loadFeedSecretKeys(organizationId, rows);
+  const secretKeys = await loadFeedSecretKeys(organizationId, rows.map((row) => Number(row.id)));
   return rows.map((row) =>
-    toPublicFeed(row, secretKeys.get(feedSecretKeyLookup(row))),
+    toPublicFeed(row, secretKeys.get(Number(row.id))),
   );
 }
 
