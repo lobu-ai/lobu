@@ -163,6 +163,24 @@ async function setup() {
           applied: { entity_id, fields: { home_choice } },
         });
       },
+      /** The same choice sent to the route Lobu Web uses. */
+      async chooseOverRest(entity_id: number, home_choice: string) {
+        const result = await post(
+          `/api/${orgSlug}/views/action-list/actions/decideWork`,
+          {
+            body: {
+              value: { entity_id, set: { home_choice } },
+              interaction_id: `app-${crypto.randomUUID()}`,
+            },
+            token,
+          }
+        );
+        const body = await result.json();
+        expect(result.status, JSON.stringify(body)).toBe(200);
+        expect(body).toMatchObject({
+          applied: { entity_id, fields: { home_choice } },
+        });
+      },
       /** Read the due window, judge it, and let the reaction finish the run. */
       async run(
         judge: (
@@ -628,7 +646,7 @@ describe("lobu-team task review", () => {
     ["stop", "PAT"],
     ["retry", "PAT"],
   ])(
-    "ignores an app's %s choice through %s without a web receipt",
+    "ignores an app's %s choice through %s without a person's click",
     async (action, login) => {
       const f = await withDraft();
       await f.beta.run(respond("decision", REVIEW_NOTE));
@@ -645,12 +663,14 @@ describe("lobu-team task review", () => {
       // Handled without effect, so Home offers the buttons again.
       expect(await f.state()).toEqual({ ...before, acted: choice });
 
-      const clicked = `${choice}-again`;
       await f.sdk.views.set({ source_code: viewSource });
-      await app.choose(f.job, clicked);
-      await f.nudge();
-      await app.run(() => ({}));
-      expect(await f.state()).toEqual({ ...before, acted: clicked });
+      for (const route of ["choose", "chooseOverRest"] as const) {
+        const clicked = `${choice}-${route}`;
+        await app[route](f.job, clicked);
+        await f.nudge();
+        await app.run(() => ({}));
+        expect(await f.state()).toEqual({ ...before, acted: clicked });
+      }
 
       await f.choose(f.job, "accept/synthetic-person-choice");
       await app.run(() => ({}));

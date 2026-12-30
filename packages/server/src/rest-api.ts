@@ -59,6 +59,7 @@ import {
 	getTool,
 	isRestDispatchTool,
 	type ToolContext,
+	type TokenType,
 } from "./tools/registry";
 import {
 	parsePositiveIntegerId,
@@ -436,6 +437,13 @@ export async function restToolProxy(
 }
 
 /**
+ * The web action routes also accept tokens. Only a signed-in web session is
+ * recorded as `web`, so a token's receipt never reads as a person's click.
+ */
+const interactionSurface = (ctx: { tokenType: TokenType }): "web" | "api" =>
+	ctx.tokenType === "session" ? "web" : "api";
+
+/**
  * POST /api/:orgSlug/events/:eventId/actions/:action
  *
  * Web counterpart of the MCP App/chat adapters. Identity comes exclusively
@@ -482,7 +490,7 @@ export async function restInvokeEventAction(c: Context<{ Bindings: Env }>) {
 			action,
 			value: body.value ?? null,
 			interactionId: body.interaction_id,
-			surface: "web",
+			surface: interactionSurface(ctx),
 			actor: {
 				platform: "lobu",
 				platformUserId: ctx.userId,
@@ -687,7 +695,7 @@ export async function restInvokeViewAction(c: Context<{ Bindings: Env }>) {
 				: {}),
 			caller: { env: c.env, ctx },
 			interactionId: body.interaction_id,
-			surface: "web",
+			surface: interactionSurface(ctx),
 			actor: {
 				platform: "lobu",
 				platformUserId: ctx.userId,

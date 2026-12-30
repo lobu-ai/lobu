@@ -211,7 +211,7 @@ interface VerifiedDecision {
 /**
  * Only a click in Lobu Web. In any other app the assistant can click as easily
  * as the person, so it could accept its own work. A PAT also has no client id,
- * but over MCP its receipt says so. Over REST it is indistinguishable from Web.
+ * but its receipt names `mcp` or `api` as the surface, never `web`.
  */
 const isPersonsClick = (
   event: ReconcileWorkEvent,

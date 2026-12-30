@@ -459,8 +459,6 @@ const responded = ({ home_response, home_cycle_at }: JobMetadata) =>
  * The field only names a choice: apps can edit it too. Only a server-written
  * receipt of a signed-in person's click on Home authorizes the decision.
  * A receipt from before this checkpoint cannot be replayed against later work.
- * As in `work-reconciler`, a personal token calling the web route over REST
- * cannot be told apart from Web.
  */
 async function verifiedChoice(
   client: TaskReviewClient,
