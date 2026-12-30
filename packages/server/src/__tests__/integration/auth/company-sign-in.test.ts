@@ -339,6 +339,30 @@ describe('a company sign-in opens only its own workspace', () => {
     expect(tokens).toHaveLength(0);
   });
 
+  // The side panel compares these two sessions before it opens on the web one.
+  it('is told apart from the side panel sign-in that opens every workspace', async () => {
+    const { person, side, cookie } = await employeeWithOwnWorkspace();
+    const client = await createTestOAuthClient();
+    const paired = await createTestAccessToken(person.id, side.id, client.client_id, {
+      scope: 'mcp:read mcp:write mcp:admin device_worker:run', grantedOrganizationIds: [side.id, acme.id],
+    });
+    const exchanged = await testRequest('POST', '/api/extension-session', {
+      rawBody: `token=${paired.token}`, headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    });
+    const { session_token: panel } = (await exchanged.json()) as { session_token: string };
+    const slugs = async (cookies?: string, token?: string) =>
+      (await call('GET', '/api/organizations', cookies, undefined, token)).json.organizations.map((o: { slug: string }) => o.slug).sort();
+    expect(await slugs(undefined, panel)).toEqual(['acme', 'side']);
+    expect(await slugs(cookie)).toEqual(['acme']);
+
+    const session = async (cookies?: string, token?: string) =>
+      (await call('GET', '/api/auth/get-session', cookies, undefined, token)).json;
+    const [fromPanel, fromWeb] = [await session(undefined, panel), await session(cookie)];
+    expect(fromPanel.user.id).toBe(fromWeb.user.id);
+    expect(fromPanel.session.ssoProviderId).toBeNull();
+    expect(fromWeb.session.ssoProviderId).toBe(`sso-${acme.id}`);
+  });
+
   it('approves a device or command line for its own workspace only', async () => {
     const { side, cookie } = await employeeWithOwnWorkspace();
     const client = await createTestOAuthClient({ grant_types: ['urn:ietf:params:oauth:grant-type:device_code', 'refresh_token'] });
