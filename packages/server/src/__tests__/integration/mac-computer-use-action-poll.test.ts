@@ -8,7 +8,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deviceManifestHash } from '@lobu/connector-sdk/device-manifest-hash';
 import type { DeviceConnectorManifest } from '@lobu/connector-sdk/device-manifest';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { generateSecureToken } from '../../auth/oauth/utils';
 import { upsertEntityApprovalPolicy } from '../../authz/entity-policy';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
@@ -97,9 +97,7 @@ describe('mac computer_use action poll', () => {
     delete process.env.LOBU_CLOUD_MODE;
     delete process.env.WORKER_API_TOKEN;
   });
-  afterEach(async () => {
-    await cleanupTestDatabase();
-  });
+  afterAll(cleanupTestDatabase);
 
   itWithManifest('claims a pinned action run and returns operation_key alongside action_key', async () => {
     const { orgId, workerId, deviceWorkerId } = await seedDeviceOwner();

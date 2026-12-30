@@ -11,11 +11,19 @@
  * right model comes back — and that a deliberately unscoped read fails closed.
  */
 
-import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { generateWorkerToken } from "@lobu/core";
+import { Hono } from "hono";
+import { createInferenceProvider } from "../../lobu/stores/provider-secrets.js";
 import { createPostgresAgentConfigStore } from "../../lobu/stores/postgres-stores.js";
 import { orgContext } from "../../lobu/stores/org-context.js";
 import { AgentSettingsStore } from "../auth/settings/agent-settings-store.js";
+import { createAudioRoutes } from "../routes/internal/audio.js";
+import { createImageRoutes } from "../routes/internal/images.js";
+import { CoreServices } from "../services/core-services.js";
+import { ImageGenerationService } from "../services/image-generation-service.js";
 import { resolveAgentOptions } from "../services/platform-helpers.js";
+import { TranscriptionService } from "../services/transcription-service.js";
 import {
   ensureDbForGatewayTests,
   resetTestDatabase,
@@ -74,5 +82,76 @@ describe("worker-path org scope (real store, shared agent id)", () => {
 
     expect(gemini.model).toBe("gemini/gemini-2.5-flash");
     expect(claude.model).toBe("claude/claude-sonnet-4-6");
+  });
+});
+
+describe("media calls spend the calling org's provider key (real store, shared agent id)", () => {
+  const realFetch = globalThis.fetch;
+  const app = new Hono();
+  /** The Authorization header each provider call carried. */
+  const sent: Array<string | null> = [];
+
+  beforeAll(async () => {
+    await ensureDbForGatewayTests();
+    // The production org lookup and row reads, without booting a gateway.
+    const core = Object.create(CoreServices.prototype) as any;
+    const profiles = { getBestProfile: async () => null } as any;
+    const source = core.buildInferenceProviderSource();
+    const audio = new TranscriptionService(profiles, undefined, source);
+    audio.setInferenceProviderCredentialSource(core.buildInferenceProviderCredentialSource());
+    app.route("/", createAudioRoutes(audio));
+    app.route("/", createImageRoutes(new ImageGenerationService(profiles, source)));
+  }, 60_000);
+
+  beforeEach(async () => {
+    await resetTestDatabase();
+    sent.length = 0;
+    for (const organizationId of [ORG_CLAUDE, ORG_GEMINI]) {
+      await seedAgentRow(AGENT, { organizationId });
+      await createInferenceProvider({
+        organizationId,
+        slug: "chatgpt",
+        kind: "chatgpt",
+        apiKey: `key-of-${organizationId}`,
+        capabilities: { tts: { model: "tts-test" }, image: { model: "image-test" } },
+      });
+    }
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      sent.push(new Headers(init?.headers).get("authorization"));
+      return Response.json({ data: [{ b64_json: "AQID" }] });
+    }) as typeof fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  const call = (path: string, body: unknown, organizationId?: string) =>
+    app.request(path, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${generateWorkerToken("u1", "conv-media", "media-deployment", {
+          channelId: "c1",
+          agentId: AGENT,
+          ...(organizationId ? { organizationId } : {}),
+        })}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+
+  test.each([
+    ["speech", "/internal/audio/synthesize", { text: "hello" }],
+    ["image", "/internal/images/generate", { prompt: "a lighthouse" }],
+  ])("%s uses the org named by the signed worker token", async (_name, path, body) => {
+    expect((await call(path, body, ORG_CLAUDE)).status).toBe(200);
+    expect((await call(path, body, ORG_GEMINI)).status).toBe(200);
+    expect(sent).toEqual([`Bearer key-of-${ORG_CLAUDE}`, `Bearer key-of-${ORG_GEMINI}`]);
+  });
+
+  test("a token without an org gets no key when two orgs own the agent id", async () => {
+    const res = await call("/internal/audio/synthesize", { text: "hello" });
+    expect(res.status).toBe(400);
+    expect(sent).toEqual([]);
   });
 });

@@ -296,15 +296,4 @@ export class ApiResponseRenderer implements ResponseRenderer {
       timestamp: payload.timestamp || Date.now(),
     });
   }
-
-  /**
-   * Stop stream for conversation - no-op for API platform
-   * SSE connections handle their own lifecycle
-   */
-  async stopStreamForConversation(
-    _userId: string,
-    _conversationId: string
-  ): Promise<void> {
-    // No-op - SSE connections manage their own lifecycle
-  }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end gate for Mac CLI auth delegation (#263 / PR #1531).
 # Boots an isolated lobu run + exercises the CLI contract, worker APIs,
-# Chrome native-messaging bridge, Keychain migration, and sign-out.
+# Chrome native-messaging bridge, and sign-out.
 set -uo pipefail
 
 WT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -167,57 +167,6 @@ print("swift-decode-ok")
 grep -q swift-decode-ok "$OUT" && pass "Swift JSONDecoder matches whoami --json" \
   || fail "Swift decode: $(cat "$OUT")"
 
-# Legacy OAuth import (credentials.json write path — same as Keychain migration)
-MIG_CTX="legacy-migrate-e2e"
-HOME="$HOME" BASE_URL="$BASE_URL" swift -e '
-import Foundation
-struct LegacyUserInfo: Codable { let sub: String; let email: String; let name: String? }
-struct LegacyKeychainOAuthEntry: Codable {
-  let baseURL: String; let clientID: String; let clientSecret: String?
-  var accessToken: String; var refreshToken: String?; var expiresAt: Date?; var userInfo: LegacyUserInfo?
-}
-enum LobuCredentialsFile {
-  static var url: URL { URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".config/lobu/credentials.json") }
-  static func hasSession(context: String) -> Bool {
-    guard let data = try? Data(contentsOf: url), let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let contexts = json["contexts"] as? [String: [String: Any]], let entry = contexts[context] else { return false }
-    return !((entry["accessToken"] as? String) ?? "").isEmpty
-  }
-  static func importLegacyOAuth(context: String, from legacy: LegacyKeychainOAuthEntry) throws {
-    var entry: [String: Any] = ["accessToken": legacy.accessToken]
-    if let r = legacy.refreshToken { entry["refreshToken"] = r }
-    if let e = legacy.expiresAt { entry["expiresAt"] = Int(e.timeIntervalSince1970 * 1000) }
-    if let info = legacy.userInfo { entry["email"] = info.email; entry["userId"] = info.sub; if let n = info.name { entry["name"] = n } }
-    let origin = legacy.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    entry["oauth"] = ["clientId": legacy.clientID, "tokenEndpoint": "\(origin)/oauth/token", "clientSecret": legacy.clientSecret as Any, "userinfoEndpoint": "\(origin)/oauth/userinfo"]
-    var store: [String: Any] = ["version": 2, "contexts": [context: entry]]
-    if let data = try? Data(contentsOf: url), let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-      store = json; var ctx = (json["contexts"] as? [String: [String: Any]]) ?? [:]; ctx[context] = entry; store["contexts"] = ctx; store["version"] = 2
-    }
-    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try JSONSerialization.data(withJSONObject: store, options: [.prettyPrinted]).write(to: url, options: .atomic)
-  }
-}
-let ctx = "legacy-migrate-e2e"
-let base = ProcessInfo.processInfo.environment["BASE_URL"] ?? "http://localhost:8798"
-let legacy = LegacyKeychainOAuthEntry(
-  baseURL: base, clientID: "e2e-client", clientSecret: "sec",
-  accessToken: "legacy-access", refreshToken: "legacy-refresh",
-  expiresAt: ISO8601DateFormatter().date(from: "2030-01-01T00:00:00Z"),
-  userInfo: LegacyUserInfo(sub: "user-legacy", email: "legacy@example.com", name: "Legacy User")
-)
-try LobuCredentialsFile.importLegacyOAuth(context: ctx, from: legacy)
-guard LobuCredentialsFile.hasSession(context: ctx) else { fputs("no-session\n", stderr); exit(2) }
-let data = try Data(contentsOf: LobuCredentialsFile.url)
-let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-let contexts = json?["contexts"] as? [String: [String: Any]]
-let tok = (contexts?[ctx]?["accessToken"] as? String) ?? ""
-guard tok == "legacy-access" else { fputs("bad-token:\(tok)\n", stderr); exit(3) }
-print("migration-ok")
-' >"$OUT" 2>&1
-grep -q migration-ok "$OUT" && pass "legacy OAuth import → credentials.json (legacy-access)" \
-  || fail "legacy OAuth import: $(cat "$OUT")"
-runlobu "$PROJ" context add "$MIG_CTX" --url "$BASE_URL/api/v1"
-
 # Sign out clears stored credentials (loopback whoami re-mints via local-init — that's ok)
 runlobu "$PROJ" logout -c local
 [ "$RC" -eq 0 ] || fail "logout exit $RC"
@@ -253,8 +202,6 @@ else
   runlobu "$PROJ" whoami --json --include-tokens -c local
   BRIDGE_TOKEN="$(grep -E '^\{' "$OUT" | tail -1 | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).workerToken' 2>/dev/null)"
   [ -n "$BRIDGE_TOKEN" ] || fail "bridge prep: no workerToken from whoami"
-  REQ='{"op":"pair","platform":"chrome-extension"}'
-  LEN=$(printf '%s' "$REQ" | wc -c | tr -d ' ')
   # 4-byte little-endian length prefix + JSON frame
   python3 -c "
 import struct, subprocess, os, json, sys

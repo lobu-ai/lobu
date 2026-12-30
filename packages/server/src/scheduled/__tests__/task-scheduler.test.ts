@@ -18,7 +18,6 @@ import type {
   JobHandler,
   QueueJob,
   QueueOptions,
-  QueueStats,
 } from "../../gateway/infrastructure/queue/types";
 import type { DbClient } from "../../db/client";
 import {
@@ -64,11 +63,6 @@ class FakeQueue implements IMessageQueue {
     this.workers.set(queueName, handler as JobHandler);
   }
 
-  async pauseWorker(): Promise<void> {}
-  async resumeWorker(): Promise<void> {}
-  async getQueueStats(): Promise<QueueStats> {
-    return { waiting: 0, active: 0, completed: 0, failed: 0 };
-  }
   isHealthy(): boolean {
     return true;
   }

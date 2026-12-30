@@ -99,8 +99,8 @@ const layers = [
   ["device-connectors", [packageBuild("device-connectors")]],
   [
     "plugins",
-    ["plugin-memory", "plugin-conversations", "plugin-media", "plugin-mcp"].map(
-      (name) => packageBuild(name)
+    ["plugin-memory", "plugin-conversations", "plugin-media"].map((name) =>
+      packageBuild(name)
     ),
   ],
   ["runtimes", ["connector-worker"].map((name) => packageBuild(name))],

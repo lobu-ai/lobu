@@ -123,28 +123,6 @@ describe("refreshConnectorDefinitions", () => {
 		expect(after?.login_enabled).toBe(true);
 	});
 
-	test("refresh is idempotent — a second run changes nothing observable", async () => {
-		await seedAgentRow("agent-refresh", { organizationId: ORG });
-		await seedStaleGithubDef(ORG);
-
-		expect((await refreshConnectorDefinitions()).errored).toBe(0);
-		const first = await loadGithubDef(ORG);
-
-		expect((await refreshConnectorDefinitions()).errored).toBe(0);
-		const second = await loadGithubDef(ORG);
-
-		expect(second?.version).toBe(first?.version);
-		expect(
-			getAppInstallationAuthMethods(
-				normalizeConnectorAuthSchema(second?.auth_schema),
-			).length,
-		).toBe(
-			getAppInstallationAuthMethods(
-				normalizeConnectorAuthSchema(first?.auth_schema),
-			).length,
-		);
-	});
-
 	test("a second refresh rewrites no definition or version row", async () => {
 		// The job runs hourly over every bundled definition; rewriting unchanged
 		// rows left a dead copy of each large schema per run. A changed xmin

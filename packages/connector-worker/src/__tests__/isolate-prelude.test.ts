@@ -29,79 +29,57 @@ describe('guest prelude text', () => {
   });
 
   it('provides working crypto and Buffer shims in guest environment', () => {
-    const mockGlobal: any = {
-      __host_sync: {
-        applySync: (_receiver: any, args: any[]) => {
-          const name = args[0];
-          if (name === 'randomBytes') {
-            const len = args[1];
-            const out = new Uint8Array(len);
-            for (let i = 0; i < len; i++) out[i] = (i * 17 + 3) & 0xff;
-            return { __lobu: 1, ok: true, value: out };
-          }
-          if (name === 'base64Decode') {
-            return { __lobu: 1, ok: true, value: Buffer.from(String(args[1]), 'base64').toString('binary') };
-          }
-          if (name === 'base64Encode') {
-            return { __lobu: 1, ok: true, value: Buffer.from(String(args[1]), 'binary').toString('base64') };
-          }
-          return { __lobu: 1, ok: true, value: null };
-        },
-      },
-      __host_async: {
-        applyAsync: () => Promise.resolve({ __lobu: 1, ok: true, value: null }),
-      },
-      __host_env_json: '{}',
-      atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
-      btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
-      TextEncoder,
-      TextDecoder,
-    };
-    new Function('globalThis', GUEST_PRELUDE)(mockGlobal);
+    const guest = instantiateGuest();
 
     // crypto.getRandomValues
     const bytes = new Uint8Array(16);
-    mockGlobal.crypto.getRandomValues(bytes);
-    expect(bytes[0]).toBe(3);
-    expect(bytes[1]).toBe(20);
+    expect(guest.crypto.getRandomValues(bytes)).toBe(bytes);
+    expect(bytes.some((byte) => byte !== 0)).toBe(true);
 
     // crypto.randomUUID
-    const uuid = mockGlobal.crypto.randomUUID();
+    const uuid = guest.crypto.randomUUID();
     expect(uuid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
     // Buffer.from base64 / base64url decode (used by google_gmail.ts)
-    const base64Sample = mockGlobal.btoa('hello world');
-    const decoded = mockGlobal.Buffer.from(base64Sample, 'base64').toString('utf8');
+    const base64Sample = guest.btoa('hello world');
+    const decoded = guest.Buffer.from(base64Sample, 'base64').toString('utf8');
     expect(decoded).toBe('hello world');
 
     // base64url with - and _
     const base64url = 'aGVsbG8td29ybGRfc3Ry'; // "hello-world_str"
-    const decodedUrl = mockGlobal.Buffer.from(base64url, 'base64url').toString('utf8');
+    const decodedUrl = guest.Buffer.from(base64url, 'base64url').toString('utf8');
     expect(decodedUrl).toBe('hello-world_str');
   });
 });
 
+type HostTable = Record<string, (...args: any[]) => unknown>;
+
 /**
  * A guest whose `__host_sync` dispatches into the REAL host halves, so these
  * assertions cover both sides of the bridge rather than a stub's idea of them.
+ * `sync` and `async` stand in for the capabilities `IsolateHost` adds.
  */
-function instantiateGuest(): any {
-  const hostSync = createPreludeHostSync();
+function instantiateGuest(host: { sync?: HostTable; async?: HostTable } = {}): any {
+  const hostSync: HostTable = { ...createPreludeHostSync(), ...host.sync };
   const guest: any = {
     __host_sync: {
-      applySync: (_receiver: unknown, args: any[]) => {
-        const [name, ...rest] = args;
+      applySync: (_receiver: unknown, [name, ...rest]: any[]) => {
         const fn = hostSync[String(name)];
-        if (!fn) return { __lobu: 1, ok: true, value: null };
         try {
-          return { __lobu: 1, ok: true, value: fn(...rest) };
+          return { __lobu: 1, ok: true, value: fn ? fn(...rest) : null };
         } catch (error) {
           const err = error as Error;
           return { __lobu: 1, ok: false, error: { name: err.name, message: err.message } };
         }
       },
     },
-    __host_async: { applyAsync: () => Promise.resolve({ __lobu: 1, ok: true, value: null }) },
+    __host_async: {
+      apply: async (_receiver: unknown, [name, ...rest]: any[]) => ({
+        __lobu: 1,
+        ok: true,
+        value: host.async?.[String(name)]?.(...rest) ?? null,
+      }),
+    },
     __host_env_json: '{}',
     atob: (x: string) => Buffer.from(x, 'base64').toString('binary'),
     btoa: (x: string) => Buffer.from(x, 'binary').toString('base64'),
@@ -486,46 +464,23 @@ describe('guest ReadableStream reader', () => {
 
 describe('guest ReadableStream.cancel', () => {
   function instantiateBodyGuest(): { guest: any; reads: () => number; aborted: number[] } {
-    const hostSync = createPreludeHostSync();
     const aborted: number[] = [];
     let reads = 0;
-    const guest: any = {
-      __host_sync: {
-        applySync: (_receiver: unknown, args: any[]) => {
-          const [name, ...rest] = args;
-          if (name === 'fetchAbort') {
-            aborted.push(rest[0] as number);
-            return { __lobu: 1, ok: true, value: null };
-          }
-          const fn = hostSync[String(name)];
-          if (!fn) return { __lobu: 1, ok: true, value: null };
-          return { __lobu: 1, ok: true, value: fn(...rest) };
+    const guest = instantiateGuest({
+      sync: {
+        fetchAbort: (id: number) => {
+          aborted.push(id);
+          return null;
         },
       },
-      __host_async: {
-        apply: (_receiver: unknown, args: any[]) => {
-          const [name, ...rest] = args;
-          if (name === 'fetchOpen') {
-            return Promise.resolve({
-              __lobu: 1,
-              ok: true,
-              value: { status: 503, statusText: 'Service Unavailable', url: rest[0].url, redirected: false, headers: [], hasBody: true },
-            });
-          }
-          if (name === 'fetchRead') {
-            reads += 1;
-            return Promise.resolve({ __lobu: 1, ok: true, value: { data: new Uint8Array([0x61]), done: false } });
-          }
-          return Promise.resolve({ __lobu: 1, ok: true, value: null });
+      async: {
+        fetchOpen: (request) => ({ status: 503, statusText: 'Service Unavailable', url: request.url, redirected: false, headers: [], hasBody: true }),
+        fetchRead: () => {
+          reads += 1;
+          return { data: new Uint8Array([0x61]), done: false };
         },
       },
-      __host_env_json: '{}',
-      atob: (x: string) => Buffer.from(x, 'base64').toString('binary'),
-      btoa: (x: string) => Buffer.from(x, 'binary').toString('base64'),
-      TextEncoder,
-      TextDecoder,
-    };
-    new Function('globalThis', GUEST_PRELUDE)(guest);
+    });
     return { guest, reads: () => reads, aborted };
   }
 
@@ -714,43 +669,15 @@ describe('guest Response.clone', () => {
  */
 describe('guest FormData', () => {
   function instantiateFetchGuest(): { guest: any; opened: Array<{ request: any; body: Uint8Array | undefined }> } {
-    const hostSync = createPreludeHostSync();
     const opened: Array<{ request: any; body: Uint8Array | undefined }> = [];
-    const guest: any = {
-      __host_sync: {
-        applySync: (_receiver: unknown, args: any[]) => {
-          const [name, ...rest] = args;
-          const fn = hostSync[String(name)];
-          if (!fn) return { __lobu: 1, ok: true, value: null };
-          try {
-            return { __lobu: 1, ok: true, value: fn(...rest) };
-          } catch (error) {
-            const err = error as Error;
-            return { __lobu: 1, ok: false, error: { name: err.name, message: err.message } };
-          }
+    const guest = instantiateGuest({
+      async: {
+        fetchOpen: (request, body) => {
+          opened.push({ request, body });
+          return { status: 204, statusText: 'No Content', url: request.url, redirected: false, headers: [], hasBody: false };
         },
       },
-      __host_async: {
-        apply: (_receiver: unknown, args: any[]) => {
-          const [name, ...rest] = args;
-          if (name === 'fetchOpen') {
-            opened.push({ request: rest[0], body: rest[1] as Uint8Array | undefined });
-            return Promise.resolve({
-              __lobu: 1,
-              ok: true,
-              value: { status: 204, statusText: 'No Content', url: rest[0].url, redirected: false, headers: [], hasBody: false },
-            });
-          }
-          return Promise.resolve({ __lobu: 1, ok: true, value: null });
-        },
-      },
-      __host_env_json: '{}',
-      atob: (x: string) => Buffer.from(x, 'base64').toString('binary'),
-      btoa: (x: string) => Buffer.from(x, 'binary').toString('base64'),
-      TextEncoder,
-      TextDecoder,
-    };
-    new Function('globalThis', GUEST_PRELUDE)(guest);
+    });
     return { guest, opened };
   }
 

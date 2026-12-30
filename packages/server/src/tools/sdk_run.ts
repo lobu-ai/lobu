@@ -26,7 +26,7 @@ import {
 import type { AccountToolContext, DeviceWaitActivity } from "./registry";
 import { describeInFlightDeviceWaits } from "../sandbox/device-wait-activity";
 import { withValidatedArgs } from "./validate-args";
-import { mcpResourceLinksForSdkReturnValue } from "../mcp-media-resources";
+import { mcpResourceLinksForSdkReturnValue } from "../mcp-resource-links";
 import { attachMcpResultContent } from "./mcp-result-content";
 import { attachMcpResultMeta, markMcpScopeDenial } from "./mcp-result-meta";
 import { ingestMcpFiles, McpHostFilesSchema, StoredInputFileSchema } from "../mcp-file-inputs";

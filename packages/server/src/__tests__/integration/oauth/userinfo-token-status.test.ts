@@ -4,56 +4,35 @@
  */
 
 import { APIError } from 'better-auth';
-import { Hono } from 'hono';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAuth } from '../../../auth/index';
 import { OAuthClientsStore } from '../../../auth/oauth/clients';
-import { oauthRoutes } from '../../../auth/oauth/routes';
 import { hashToken } from '../../../auth/oauth/utils';
 import { PersonalAccessTokenService } from '../../../auth/tokens';
 import { getDb } from '../../../db/client';
-import type { Env } from '../../../index';
 import { initWorkspaceProvider } from '../../../workspace';
+import { buildApp, TEST_ENV } from '../../setup/oauth-app';
 import { cleanupTestDatabase } from '../../setup/test-db';
 import {
   addUserToOrganization,
   createTestOrganization,
   createTestSession,
   createTestUser,
+  markPersonalOrg,
 } from '../../setup/test-fixtures';
-
-const TEST_ENV = {
-  ENVIRONMENT: 'test',
-  DATABASE_URL: process.env.DATABASE_URL,
-  JWT_SECRET: 'test-jwt-secret-for-testing-only',
-  BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
-  RATE_LIMIT_ENABLED: 'false',
-} as unknown as Env;
 
 async function userinfo(
   token?: string,
   extraHeaders?: Record<string, string>
 ): Promise<Response> {
-  const app = new Hono<{ Bindings: Env }>();
-  app.route('/', oauthRoutes);
   const headers: Record<string, string> = { ...extraHeaders };
   if (token !== undefined) {
     headers.Authorization = `Bearer ${token}`;
   }
-  return app.fetch(
+  return buildApp().fetch(
     new Request('http://localhost/oauth/userinfo', { headers }),
     TEST_ENV
   );
-}
-
-async function markPersonalOrg(orgId: string, userId: string): Promise<void> {
-  const sql = getDb();
-  const metadata = JSON.stringify({ personal_org_for_user_id: userId });
-  await sql`
-    UPDATE "organization"
-    SET metadata = ${metadata}
-    WHERE id = ${orgId}
-  `;
 }
 
 beforeAll(async () => {
@@ -171,41 +150,16 @@ describe('/oauth/userinfo token status', () => {
     ]);
   });
 
-  it('scopes PAT userinfo to its bound team workspace and omits ungranted personal_org_slug', async () => {
+  it.each([
+    'mcp:read profile:read',
+    'profile:read',
+  ])('scopes PAT userinfo to its bound team workspace and omits ungranted personal_org_slug: %s', async (scope) => {
     const sql = getDb();
     const pat = await new PersonalAccessTokenService(sql).create(
       user.id,
       teamOrg.id,
       'team-pat',
-      { scope: 'mcp:read profile:read' }
-    );
-
-    const res = await userinfo(pat.token);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      organization_slug: string | null;
-      personal_org_slug: string | null;
-      organizations: Array<{ id: string; slug: string; name: string; personal: boolean }>;
-    };
-    expect(body.organization_slug).toBe(teamOrg.slug);
-    expect(body.personal_org_slug).toBeNull();
-    expect(body.organizations).toEqual([
-      {
-        id: teamOrg.id,
-        slug: teamOrg.slug,
-        name: teamOrg.name,
-        personal: false,
-      },
-    ]);
-  });
-
-  it('scopes PAT userinfo to its bound team workspace even without mcp:* scopes', async () => {
-    const sql = getDb();
-    const pat = await new PersonalAccessTokenService(sql).create(
-      user.id,
-      teamOrg.id,
-      'team-profile-only-pat',
-      { scope: 'profile:read' }
+      { scope }
     );
 
     const res = await userinfo(pat.token);

@@ -17,8 +17,6 @@
  *    agent_error/scoreable are agent-run concepts, and the message patterns
  *    below are tuned on Automation-run failures. Eval reads filter
  *    `run_type = 'automation'`.
- * The historical backfill (scripts/backfill-run-outcomes.ts) mirrors exactly
- * that scope by calling this exact function — never a SQL re-encoding of it.
  *
  * Classification prefers structure over string-matching:
  *  1. `completed` → scoreable; `timeout` → infra_error (every timeout class —

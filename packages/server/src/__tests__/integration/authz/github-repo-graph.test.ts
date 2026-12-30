@@ -8,64 +8,18 @@
  * `authz_source_acl_state`.
  */
 
-import {
-  type GithubRepoInput,
-  githubAclSource,
-  githubReposToResources,
-  normalizeGithubRepoFullName,
-} from '@lobu/connectors/github-identity';
+import { normalizeGithubRepoFullName } from '@lobu/connectors/github-identity';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { buildAccessGraph } from '../../../authz/access-graph';
 import { clearEntityLinkRulesCache } from '../../../utils/entity-link-upsert';
 
-/**
- * Test helper: materialize a GitHub repo graph via the connector normalizer +
- * the generic engine — the same composition the GitHub ACL sync now does.
- */
-function buildGithubRepoGraph(params: {
-  organizationId: string;
-  connectionId: string;
-  repos: GithubRepoInput[];
-}) {
-  return buildAccessGraph({
-    organizationId: params.organizationId,
-    connectionId: params.connectionId,
-    connectorKey: githubAclSource.key,
-    resourceNamespace: githubAclSource.resourceNamespace,
-    memberIdentities: githubAclSource.memberIdentities,
-    resources: githubReposToResources(params.repos),
-  });
-}
+import { buildGithubRepoGraph, seedOrgWithPersonType } from '../../setup/access-graph';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
-  addUserToOrganization,
   createTestConnection,
   createTestEntity,
-  createTestOrganization,
-  createTestUser,
 } from '../../setup/test-fixtures';
 
 const CONN = 'conn-gh';
-
-async function ensureType(orgId: string, slug: string, name: string): Promise<void> {
-  const sql = getTestDb();
-  await sql`
-    INSERT INTO entity_types (organization_id, slug, name, created_at, updated_at)
-    VALUES (${orgId}, ${slug}, ${name}, current_timestamp, current_timestamp)
-    ON CONFLICT (organization_id, slug) WHERE organization_id IS NOT NULL AND deleted_at IS NULL
-    DO NOTHING
-  `;
-}
-
-async function seedOrg(name: string) {
-  const org = await createTestOrganization({ name });
-  const user = await createTestUser();
-  await addUserToOrganization(user.id, org.id, 'owner');
-  // The engine auto-creates `person` entities for collaborators; the type must
-  // exist in the org (prod seeds default types at org creation).
-  await ensureType(org.id, 'person', 'Person');
-  return { org, user };
-}
 
 async function entitiesOfType(orgId: string, slug: string) {
   const sql = getTestDb();
@@ -98,7 +52,7 @@ describe('github repo graph', () => {
   });
 
   it('builds repo entities + member_of edges and marks the connection enforced', async () => {
-    const { org } = await seedOrg('GitHub Graph Org');
+    const { org } = await seedOrgWithPersonType('GitHub Graph Org');
 
     const result = await buildGithubRepoGraph({
       organizationId: org.id,
@@ -137,7 +91,7 @@ describe('github repo graph', () => {
   });
 
   it('scopes identity provenance lookup to the graph connector', async () => {
-    const { org, user } = await seedOrg('GitHub Provenance Org');
+    const { org, user } = await seedOrgWithPersonType('GitHub Provenance Org');
     const decoy = await createTestConnection({
       organization_id: org.id,
       connector_key: 'slack',
@@ -174,7 +128,7 @@ describe('github repo graph', () => {
   });
 
   it('collapses a collaborator onto an existing entity carrying github_user_id (no second person)', async () => {
-    const { org, user } = await seedOrg('Collapse Org');
+    const { org, user } = await seedOrgWithPersonType('Collapse Org');
     // A $member who already has a github_user_id claim (e.g. signed in + linked).
     const entity = await createTestEntity({
       name: 'Alice',
@@ -204,7 +158,7 @@ describe('github repo graph', () => {
   });
 
   it('reconciles departures: a collaborator removed on re-sync loses their edge', async () => {
-    const { org } = await seedOrg('Reconcile Org');
+    const { org } = await seedOrgWithPersonType('Reconcile Org');
     await buildGithubRepoGraph({
       organizationId: org.id,
       connectionId: CONN,

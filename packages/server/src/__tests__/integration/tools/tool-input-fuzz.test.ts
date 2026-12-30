@@ -27,7 +27,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const NUL = String.fromCharCode(0);
@@ -140,7 +139,6 @@ describe('MCP tool surface > schema-driven input fuzz: no tool leaks an engine e
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Schema Fuzz Org' });
     const user = await createTestUser({ email: 'schema-fuzz@example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');

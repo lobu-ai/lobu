@@ -134,14 +134,14 @@ interface VoiceOptions {
   speed?: number; // Speech speed (0.5-2.0, default 1.0)
 }
 
-// Auth profile providerId → TTS provider mapping (single source of truth)
+// Auth profile providerIds → TTS provider mapping (single source of truth)
 const TTS_CAPABLE_PROVIDERS: {
-  profileProviderId: string;
+  profileProviderIds: string[];
   ttsProvider: TranscriptionProvider;
   displayName: string;
 }[] = [
   {
-    profileProviderId: "chatgpt",
+    profileProviderIds: ["chatgpt", "openai"],
     ttsProvider: "openai",
     displayName: "OpenAI",
   },
@@ -261,12 +261,17 @@ export class TranscriptionService {
     };
   }
 
-  /**
-   * Get transcription config for an agent by checking installed auth profiles.
-   * First TTS-capable provider with a valid profile wins (OpenAI only).
-   */
+  /** The first configured transcription provider for an agent. */
   async getConfig(agentId: string): Promise<TranscriptionConfig | null> {
     const configs = await this.getTranscriptionConfigs(agentId);
+    return configs[0] ?? null;
+  }
+
+  /** The first configured speech provider for an agent (OpenAI only). */
+  async getSynthesisConfig(
+    agentId: string
+  ): Promise<TranscriptionConfig | null> {
+    const configs = await this.getSynthesisConfigs(agentId);
     return configs[0] ?? null;
   }
 
@@ -274,7 +279,14 @@ export class TranscriptionService {
     agentId: string
   ): Promise<TranscriptionConfig[]> {
     const configs: TranscriptionConfig[] = [];
-    for (const { profileProviderId, ttsProvider } of TTS_CAPABLE_PROVIDERS) {
+    const candidates = TTS_CAPABLE_PROVIDERS.flatMap(
+      ({ profileProviderIds, ttsProvider }) =>
+        profileProviderIds.map((profileProviderId) => ({
+          profileProviderId,
+          ttsProvider,
+        }))
+    );
+    for (const { profileProviderId, ttsProvider } of candidates) {
       // Only the OpenAI TTS path supports a custom upstream. Read the org
       // `inference_providers` row once → key + capabilities.tts (base_url/model)
       // together; when present, use the org key (honors the URL invariant).
@@ -319,6 +331,16 @@ export class TranscriptionService {
     agentId: string,
     profileProviderId: string
   ): Promise<{ apiKey: string; baseUrl?: string; model?: string } | null> {
+    // An org's plain OpenAI key speaks through OpenAI's defaults, as it does
+    // for STT, so the `openai` row needs no `capabilities.tts` block.
+    if (profileProviderId === "openai" && this.inferenceProviderCredentialSource) {
+      const credential = await this.inferenceProviderCredentialSource(
+        agentId,
+        profileProviderId,
+        "tts"
+      );
+      return credential?.kind === profileProviderId ? credential : null;
+    }
     if (!this.inferenceProviderSource) return null;
     const resolved = await this.inferenceProviderSource(
       agentId,
@@ -336,7 +358,14 @@ export class TranscriptionService {
   private async getTranscriptionConfigs(
     agentId: string
   ): Promise<TranscriptionConfig[]> {
-    const configs = await this.getSynthesisConfigs(agentId);
+    // The ChatGPT credential also transcribes at OpenAI, unless its key belongs
+    // to a custom speech endpoint. `openai` is an STT candidate of its own below.
+    const configs = (await this.getSynthesisConfigs(agentId)).filter(
+      (config) =>
+        config.profileProviderId === "chatgpt" &&
+        (config.ttsCompat?.endpointUrl ?? OPENAI_TTS_DEFAULT_URL) ===
+          OPENAI_TTS_DEFAULT_URL
+    );
     const providerIds = new Set(configs.map((c) => c.profileProviderId));
     const configDriven = await this.getConfigDrivenSttCandidates(agentId);
 
@@ -497,7 +526,7 @@ export class TranscriptionService {
     agentId: string,
     options: VoiceOptions = {}
   ): Promise<SynthesisResult> {
-    const config = await this.getConfig(agentId);
+    const config = await this.getSynthesisConfig(agentId);
 
     if (!config) {
       return this.noProviderError("No audio provider configured", agentId);

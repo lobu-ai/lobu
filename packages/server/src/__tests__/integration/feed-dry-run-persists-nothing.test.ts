@@ -29,9 +29,7 @@
 
 import { HTTPException } from 'hono/http-exception';
 import { randomBytes } from 'node:crypto';
-import type { Context } from 'hono';
 import { beforeEach, describe, expect, it } from 'vitest';
-import type { Env } from '../../index';
 import { completeWorkerJob, streamContent } from '../../worker-api';
 import { MAX_ORIGIN_ID_BYTES } from '../../worker-api/run-lifecycle';
 import {
@@ -46,27 +44,10 @@ import {
   createTestOrganization,
   createTestUser,
 } from '../setup/test-fixtures';
+import { mockWorkerCtx } from '../setup/worker-ctx';
 
 const WORKER_ID = 'worker-dry';
 const FEED_CHECKPOINT = { cursor: 'original-cursor' };
-
-function mockWorkerCtx(body: unknown): {
-  ctx: Context<{ Bindings: Env }>;
-  result: () => { body: unknown; status: number };
-} {
-  let captured: { body: unknown; status: number } = { body: undefined, status: 200 };
-  const ctx = {
-    req: { json: async () => body, method: 'POST', path: '/', raw: new Request('http://localhost/') },
-    var: {},
-    get: () => undefined,
-    set: () => undefined,
-    json: (b: unknown, status?: number) => {
-      captured = { body: b, status: status ?? 200 };
-      return captured as unknown as Response;
-    },
-  } as unknown as Context<{ Bindings: Env }>;
-  return { ctx, result: () => captured };
-}
 
 async function seed(dryRun: boolean, connectorKey = 'rss'): Promise<{
   orgId: string;

@@ -101,7 +101,6 @@ Scope:
   - Drop `name`-only PK, add `(org_id, name)` UNIQUE.
   - Re-create `agent_secrets_name_prefix_idx` as `(org_id, name text_pattern_ops)`.
   - New table `public.secret_audit` (mirrors `entity_type_audit` shape but **without** `before_payload`/`after_payload`). Columns: `id bigserial PK`, `org_id uuid NOT NULL`, `name text NOT NULL`, `fingerprint text NOT NULL CHECK (length(fingerprint) = 4)`, `action text CHECK (action IN ('create','rotate','delete'))`, `source text CHECK (source IN ('env','file','stdin','api','system'))`, `actor_user_id uuid`, `created_at timestamptz DEFAULT now()`. Index on `(org_id, name, created_at DESC)`.
-  - Update `db/schema.sql` to match.
 - `PostgresSecretStore` updates (`packages/server/src/lobu/stores/postgres-secret-store.ts`):
   - Constructor accepts an `orgId: string` (or factory takes one). Every query gets `WHERE org_id = $1` added. The cross-cutting wiring is small because `SecretStoreRegistry` is constructed per-request in cloud paths that already know the org.
   - `put` writes `(org_id, name, ciphertext)` with `ON CONFLICT (org_id, name) DO UPDATE`.

@@ -165,6 +165,27 @@ export function shouldRefuseSharedDatabaseUrl(input: {
 }
 
 /**
+ * The environment `lobu run` gives the server, which `lobu doctor` must check.
+ * Precedence: shell > project .env > user config > defaults. User config is
+ * ~/.config/lobu/config.json (the Mac app's settings pane writes it; CLI users
+ * can also `lobu context server ...`).
+ */
+export async function resolveRunEnv(
+  projectEnv: Record<string, string>
+): Promise<Record<string, string>> {
+  const userServerConfig = await getServerConfig().catch(() => undefined);
+  const userServerEnv: Record<string, string> = {};
+  if (userServerConfig?.port)
+    userServerEnv.PORT = String(userServerConfig.port);
+  if (userServerConfig?.host) userServerEnv.HOST = userServerConfig.host;
+  return {
+    ...userServerEnv,
+    ...projectEnv,
+    ...(process.env as Record<string, string>),
+  };
+}
+
+/**
  * `lobu run` — start the embedded Lobu stack.
  *
  * `DATABASE_URL` selects the backend (see `isExternalDatabaseUrl`): a
@@ -204,20 +225,7 @@ export async function devCommand(
     envVars = {};
   }
 
-  // User-level server config from ~/.config/lobu/config.json (Mac-app
-  // settings pane writes here; CLI users can also `lobu context server ...`).
-  // Precedence: shell > project .env > user config > defaults.
-  const userServerConfig = await getServerConfig().catch(() => undefined);
-  const userServerEnv: Record<string, string> = {};
-  if (userServerConfig?.port)
-    userServerEnv.PORT = String(userServerConfig.port);
-  if (userServerConfig?.host) userServerEnv.HOST = userServerConfig.host;
-
-  const mergedEnv = {
-    ...userServerEnv,
-    ...envVars,
-    ...(process.env as Record<string, string>),
-  };
+  const mergedEnv = await resolveRunEnv(envVars);
   // DATABASE_URL is the backend selector: a postgres:// URL → external; any
   // other value (a path) → embedded PG rooted there; unset → embedded at the
   // user's home dir. The CLI injects the path default so the runtime always

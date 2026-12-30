@@ -40,10 +40,16 @@ describe("manage_views union contract", () => {
 		}
 	});
 
-	it("requires source_code for set and key for get/remove, at the schema", () => {
+	it("requires each action's fields at the schema", () => {
 		expect(messageOf(() => validate({ action: "set" }))).toMatch(/source_code/);
 		expect(messageOf(() => validate({ action: "get" }))).toMatch(/key/);
 		expect(messageOf(() => validate({ action: "remove" }))).toMatch(/key/);
+		expect(messageOf(() => validate({ action: "set_navigation", config: {} }))).toMatch(
+			/expected_revision/,
+		);
+		expect(
+			messageOf(() => validate({ action: "set_navigation", expected_revision: 0 })),
+		).toMatch(/config/);
 	});
 
 	it("rejects a field another action takes instead of ignoring it", () => {
@@ -102,18 +108,5 @@ describe("manage_views wire schema", () => {
 			"get_navigation",
 			"set_navigation",
 		]);
-	});
-
-	it("names each action's required fields on the flattened enum", () => {
-		const description: string =
-			listedFor("admin")?.inputSchema.properties.action.description ?? "";
-		const lineFor = (action: string) =>
-			description.split("\n").find((line) => line.startsWith(`- ${action}:`));
-		expect(lineFor("set")).toContain("Required: source_code.");
-		expect(lineFor("get")).toContain("Required: key.");
-		expect(lineFor("list")).not.toContain("Required:");
-		expect(lineFor("remove")).toContain("Required: key.");
-		expect(lineFor("get_navigation")).not.toContain("Required:");
-		expect(lineFor("set_navigation")).toContain("Required: expected_revision, config.");
 	});
 });

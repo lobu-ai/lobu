@@ -442,11 +442,10 @@ routes.get("/", async (c) => {
       `,
 		// Distinct end-users per agent across messaging platforms.
 		sql`
-        SELECT u.agent_id, count(DISTINCT (u.platform, u.user_id))::int as count
-        FROM agent_users u
-        JOIN agents a ON a.id = u.agent_id
-        WHERE a.organization_id = ${orgId}
-        GROUP BY u.agent_id
+        SELECT agent_id, count(*)::int as count
+        FROM agent_users
+        WHERE organization_id = ${orgId}
+        GROUP BY agent_id
       `,
 		// Distinct connection platforms per agent. Cast to text so the driver always
 		// returns a JS array — array_agg over an enum/varchar column can come back as

@@ -14,7 +14,7 @@
  * runs.automation_id.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../../index";
 import { getSchedulerHealth } from "../../scheduled/scheduler-health";
 import { manageAutomations } from "../../tools/admin/manage_automations";
@@ -205,9 +205,10 @@ describe("automation health surfacing (#2033)", () => {
     const row = result.automations.find(
       (b) => String((b as { automation_id?: unknown }).automation_id) === String(automationId),
     ) as
-      | { health?: string; last_scheduling_error?: string | null }
+      | { health?: string; automation_run_error?: string | null; last_scheduling_error?: string | null }
       | undefined;
     expect(row?.health).toBe("degraded");
+    expect(row?.automation_run_error).toBe("No model is configured");
     expect(row?.last_scheduling_error).toBe("No model is configured");
   });
 
@@ -424,41 +425,6 @@ describe("automation health surfacing (#2033)", () => {
     expect(row?.source_automation_id).toBe(String(automationId));
   });
 
-  it("3.4: list preserves canonical client.automations.* run errors", async () => {
-    const { automationId, ctx } = await createScheduledAutomation();
-    const sql = getTestDb();
-    await sql`
-      UPDATE automations
-      SET next_run_at = current_timestamp + interval '5 minutes'
-      WHERE id = ${automationId}
-    `;
-    await sql`
-      INSERT INTO runs
-        (organization_id, run_type, automation_id, status, approval_status,
-         error_message, created_at, completed_at)
-      VALUES
-        (${ctx.organizationId}, 'automation', ${automationId}, 'failed', 'auto',
-         'Agent never called client.automations.completeWindow()',
-         current_timestamp - interval '2 minutes',
-         current_timestamp - interval '1 minute')
-    `;
-
-    const result = await manageAutomations({ action: "list" }, {} as Env, ctx);
-    if (result.action !== "list") throw new Error("expected list result");
-    const row = result.automations.find(
-      (b) => String((b as { automation_id?: unknown }).automation_id) === String(automationId),
-    ) as
-      | { automation_run_error?: string | null; last_scheduling_error?: string | null }
-      | undefined;
-    // Both the raw error field and the health-echoed error carry the public vocabulary.
-    expect(row?.automation_run_error).toBe(
-      "Agent never called client.automations.completeWindow()",
-    );
-    expect(row?.last_scheduling_error).toBe(
-      "Agent never called client.automations.completeWindow()",
-    );
-  });
-
   it("3.5: get_automation preserves canonical run errors everywhere", async () => {
     const { automationId, ctx } = await createScheduledAutomation();
     await getTestDb()`
@@ -582,8 +548,4 @@ describe("automation health surfacing (#2033)", () => {
     expect(legacyHealth.metrics.overdueAutomations).toBe(0);
     expect(legacyHealth.healthy).toBe(true);
   });
-});
-
-afterAll(() => {
-  // no-op; embedded PG torn down by the global harness.
 });

@@ -193,7 +193,6 @@ describe('embedded /lobu Agent API CORS boundary', () => {
   function buildAgentGateway() {
     const rawGateway = createGatewayApp({
       secretProxy: null,
-      workerGateway: null,
       mcpProxy: null,
     });
     const lobuApp = new Hono();

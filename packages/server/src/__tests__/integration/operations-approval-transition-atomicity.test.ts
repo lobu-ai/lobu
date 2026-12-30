@@ -20,7 +20,6 @@ import { SCOPE_CHECK_NOT_APPLICABLE } from "../../auth/tool-access";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import postgres from "postgres";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { Context } from "hono";
 import type { Env } from "../../index";
 import {
 	DEVICE_FEED_READ_ACTION_KEY,
@@ -49,6 +48,7 @@ import {
 	ownerToolContext,
 	seedOwnerContext,
 } from "../setup/test-fixtures";
+import { mockWorkerCtx } from "../setup/worker-ctx";
 
 // Counts how many times the external POST /items mutation actually ran, so a
 // retry that re-executes the mutation is detectable (it must run exactly once).
@@ -74,65 +74,28 @@ const THIEF = "some-other-replica";
 
 const CONNECTOR = "demo.ops.transition.atomic";
 
-// Force a REAL failure of ONLY the terminal 'completed' card INSERT. The
-// 'confirmed' event (the approval claim) writes `interaction_status='approved'`,
-// so it must still succeed — the failure is isolated to the terminal phase, the
-// exact divergence the two-phase atomicity fixes. This is a DB-level trigger,
-// not a module mock, so it works under this suite's `isolate:false` shared
-// registry.
-const FAIL_COMPLETED_TRIGGER = `
-CREATE OR REPLACE FUNCTION test_fail_terminal_approval_event() RETURNS trigger AS $fn$
+// Force a REAL failure of only the card INSERT with this status. The 'confirmed'
+// event (the approval claim) writes `interaction_status='approved'`, so it still
+// succeeds and the failure is isolated to the phase under test. This is a
+// DB-level trigger, not a module mock, so it works under this suite's
+// `isolate:false` shared registry.
+type CardStatus = "completed" | "failed" | "pending";
+const failCardTrigger = (status: CardStatus) => `
+CREATE OR REPLACE FUNCTION test_fail_${status}_approval_event() RETURNS trigger AS $fn$
 BEGIN
-  IF NEW.interaction_type = 'approval' AND NEW.interaction_status = 'completed' THEN
-    RAISE EXCEPTION 'simulated terminal approval-event write failure';
+  IF NEW.interaction_type = 'approval' AND NEW.interaction_status = '${status}' THEN
+    RAISE EXCEPTION 'simulated ${status} approval-event write failure';
   END IF;
   RETURN NEW;
 END;
 $fn$ LANGUAGE plpgsql;
-CREATE TRIGGER test_fail_terminal_approval_event_trg
+CREATE TRIGGER test_fail_${status}_approval_event_trg
   BEFORE INSERT ON events
-  FOR EACH ROW EXECUTE FUNCTION test_fail_terminal_approval_event();
+  FOR EACH ROW EXECUTE FUNCTION test_fail_${status}_approval_event();
 `;
-const DROP_FAIL_TRIGGER = `
-DROP TRIGGER IF EXISTS test_fail_terminal_approval_event_trg ON events;
-DROP FUNCTION IF EXISTS test_fail_terminal_approval_event();
-`;
-const FAIL_FAILED_TRIGGER = `
-CREATE OR REPLACE FUNCTION test_fail_failed_approval_event() RETURNS trigger AS $fn$
-BEGIN
-  IF NEW.interaction_type = 'approval' AND NEW.interaction_status = 'failed' THEN
-    RAISE EXCEPTION 'simulated failed approval-event write failure';
-  END IF;
-  RETURN NEW;
-END;
-$fn$ LANGUAGE plpgsql;
-CREATE TRIGGER test_fail_failed_approval_event_trg
-  BEFORE INSERT ON events
-  FOR EACH ROW EXECUTE FUNCTION test_fail_failed_approval_event();
-`;
-const DROP_FAIL_FAILED_TRIGGER = `
-DROP TRIGGER IF EXISTS test_fail_failed_approval_event_trg ON events;
-DROP FUNCTION IF EXISTS test_fail_failed_approval_event();
-`;
-
-// Force the QUEUE-path pending card INSERT to fail so the run INSERT + card
-// creation must commit atomically (or not at all).
-const FAIL_PENDING_TRIGGER = `
-CREATE OR REPLACE FUNCTION test_fail_pending_approval_event() RETURNS trigger AS $fn$
-BEGIN
-  IF NEW.interaction_type = 'approval' AND NEW.interaction_status = 'pending' THEN
-    RAISE EXCEPTION 'simulated pending approval-event write failure';
-  END IF;
-  RETURN NEW;
-END;
-$fn$ LANGUAGE plpgsql;
-CREATE TRIGGER test_fail_pending_approval_event_trg
-  BEFORE INSERT ON events
-  FOR EACH ROW EXECUTE FUNCTION test_fail_pending_approval_event();
-`;
-const DROP_FAIL_PENDING_TRIGGER = `
-DROP TRIGGER IF EXISTS test_fail_pending_approval_event_trg ON events;
-DROP FUNCTION IF EXISTS test_fail_pending_approval_event();
+const dropFailCardTrigger = (status: CardStatus) => `
+DROP TRIGGER IF EXISTS test_fail_${status}_approval_event_trg ON events;
+DROP FUNCTION IF EXISTS test_fail_${status}_approval_event();
 `;
 
 // Hand a builder run's lease to another owner at the exact instant the claim
@@ -245,28 +208,6 @@ async function seedThrowingBuilderRun(
 		authorName: "agent",
 	});
 	return runId;
-}
-
-/** Minimal worker context for driving the REAL completeActionRun handler. */
-function mockWorkerCtx(body: unknown): {
-	ctx: Context<{ Bindings: Env }>;
-	result: () => { body: unknown; status: number };
-} {
-	let captured: { body: unknown; status: number } = {
-		body: undefined,
-		status: 200,
-	};
-	const ctx = {
-		req: { json: async () => body, method: "POST", path: "/", raw: new Request("http://localhost/") },
-		var: {},
-		get: () => undefined,
-		set: () => undefined,
-		json: (b: unknown, status?: number) => {
-			captured = { body: b, status: status ?? 200 };
-			return captured as unknown as Response;
-		},
-	} as unknown as Context<{ Bindings: Env }>;
-	return { ctx, result: () => captured };
 }
 
 async function currentApprovalCard(
@@ -452,15 +393,12 @@ describe("approval-run transition atomicity", () => {
 		await getTestDb().unsafe(DROP_STEAL_ON_CONFIRMED_TRIGGER);
 		// Always drop the failure triggers so they can't leak into other tests
 		// that share this DB under the suite's single-fork registry.
-		await getTestDb().unsafe(DROP_FAIL_TRIGGER);
-		await getTestDb().unsafe(DROP_FAIL_PENDING_TRIGGER);
-		await getTestDb().unsafe(DROP_FAIL_FAILED_TRIGGER);
+		await getTestDb().unsafe(dropFailCardTrigger("completed"));
+		await getTestDb().unsafe(dropFailCardTrigger("pending"));
+		await getTestDb().unsafe(dropFailCardTrigger("failed"));
 	});
 
-	afterAll(async () => {
-		await getTestDb().unsafe(DROP_FAIL_TRIGGER);
-		await getTestDb().unsafe(DROP_FAIL_PENDING_TRIGGER);
-		await getTestDb().unsafe(DROP_FAIL_FAILED_TRIGGER);
+	afterAll(() => {
 		vi.unstubAllGlobals();
 	});
 
@@ -615,7 +553,7 @@ describe("approval-run transition atomicity", () => {
 
 		// Force ONLY the terminal 'completed' card INSERT to fail; the 'confirmed'
 		// event must still write so the failure is isolated to the terminal phase.
-		await sql.unsafe(FAIL_COMPLETED_TRIGGER);
+		await sql.unsafe(failCardTrigger("completed"));
 
 		await expect(
 			manageOperations(
@@ -623,13 +561,10 @@ describe("approval-run transition atomicity", () => {
 				{} as Env,
 				humanCtx,
 			),
-		).rejects.toThrow(/terminal approval-event write failure/);
+		).rejects.toThrow(/completed approval-event write failure/);
 
-		// RED today: the `runs.status='completed'` write commits before the card
-		// INSERT throws, so the run is left terminal-completed while the card is
-		// stuck at 'confirmed'. GREEN after the fix: both writes share one
-		// transaction, so the terminal state rolls back and the run is NOT
-		// completed (or failed) — it stays in the approved/running claim state.
+		// Both writes share one transaction, so the terminal state rolls back and
+		// the run stays in the approved/running claim state.
 		const [run] = await sql`
 			SELECT approval_status, status, action_output
 			FROM runs
@@ -676,7 +611,7 @@ describe("approval-run transition atomicity", () => {
 
 		// Force ONLY the terminal 'completed' card INSERT to fail; the 'confirmed'
 		// claim must still succeed so the failure lands in phase 2 (after apply).
-		await sql.unsafe(FAIL_COMPLETED_TRIGGER);
+		await sql.unsafe(failCardTrigger("completed"));
 
 		// The apply (agent-ask returns the human's answer) SUCCEEDED — only the
 		// terminal card persistence failed. The persistence error must propagate,
@@ -687,7 +622,7 @@ describe("approval-run transition atomicity", () => {
 				{} as Env,
 				humanCtx,
 			),
-		).rejects.toThrow(/terminal approval-event write failure/);
+		).rejects.toThrow(/completed approval-event write failure/);
 
 		const [run] = await sql`
 			SELECT approval_status, status, action_output
@@ -702,7 +637,6 @@ describe("approval-run transition atomicity", () => {
 		// The successful apply result (the human's ANSWER) is the entire outcome
 		// of an agent_ask — it must have been persisted DURABLY before the
 		// terminalization attempt, so a failed card write cannot lose it.
-		// (RED today: it rolls back with the completed write and reads null.)
 		expect(run.action_output).toEqual({ answer: { decision: "ship it" } });
 
 		// Card is still the 'confirmed' claim — no completed card, no failed card.
@@ -715,14 +649,14 @@ describe("approval-run transition atomicity", () => {
 		const sql = getTestDb();
 		const runId = await seedAgentAskRun(orgId, userId);
 
-		await sql.unsafe(FAIL_COMPLETED_TRIGGER);
+		await sql.unsafe(failCardTrigger("completed"));
 		await expect(
 			manageOperations(
 				{ action: "approve", run_id: runId, input: { decision: "ship it" } },
 				{} as Env,
 				humanCtx,
 			),
-		).rejects.toThrow(/terminal approval-event write failure/);
+		).rejects.toThrow(/completed approval-event write failure/);
 
 		// The run is stuck in the claimed state with the answer durably retained.
 		const [stuck] = await sql`
@@ -733,8 +667,8 @@ describe("approval-run transition atomicity", () => {
 
 		// Drop the failure trigger; a re-approve must RECONCILE the stuck run —
 		// terminalize it from the durable output — instead of reporting "not
-		// pending approval" (RED today: the run can never be approved again).
-		await sql.unsafe(DROP_FAIL_TRIGGER);
+		// pending approval".
+		await sql.unsafe(dropFailCardTrigger("completed"));
 		const retried = (await manageOperations(
 			{ action: "approve", run_id: runId },
 			{} as Env,
@@ -768,14 +702,14 @@ describe("approval-run transition atomicity", () => {
 		)) as { run_id: number };
 		expect(queued.status).toBe("pending_approval");
 
-		await sql.unsafe(FAIL_COMPLETED_TRIGGER);
+		await sql.unsafe(failCardTrigger("completed"));
 		await expect(
 			manageOperations(
 				{ action: "approve", run_id: queued.run_id },
 				{} as Env,
 				humanCtx,
 			),
-		).rejects.toThrow(/terminal approval-event write failure/);
+		).rejects.toThrow(/completed approval-event write failure/);
 
 		// The external POST ran exactly once and its result was retained.
 		expect(postItemsCalls).toBe(postItemsBefore + 1);
@@ -788,7 +722,7 @@ describe("approval-run transition atomicity", () => {
 
 		// Re-approve after the trigger is gone: the run completes from the
 		// durable output — the external mutation is NOT repeated.
-		await sql.unsafe(DROP_FAIL_TRIGGER);
+		await sql.unsafe(dropFailCardTrigger("completed"));
 		const retried = (await manageOperations(
 			{ action: "approve", run_id: queued.run_id },
 			{} as Env,
@@ -1110,7 +1044,7 @@ describe("approval-run transition atomicity", () => {
 			const cardsBefore = await countApprovalCards();
 
 			await sql.unsafe(
-				FAIL_PENDING_TRIGGER.replace(
+				failCardTrigger("pending").replace(
 					"NEW.interaction_type = 'approval' AND NEW.interaction_status = 'pending'",
 					condition,
 				),
@@ -1132,7 +1066,7 @@ describe("approval-run transition atomicity", () => {
 			WHERE organization_id = ${orgId} AND interaction_type = 'approval'
 		`;
 
-		await sql.unsafe(FAIL_PENDING_TRIGGER);
+		await sql.unsafe(failCardTrigger("pending"));
 		await expect(
 			queueAgentAsk({
 				ctx: humanCtx,
@@ -1383,13 +1317,8 @@ describe("worker completeActionRun card atomicity", () => {
 	});
 
 	afterEach(async () => {
-		await getTestDb().unsafe(DROP_FAIL_TRIGGER);
-		await getTestDb().unsafe(DROP_FAIL_FAILED_TRIGGER);
-	});
-
-	afterAll(async () => {
-		await getTestDb().unsafe(DROP_FAIL_TRIGGER);
-		await getTestDb().unsafe(DROP_FAIL_FAILED_TRIGGER);
+		await getTestDb().unsafe(dropFailCardTrigger("completed"));
+		await getTestDb().unsafe(dropFailCardTrigger("failed"));
 	});
 
 	async function seedClaimedRun(opts: {
@@ -1508,7 +1437,7 @@ describe("worker completeActionRun card atomicity", () => {
 			approvalStatus: "approved",
 			withCard: true,
 		});
-		await getTestDb().unsafe(FAIL_COMPLETED_TRIGGER);
+		await getTestDb().unsafe(failCardTrigger("completed"));
 
 		const { ctx, result } = mockWorkerCtx({
 			run_id: runId,
@@ -1518,7 +1447,7 @@ describe("worker completeActionRun card atomicity", () => {
 		});
 		await expect(completeActionRun(ctx)).rejects.toBeInstanceOf(HTTPException);
 		expect((result().body as { error?: string }).error).toMatch(
-			/terminal approval-event write failure/,
+			/completed approval-event write failure/,
 		);
 		expect(result().status).toBe(500);
 
@@ -1657,7 +1586,7 @@ DROP FUNCTION test_require_claim_failure_scrub();`);
 			approvalStatus: "approved",
 			withCard: true,
 		});
-		await getTestDb().unsafe(FAIL_FAILED_TRIGGER);
+		await getTestDb().unsafe(failCardTrigger("failed"));
 
 		await expect(
 			failClaimedWorkerRun({

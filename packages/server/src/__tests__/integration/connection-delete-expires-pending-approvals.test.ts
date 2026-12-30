@@ -272,9 +272,7 @@ describe("connection delete expires pending approvals", () => {
 		// A chat connection's teardown is a fallible EXTERNAL call. It must run
 		// BEFORE approval expiry: if it fails, the connection stays visible and
 		// its approvals stay reviewable so the reviewer can still decide (or the
-		// user can retry the delete). (RED today: approval expiry commits in a
-		// phase BEFORE the teardown, so a failed teardown strands a visible
-		// connection with expired approvals.)
+		// user can retry the delete).
 		const sql = getTestDb();
 		const org = await createTestOrganization({ name: "chat teardown org" });
 		const user = await createTestUser();
@@ -318,9 +316,7 @@ describe("connection delete expires pending approvals", () => {
 	it("tombstone write failure rolls back approval expiry (expiry must not precede the tombstone)", async () => {
 		// The durable connection tombstone and every pending run/card transition
 		// commit ATOMICALLY: if the tombstone write fails, the approvals must not
-		// have been expired either. (RED today: expiry commits in its own earlier
-		// phase, so a tombstone failure leaves a visible connection whose pending
-		// approvals were already burned.)
+		// have been expired either.
 		const sql = getTestDb();
 		const org = await createTestOrganization({ name: "tombstone atomicity org" });
 		const user = await createTestUser();
@@ -508,9 +504,7 @@ describe("chat connection delete — teardown + tombstone/approval atomicity", (
 	it("managed chat: a teardown success + forced approval-card failure leaves the connection visible with approvals pending", async () => {
 		// The managed teardown (deleteSlackInstall → revokeManagedConnection)
 		// must NOT soft-delete the `connections` row by itself: the tombstone has
-		// to commit atomically with the pending-approval expiry. RED today: the
-		// teardown tombstones first, so the approval-card failure leaves a hidden
-		// connection (deleted_at set) with its approvals still pending.
+		// to commit atomically with the pending-approval expiry.
 		const sql = getTestDb();
 		const org = await createTestOrganization({ name: "managed chat atomicity" });
 		const user = await createTestUser();
@@ -594,9 +588,7 @@ describe("chat connection delete — teardown + tombstone/approval atomicity", (
 
 	it("byo chat: a teardown success + forced approval-card failure leaves the connection visible with approvals pending", async () => {
 		// BYO teardown (removeConnection) must likewise not soft-delete the
-		// `connections` row before the atomic phase. RED today: the teardown's
-		// connectionStore.deleteConnection tombstones first, so the approval-card
-		// failure leaves a hidden connection with its approvals still pending.
+		// `connections` row before the atomic phase.
 		const sql = getTestDb();
 		const org = await createTestOrganization({ name: "byo chat atomicity" });
 		const user = await createTestUser();

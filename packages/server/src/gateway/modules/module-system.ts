@@ -3,14 +3,6 @@ import { type ModuleInterface, moduleRegistry } from "@lobu/core";
 import { resolveEnv } from "../auth/mcp/string-substitution.js";
 import type { ProviderCredentialContext } from "../embedded.js";
 
-interface OrchestratorModule extends ModuleInterface {
-  buildEnvVars(
-    agentId: string,
-    baseEnv: Record<string, string>,
-    context?: ProviderCredentialContext
-  ): Promise<Record<string, string>>;
-}
-
 export interface ProviderUpstreamConfig {
   slug: string;
   upstreamBaseUrl: string;
@@ -52,7 +44,7 @@ export interface ModelListingCredential {
   kind: "api-key" | "oauth";
 }
 
-export interface ModelProviderModule extends OrchestratorModule {
+export interface ModelProviderModule extends ModuleInterface {
   providerId: string;
   providerDisplayName: string;
   providerIconUrl?: string;
@@ -134,7 +126,7 @@ export interface ModelProviderModule extends OrchestratorModule {
   ): Promise<string> | string;
 }
 
-export abstract class BaseModule implements OrchestratorModule {
+export abstract class BaseModule implements ModuleInterface {
   abstract name: string;
   abstract isEnabled(): boolean;
 
@@ -144,14 +136,6 @@ export abstract class BaseModule implements OrchestratorModule {
 
   registerEndpoints(_app: any): void {
     // no-op
-  }
-
-  async buildEnvVars(
-    _agentId: string,
-    baseEnv: Record<string, string>,
-    _context?: ProviderCredentialContext
-  ): Promise<Record<string, string>> {
-    return baseEnv;
   }
 }
 
@@ -183,12 +167,6 @@ export function resolveSystemCredential(
     return !!raw && raw === value;
   });
   return { value, kind: isBearer ? "oauth" : "api-key" };
-}
-
-export function getOrchestratorModules(): OrchestratorModule[] {
-  return moduleRegistry
-    .getModules()
-    .filter((m): m is OrchestratorModule => "buildEnvVars" in m);
 }
 
 export function getModelProviderModules(): ModelProviderModule[] {

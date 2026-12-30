@@ -26,7 +26,6 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { compileEntityRule } from "../../../authz/entity-rule-executor";
 import type { Env } from "../../../index";
-import type { ToolContext } from "../../../tools/registry";
 import { createEntity, updateEntity } from "../../../utils/entity-management";
 import { applyEntityFieldChangeProposal } from "../../../tools/admin/entity-field-approval";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
@@ -40,6 +39,8 @@ import {
 	createTestPAT,
 	createTestSession,
 	createTestUser,
+	actorToolContext,
+	readEntityMetadata,
 } from "../../setup/test-fixtures";
 
 import { post } from "../../setup/test-helpers";
@@ -142,36 +143,6 @@ let escalateResidualCompiled: string;
 let escalateVendorCompiled: string;
 let denyResidualCompiled: string;
 
-function ctxFor(
-	organizationId: string,
-	opts: { userId?: string | null; agentId?: string | null },
-): ToolContext {
-	return {
-		organizationId,
-		userId: opts.userId ?? null,
-		memberRole: "owner",
-		agentId: opts.agentId ?? null,
-		isAuthenticated: true,
-		clientId: null,
-		scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-		tokenType: "oauth",
-		scopedToOrg: true,
-		allowCrossOrg: false,
-	} as unknown as ToolContext;
-}
-
-async function readMetadata(id: number): Promise<Record<string, unknown>> {
-	const sql = getTestDb();
-	const rows = await sql<{ metadata: unknown }[]>`
-    SELECT metadata FROM entities WHERE id = ${id}
-  `;
-	const raw = rows[0].metadata;
-	return (typeof raw === "string" ? JSON.parse(raw) : raw) as Record<
-		string,
-		unknown
-	>;
-}
-
 async function runCount(organizationId: string): Promise<number> {
 	const sql = getTestDb();
 	const rows = await sql<{ n: string }[]>`
@@ -222,7 +193,7 @@ describe("approval hold vs a frozen-state rule", () => {
 
 	it("CONTROL: the agent's legal exit succeeds when no human owns `status`", async () => {
 		const { org, agent, invoice } = await seed();
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 
 		// An AGENT moves draft -> issued, so no human ownership is claimed.
 		await updateEntity(
@@ -231,7 +202,7 @@ describe("approval hold vs a frozen-state rule", () => {
 			TEST_ENV,
 			agentCtx,
 		);
-		expect((await readMetadata(invoice.id)).status).toBe("issued");
+		expect((await readEntityMetadata(invoice.id)).status).toBe("issued");
 
 		// The legal exit, carrying the field that move unlocks.
 		await updateEntity(
@@ -241,7 +212,7 @@ describe("approval hold vs a frozen-state rule", () => {
 			agentCtx,
 		);
 
-		const after = await readMetadata(invoice.id);
+		const after = await readEntityMetadata(invoice.id);
 		expect(after.status).toBe("posted");
 		expect(after.einvoice_uuid).toBe("uuid-xyz");
 	}, 60_000);
@@ -254,12 +225,12 @@ describe("approval hold vs a frozen-state rule", () => {
 			invoice.id,
 			{ metadata: { status: "issued" } },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
-		expect((await readMetadata(invoice.id)).status).toBe("issued");
+		expect((await readEntityMetadata(invoice.id)).status).toBe("issued");
 
 		const runsBefore = await runCount(org.id);
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 
 		// The SAME legal exit the control test just performed successfully.
 		const result = await updateEntity(
@@ -271,7 +242,7 @@ describe("approval hold vs a frozen-state rule", () => {
 
 		// Nothing landed — the fragment that could not stand on its own was not
 		// committed, and neither was the half of it the gate would have allowed.
-		const after = await readMetadata(invoice.id);
+		const after = await readEntityMetadata(invoice.id);
 		expect(after.status).toBe("issued");
 		expect(after.einvoice_uuid ?? null).toBeNull();
 
@@ -314,8 +285,8 @@ describe("approval hold vs a frozen-state rule", () => {
 			metadata: { status: 'posted', ...(extraField ? { note: 'Ready' } : {}) },
 		}, { token: pat.token });
 		expect(requested.approval_queued).toBe(true);
-		expect((await readMetadata(invoice.id)).status).toBe('issued');
-		expect((await readMetadata(invoice.id)).note).toBeUndefined();
+		expect((await readEntityMetadata(invoice.id)).status).toBe('issued');
+		expect((await readEntityMetadata(invoice.id)).note).toBeUndefined();
 		const [run] = await getTestDb()`
       SELECT id FROM runs WHERE organization_id = ${org.id} AND approval_status = 'pending'
       AND action_key IN ('entity_change', 'entity_field_change') ORDER BY id DESC LIMIT 1
@@ -325,7 +296,7 @@ describe("approval hold vs a frozen-state rule", () => {
 			action: 'approve', run_id: Number(run.id),
 		}, { cookie: session.cookieHeader });
 		expect(approved.approved, JSON.stringify(approved)).toBe(true);
-		const stored = await readMetadata(invoice.id);
+		const stored = await readEntityMetadata(invoice.id);
 		expect(stored.status).toBe('posted');
 		if (extraField) expect(stored.note).toBe('Ready');
 	}, 60_000);
@@ -406,7 +377,7 @@ describe("approval hold vs a frozen-state rule", () => {
 		const proposed = await update({ status: 'posted', ...reviewed });
 		if (changed === 'before_queue') {
 			expect(proposed.status).toBe(400);
-			expect((await readMetadata(invoice.id)).assignment_id).toBe('assignment-b');
+			expect((await readEntityMetadata(invoice.id)).assignment_id).toBe('assignment-b');
 			return;
 		}
 		expect(proposed.body.approval_queued, JSON.stringify(proposed)).toBe(true);
@@ -422,7 +393,7 @@ describe("approval hold vs a frozen-state rule", () => {
 			expect(replacement.status, JSON.stringify(replacement)).toBe(200);
 		}
 		const decision = await approve(humanAuth);
-		const stored = await readMetadata(invoice.id);
+		const stored = await readEntityMetadata(invoice.id);
 		if (changed) {
 			expect(decision.status, JSON.stringify(decision)).toBe(200);
 			expect(decision.body.message).toContain('skipped');
@@ -433,7 +404,7 @@ describe("approval hold vs a frozen-state rule", () => {
 			expect(stored.status).toBe('posted');
 			const replaced = await update({ result_event_id: 1002 }, humanAuth);
 			expect(replaced.status).toBe(400);
-			expect((await readMetadata(invoice.id)).result_event_id).toBe(1001);
+			expect((await readEntityMetadata(invoice.id)).result_event_id).toBe(1001);
 		}
 	}, 60_000);
 
@@ -442,12 +413,12 @@ describe("approval hold vs a frozen-state rule", () => {
   if (row.next.status === 'posted') row.deny('Posting is forbidden');
 };`);
 		const { org, user, agent, invoice } = await seed(compiled);
-		await updateEntity(invoice.id, { metadata: { status: 'issued' } }, TEST_ENV, ctxFor(org.id, { userId: user.id }));
+		await updateEntity(invoice.id, { metadata: { status: 'issued' } }, TEST_ENV, actorToolContext(org.id, { userId: user.id }));
 		await expect(updateEntity(
 			invoice.id, { metadata: { status: 'posted', note: 'Do not commit' } }, TEST_ENV,
-			ctxFor(org.id, { agentId: agent.agentId }),
+			actorToolContext(org.id, { agentId: agent.agentId }),
 		)).rejects.toThrow('Posting is forbidden');
-		const stored = await readMetadata(invoice.id);
+		const stored = await readEntityMetadata(invoice.id);
 		expect(stored.status).toBe('issued');
 		expect(stored.note).toBeUndefined();
 		expect(await runCount(org.id)).toBe(0);
@@ -455,7 +426,7 @@ describe("approval hold vs a frozen-state rule", () => {
 
 	it("defers the whole write when a RULE escalates, carrying the rule's own reason", async () => {
 		const { org, user, agent, invoice } = await seed();
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 		const runsBefore = await runCount(org.id);
 
 		// The invoice stays in `draft`, which is not frozen. A deny legitimately
@@ -473,7 +444,7 @@ describe("approval hold vs a frozen-state rule", () => {
 
 		// An escalation holds everything: partial application is what produced the
 		// bug above, so a rule asking for review never gets a half-applied write.
-		const after = await readMetadata(invoice.id);
+		const after = await readEntityMetadata(invoice.id);
 		expect(after.status).toBe("draft");
 		expect(after.amount ?? null).toBeNull();
 
@@ -514,7 +485,7 @@ describe("approval hold vs a frozen-state rule", () => {
 			} as Parameters<typeof applyEntityFieldChangeProposal>[0],
 			{ userId: user.id },
 		);
-		expect((await readMetadata(invoice.id)).amount).toBe(90000);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(90000);
 	}, 60_000);
 
 	it("puts EVERY field a rule escalated on the card, not just the last one", async () => {
@@ -523,7 +494,7 @@ describe("approval hold vs a frozen-state rule", () => {
 		// reported only `vendor`, so the grant covered the verdict and the WHOLE
 		// patch landed — `amount` written on a human's say-so they never gave.
 		const { org, user, agent, invoice } = await seed(escalateTwiceCompiled);
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 
 		const result = await updateEntity(
 			invoice.id,
@@ -533,7 +504,7 @@ describe("approval hold vs a frozen-state rule", () => {
 		);
 
 		// Nothing lands before approval: an escalation holds the whole write.
-		const before = await readMetadata(invoice.id);
+		const before = await readEntityMetadata(invoice.id);
 		expect(before.amount ?? null).toBeNull();
 		expect(before.vendor ?? null).toBeNull();
 
@@ -572,14 +543,14 @@ describe("approval hold vs a frozen-state rule", () => {
 			{ userId: user.id },
 		);
 
-		const after = await readMetadata(invoice.id);
+		const after = await readEntityMetadata(invoice.id);
 		expect(after.amount).toBe(90000);
 		expect(after.vendor).toBe("ACME");
 	}, 60_000);
 
 	it("applies a card carrying an ATTRIBUTE key alongside metadata", async () => {
 		const { org, user, agent, invoice } = await seed();
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 
 		// Metadata and reserved attributes share one approved patch so the rule
 		// sees the complete transition and its covered escalation is waived.
@@ -613,7 +584,7 @@ describe("approval hold vs a frozen-state rule", () => {
       SELECT name FROM entities WHERE id = ${invoice.id}
     `;
 		expect(row.name).toBe("INV-RENAMED");
-		expect((await readMetadata(invoice.id)).amount).toBe(90000);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(90000);
 	}, 60_000);
 
 	it("DENIES when the full proposal is illegal too, even though a field was held", async () => {
@@ -624,7 +595,7 @@ describe("approval hold vs a frozen-state rule", () => {
 			invoice.id,
 			{ metadata: { status: "issued" } },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 
 		// The agent now proposes an ILLEGAL move (`issued -> draft`) plus a field.
@@ -638,11 +609,11 @@ describe("approval hold vs a frozen-state rule", () => {
 				invoice.id,
 				{ metadata: { status: "draft", einvoice_uuid: "uuid-xyz" } },
 				TEST_ENV,
-				ctxFor(org.id, { agentId: agent.agentId }),
+				actorToolContext(org.id, { agentId: agent.agentId }),
 			),
 		).rejects.toThrow(/cannot move issued -> draft/);
 
-		const after = await readMetadata(invoice.id);
+		const after = await readEntityMetadata(invoice.id);
 		expect(after.status).toBe("issued");
 		expect(after.einvoice_uuid ?? null).toBeNull();
 	}, 60_000);
@@ -655,7 +626,7 @@ describe("approval hold vs a frozen-state rule", () => {
 			invoice.id,
 			{ metadata: { status: "issued" } },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 
 		// `status` is held, so the residual is `{ amount: 90000 }` — which the rule
@@ -671,11 +642,11 @@ describe("approval hold vs a frozen-state rule", () => {
 				invoice.id,
 				{ metadata: { status: "draft", amount: 90000 } },
 				TEST_ENV,
-				ctxFor(org.id, { agentId: agent.agentId }),
+				actorToolContext(org.id, { agentId: agent.agentId }),
 			),
 		).rejects.toThrow(/cannot move issued -> draft/);
 
-		const after = await readMetadata(invoice.id);
+		const after = await readEntityMetadata(invoice.id);
 		expect(after.status).toBe("issued");
 		expect(after.amount ?? null).toBeNull();
 	}, 60_000);
@@ -683,7 +654,7 @@ describe("approval hold vs a frozen-state rule", () => {
 	it("does NOT wave through an escalation the approver never saw", async () => {
 		const sql = getTestDb();
 		const { org, user, agent, invoice } = await seed();
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 
 		// The card is minted for `amount` — that is what the human reviews.
 		const result = await updateEntity(
@@ -716,7 +687,7 @@ describe("approval hold vs a frozen-state rule", () => {
 			),
 		).rejects.toThrow(/vendor/);
 
-		expect((await readMetadata(invoice.id)).amount ?? null).toBeNull();
+		expect((await readEntityMetadata(invoice.id)).amount ?? null).toBeNull();
 	}, 60_000);
 
 	it("records what the FULL proposal escalates when the residual only denies", async () => {
@@ -728,7 +699,7 @@ describe("approval hold vs a frozen-state rule", () => {
 			invoice.id,
 			{ metadata: { status: "issued" } },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 
 		// Agent proposes status + amount. `status` is held, so the residual is a
@@ -740,12 +711,12 @@ describe("approval hold vs a frozen-state rule", () => {
 			invoice.id,
 			{ metadata: { status: "posted", amount: 90000 } },
 			TEST_ENV,
-			ctxFor(org.id, { agentId: agent.agentId }),
+			actorToolContext(org.id, { agentId: agent.agentId }),
 		);
 		expect(result.deferred).toBeDefined();
 
 		await result.deferred?.queue(
-			ctxFor(org.id, { agentId: agent.agentId }),
+			actorToolContext(org.id, { agentId: agent.agentId }),
 			TEST_ENV,
 		);
 
@@ -775,7 +746,7 @@ describe("approval hold vs a frozen-state rule", () => {
 			} as Parameters<typeof applyEntityFieldChangeProposal>[0],
 			{ userId: user.id },
 		);
-		expect((await readMetadata(invoice.id)).amount).toBe(90000);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(90000);
 	}, 60_000);
 
 	it("still DENIES outright when nothing was held and the caller's own proposal is illegal", async () => {
@@ -788,10 +759,10 @@ describe("approval hold vs a frozen-state rule", () => {
 				invoice.id,
 				{ metadata: { status: "posted" } },
 				TEST_ENV,
-				ctxFor(org.id, { agentId: agent.agentId }),
+				actorToolContext(org.id, { agentId: agent.agentId }),
 			),
 		).rejects.toThrow(/cannot move draft -> posted/);
 
-		expect((await readMetadata(invoice.id)).status).toBe("draft");
+		expect((await readEntityMetadata(invoice.id)).status).toBe("draft");
 	}, 60_000);
 });

@@ -25,7 +25,7 @@ import {
 	syncGithubConnectionAcl,
 } from "../../../authz/github-acl-sync";
 import { runConnectorHealthCheck } from "../../../connectors/connector-health";
-import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
+import { cleanupTestDatabase, getTestDb, waitForLockWait } from "../../setup/test-db";
 import {
 	addUserToOrganization,
 	createTestConnection,
@@ -372,8 +372,7 @@ describe("acl observability", () => {
 			// Start the clear while the failure holds the lock, so it blocks with a
 			// pre-failure view of freshness, then let the failure commit under it.
 			const clearing = clearConnectionAclError(org.id, String(conn.id));
-			await new Promise((resolve) => setTimeout(resolve, 150));
-			releaseFailure();
+			await waitForLockWait("%connections%").finally(releaseFailure);
 			await failing;
 			await clearing;
 

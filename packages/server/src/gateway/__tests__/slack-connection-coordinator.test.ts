@@ -8,6 +8,7 @@ import {
   test,
 } from "bun:test";
 import { getDb } from "../../db/client.js";
+import { createPostgresAppInstallationStore } from "../../lobu/stores/app-installation-store.js";
 import {
   getSlackEnterpriseInstall,
   getSlackInstallByEnterpriseId,
@@ -47,174 +48,14 @@ function createSlackConnection(
 }
 
 type Deps = ConstructorParameters<typeof SlackConnectionCoordinator>[0];
-type AppStore = ReturnType<Deps["getAppInstallationStore"]>;
-type AppRow = Awaited<ReturnType<AppStore["upsert"]>>;
-type TrackedAppStore = AppStore & { __upsertCalls: Array<Record<string, any>> };
-type TrackedSecretStore = ReturnType<Deps["getSecretStore"]> & {
-	__putCalls: string[];
-};
-
-/**
- * In-memory AppInstallationStore so the Slack install projection
- * (upsertSlackInstallByTeam / getSlackInstallByTeamId) runs end-to-end in this
- * unit test — no Postgres. Implements just the methods the projection uses;
- * `upsert` enforces one-active-per-team (the real store's invariant).
- */
-function makeAppInstallationStore(): TrackedAppStore {
-  let nextId = 1;
-  const rows: AppRow[] = [];
-	const upsertCalls: Array<Record<string, any>> = [];
-  const tupleEq = (r: AppRow, u: any) =>
-    r.provider === u.provider &&
-    r.providerInstance === u.providerInstance &&
-    r.providerAppId === u.providerAppId &&
-    r.externalTenantId === u.externalTenantId;
-  return {
-		upsert: async (u: any) => {
-			upsertCalls.push(u);
-      const status = u.status ?? "active";
-      if (status === "active") {
-				const active = rows.find((r) => tupleEq(r, u) && r.status === "active");
-        if (active && active.organizationId === u.organizationId) {
-          // In-place update: preserve requested metadata keys from the existing
-          // row (matches the real store's race-safe external_id claim).
-          const merged = { ...(u.metadata ?? {}) };
-          for (const key of u.preserveMetadataKeysOnUpdate ?? []) {
-            if (active.metadata?.[key] !== undefined) {
-              merged[key] = active.metadata[key];
-            }
-          }
-          active.metadata = merged;
-          active.authProfileId = u.authProfileId ?? null;
-          active.updatedAt = Date.now();
-          return active;
-        }
-        if (active) active.status = "suspended";
-      }
-      const row: AppRow = {
-        id: nextId++,
-        organizationId: u.organizationId,
-        provider: u.provider,
-        providerInstance: u.providerInstance,
-        providerAppId: u.providerAppId,
-        externalTenantId: u.externalTenantId,
-        authProfileId: u.authProfileId ?? null,
-        status,
-        metadata: u.metadata ?? {},
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      rows.push(row);
-      return row;
-		},
-		resolveActiveByTenant: async (key: any) => {
-			return rows.find((r) => tupleEq(r, key) && r.status === "active") ?? null;
-		},
-		resolveSoleActiveByMetadata: async (
-			provider: string,
-			providerAppId: string,
-			key: string,
-			value: string,
-		) => {
-			const matches = rows.filter(
-				(r) =>
-					r.provider === provider &&
-					r.providerAppId === providerAppId &&
-					r.status === "active" &&
-					r.metadata[key] === value,
-			);
-			// Unambiguous only — 2+ matches ⇒ null (see resolveSoleActiveByMetadata).
-			return matches.length === 1 ? matches[0] : null;
-		},
-		resolveActiveByMetadataFlag: async (
-			provider: string,
-			providerAppId: string,
-			key: string,
-			value: string,
-			flagKey: string,
-		) => {
-			const matches = rows.filter(
-				(r) =>
-					r.provider === provider &&
-					r.providerAppId === providerAppId &&
-					r.status === "active" &&
-					r.metadata[key] === value &&
-					r.metadata[flagKey] === true,
-			);
-			matches.sort((a, b) => b.updatedAt - a.updatedAt || b.id - a.id);
-			const organizationIds = new Set(matches.map((r) => r.organizationId));
-			return organizationIds.size === 1 ? (matches[0] ?? null) : null;
-		},
-		getByTenantAndOrg: async (key: any, org: string) => {
-      const matches = rows.filter(
-				(r) => tupleEq(r, key) && r.organizationId === org,
-      );
-      matches.sort(
-        (a, b) =>
-          Number(b.status === "active") - Number(a.status === "active") ||
-					b.updatedAt - a.updatedAt,
-      );
-      return matches[0] ?? null;
-		},
-		resolveByExternalId: async (provider: string, externalId: string) => {
-      const matches = rows.filter(
-				(r) => r.provider === provider && r.metadata.external_id === externalId,
-      );
-      matches.sort(
-        (a, b) =>
-          Number(b.status === "active") - Number(a.status === "active") ||
-					b.updatedAt - a.updatedAt,
-      );
-      return matches[0] ?? null;
-		},
-		listByProviderAndOrg: async (provider: string, org: string) =>
-      rows
-        .filter((r) => r.provider === provider && r.organizationId === org)
-				.sort((a, b) => b.createdAt - a.createdAt),
-		getById: async (id: number) => rows.find((r) => r.id === id) ?? null,
-		listByOrg: async (org: string) =>
-			rows.filter((r) => r.organizationId === org),
-		setStatus: async (id: number, status: any) => {
-      const r = rows.find((x) => x.id === id);
-      if (r) r.status = status;
-		},
-		revoke: async () => undefined,
-		setStatusByExternalId: async (
-			provider: string,
-			externalId: string,
-			status: any,
-		) => {
-        for (const r of rows) {
-          if (r.provider === provider && r.metadata.external_id === externalId) {
-            r.status = status;
-          }
-        }
-		},
-		deleteByExternalId: async (provider: string, externalId: string) => {
-      for (let i = rows.length - 1; i >= 0; i--) {
-        const r = rows[i];
-        if (r.provider === provider && r.metadata.external_id === externalId) {
-          rows.splice(i, 1);
-        }
-      }
-		},
-		__upsertCalls: upsertCalls,
-	} as unknown as TrackedAppStore;
-}
-
 /** No-op secret store: returns a deterministic ref so token persistence works. */
-function makeSecretStore(): TrackedSecretStore {
-	const putCalls: string[] = [];
+function makeSecretStore(): ReturnType<Deps["getSecretStore"]> {
   return {
 		get: async () => null,
-		put: async (name: string) => {
-			putCalls.push(name);
-			return `secret://${encodeURIComponent(name)}`;
-		},
+		put: async (name: string) => `secret://${encodeURIComponent(name)}`,
 		delete: async () => undefined,
 		list: async () => [],
-		__putCalls: putCalls,
-	} as unknown as TrackedSecretStore;
+	} as unknown as ReturnType<Deps["getSecretStore"]>;
 }
 
 /** Deps stub with sensible no-op defaults; override per test. */
@@ -225,7 +66,7 @@ function makeDeps(overrides: Partial<Deps> = {}): Deps {
     forwardWebhook: mock(async () => new Response("ok")),
     getRunningChat: () => undefined,
     listSlackConnections: async () => [],
-    getAppInstallationStore: () => makeAppInstallationStore(),
+    getAppInstallationStore: () => createPostgresAppInstallationStore(),
     getSecretStore: () => makeSecretStore(),
     ...overrides,
   };
@@ -261,6 +102,9 @@ describe("SlackConnectionCoordinator", () => {
       VALUES ('org-acme', 'Acme', 'org-acme') ON CONFLICT DO NOTHING
     `;
     await getDb()`DELETE FROM connections WHERE organization_id = 'org-acme'`;
+    // Tenant and enterprise lookups are not org-scoped, so clear every Slack
+    // install: a row another file left for a shared id would change the routing.
+    await getDb()`DELETE FROM app_installations WHERE provider = 'slack'`;
     await getDb()`DELETE FROM authz_source_acl_state WHERE organization_id = 'org-acme'`;
   });
 
@@ -271,12 +115,13 @@ describe("SlackConnectionCoordinator", () => {
     }
     await getDb()`DELETE FROM authz_source_acl_state WHERE organization_id = 'org-acme'`;
     await getDb()`DELETE FROM connections WHERE organization_id = 'org-acme'`;
+    await getDb()`DELETE FROM app_installations WHERE provider = 'slack'`;
   });
 
   test("handleAppWebhook routes a matched team to its OAuth installation", async () => {
     const body = JSON.stringify({ team_id: "T777", type: "event_callback" });
     const forwarded: string[] = [];
-    const appStore = makeAppInstallationStore();
+    const appStore = createPostgresAppInstallationStore();
     const secretStore = makeSecretStore();
     // Seed an OAuth install for the team (no BYO connection exists).
     const seeded = await upsertSlackInstallByTeam(
@@ -438,7 +283,7 @@ describe("SlackConnectionCoordinator", () => {
     // Slack posts `app_uninstalled` when a workspace removes the app. The bot
     // token is now dead; leaving the install `active` would route events to a
     // zombie row that fails every send. The install must be stopped.
-    const appStore = makeAppInstallationStore();
+    const appStore = createPostgresAppInstallationStore();
     const secretStore = makeSecretStore();
     const seeded = await upsertSlackInstallByTeam(
       appStore,
@@ -486,7 +331,7 @@ describe("SlackConnectionCoordinator", () => {
     // tokens_revoked can fire for a single user-token de-authorization while the
     // bot install is still valid — stopping the whole install would be too
     // aggressive. Only app_uninstalled/app_deleted revoke.
-    const appStore = makeAppInstallationStore();
+    const appStore = createPostgresAppInstallationStore();
     const secretStore = makeSecretStore();
     const seeded = await upsertSlackInstallByTeam(
       appStore,
@@ -529,7 +374,7 @@ describe("SlackConnectionCoordinator", () => {
     // A Grid org-wide uninstall arrives stamped with the enterprise id (and often
     // no team id). The org-wide install (keyed on the enterprise id) must be
     // stopped so sibling events stop routing to the dead token.
-    const appStore = makeAppInstallationStore();
+    const appStore = createPostgresAppInstallationStore();
     const secretStore = makeSecretStore();
     await upsertSlackInstallByTeam(
       appStore,
@@ -572,7 +417,7 @@ describe("SlackConnectionCoordinator", () => {
   test("app_uninstalled for one Grid workspace does NOT revoke a sibling's own install", async () => {
     // A per-workspace uninstall must stop only that workspace's install — a
     // sibling's separately-installed row (same enterprise) stays active.
-    const appStore = makeAppInstallationStore();
+    const appStore = createPostgresAppInstallationStore();
     const secretStore = makeSecretStore();
     await upsertSlackInstallByTeam(appStore, secretStore, "org-acme", "T-GONE", {
       botToken: "xoxb-gone",
@@ -619,7 +464,7 @@ describe("SlackConnectionCoordinator", () => {
     // team_id — only the shared enterprise_id links them. The exact team-id
     // lookup misses; routing must fall back to the enterprise id.
     const forwarded: string[] = [];
-    const appStore = makeAppInstallationStore();
+    const appStore = createPostgresAppInstallationStore();
     const secretStore = makeSecretStore();
     const seeded = await upsertSlackInstallByTeam(
       appStore,
@@ -661,7 +506,7 @@ describe("SlackConnectionCoordinator", () => {
 
   test("Grid: an enterprise-only interactive payload routes to the org-wide install", async () => {
     const forwarded: Array<{ connectionId: string; body: string }> = [];
-    const appStore = makeAppInstallationStore();
+    const appStore = createPostgresAppInstallationStore();
     const secretStore = makeSecretStore();
     const seeded = await upsertSlackInstallByTeam(
       appStore,
@@ -711,7 +556,7 @@ describe("SlackConnectionCoordinator", () => {
 
   test("Grid: an enterprise-only action routes the newest same-org install alias", async () => {
     const forwarded: string[] = [];
-    const appStore = makeAppInstallationStore();
+    const appStore = createPostgresAppInstallationStore();
     const secretStore = makeSecretStore();
     await upsertSlackInstallByTeam(
       appStore,
@@ -770,7 +615,7 @@ describe("SlackConnectionCoordinator", () => {
   test("Grid: the enterprise fallback is exact — a foreign enterprise id misses", async () => {
     // The fallback must not leak across Grids: an install for E-GRID must NOT be
     // returned when resolving a different enterprise id.
-    const appStore = makeAppInstallationStore();
+    const appStore = createPostgresAppInstallationStore();
     const secretStore = makeSecretStore();
     const seeded = await upsertSlackInstallByTeam(
       appStore,
@@ -792,7 +637,7 @@ describe("SlackConnectionCoordinator", () => {
     // cross-tenant misroute. So the fallback must return null when 2+ installs
     // share the enterprise, and the coordinator must NOT forward.
     const forwarded: string[] = [];
-    const appStore = makeAppInstallationStore();
+    const appStore = createPostgresAppInstallationStore();
     const secretStore = makeSecretStore();
     // Two workspaces of one Grid enterprise, each its own install (same seed org
     // to satisfy the connections-projection FK; the ambiguity is on the shared
@@ -845,7 +690,7 @@ describe("SlackConnectionCoordinator", () => {
   test("a stopped BYO connection does not preempt an active OAuth installation", async () => {
     const body = JSON.stringify({ team_id: "T888", type: "event_callback" });
     const forwarded: string[] = [];
-    const appStore = makeAppInstallationStore();
+    const appStore = createPostgresAppInstallationStore();
     const secretStore = makeSecretStore();
     // An active OAuth install exists for the team.
     const seeded = await upsertSlackInstallByTeam(

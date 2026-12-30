@@ -163,13 +163,11 @@ export default class RSSConnector extends ConnectorRuntime {
 
     // Deduplicate against checkpoint
     const events: EventEnvelope[] = [];
-    const newIds: string[] = [];
 
     for (const item of allItems) {
       if (seenIds.has(item.id)) continue;
 
       seenIds.add(item.id);
-      newIds.push(item.id);
 
       events.push({
         origin_id: item.id,
@@ -185,15 +183,23 @@ export default class RSSConnector extends ConnectorRuntime {
       });
     }
 
-    // Build updated checkpoint — keep last N IDs for dedup
-    const allKnownIds = [...(checkpoint.last_item_ids ?? []), ...newIds];
-    const trimmedIds = allKnownIds.slice(-this.MAX_DEDUP_IDS);
+    // Every listed id is kept, or it would be emitted again next sync; older
+    // ids fill what is left. A failed feed's ids are among the older ones, so
+    // none of those are dropped to shrink the list while a feed is down.
+    const listedIds = new Set(allItems.map((item) => item.id));
+    const previousIds = checkpoint.last_item_ids ?? [];
+    const olderIds = previousIds.filter((id) => !listedIds.has(id));
+    const limit =
+      fetchErrors.length > 0
+        ? Math.max(this.MAX_DEDUP_IDS, previousIds.length)
+        : this.MAX_DEDUP_IDS;
+    const dropped = Math.max(0, olderIds.length + listedIds.size - limit);
 
     const latestPublishedAt =
       events.length > 0 ? events[0].occurred_at.toISOString() : checkpoint.last_published_at;
 
     const newCheckpoint: RSSCheckpoint = {
-      last_item_ids: trimmedIds,
+      last_item_ids: [...olderIds.slice(dropped), ...listedIds],
       last_published_at: latestPublishedAt,
     };
 
@@ -400,9 +406,8 @@ export default class RSSConnector extends ConnectorRuntime {
 
       const title = this.extractTag(block, 'title');
       const link = this.extractTag(block, 'link');
-      const description = this.extractTag(block, 'description');
-      const contentEncoded =
-        this.extractCDataTag(block, 'content:encoded') ?? this.extractTag(block, 'content:encoded');
+      const description = this.extractHtml(block, 'description');
+      const contentEncoded = this.extractHtml(block, 'content:encoded');
       const pubDate = this.extractTag(block, 'pubDate');
       const guid = this.extractTag(block, 'guid');
       const author = this.extractTag(block, 'author') ?? this.extractTag(block, 'dc:creator') ?? '';
@@ -444,7 +449,11 @@ export default class RSSConnector extends ConnectorRuntime {
 
       const title = this.extractTag(block, 'title');
       const link = this.extractAtomLink(block);
-      const content = this.extractTag(block, 'content') ?? this.extractTag(block, 'summary') ?? '';
+      const text = (tagName: string) =>
+        new RegExp(`<${tagName}\\s[^>]*type=["'](?:text/)?html["']`, 'i').test(block)
+          ? this.extractHtml(block, tagName)
+          : this.extractTag(block, tagName);
+      const content = text('content') ?? text('summary') ?? '';
       const published =
         this.extractTag(block, 'published') ?? this.extractTag(block, 'updated') ?? '';
       const id = this.extractTag(block, 'id');
@@ -455,7 +464,7 @@ export default class RSSConnector extends ConnectorRuntime {
 
       items.push({
         id: externalId,
-        title: this.decodeEntities(this.stripHtml(title ?? '')),
+        title: this.decodeEntities(this.stripHtml(text('title') ?? '')),
         link: this.decodeEntities(link ?? ''),
         content: this.decodeEntities(this.stripHtml(content)),
         author: this.decodeEntities(this.stripHtml(author)),
@@ -490,6 +499,14 @@ export default class RSSConnector extends ConnectorRuntime {
     const regex = new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, 'i');
     const match = regex.exec(block);
     return match ? match[1].trim() : null;
+  }
+
+  /** Like extractTag, with the markup of escaped HTML (`&lt;p&gt;`) turned into tags. */
+  private extractHtml(block: string, tagName: string): string | null {
+    const cdata = this.extractCDataTag(block, tagName);
+    if (cdata !== null) return cdata;
+    const text = this.extractTag(block, tagName);
+    return text && !text.includes('<') ? this.decodeEntities(text) : text;
   }
 
   /** Extract CDATA content from an XML tag. */
@@ -596,7 +613,7 @@ export default class RSSConnector extends ConnectorRuntime {
   /** Strip HTML tags from text. */
   private stripHtml(text: string): string {
     return text
-      .replace(/<[^>]+>/g, ' ')
+      .replace(/<[/!?a-z][^>]*>/gi, ' ')
       .replace(/\s+/g, ' ')
       .trim();
   }

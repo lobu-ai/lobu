@@ -32,7 +32,7 @@ const PACKAGES = [
   { dir: "packages/core", transform: transformCorePublish },
   // @lobu/plugin-api and @lobu/plugin-host are NOT published. Every package
   // that depends on them at RUNTIME is `private: true` (plugin-conversations,
-  // plugin-mcp, plugin-media, plugin-memory), and @lobu/connector-worker —
+  // plugin-media, plugin-memory), and @lobu/connector-worker —
   // which is published — declares them only in devDependencies, which
   // `rewriteWorkspaceRefs` exempts because a consumer never installs those.
   // So nothing on npm can resolve them, and nothing needs to. They sat in

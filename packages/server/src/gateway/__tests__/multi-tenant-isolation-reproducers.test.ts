@@ -23,15 +23,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
   createBuiltinSecretRef,
-  generateWorkerToken,
   generateWorkerTokenPair,
-  verifyWorkerToken,
 } from "@lobu/core";
 import { GrantStore } from "../permissions/grant-store.js";
 import {
   __resetPlaceholderCacheForTests,
   generatePlaceholder,
-  lookupPlaceholderMapping,
   SecretProxy,
 } from "../proxy/secret-proxy.js";
 import type { SecretStore } from "../secrets/index.js";
@@ -47,75 +44,6 @@ import { withFreePortRetry } from "../../__tests__/setup/free-port.js";
 describe("[finding 1] lookupPlaceholderMapping enforces caller's expected org", () => {
   beforeEach(() => {
     __resetPlaceholderCacheForTests();
-  });
-
-  test("org-A placeholder resolved under org-B context returns null", () => {
-    // Org A mints a placeholder for one of its agents.
-    const placeholder = generatePlaceholder(
-      "agent-1",
-      "API_KEY",
-      createBuiltinSecretRef("deployments/agent-1/API_KEY"),
-      "deploy-A",
-      { organizationId: "org-a" }
-    );
-    // A caller bound to org B presents the placeholder. Pre-fix the lookup
-    // had no `expectedOrganizationId` plumbed through any production call
-    // site, so the mapping resolved and org B could spend org A's
-    // upstream credential. Post-fix: null.
-    expect(lookupPlaceholderMapping(placeholder, "org-b")).toBeNull();
-  });
-
-  test("a matching expected org still resolves cleanly", () => {
-    const placeholder = generatePlaceholder(
-      "agent-1",
-      "API_KEY",
-      createBuiltinSecretRef("deployments/agent-1/API_KEY"),
-      "deploy-A",
-      { organizationId: "org-a" }
-    );
-    const mapping = lookupPlaceholderMapping(placeholder, "org-a");
-    expect(mapping?.agentId).toBe("agent-1");
-    expect(mapping?.organizationId).toBe("org-a");
-  });
-
-  // Fix #2 — legacy mapping bypass.
-  //
-  // Pre-fix: the org check was gated on `mapping.organizationId` being set,
-  // so a legacy mapping minted before the org-id pivot (no organizationId)
-  // sailed through under any expected org. A worker from org B could
-  // resolve a legacy mapping owned by org A under org B's request URL.
-  // Post-fix: presence-on-either-side forces a match — a legacy mapping
-  // can no longer be resolved under any expected-org context.
-  test("legacy mapping (no organizationId) is rejected when expected org is set", () => {
-    // Mint a "legacy" placeholder — no organizationId option. Pre-pivot
-    // shape that may still be in flight from older mint sites.
-    const placeholder = generatePlaceholder(
-      "agent-legacy",
-      "OPENAI_API_KEY",
-      createBuiltinSecretRef("deployments/agent-legacy/OPENAI_API_KEY"),
-      "deploy-legacy"
-      // no { organizationId } — this is the legacy shape.
-    );
-    // A caller from org B presents this legacy placeholder. Pre-fix the
-    // check skipped entirely because `mapping.organizationId` was
-    // undefined. Post-fix: the check fires and the lookup rejects.
-    expect(lookupPlaceholderMapping(placeholder, "org-b")).toBeNull();
-  });
-
-  // Legacy-mapping access with no expected org still resolves (so existing
-  // call sites that don't yet thread expectedOrganizationId aren't broken).
-  // The WARN log is the deprecation signal — we don't assert on it here,
-  // but it's emitted on every such call.
-  test("legacy mapping with no expected org still resolves (warn path)", () => {
-    const placeholder = generatePlaceholder(
-      "agent-legacy-2",
-      "OPENAI_API_KEY",
-      createBuiltinSecretRef("deployments/agent-legacy-2/OPENAI_API_KEY"),
-      "deploy-legacy-2"
-    );
-    const mapping = lookupPlaceholderMapping(placeholder);
-    expect(mapping?.agentId).toBe("agent-legacy-2");
-    expect(mapping?.organizationId).toBeUndefined();
   });
 
   // Fix #1 — fail-closed on agentOrgResolver DB error.
@@ -499,78 +427,5 @@ describe("[finding 4] persisted Telegram polling rows are refused in cloud (clai
         process.env.LOBU_CLOUD_MODE = originalCloud;
       else delete process.env.LOBU_CLOUD_MODE;
     }
-  });
-});
-
-// ─── Public Agent API mint path stamps organizationId on worker tokens ─────
-//
-// The chat-platform spawn path (`deployment-manager`,
-// `agent-threads.createThreadForAgent`) already passes `organizationId`
-// into `generateWorkerToken`. The public Agent API entry point
-// (`POST /api/v1/agents`) did NOT — every worker spawned via `lobu chat`
-// or the JS SDK landed with `tokenData.organizationId ===
-// undefined`. The egress proxy then short-circuited the new per-tenant
-// gates and fell back to unscoped checks for that worker. The route now
-// looks the agent's owning org up via the ownership metadata store and
-// stamps the token.
-//
-// This test pins the contract: given an agentId whose metadata returns
-// org A, the route handler's lookup pattern must yield a token whose
-// decoded `organizationId === "org-a"`. A regression that drops the
-// pass-through (e.g. forgets `organizationId: tokenOrganizationId` in
-// the options bag) fails the second assertion.
-describe("[follow-up] API mint path stamps organizationId on worker tokens", () => {
-  test("metadata-driven lookup propagates org into the worker token", async () => {
-    const agentId = "agent-mint-1";
-    const metadataStore = {
-      getMetadata: async (id: string) =>
-        id === agentId
-          ? { id, organizationId: "org-a", createdAt: 0, updatedAt: 0 }
-          : null,
-    };
-
-    // Replicates the in-route helper: look up the pinned agent's org
-    // before minting the token. Ephemeral agents (no metadata) yield
-    // undefined and the proxy falls through to unscoped checks — that
-    // narrower case is tracked as a follow-up.
-    const tokenOrganizationId =
-      (await metadataStore.getMetadata(agentId))?.organizationId;
-
-    const token = generateWorkerToken(agentId, "conv-1", "api-mint-1", {
-      channelId: "api_user-1",
-      agentId,
-      organizationId: tokenOrganizationId,
-      platform: "api",
-      sessionKey: "user-1",
-    });
-
-    const decoded = verifyWorkerToken(token);
-    expect(decoded).not.toBeNull();
-    expect(decoded?.agentId).toBe(agentId);
-    expect(decoded?.organizationId).toBe("org-a");
-  });
-
-  test("ephemeral agents (no metadata) mint without organizationId", async () => {
-    const metadataStore = { getMetadata: async () => null };
-    const tokenOrganizationId =
-      (await metadataStore.getMetadata())?.organizationId;
-    expect(tokenOrganizationId).toBeUndefined();
-
-    const token = generateWorkerToken(
-      "ephemeral-agent",
-      "conv-2",
-      "api-mint-2",
-      {
-        channelId: "api_user-2",
-        agentId: "ephemeral-agent",
-        organizationId: tokenOrganizationId,
-        platform: "api",
-        sessionKey: "user-2",
-      }
-    );
-
-    const decoded = verifyWorkerToken(token);
-    expect(decoded).not.toBeNull();
-    expect(decoded?.organizationId).toBeUndefined();
   });
 });

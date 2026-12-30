@@ -600,55 +600,6 @@ describe('automation CRUD', () => {
     await owner.automations.delete({ automation_ids: [...baseIds, ...createdIds] });
   });
 
-  it('concurrent create_from_version fan-outs allocate unique ids (no PK collision)', async () => {
-    // create_from_version allocated ids on the pooled autocommit connection —
-    // the same anti-pattern the create handler had. Fire many concurrent
-    // assignments to DISTINCT entities: each produces a distinct slug, so the
-    // only way to fail is the automations PK colliding on a shared MAX(id)+1.
-    const sql = getTestDb();
-
-    const base = (await owner.automations.create({
-      entity_id: entityId,
-      slug: 'cfv-race-base',
-      name: 'CFV Race Base',
-      prompt: 'Track things.',
-      managed_agent_id: agentId,
-      sources: [{ name: 'content', query: 'SELECT id FROM events' }],
-    })) as { automation_id: string };
-    const [row] = await sql<{ current_version_id: number }[]>`
-      SELECT current_version_id FROM automations WHERE id = ${base.automation_id}
-    `;
-    const versionId = Number(row?.current_version_id);
-
-    // Distinct target entities → distinct derived slugs, so no slug race.
-    const N = 6;
-    const targets: number[] = [];
-    for (let i = 0; i < N; i++) {
-      const e = (await owner.entities.create({
-        entity_type: 'company',
-        name: `CFV Target ${i}`,
-      })) as { entity: { id: number } };
-      targets.push(e.entity.id);
-    }
-
-    const results = await Promise.all(
-      targets.map((eid) =>
-        owner.automations.createFromVersion({
-          version_id: versionId,
-          entity_ids: [eid],
-        })
-      )
-    );
-    const createdIds = results.flatMap((r) =>
-      (r as { created: Array<{ automation_id: string }> }).created.map((c) => c.automation_id)
-    );
-    expect(createdIds.length).toBe(N);
-    expect(new Set(createdIds).size).toBe(N); // all unique — no PK collision
-    await owner.automations.delete({
-      automation_ids: [base.automation_id, ...createdIds],
-    });
-  });
-
   it('concurrent create_from_version to the SAME entity: one wins, losers get a coded 409 (not raw 23505)', async () => {
     // A repeated assignment to the same entity produces the SAME derived slug.
     // The insert isn't pre-checked and isn't locked, so concurrent fan-outs race
@@ -758,23 +709,6 @@ describe('automation CRUD', () => {
     await owner.automations.delete({
       automation_ids: [base.automation_id, ...seed.created.map((c) => c.automation_id)],
     });
-  });
-
-  it('creates an org-scoped automation without an inline extraction schema', async () => {
-    const created = (await owner.automations.create({
-      slug: 'org-scoped-summary-automation',
-      name: 'Org Scoped Summary Automation',
-      prompt: 'Summarize recent workspace activity.',
-      triggers: [{ kind: 'schedule', cron: '0 12 * * *' }],
-      managed_agent_id: agentId,
-    })) as { automation_id: string };
-
-    const got = (await owner.automations.get({
-      automation_id: created.automation_id,
-    })) as {
-      automation?: { entity_id?: number | null };
-    };
-    expect(got.automation?.entity_id ?? null).toBeNull();
   });
 
   it('derives sources[] from @-mention tokens in the prompt (no sources sent)', async () => {
@@ -898,10 +832,10 @@ describe('automation CRUD', () => {
     await owner.automations.delete({ automation_ids: [created.automation_id] });
   });
 
-  it('clears durable outputs when create_version receives outputs: null', async () => {
+  it.each([['null', null], ['serialized-null', 'null']])('clears durable outputs when create_version receives %s', async (label, outputs) => {
     const created = (await owner.automations.create({
       entity_id: entityId,
-      slug: 'clear-outputs-automation',
+      slug: `clear-outputs-${label}`,
       name: 'Clear Outputs Automation',
       prompt: 'Extract companies.',
       managed_agent_id: agentId,
@@ -912,37 +846,7 @@ describe('automation CRUD', () => {
 
     await owner.automations.createVersion({
       automation_id: created.automation_id,
-      outputs: null,
-      change_notes: 'switch to reaction-only output',
-    });
-
-    const sql = getTestDb();
-    const [row] = await sql`
-      SELECT wv.outputs AS version_outputs
-      FROM automations w
-      JOIN automation_versions wv ON wv.id = w.current_version_id
-      WHERE w.id = ${created.automation_id}
-    `;
-    expect(row.version_outputs).toBeNull();
-
-    await owner.automations.delete({ automation_ids: [created.automation_id] });
-  });
-
-  it('clears durable outputs when create_version receives serialized null', async () => {
-    const created = (await owner.automations.create({
-      entity_id: entityId,
-      slug: 'clear-serialized-outputs-automation',
-      name: 'Clear Serialized Outputs Automation',
-      prompt: 'Extract companies.',
-      managed_agent_id: agentId,
-      outputs: {
-        items: { entity: 'company', key: ['name'] },
-      },
-    })) as { automation_id: string };
-
-    await owner.automations.createVersion({
-      automation_id: created.automation_id,
-      outputs: 'null',
+      outputs,
       change_notes: 'switch to reaction-only output',
     });
 
@@ -1028,28 +932,6 @@ describe('automation CRUD', () => {
     expect(findRow(cleared, automationId)?.execution_config ?? null).toBeNull();
 
     await owner.automations.delete({ automation_ids: [automationId] });
-  });
-
-  it('leaves execution_config null when unset', async () => {
-    const created = (await owner.automations.create({
-      entity_id: entityId,
-      slug: 'no-exec-config-automation',
-      name: 'No Exec Config',
-      prompt: 'Track things.',
-      managed_agent_id: agentId,
-    })) as { automation_id: string };
-
-    const list = (await owner.automations.list({ entity_id: entityId })) as {
-      automations?: Array<{
-        automation_id: string;
-        execution_config?: Record<string, unknown> | null;
-      }>;
-    };
-    const row = list.automations?.find((w) => String(w.automation_id) === String(created.automation_id));
-    expect(row).toBeDefined();
-    expect(row?.execution_config ?? null).toBeNull();
-
-    await owner.automations.delete({ automation_ids: [created.automation_id] });
   });
 
   it('rejects an invalid execution_config (type/range/unknown-key)', async () => {

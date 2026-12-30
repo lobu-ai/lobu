@@ -11,23 +11,12 @@
  * args, TypeError, DB crash, "Tool not found") fails the test.
  *
  * Auto-coverage of future tools: the test fails if any registry tool is missing
- * from the per-tool ARGS fixture below. Adding a tool to the registry without
+ * from the per-tool args fixture below. Adding a tool to the registry without
  * adding coverage here turns this suite red — by design, so nobody can ship an
  * un-exercised agent tool.
- *
- * Coverage classes (documentary `coverage` field on each plan entry):
- *   - 'round-trip': performs a real mutation/read whose effect we assert
- *     (e.g. manage_entity create→delete, automation create→get-versions).
- *   - 'reachable':  invoked with valid minimal args and asserted to return a
- *     structured result.
- *
- * None of the 23 tools genuinely require a live model to reach — `run_sdk` is
- * driven with `dry_run: true` (reads + previews writes, no mutation, no model),
- * and every `manage_*` action exercised here is a list/read/CRUD path.
  */
 
 import { beforeAll, describe, expect, it } from "vitest";
-import type { Env } from "../../../index";
 import type { AuthContext } from "../../../tools/execute";
 import { executeTool } from "../../../tools/execute";
 import { getAllTools } from "../../../tools/registry";
@@ -36,34 +25,17 @@ import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
 	createTestAgent,
+	createTestEnv,
 	createTestOrganization,
 	createTestUser,
+	ownerAuthContext,
 } from "../../setup/test-fixtures";
 import { viewModule } from "../views/view-module";
 
 import { useViewValidator } from "../../setup/view-validator";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 useViewValidator(TEST_ENV);
-
-
-/** How a tool is exercised, for human-readable reporting. */
-type Coverage = "round-trip" | "reachable";
-
-interface ToolPlan {
-	/** Static minimal args, or a factory when args depend on seeded ids. */
-	args: Record<string, unknown> | (() => Record<string, unknown>);
-	coverage: Coverage;
-	/** One-line note describing what the invocation proves. */
-	note: string;
-}
 
 describe("all agent MCP tools — registry-driven e2e (model-free)", () => {
 	let orgSlug: string;
@@ -72,200 +44,73 @@ describe("all agent MCP tools — registry-driven e2e (model-free)", () => {
 	let automationId: string;
 	let authCtx: AuthContext;
 
-	/**
-	 * Build the per-tool argument plan. Defined as a function so factories can
-	 * close over the ids seeded in beforeAll.
-	 */
-	function toolPlan(): Record<string, ToolPlan> {
+	/** Minimal valid args per tool. A function, so it reads the ids beforeAll seeds. */
+	function toolPlan(): Record<string, Record<string, unknown>> {
 		return {
 			// ── memory ──────────────────────────────────────────────────────────
-			search_memory: {
-				args: { query: "coverage probe" },
-				coverage: "reachable",
-				note: "semantic/text memory search returns a structured result set",
-			},
+			search_memory: { query: "coverage probe" },
 			save_memory: {
-				args: {
-					content: "tools-e2e coverage note",
-					semantic_type: "content",
-					metadata: {},
-				},
-				coverage: "round-trip",
-				note: "appends an event to memory and returns its id",
+				content: "tools-e2e coverage note",
+				semantic_type: "content",
+				metadata: {},
 			},
-			read_knowledge: {
-				args: () => ({ entity_id: entityId }),
-				coverage: "reachable",
-				note: "lists content for the seeded entity",
-			},
+			read_knowledge: { entity_id: entityId },
 			// ── discovery ─────────────────────────────────────────────────────────
-			list_organizations: {
-				args: {},
-				coverage: "round-trip",
-				note: "returns the orgs the seeded owner belongs to (must include ours)",
-			},
-			list_connected_apps: {
-				args: {},
-				coverage: "reachable",
-				note: "lists active registrations visible in the selected workspace",
-			},
-			search_sdk: {
-				args: { query: "automations" },
-				coverage: "reachable",
-				note: "returns ClientSDK method metadata for the namespace",
-			},
+			list_organizations: {},
+			list_connected_apps: {},
+			search_sdk: { query: "automations" },
 			// ── power tools ────────────────────────────────────────────────────────
 			query_sdk: {
-				args: {
-					script:
-						"export default async (_ctx, client) => client.entities.list({});",
-				},
-				coverage: "round-trip",
-				note: "read-only sandbox script lists entities through the typed SDK",
+				script:
+					"export default async (_ctx, client) => client.entities.list({});",
 			},
-			query_sql: {
-				args: { sql: "SELECT id, name FROM entities", sort_by: "id" },
-				coverage: "round-trip",
-				note: "paginated read-only SQL auto-scoped to the org returns rows",
-			},
+			query_sql: { sql: "SELECT id, name FROM entities", sort_by: "id" },
 			metric_series: {
-				args: {
-					sql: "SELECT date_trunc('day', created_at) AS bucket, count(*)::int AS n FROM entities GROUP BY 1",
-				},
-				coverage: "round-trip",
-				note: "time-series SQL returns { columns, rows } for the org",
+				sql: "SELECT date_trunc('day', created_at) AS bucket, count(*)::int AS n FROM entities GROUP BY 1",
 			},
 			run_sdk: {
-				args: {
-					script:
-						"export default async (_ctx, client) => client.entities.list({});",
-					dry_run: true,
-				},
-				coverage: "reachable",
-				note: "full SDK sandbox in dry_run mode — reads run, writes are previewed, no model",
+				script:
+					"export default async (_ctx, client) => client.entities.list({});",
+				dry_run: true,
 			},
 			// ── metric layer ────────────────────────────────────────────────────────
-			list_metrics: {
-				args: {},
-				coverage: "reachable",
-				note: "lists the declared metric catalog (measures/dimensions/segments) for the org",
-			},
-			query_metric: {
-				args: { entity_type: "metric-co", measure: "n" },
-				coverage: "round-trip",
-				note: "runs a declared measure end-to-end (compile → scope → execute); 0 rows is fine",
-			},
+			list_metrics: {},
+			query_metric: { entity_type: "metric-co", measure: "n" },
 			// ── REST/admin surface ──────────────────────────────────────────────────
-			manage_entity: {
-				// The create→delete round-trip is asserted in its own dedicated test;
-				// here we drive the read path so the registry loop still covers it.
-				args: () => ({ action: "list", entity_type: "brand" }),
-				coverage: "round-trip",
-				note: "lists entities of a type (create→delete asserted separately)",
-			},
-			manage_entity_schema: {
-				args: { schema_type: "entity_type", action: "list" },
-				coverage: "reachable",
-				note: "lists entity-type schemas for the org",
-			},
-			manage_connections: {
-				args: { action: "list" },
-				coverage: "reachable",
-				note: "lists connections for the org",
-			},
-			manage_catalog: {
-				args: { action: "list_catalog", kinds: ["connectors"] },
-				coverage: "reachable",
-				note: "lists global connector catalog manifests",
-			},
-			manage_agents: {
-				args: { action: "list" },
-				coverage: "reachable",
-				note: "lists agents for the org",
-			},
-			manage_skills: {
-				args: { action: "list" },
-				coverage: "reachable",
-				note: "lists the org's workspace skill library",
-			},
-			manage_conversations: {
-				// `list` drives the read path model-free (send would enqueue a real
-				// turn, which needs a model). agent_id is the seeded fixture agent.
-				args: () => ({ action: "list", agent_id: agentId }),
-				coverage: "reachable",
-				note: "lists an agent's conversations (send/get covered by unit tests)",
-			},
-			manage_feeds: {
-				args: { action: "list_feeds" },
-				coverage: "reachable",
-				note: "lists feeds for the org",
-			},
-			manage_inference_providers: {
-				args: { action: "list" },
-				coverage: "reachable",
-				note: "lists provider metadata for the org",
-			},
-			manage_auth_profiles: {
-				args: { action: "list_auth_profiles" },
-				coverage: "reachable",
-				note: "lists auth profiles for the org",
-			},
-			manage_operations: {
-				args: { action: "list_available" },
-				coverage: "reachable",
-				note: "lists available operations for the org",
-			},
-			manage_classifiers: {
-				args: { action: "list" },
-				coverage: "reachable",
-				note: "lists classifiers for the org",
-			},
-			manage_schedules: {
-				args: { action: "list" },
-				coverage: "reachable",
-				note: "lists scheduled jobs for the org",
-			},
-			manage_views: {
-				// 'list' returns the org's views as metadata (never bundles) —
-				// a structured success, not an error, when empty.
-				args: { action: "list" },
-				coverage: "round-trip",
-				note: "lists the org's views metadata (empty when none saved)",
-			},
-			open_view: {
-				args: { key: "coverage-board" },
-				coverage: "round-trip",
-				note: "opens the seeded view: per-view resource + web URL with params",
-			},
+			// The create→delete round-trip is asserted in its own dedicated test;
+			// here we drive the read path so the registry loop still covers it.
+			manage_entity: { action: "list", entity_type: "brand" },
+			manage_entity_schema: { schema_type: "entity_type", action: "list" },
+			manage_connections: { action: "list" },
+			manage_catalog: { action: "list_catalog", kinds: ["connectors"] },
+			manage_agents: { action: "list" },
+			manage_skills: { action: "list" },
+			// `list` drives the read path model-free (send would enqueue a real
+			// turn, which needs a model). agent_id is the seeded fixture agent.
+			manage_conversations: { action: "list", agent_id: agentId },
+			manage_feeds: { action: "list_feeds" },
+			manage_inference_providers: { action: "list" },
+			manage_auth_profiles: { action: "list_auth_profiles" },
+			manage_operations: { action: "list_available" },
+			manage_classifiers: { action: "list" },
+			manage_schedules: { action: "list" },
+			// 'list' returns the org's views as metadata (never bundles) —
+			// a structured success, not an error, when empty.
+			manage_views: { action: "list" },
+			open_view: { key: "coverage-board" },
+			// recipients defaults to 'admins' and no connection_id is set, so this
+			// writes an in-app notification only — it never reaches an external
+			// platform. The seeded owner counts as an admin recipient.
 			notify: {
-				// recipients defaults to 'admins' and no connection_id is set, so this
-				// writes an in-app notification only — it never reaches an external
-				// platform. The seeded owner counts as an admin recipient.
-				args: {
-					action: "send",
-					title: "tools-e2e coverage",
-					recipients: "admins",
-				},
-				coverage: "round-trip",
-				note: "writes an in-app notification to org admins (no external delivery)",
+				action: "send",
+				title: "tools-e2e coverage",
+				recipients: "admins",
 			},
 			// ── Automations ───────────────────────────────────────────────────────────
-			manage_automations: {
-				args: () => ({ action: "list", entity_id: entityId }),
-				coverage: "round-trip",
-				note: "lists the seeded Automation attached to the entity",
-			},
-			get_automation: {
-				args: () => ({ automation_id: automationId, entity_id: entityId }),
-				coverage: "round-trip",
-				note: "reads back the Automation seeded in beforeAll",
-			},
+			manage_automations: { action: "list", entity_id: entityId },
+			get_automation: { automation_id: automationId, entity_id: entityId },
 			// ── path resolution ─────────────────────────────────────────────────────
-			resolve_path: {
-				args: () => ({ path: `/${orgSlug}` }),
-				coverage: "reachable",
-				note: "resolves the org slug path to workspace details",
-			},
+			resolve_path: { path: `/${orgSlug}` },
 		};
 	}
 
@@ -288,24 +133,7 @@ describe("all agent MCP tools — registry-driven e2e (model-free)", () => {
 
 		// Owner auth context that mirrors the REST proxy: full scopes + internal
 		// tools enabled (incl. metric_series / resolve_path).
-		authCtx = {
-			organizationId: org.id,
-			tokenOrganizationId: org.id,
-			userId: user.id,
-			memberRole: "owner",
-			agentId: null,
-			requestedAgentId: null,
-			isAuthenticated: true,
-			clientId: null,
-			scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-			tokenType: "oauth",
-			requestUrl: `http://localhost/api/${org.slug}`,
-			baseUrl: "",
-			scopedToOrg: true,
-			allowCrossOrg: false,
-			grantedOrganizationIds: [org.id],
-			directSearchFederation: false,
-		};
+		authCtx = ownerAuthContext(org.id, user.id, { requestUrl: `http://localhost/api/${org.slug}`, grantedOrganizationIds: [org.id] });
 
 		// Create the entity types this org needs via the real tool path. This also
 		// exercises manage_entity_schema(create) end-to-end before the read-path
@@ -399,7 +227,7 @@ describe("all agent MCP tools — registry-driven e2e (model-free)", () => {
 		expect(
 			uncovered,
 			`These registry tools have no coverage in all-tools-e2e.test.ts. Add valid minimal ` +
-				`args to TOOL_PLAN so the agent tool is exercised end-to-end: ${uncovered.join(", ")}`
+				`args to toolPlan so the agent tool is exercised end-to-end: ${uncovered.join(", ")}`
 		).toEqual([]);
 
 		// And the reverse: the fixture must not reference a tool the registry no
@@ -409,10 +237,10 @@ describe("all agent MCP tools — registry-driven e2e (model-free)", () => {
 		);
 		expect(
 			stale,
-			`These tools are in TOOL_PLAN but no longer in the registry: ${stale.join(", ")}`
+			`These tools are in toolPlan but no longer in the registry: ${stale.join(", ")}`
 		).toEqual([]);
 
-		// Sanity: we expect the full ~23-tool surface, not a truncated registry.
+		// Sanity: we expect the full tool surface, not a truncated registry.
 		expect(registryToolNames.length).toBeGreaterThanOrEqual(20);
 	});
 
@@ -462,21 +290,14 @@ describe("all agent MCP tools — registry-driven e2e (model-free)", () => {
 	// with valid minimal args, so it MUST return a structured result — it must
 	// not throw at all (an input-validation rejection on valid args is itself a
 	// regression we want to catch, not tolerate).
-	const plan = (): Record<string, ToolPlan> => toolPlan();
-	for (const name of Object.keys(
-		// Build once at collection time for stable test names; args factories are
-		// re-read at run time so they see seeded ids.
-		plan()
-	)) {
+	for (const name of Object.keys(toolPlan())) {
 		it(`tool: ${name}`, async () => {
-			const entry = plan()[name];
-			const args = typeof entry.args === "function" ? entry.args() : entry.args;
-
-			// Structured success: a non-undefined result, no thrown error. Most
-			// tools return an object; a few (rare) return strings/arrays — all are
-			// acceptable as long as the handler produced a value without throwing.
-			const result = await executeTool(name, args, TEST_ENV, authCtx);
+			const result = await executeTool(name, toolPlan()[name], TEST_ENV, authCtx);
 			expect(result, `${name} returned undefined`).toBeDefined();
+			// Some handlers report a failure in the result instead of throwing.
+			const { error, success } = Object(result) as { error?: unknown; success?: unknown };
+			expect(error ?? undefined, `${name} returned an error`).toBeUndefined();
+			expect(success, `${name} reported failure`).not.toBe(false);
 		});
 	}
 });

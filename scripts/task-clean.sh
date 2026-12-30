@@ -7,7 +7,8 @@
 #
 # Refuses by default when there is unfinished work:
 #   - uncommitted changes in the lobu worktree or in packages/owletto
-#   - commits on feat/<name> not pushed to origin
+#   - commits on the worktree's branch, or on any owletto branch, not pushed
+#     to origin
 #
 # Pass --force (or `make task-clean NAME=<name> FORCE=1`) to override.
 
@@ -62,13 +63,17 @@ actual_branch="$(git -C "$worktree_dir" symbolic-ref --quiet --short HEAD 2>/dev
 # Count commits on $branch that aren't reachable from $upstream. Echoes 0 when
 # $upstream is missing (treats "no upstream" as "no proven publish"; caller
 # may still bail elsewhere). Echoes a positive number if the branch is ahead.
+# Fails when git cannot count them, which stops the cleanup.
 ahead_of() {
   local gitdir="$1" upstream="$2"
   if ! git -C "$gitdir" rev-parse --verify "$upstream" >/dev/null 2>&1; then
     echo 0
     return
   fi
-  git -C "$gitdir" rev-list --count "$upstream..$branch" 2>/dev/null || echo 0
+  git -C "$gitdir" rev-list --count "$upstream..$branch" || {
+    echo "error: cannot count unpushed commits on $branch (pass --force to discard)" >&2
+    return 1
+  }
 }
 
 if [[ $force -eq 0 ]]; then
@@ -100,13 +105,13 @@ if [[ $force -eq 0 ]]; then
     exit 1
   fi
 
-  if [[ -d "$worktree_dir/packages/owletto" ]]; then
-    ahead_owl="$(ahead_of "$worktree_dir/packages/owletto" "origin/$branch")"
-    if ! git -C "$worktree_dir/packages/owletto" rev-parse --verify "origin/$branch" >/dev/null 2>&1; then
-      ahead_owl="$(ahead_of "$worktree_dir/packages/owletto" "origin/main")"
-    fi
+  # The submodule's git dir goes with the worktree, and its branch can differ
+  # from the lobu one, so count what no remote branch has on any of its branches.
+  # An empty packages/owletto has no .git and would resolve to the lobu repo.
+  if [[ -e "$worktree_dir/packages/owletto/.git" ]]; then
+    ahead_owl="$(git -C "$worktree_dir/packages/owletto" rev-list --count HEAD --branches --not --remotes=origin)"
     if [[ "$ahead_owl" != "0" ]]; then
-      echo "error: owletto $branch has $ahead_owl unpushed commit(s) (pass --force to discard)" >&2
+      echo "error: owletto has $ahead_owl unpushed commit(s) (pass --force to discard)" >&2
       exit 1
     fi
   fi

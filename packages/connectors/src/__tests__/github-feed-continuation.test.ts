@@ -1,5 +1,5 @@
-import { beforeAll, describe, expect, mock, test } from 'bun:test';
-import { connectorSdkMock } from './connector-sdk.mock';
+import { beforeAll, describe, expect, mock, test, setSystemTime } from 'bun:test';
+import { connectorSdkMock, HttpStatusError } from './connector-sdk.mock';
 import { runSync } from './sync-harness';
 
 mock.module('@lobu/connector-sdk', connectorSdkMock);
@@ -105,22 +105,107 @@ describe('GitHub bounded feed traversal', () => {
     ]);
   });
 
+  test('a comment on a pull request hangs off the pull request event', async () => {
+    const connector = new GitHubConnector();
+    connector.requestJson = async () => [
+      { ...item(1), issue_url: 'https://api.github.com/repos/synthetic/pagination/issues/7',
+        html_url: 'https://github.com/synthetic/pagination/issues/7#issuecomment-1' },
+      { ...item(2), issue_url: 'https://api.github.com/repos/synthetic/pagination/issues/8',
+        html_url: 'https://github.com/synthetic/pagination/pull/8#issuecomment-2' },
+    ];
+    const { events } = await runSync(connector, { ...ctx, feedKey: 'issue_comments', checkpoint: null });
+    expect(events.map(e => [e.origin_id, e.origin_type, e.origin_parent_id, e.metadata.pull_number])).toEqual([
+      ['issue_comment_synthetic_pagination_1', 'issue_comment', 'issue_synthetic_pagination_7', undefined],
+      ['issue_comment_synthetic_pagination_2', 'issue_comment', 'pr_synthetic_pagination_8', 8],
+    ]);
+  });
+
+  test('a failed profile request keeps the stored profile and is retried', async () => {
+    const connector = new GitHubConnector();
+    const stale = { key: 'github_user_id:1', login: 'known', user_id: 1, profile_fetched_at: old };
+    let status = 503;
+    connector.fetchRepository = async () => ({ id: 1 });
+    connector.requestJson = async ({ url }: { url: string }) => {
+      if (!url.includes('/users/')) {
+        return [{ user: { login: 'known', id: 1 }, starred_at: old }, { user: { login: 'fresh', id: 2 }, starred_at: old }];
+      }
+      if (status !== 200) throw new HttpStatusError({ status });
+      const login = url.split('/').pop();
+      return { id: login === 'known' ? 1 : 2, login, bio: `Bio of ${login}`, followers: 5 };
+    };
+    const profiles = (run: { events: Array<{ origin_type: string; payload_text: string }> }) =>
+      run.events.filter(e => e.origin_type === 'stargazer_profile').map(e => e.payload_text);
+
+    const failed = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: { stargazers: [stale] } });
+    expect(profiles(failed)).toEqual([]);
+    expect(failed.events.map(e => e.origin_type)).toEqual(['stargazer']);
+    expect(failed.checkpoint.stargazers.map(s => s.profile_fetched_at)).toEqual([old, null]);
+
+    status = 200;
+    const retried = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: failed.checkpoint });
+    expect(profiles(retried)).toEqual(['Bio of known', 'Bio of fresh']);
+
+    // A profile that no longer exists is not asked for again on every sync.
+    status = 404;
+    const gone = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: { stargazers: [stale] } });
+    expect(profiles(gone)).toEqual([]);
+    expect(gone.checkpoint.stargazers[0].profile_fetched_at).not.toBe(old);
+  });
+
   test('a partial star snapshot never emits removals; its completed snapshot does', async () => {
     const connector = new GitHubConnector();
-    const previous = { key: 'github_user_id:999', login: 'removed-user', user_id: 999 };
-    connector.fetchRepository = async () => ({ id: 1 });
+    const previous = { key: 'github_user_id:9999', login: 'removed-user', user_id: 9999 };
+    const requested = { repository: 0, pages: [] as number[] };
+    connector.fetchRepository = async () => { requested.repository++; return { id: 1 }; };
     connector.enqueueStargazerProfileEvent = async () => old;
-    connector.requestJson = async ({ url }: { url: string }) => new URL(url).searchParams.get('page') === '2'
-      ? [] : Array.from({ length: 100 }, (_, i) => ({ user: { login: `user-${i}`, id: i + 1 }, starred_at: old }));
+    connector.requestJson = async ({ url }: { url: string }) => {
+      const page = Number(new URL(url).searchParams.get('page'));
+      requested.pages.push(page);
+      return page > 10 ? [] : Array.from({ length: 100 }, (_, i) => {
+        const id = (page - 1) * 100 + i + 1;
+        return { user: { login: `user-${id}`, id }, starred_at: old };
+      });
+    };
     const first = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: { stargazers: [previous] } });
     expect(first.status).toBe('more');
     expect(first.events.filter(e => e.origin_type === 'stargazer_unstarred')).toHaveLength(0);
     expect(first.checkpoint.stargazers).toEqual([previous]);
     const second = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: first.checkpoint });
     expect(second.status).toBe('complete');
-    expect(second.checkpoint.stargazers).toHaveLength(100);
+    expect(second.checkpoint.stargazers).toHaveLength(1000);
     expect(second.events.filter(e => e.origin_type === 'stargazer_unstarred')).toHaveLength(1);
+    // 1,000 stars take two runs, each reading the repository and saving the list once.
+    expect(requested).toEqual({ repository: 2, pages: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] });
+
+    // A scan saved after a single page resumes at its next page.
+    requested.pages = [];
+    const { stargazer_scan: scan } = first.checkpoint;
+    const resumed = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: {
+      stargazers: [previous], stargazer_scan: { ...scan, page: 10, current: scan.current.slice(0, 900) },
+    } });
+    expect(requested.pages).toEqual([10, 11]);
+    expect(resumed.checkpoint).toEqual(second.checkpoint);
   });
+
+  test('a slow star scan saves its progress before the run times out', async () => {
+    const connector = new GitHubConnector();
+    const now = Date.now();
+    connector.fetchRepository = async () => ({ id: 1 });
+    connector.enqueueStargazerProfileEvent = async () => old;
+    connector.requestJson = async () => {
+      setSystemTime(new Date(Date.now() + 61_000));
+      return Array.from({ length: 100 }, (_, i) => ({ user: { login: `user-${i}`, id: i + 1 }, starred_at: old }));
+    };
+    try {
+      setSystemTime(new Date(now));
+      const run = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: null });
+      expect(run.status).toBe('more');
+      expect(run.checkpoint.stargazer_scan.page).toBe(3);
+    } finally {
+      setSystemTime();
+    }
+  });
+
   test('partial GraphQL errors cannot close a traversal', async () => {
     const connector = new GitHubConnector();
     connector.requestJson = async () => ({

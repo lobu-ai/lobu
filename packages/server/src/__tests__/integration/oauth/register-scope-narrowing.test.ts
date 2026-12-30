@@ -19,22 +19,11 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import { Hono } from 'hono';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import type { Env } from '../../../index';
-import { oauthRoutes } from '../../../auth/oauth/routes';
 import { initWorkspaceProvider } from '../../../workspace';
+import { buildApp, call, ORIGIN, type OAuthApp } from '../../setup/oauth-app';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 
-const TEST_ENV = {
-  ENVIRONMENT: 'test',
-  DATABASE_URL: process.env.DATABASE_URL,
-  JWT_SECRET: 'test-jwt-secret-for-testing-only',
-  BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
-  RATE_LIMIT_ENABLED: 'false',
-} as unknown as Env;
-
-const ORIGIN = 'http://localhost';
 const REDIRECT_URI = 'https://oauth2.slack.com/external/auth/callback';
 const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 
@@ -43,36 +32,12 @@ const SLACK_SIX =
   'mcp:read mcp:write mcp:admin profile:read device_worker:run connections:token';
 const PUBLIC_FOUR = 'mcp:read mcp:write mcp:admin profile:read';
 
-function buildApp(): Hono<{ Bindings: Env }> {
-  const app = new Hono<{ Bindings: Env }>();
-  app.route('/', oauthRoutes);
-  return app;
-}
-
-function call(
-  app: Hono<{ Bindings: Env }>,
-  method: string,
-  path: string,
-  body?: unknown
-): Promise<Response> {
-  return app.fetch(
-    new Request(`${ORIGIN}${path}`, {
-      method,
-      headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    }),
-    TEST_ENV
-  );
-}
-
 async function register(
-  app: Hono<{ Bindings: Env }>,
+  app: OAuthApp,
   metadata: Record<string, unknown>
 ): Promise<{ client_id: string; scope?: string }> {
   const res = await call(app, 'POST', '/oauth/register', {
-    client_name: 'Slack MCP',
-    redirect_uris: [REDIRECT_URI],
-    ...metadata,
+    body: { client_name: 'Slack MCP', redirect_uris: [REDIRECT_URI], ...metadata },
   });
   expect(res.status, await res.clone().text()).toBe(201);
   return res.json() as Promise<{ client_id: string; scope?: string }>;
@@ -170,10 +135,7 @@ describe('/oauth/authorize rejects stale non-public requests', () => {
       scope: PUBLIC_FOUR,
     });
 
-    const res = await app.fetch(
-      new Request(`${ORIGIN}${authorizeUrl(client.client_id, SLACK_SIX)}`),
-      TEST_ENV
-    );
+    const res = await call(app, 'GET', authorizeUrl(client.client_id, SLACK_SIX));
 
     expect(res.status).toBe(400);
     const body = (await res.json()) as { error: string; error_description: string };
@@ -189,10 +151,7 @@ describe('/oauth/authorize rejects stale non-public requests', () => {
       scope: SLACK_SIX,
     });
 
-    const res = await app.fetch(
-      new Request(`${ORIGIN}${authorizeUrl(client.client_id, client.scope as string)}`),
-      TEST_ENV
-    );
+    const res = await call(app, 'GET', authorizeUrl(client.client_id, client.scope as string));
 
     // Not a scope rejection — the request proceeds to the consent page, still
     // carrying the full narrowed scope.

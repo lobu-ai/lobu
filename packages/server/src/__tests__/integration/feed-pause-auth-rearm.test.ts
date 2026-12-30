@@ -406,6 +406,40 @@ describe('auth-driven feed re-arm', () => {
       }
     });
 
+    it('an OAuth app edit or recovery activates only connections whose account is authorized', async () => {
+      const { org, ctx } = await seedOwnerContext();
+      const { profileId: appId, connectionId: neverConsented } = await seedProfile(org.id, 'oauth_app', 'active');
+      const sql = getTestDb();
+      await sql`UPDATE connections SET auth_profile_id = NULL, app_auth_profile_id = ${appId}, status = 'pending_auth'
+        WHERE id = ${neverConsented}`;
+      const connect = async (slug: string, status: string) => {
+        const [account] = await sql`
+          INSERT INTO auth_profiles (organization_id, slug, display_name, connector_key, profile_kind, status, auth_data)
+          VALUES (${org.id}, ${slug}, ${slug}, 'browser-test', 'oauth_account', ${status}, '{}'::jsonb) RETURNING id`;
+        const [connection] = await sql`
+          INSERT INTO connections (organization_id, connector_key, status, visibility, slug, auth_profile_id, app_auth_profile_id)
+          VALUES (${org.id}, 'browser-test', ${status}, 'private', ${slug}, ${account.id}, ${appId}) RETURNING id`;
+        return Number(connection.id);
+      };
+      const rejected = await connect('rejected-grant', 'revoked');
+      const authorized = await connect('authorized-grant', 'active');
+      const statuses = async () => {
+        const read = (id: number) => readConnectionStatus(id);
+        return { neverConsented: await read(neverConsented), rejected: await read(rejected), authorized: await read(authorized) };
+      };
+      const update = async (patch: Record<string, unknown>) => expect(await manageAuthProfiles(
+        { action: 'update_auth_profile', auth_profile_slug: 'auth-rearm', ...patch } as never, {} as Env, ctx
+      )).not.toHaveProperty('error');
+
+      await update({ display_name: 'Renamed app' });
+      expect(await statuses()).toEqual({ neverConsented: 'pending_auth', rejected: 'revoked', authorized: 'active' });
+
+      await update({ status: 'revoked' });
+      expect((await statuses()).authorized).toBe('pending_auth');
+      await update({ status: 'active' });
+      expect(await statuses()).toEqual({ neverConsented: 'pending_auth', rejected: 'pending_auth', authorized: 'active' });
+    });
+
     it.each(['profile update', 'late sync completion'] as const)(
       'preserves a connection pause through auth loss and recovery via %s',
       async (entrypoint) => {

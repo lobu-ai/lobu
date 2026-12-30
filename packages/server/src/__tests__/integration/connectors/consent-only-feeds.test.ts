@@ -12,26 +12,23 @@
  * pin that invariant:
  *   1. Creating a feed on a consent-only connection → rejected with a clear error.
  *   2. Creating a feed on a normal connection → still works (unchanged).
- *   3. A consent-only connection still resolves an access token via
- *      /oauth/connection-token (consent-only blocks feeds, not auth).
+ * That such a connection still resolves an access token is covered by
+ * connection-token.test.ts, whose seeded grant is consent-only.
  */
 
-import { Hono } from 'hono';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { connectionTokenRoutes } from '../../../connect/connection-token-route';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Env } from '../../../index';
 import { manageConnections } from '../../../tools/admin/manage_connections';
 import { manageFeeds } from '../../../tools/admin/manage_feeds';
 import type { ToolContext } from '../../../tools/registry';
-import { createAuthProfile } from '../../../utils/auth-profiles';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
   createTestConnectorDefinition,
   createTestOrganization,
-  createTestPAT,
   createTestUser,
+  ownerToolContext as ctxFor,
 } from '../../setup/test-fixtures';
 
 const TEST_ENV = {
@@ -39,51 +36,8 @@ const TEST_ENV = {
   DATABASE_URL: process.env.DATABASE_URL,
 } as unknown as Env;
 
-const REFRESHED = {
-  access_token: 'consent-only-refreshed-token',
-  refresh_token: 'consent-only-refresh-token',
-  expires_in: 3600,
-};
-const MANAGED_SECRET = 'consent-only-secret';
-
-const PROVIDER_TOKEN_URL = 'https://oauth-provider.example.com/consent/token';
-const originalFetch = globalThis.fetch;
-
-function ctxFor(organizationId: string, userId: string): ToolContext {
-  return {
-    organizationId,
-    userId,
-    memberRole: 'owner',
-    agentId: null,
-    isAuthenticated: true,
-    clientId: null,
-    scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
-    tokenType: 'oauth',
-    scopedToOrg: true,
-    allowCrossOrg: false,
-  } as ToolContext;
-}
-
-function buildCloudApp(): Hono<{ Bindings: Env }> {
-  const app = new Hono<{ Bindings: Env }>();
-  app.route('/', connectionTokenRoutes);
-  return app;
-}
-
 beforeAll(async () => {
   await initWorkspaceProvider();
-});
-
-beforeEach(() => {
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    if (url === PROVIDER_TOKEN_URL) return Response.json(REFRESHED);
-    return originalFetch(input, init);
-  }) as typeof fetch;
-});
-
-afterEach(() => {
-  globalThis.fetch = originalFetch;
 });
 
 describe('consent-only connections — feed creation is rejected by construction', () => {
@@ -194,115 +148,6 @@ describe('consent-only connections — feed creation is rejected by construction
       SELECT id FROM feeds WHERE organization_id = ${org.id} AND connection_id = ${Number(connRows[0].id)} AND deleted_at IS NULL
     `;
     expect(feedRows).toHaveLength(1);
-  });
-
-  it('a consent-only connection still resolves an access token via /oauth/connection-token', async () => {
-    // The consent-only connection holds the grant; consent_only blocks feeds,
-    // NOT auth delegation. The token endpoint must still mint a fresh token.
-    const sql = getTestDb();
-    const org = await createTestOrganization({ name: 'Consent Token Org', visibility: 'public' });
-    const owner = await createTestUser({ name: 'Consent Token Owner' });
-    await addUserToOrganization(owner.id, org.id, 'member');
-
-    const connectorKey = 'demo.oauth';
-    await createTestConnectorDefinition({
-      key: connectorKey,
-      name: 'Demo OAuth',
-      organization_id: org.id,
-      auth_schema: {
-        methods: [
-          {
-            type: 'oauth',
-            provider: 'demo',
-            requiredScopes: ['read'],
-            authorizationUrl: 'https://demo.example/authorize',
-            tokenUrl: PROVIDER_TOKEN_URL,
-            tokenEndpointAuthMethod: 'client_secret_post',
-            clientIdKey: 'DEMO_CLIENT_ID',
-            clientSecretKey: 'DEMO_CLIENT_SECRET',
-          },
-        ],
-      },
-      feeds_schema: { items: {} },
-    });
-
-    const appProfile = await createAuthProfile({
-      organizationId: org.id,
-      connectorKey,
-      displayName: 'Managed Demo App',
-      profileKind: 'oauth_app',
-      provider: 'demo',
-      authData: { DEMO_CLIENT_ID: 'managed-cid', DEMO_CLIENT_SECRET: MANAGED_SECRET },
-    });
-
-    const accountId = `acct_${org.id}`;
-    const expiringSoon = new Date(Date.now() + 60 * 1000).toISOString();
-    await sql`
-      INSERT INTO "account" (
-        id, "accountId", "providerId", "userId",
-        "accessToken", "refreshToken", "accessTokenExpiresAt",
-        scope, "createdAt", "updatedAt"
-      ) VALUES (
-        ${accountId}, ${accountId}, 'demo', ${owner.id},
-        ${'stale-token'}, ${'refresh-original'}, ${expiringSoon},
-        'read', NOW(), NOW()
-      )
-    `;
-    const accountProfile = await createAuthProfile({
-      organizationId: org.id,
-      connectorKey,
-      displayName: 'Demo Account',
-      profileKind: 'oauth_account',
-      provider: 'demo',
-      accountId,
-    });
-
-    // The grant-holder connection is CONSENT-ONLY (config.consent_only) AND
-    // owned by the member — the token endpoint must still serve it.
-    await sql`
-      INSERT INTO connections (
-        organization_id, connector_key, slug, display_name, status,
-        account_id, auth_profile_id, app_auth_profile_id, created_by, config,
-        visibility, created_at, updated_at
-      ) VALUES (
-        ${org.id}, ${connectorKey}, ${`demo-${org.id}`}, 'Demo Connection', 'active',
-        ${accountId}, ${accountProfile.id}, ${appProfile.id}, ${owner.id},
-        ${sql.json({ consent_only: true })}, 'private', NOW(), NOW()
-      )
-    `;
-
-    const ownerPat = await createTestPAT(owner.id, org.id, {
-      scope: 'mcp:read mcp:write connections:token',
-    });
-    const app = buildCloudApp();
-    // Only a lender workspace's grants are delegated.
-    const savedLenderOrgs = process.env.LOBU_MANAGED_AUTH_ORGS;
-    process.env.LOBU_MANAGED_AUTH_ORGS = org.slug;
-    let res: Response;
-    try {
-      res = await app.fetch(
-        new Request('http://cloud.local/oauth/connection-token', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${ownerPat.token}`,
-          },
-          body: JSON.stringify({ org: org.id, connector_key: connectorKey }),
-        }),
-        TEST_ENV
-      );
-    } finally {
-      if (savedLenderOrgs === undefined) delete process.env.LOBU_MANAGED_AUTH_ORGS;
-      else process.env.LOBU_MANAGED_AUTH_ORGS = savedLenderOrgs;
-    }
-
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as Record<string, unknown>;
-    expect(body.access_token).toBe(REFRESHED.access_token);
-    // Still never leaks the refresh token or secret.
-    const serialized = JSON.stringify(body);
-    expect(serialized).not.toContain(REFRESHED.refresh_token);
-    expect(serialized).not.toContain(MANAGED_SECRET);
   });
 });
 

@@ -221,10 +221,12 @@ export async function registerConnectorWebhook(params: {
           ...(scheme.eventType ? { webhook_event_type: scheme.eventType } : {}),
         };
 
-        const mergedConfig = { ...(connection.config ?? {}), ...webhookState };
+        // Merge into the current row: the config read above predates the
+        // provider call and may miss an edit made meanwhile.
         await tx`
           UPDATE connections
-          SET config = ${tx.json(mergedConfig)}, updated_at = NOW()
+          SET config = COALESCE(config, '{}'::jsonb) || ${tx.json(webhookState)}::jsonb,
+              updated_at = NOW()
           WHERE id = ${connectionId} AND organization_id = ${organizationId}
         `;
       });
@@ -314,17 +316,13 @@ export async function unregisterConnectorWebhook(params: {
           .delete(config.webhook_signature_secret)
           .catch(() => undefined);
       }
-      const nextConfig = { ...(connection.config ?? {}) } as Record<string, unknown>;
-      delete nextConfig.webhook_external_id;
-      delete nextConfig.webhook_signature_secret;
-      delete nextConfig.webhook_signature_header;
-      delete nextConfig.webhook_algorithm;
-      delete nextConfig.webhook_signature_prefix;
-      delete nextConfig.webhook_dedupe_header;
-      delete nextConfig.webhook_event_type;
       await getDb()`
         UPDATE connections
-        SET config = ${getDb().json(nextConfig)}, updated_at = NOW()
+        SET config = COALESCE(config, '{}'::jsonb)
+              - 'webhook_external_id' - 'webhook_signature_secret' - 'webhook_signature_header'
+              - 'webhook_algorithm' - 'webhook_signature_prefix' - 'webhook_dedupe_header'
+              - 'webhook_event_type',
+            updated_at = NOW()
         WHERE id = ${connectionId} AND organization_id = ${organizationId}
       `;
 

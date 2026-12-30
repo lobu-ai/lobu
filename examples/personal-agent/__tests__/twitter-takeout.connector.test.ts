@@ -2,6 +2,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { beforeAll, describe, expect, mock, test } from "bun:test";
+import { X_IDENTITY as BUILT_IN_X_IDENTITY } from "../../../packages/connectors/src/x-identity.ts";
 import { connectorSdkMock } from "./connector-sdk.mock";
 
 // Stub @lobu/connector-sdk (it pulls in playwright) so the connector imports
@@ -9,7 +10,6 @@ import { connectorSdkMock } from "./connector-sdk.mock";
 mock.module("@lobu/connector-sdk", connectorSdkMock);
 
 let TwitterTakeoutConnector: any;
-let normalizeXUserId: any;
 let normalizeXHandle: any;
 let handleFromUserLink: any;
 let X_IDENTITY: any;
@@ -18,23 +18,12 @@ beforeAll(async () => {
   const connectorMod = await import("../twitter-takeout.connector");
   TwitterTakeoutConnector = connectorMod.default;
   const identityMod = await import("../x-identity");
-  normalizeXUserId = identityMod.normalizeXUserId;
   normalizeXHandle = identityMod.normalizeXHandle;
   handleFromUserLink = identityMod.handleFromUserLink;
   X_IDENTITY = identityMod.X_IDENTITY;
 });
 
 describe("x-identity normalization", () => {
-  test("normalizeXUserId keeps digits, strips leading zeros, rejects junk", () => {
-    expect(normalizeXUserId("44196397")).toBe("44196397");
-    expect(normalizeXUserId("007")).toBe("7");
-    expect(normalizeXUserId(" 123 ")).toBe("123");
-    expect(normalizeXUserId("abc")).toBe(null);
-    expect(normalizeXUserId("")).toBe(null);
-    expect(normalizeXUserId(null)).toBe(null);
-    expect(normalizeXUserId(undefined)).toBe(null);
-  });
-
   test("normalizeXHandle strips @, lowercases, enforces 1–15 [a-z0-9_]", () => {
     expect(normalizeXHandle("@Jack")).toBe("jack");
     expect(normalizeXHandle("elonmusk")).toBe("elonmusk");
@@ -81,8 +70,7 @@ describe("x-identity normalization", () => {
     // The resolver matches on the namespace STRING across the connector/
     // connection boundary — these MUST equal the built-in values or takeout
     // people will never fuse with the live X connector's people.
-    expect(X_IDENTITY.USER_ID).toBe("x_user_id");
-    expect(X_IDENTITY.HANDLE).toBe("x_handle");
+    expect(BUILT_IN_X_IDENTITY).toMatchObject(X_IDENTITY);
   });
 });
 

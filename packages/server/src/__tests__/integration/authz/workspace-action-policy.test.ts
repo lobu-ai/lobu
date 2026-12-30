@@ -29,7 +29,6 @@ import {
   createTestUser,
   insertChatConnectionRow,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const ENV = {
@@ -131,7 +130,6 @@ describe('workspace policy on setup actions', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     await initWorkspaceProvider();
   });
 

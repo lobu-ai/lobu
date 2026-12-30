@@ -15,7 +15,7 @@ import type { DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
 import { createAutomationRun } from '../../../runs/queue-service';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, createTestEvent } from '../../setup/test-fixtures';
+import { createTestAgent } from '../../setup/test-fixtures';
 import { TestWorkspace } from '../../setup/test-mcp-client';
 
 const WINDOW_START = '2026-01-01T00:00:00.000Z';
@@ -48,13 +48,15 @@ async function seedAutomation(executor: 'script' | 'agent', skipIfUnchanged = fa
 
 /** `count` live events, one per second from the window start. */
 async function seedArrivals(orgId: string, count: number): Promise<Date[]> {
-  const stamps: Date[] = [];
-  for (let i = 0; i < count; i++) {
-    const createdAt = new Date(Date.parse(WINDOW_START) + (i + 1) * 1000);
-    await createTestEvent({ organization_id: orgId, content: `arrival ${i}`, created_at: createdAt });
-    stamps.push(createdAt);
-  }
-  return stamps;
+  const rows = await getTestDb()<{ created_at: Date }>`
+    INSERT INTO events (organization_id, origin_id, payload_type, payload_text,
+      semantic_type, connector_key, occurred_at, created_at)
+    SELECT ${orgId}, 'arrival-' || item, 'text', 'arrival ' || item, 'content', 'test.connector', t, t
+    FROM generate_series(1, ${count}::int) AS item,
+      LATERAL (SELECT ${WINDOW_START}::timestamptz + item * interval '1 second' AS t) AS at
+    RETURNING created_at
+  `;
+  return rows.map((row) => new Date(row.created_at)).sort((a, b) => a.getTime() - b.getTime());
 }
 
 async function claimedWindow(runId: number): Promise<{ start: string; end: string }> {

@@ -19,9 +19,9 @@ import {
   type OAuthDiscovery,
   OAuthError,
   pollDeviceToken,
-  type RegisteredClient,
   registerClient,
-  revokeToken,
+  type RegisteredClient,
+  revokeGrant,
   startDeviceAuthorization,
 } from "../internal/oauth.js";
 import { savedOrNewOAuthClient } from "../internal/oauth-clients.js";
@@ -532,43 +532,6 @@ async function sendEmailClaim(
       `Email login request failed (${res.status})${detail ? `: ${detail}` : ""}.`
     );
   }
-}
-
-async function revokeGrant(
-  existing: Credentials,
-  retained: Credentials | null
-): Promise<void> {
-  // A repeated grant may share tokens. Revoking a refresh token can also
-  // invalidate the access token associated with it.
-  if (
-    retained &&
-    (existing.accessToken === retained.accessToken ||
-      (existing.refreshToken &&
-        existing.refreshToken === retained.refreshToken))
-  )
-    return;
-  const oauth = existing.oauth;
-  if (!oauth?.revocationEndpoint || !oauth.clientId) return;
-
-  const client: RegisteredClient = {
-    clientId: oauth.clientId,
-    clientSecret: oauth.clientSecret,
-  };
-
-  if (existing.refreshToken) {
-    await revokeToken(
-      oauth.revocationEndpoint,
-      client,
-      existing.refreshToken,
-      "refresh_token"
-    );
-  }
-  await revokeToken(
-    oauth.revocationEndpoint,
-    client,
-    existing.accessToken,
-    "access_token"
-  );
 }
 
 function abortableDelay(

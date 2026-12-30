@@ -474,36 +474,17 @@ function integerOrNull(value: unknown): number | null {
   return null;
 }
 
-function parseMonth(value: unknown): number | null {
-  // Google MonthOfYear numeric values: 1=UNKNOWN, 2=JANUARY, ..., 13=DECEMBER.
-  // Return a calendar month (1-12), or null for UNKNOWN/unrecognized values.
-  const fromEnum = (value: number): number | null =>
-    value >= 2 && value <= 13 ? value - 1 : null;
-  if (typeof value === "number" && Number.isInteger(value)) {
-    return fromEnum(value);
-  }
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (/^\d+$/.test(trimmed)) {
-    return fromEnum(Number(trimmed));
-  }
-  return MONTH_NAMES[trimmed.toUpperCase()] ?? null;
-}
-
 function parseMetrics(metrics: Record<string, unknown>): KeywordMetricsFields {
-  const monthlyRaw =
-    metrics.monthlySearchVolumes ?? metrics.monthly_search_volumes;
+  const monthlyRaw = metrics.monthlySearchVolumes;
   const monthly_search_volumes: MonthlySearchVolume[] = [];
   if (Array.isArray(monthlyRaw)) {
     for (const entry of monthlyRaw) {
       const record = asRecord(entry);
       if (!record) continue;
       const year = integerOrNull(record.year);
-      const month = parseMonth(record.month);
+      const month = MONTH_NAMES[String(record.month)] ?? null;
       if (year === null || month === null) continue;
-      const searches = integerOrNull(
-        record.monthlySearches ?? record.monthly_searches
-      );
+      const searches = integerOrNull(record.monthlySearches);
       monthly_search_volumes.push({
         year,
         month,
@@ -512,27 +493,17 @@ function parseMetrics(metrics: Record<string, unknown>): KeywordMetricsFields {
     }
   }
   return {
-    avg_monthly_searches: integerOrNull(
-      metrics.avgMonthlySearches ?? metrics.avg_monthly_searches
-    ),
+    avg_monthly_searches: integerOrNull(metrics.avgMonthlySearches),
     monthly_search_volumes,
     competition: asString(metrics.competition),
-    competition_index: integerOrNull(
-      metrics.competitionIndex ?? metrics.competition_index
-    ),
-    low_top_of_page_bid_micros: integerOrNull(
-      metrics.lowTopOfPageBidMicros ?? metrics.low_top_of_page_bid_micros
-    ),
-    high_top_of_page_bid_micros: integerOrNull(
-      metrics.highTopOfPageBidMicros ?? metrics.high_top_of_page_bid_micros
-    ),
-    average_cpc_micros: integerOrNull(
-      metrics.averageCpcMicros ?? metrics.average_cpc_micros
-    ),
+    competition_index: integerOrNull(metrics.competitionIndex),
+    low_top_of_page_bid_micros: integerOrNull(metrics.lowTopOfPageBidMicros),
+    high_top_of_page_bid_micros: integerOrNull(metrics.highTopOfPageBidMicros),
+    average_cpc_micros: integerOrNull(metrics.averageCpcMicros),
   };
 }
 
-function parseKeywordRow(value: unknown, metricsKeys: string[]): KeywordRow {
+function parseKeywordRow(value: unknown, metricsKey: string): KeywordRow {
   const record = asRecord(value);
   if (!record) {
     throw new Error("Google Ads API returned an invalid keyword result.");
@@ -541,24 +512,16 @@ function parseKeywordRow(value: unknown, metricsKeys: string[]): KeywordRow {
   if (!keyword) {
     throw new Error("Google Ads API returned a keyword result without text.");
   }
-  const rawVariants = record.closeVariants ?? record.close_variants;
+  const rawVariants = record.closeVariants;
   const close_variants = Array.isArray(rawVariants)
     ? rawVariants
         .map((variant) => asString(variant))
         .filter((variant): variant is string => Boolean(variant))
     : [];
-  let metricsRecord: Record<string, unknown> = {};
-  for (const key of metricsKeys) {
-    const candidate = asRecord(record[key]);
-    if (candidate) {
-      metricsRecord = candidate;
-      break;
-    }
-  }
   return {
     keyword,
     close_variants,
-    ...parseMetrics(metricsRecord),
+    ...parseMetrics(asRecord(record[metricsKey]) ?? {}),
   };
 }
 
@@ -579,15 +542,12 @@ function parseKeywordIdeasResponse(payload: unknown): {
     );
   }
   const keywords = Array.isArray(record.results)
-    ? record.results.map((row) =>
-        parseKeywordRow(row, ["keywordIdeaMetrics", "keyword_idea_metrics"])
-      )
+    ? record.results.map((row) => parseKeywordRow(row, "keywordIdeaMetrics"))
     : [];
   return {
     keywords,
-    total_size: integerOrNull(record.totalSize ?? record.total_size),
-    next_page_token:
-      asString(record.nextPageToken ?? record.next_page_token) ?? null,
+    total_size: integerOrNull(record.totalSize),
+    next_page_token: asString(record.nextPageToken) ?? null,
   };
 }
 
@@ -604,9 +564,7 @@ function parseHistoricalMetricsResponse(payload: unknown): KeywordRow[] {
     );
   }
   return Array.isArray(record.results)
-    ? record.results.map((row) =>
-        parseKeywordRow(row, ["keywordMetrics", "keyword_metrics"])
-      )
+    ? record.results.map((row) => parseKeywordRow(row, "keywordMetrics"))
     : [];
 }
 
@@ -643,7 +601,7 @@ export default class GoogleAdsConnector extends ConnectorRuntime {
     name: "Google Ads Keyword Planner (read only)",
     description:
       "Read-only Google Ads Keyword Planner ideas and historical search-volume metrics via KeywordPlanIdeaService. No campaigns, plans or mutations. Google's docs recommend caching results locally; bids are in the Ads account currency.",
-    version: "1.0.0",
+    version: "1.0.1",
     faviconDomain: "ads.google.com",
     authSchema: {
       methods: [

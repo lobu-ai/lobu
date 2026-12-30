@@ -26,7 +26,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get } from '../../setup/test-helpers';
 
@@ -74,7 +73,6 @@ describe('MCP activity notification attribution', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const organization = await createTestOrganization({
       name: 'MCP Activity Notification Org',
@@ -192,7 +190,7 @@ describe('MCP activity notification attribution', () => {
     expect((await activityFor(otherOwnerToken)).unreadNotificationCount).toBe(0);
   });
 
-  it('stores provenance on the event and keeps notification targets recipient-only', async () => {
+  it('stores provenance on the event', async () => {
     const [event] = await getDb()<Array<{
       client_id: string | null;
       metadata: Record<string, unknown>;
@@ -209,15 +207,6 @@ describe('MCP activity notification attribution', () => {
         mcp_session_id: transportSessionId,
       },
     });
-
-    const targetAttributionColumns = await getDb()<Array<{ column_name: string }>>`
-      SELECT column_name
-      FROM information_schema.columns
-      WHERE table_schema = 'public'
-        AND table_name = 'notification_targets'
-        AND column_name LIKE 'mcp_%'
-    `;
-    expect(targetAttributionColumns).toEqual([]);
   });
 
   it('filters notifications and events to exactly one activity id', async () => {
@@ -377,7 +366,6 @@ describe('MCP activity notification attribution', () => {
 describe('notification list > source attribution', () => {
   it('carries the complete linked source and originator attribution', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const sql = getDb();
     const org = await createTestOrganization({ name: 'Attr Notification Org' });

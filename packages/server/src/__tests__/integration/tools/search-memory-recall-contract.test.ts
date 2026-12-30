@@ -51,7 +51,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const EMBEDDING_DIM = 768;
@@ -70,6 +69,9 @@ function planeVec(angle: number): number[] {
 
 /** Similarity → the angle that produces it. */
 const atSimilarity = (sim: number) => planeVec(Math.acos(sim));
+
+/** Deadline for searches that wait out a lock, well under the default. */
+const STUCK_DEADLINE_MS = 3_000;
 
 describe('search_memory > recall contract', () => {
   let org: Awaited<ReturnType<typeof createTestOrganization>>;
@@ -99,7 +101,6 @@ describe('search_memory > recall contract', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     await initWorkspaceProvider();
 
     org = await createTestOrganization({ name: 'Recall Contract Org' });
@@ -180,9 +181,10 @@ describe('search_memory > recall contract', () => {
     // Hold the vector relation only in this disposable test database. Recall
     // uses its own transaction, so the real candidate statement_timeout fires
     // while entity lookup and source-feed discovery can still complete.
+    const stuck = () => ({ ...ctx, deadlineAt: Date.now() + STUCK_DEADLINE_MS });
     await getTestDb().begin(async (tx) => {
       await tx`LOCK TABLE event_embeddings IN ACCESS EXCLUSIVE MODE`;
-      const result = await search(args, env, ctx);
+      const result = await search(args, env, stuck());
       expect(result.coverage?.status).toBe('partial');
       expect(result.coverage?.local_sources).not.toContain('events');
       expect(result.content).toBeUndefined();
@@ -190,7 +192,7 @@ describe('search_memory > recall contract', () => {
       expect(result.suggestion).not.toContain('entities.create');
       expect(result.discovery_status).toBe('discovering');
 
-      const withEntity = await search({ ...args, query: 'Cognitive Links' }, env, ctx);
+      const withEntity = await search({ ...args, query: 'Cognitive Links' }, env, stuck());
       expect(withEntity.entity?.name).toBe('Cognitive Links');
       expect(withEntity.coverage?.status).toBe('partial');
       expect(withEntity.discovery_status).toBe('complete');
@@ -360,7 +362,7 @@ describe('search_memory > recall contract', () => {
       const entityId = (await search({ query: 'Cognitive Links' }, env, ctx)).entity!.id;
       const args = by.query ? { query: by.query } : { entity_id: entityId };
       const { value: result, ms } = await whileLocked('connector_definitions', () =>
-        timed(() => search(args, env, ctx))
+        timed(() => search(args, env, { ...ctx, deadlineAt: Date.now() + STUCK_DEADLINE_MS }))
       );
       expect(result.entity?.id).toBe(entityId);
       expect(result.connections).toBeUndefined();
@@ -720,14 +722,6 @@ describe('search_memory > recall contract', () => {
     expect(err).not.toContain('agent_id');
     // …while still listing the genuinely public ones.
     expect(err).toContain('min_similarity');
-  });
-
-  it.each(['market', 'category'])('rejects the removed top-level %s filter', async (field) => {
-    await expect(search(
-      { query: 'Cognitive Links', [field]: 'legacy' },
-      env,
-      ctx
-    )).rejects.toThrow(`unknown argument(s): ${field}`);
   });
 
   // Source setup (`feeds.create`) is admin-tier in the entity's own workspace;

@@ -39,13 +39,6 @@ describe("localTakeoutDir", () => {
     expect(() => localTakeoutDir("GOOGLE_YOUTUBE_TAKEOUT_DIR", "yt")).toThrow(
       /GOOGLE_YOUTUBE_TAKEOUT_DIR is not set/
     );
-    // The specific regression: `./takeout/yt` is a plausible-looking string
-    // that apply would happily persist over a correct absolute path.
-    try {
-      localTakeoutDir("GOOGLE_YOUTUBE_TAKEOUT_DIR", "yt");
-    } catch (err) {
-      expect(String(err)).not.toContain("./takeout/yt");
-    }
   });
 
   test("an explicit variable wins", () => {

@@ -11,7 +11,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('#2214 classification_filters', () => {
@@ -21,7 +20,6 @@ describe('#2214 classification_filters', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const org = await createTestOrganization({ name: 'Classification Filter Org' });
     const otherOrg = await createTestOrganization({ name: 'Classification Filter Other Org' });

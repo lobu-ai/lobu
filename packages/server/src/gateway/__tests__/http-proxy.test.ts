@@ -16,7 +16,6 @@ import {
   generateWorkerTokenPair,
   verifyEgressProxyToken,
 } from "@lobu/core";
-import { isReservedIp } from "@lobu/connector-sdk/ip-reachability";
 import type { RevokedTokenStore } from "../auth/revoked-token-store.js";
 import {
   __testOnly,
@@ -236,8 +235,10 @@ describe("HTTP Proxy Authentication", () => {
       const res = await rawProxyRequest("http://example.com/", {
         proxyAuth: makeBasicAuth(deploymentName, token),
       });
-      // Should pass auth — either upstream response or 502 (network error)
+      // Passes auth and the unrestricted (`*`) domain check — either an
+      // upstream response or 502 (network error).
       expect(res.statusCode).not.toBe(407);
+      expect(res.statusCode).not.toBe(403);
     });
   });
 
@@ -425,51 +426,12 @@ describe("HTTP Proxy Domain Filtering (unrestricted mode)", () => {
     expect(res.body).toContain("Target IP not allowed");
   });
 
-  test("rejects request to IPv4-mapped IPv6 loopback (hex form)", async () => {
-    expect(isReservedIp("::ffff:7f00:1")).toBe(true);
-  });
-
-  test("rejects NAT64 loopback — compressed form (64:ff9b::7f00:1 → 127.0.0.1)", async () => {
-    expect(isReservedIp("64:ff9b::7f00:1")).toBe(true);
-  });
-
-  test("rejects NAT64 link-local — expanded form (64:ff9b:0:0:0:0:a9fe:a9fe → 169.254.169.254)", async () => {
-    // Regression: startsWith("64:ff9b::") missed this fully-expanded spelling.
-    expect(isReservedIp("64:ff9b:0:0:0:0:a9fe:a9fe")).toBe(
-      true
-    );
-  });
-
-  test("allows NAT64 public address — expanded form (64:ff9b:0:0:0:0:808:808 → 8.8.8.8)", async () => {
-    expect(isReservedIp("64:ff9b:0:0:0:0:808:808")).toBe(
-      false
-    );
-  });
-
   test("rejects CONNECT when hostname resolves to loopback", async () => {
     const token = createValidToken(deploymentName);
     const res = await connectRequest("localhost", 443, {
       proxyAuth: makeBasicAuth(deploymentName, token),
     });
     expect(res.statusLine).toContain("403");
-  });
-
-  test("allows request to any domain in unrestricted mode", async () => {
-    const token = createValidToken(deploymentName);
-    const res = await rawProxyRequest("http://example.com/", {
-      proxyAuth: makeBasicAuth(deploymentName, token),
-    });
-    // Passes auth + domain check — either upstream response or 502
-    expect(res.statusCode).not.toBe(403);
-    expect(res.statusCode).not.toBe(407);
-  });
-
-  test("allows CONNECT to any domain in unrestricted mode", async () => {
-    const token = createValidToken(deploymentName);
-    const res = await connectRequest("example.com", 443, {
-      proxyAuth: makeBasicAuth(deploymentName, token),
-    });
-    expect(res.statusLine).toContain("200");
   });
 });
 

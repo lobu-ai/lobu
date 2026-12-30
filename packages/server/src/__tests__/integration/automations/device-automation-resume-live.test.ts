@@ -25,7 +25,6 @@ import {
 } from "@lobu/connector-worker/daemon";
 import type { PollResponse } from "@lobu/core/contracts/worker/protocol";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { generateSecureToken, hashToken } from "../../../auth/oauth/utils";
 import type { DbClient } from "../../../db/client";
 import type { Env } from "../../../index";
 import { app } from "../../../index";
@@ -33,7 +32,7 @@ import { createAutomationRun } from "../../../runs/queue-service";
 import { computePendingWindow } from "../../../utils/window-utils";
 import { getFreePort } from "../../setup/free-port";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
-import { createTestAgent, createTestEntity } from "../../setup/test-fixtures";
+import { createTestAgent, createTestEntity, createWorkerBoundPat } from "../../setup/test-fixtures";
 import { TestWorkspace } from "../../setup/test-mcp-client";
 
 const testEnv = {
@@ -149,17 +148,7 @@ async function liveDeviceRun(workerId: string) {
     WHERE id = ${queued.runId}
   `;
 
-	const token = `owl_pat_${generateSecureToken(24)}`;
-	await sql`
-    INSERT INTO personal_access_tokens (
-      token_hash, token_prefix, user_id, organization_id, name, scope, worker_id,
-      created_at, updated_at
-    ) VALUES (
-      ${hashToken(token)}, ${token.substring(0, 12)}, ${workspace.users.owner.id},
-      ${workspace.org.id}, ${`Live worker PAT (${workerId})`}, 'device_worker:run',
-      ${workerId}, NOW(), NOW()
-    )
-  `;
+	const { token } = await createWorkerBoundPat(workspace.users.owner.id, workspace.org.id, workerId);
 
 	return { sql, workspace, automationId, runId: queued.runId, token };
 }

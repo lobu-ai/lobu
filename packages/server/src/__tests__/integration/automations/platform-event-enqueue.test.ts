@@ -89,6 +89,19 @@ async function secondAutomation(
   return Number(created.automation_id);
 }
 
+/** What the newest `connection.deleted` audit row says about who wrote it. */
+async function auditStamp(organizationId: string) {
+  const [row] = await getTestDb()<{ automation_id: string | null; acting_run_id: string | null }>`
+    SELECT automation_id, metadata->>'acting_run_id' AS acting_run_id
+    FROM public.events
+    WHERE organization_id = ${organizationId}
+      AND metadata->>'_lobu_event_type' = 'connection.deleted'
+    ORDER BY id DESC
+    LIMIT 1
+  `;
+  return row && { automationId: row.automation_id && Number(row.automation_id), runId: row.acting_run_id };
+}
+
 /** Activation tasks queued for an org, newest last. */
 async function queuedActivations(
   organizationId: string
@@ -148,6 +161,8 @@ describe('platform event activation enqueue', () => {
     expect(activation.rootEventIds).toEqual([activation.eventId]);
     expect(activation.causalAutomationIds).toEqual([]);
     expect(activation.depth).toBe(1);
+    // No acting scope (a person, a cron tick, a connector sync): no producer.
+    expect(await auditStamp(organizationId)).toEqual({ automationId: null, runId: null });
   });
 
   it('queues nothing when no Automation subscribes to the type', async () => {
@@ -187,7 +202,6 @@ describe('platform event activation enqueue', () => {
         entityId: 99,
         summary: 'Connection deleted by automation',
       });
-      await new Promise((resolve) => setTimeout(resolve, 300));
     });
 
     const queued = await waitForActivations(organizationId, 1);
@@ -195,66 +209,8 @@ describe('platform event activation enqueue', () => {
     // Ancestry names the producer, so the matcher skips it and the Automation
     // cannot be woken by the audit exhaust of its own write.
     expect(queued[0]!.causalAutomationIds).toEqual([automationId]);
-  });
-
-  it('stamps the producing Automation on the audit row itself', async () => {
-    const { organizationId, automationId } = await subscriber('Stamp Org', [
-      'connection.deleted',
-    ]);
-
-    await runWithActingAutomation({ automationId }, async () => {
-      recordLifecycleEvent({
-        organizationId,
-        entityType: 'connection',
-        op: 'deleted',
-        entityId: 123,
-        summary: 'Connection deleted by automation',
-      });
-      await new Promise((resolve) => setTimeout(resolve, 300));
-    });
-
-    const sql = getTestDb();
-    const rows = await sql<{ automation_id: number | null; acting_run_id: string | null }>`
-      SELECT automation_id, metadata->>'acting_run_id' AS acting_run_id
-      FROM public.events
-      WHERE organization_id = ${organizationId}
-        AND metadata->>'_lobu_event_type' = 'connection.deleted'
-      ORDER BY id DESC
-      LIMIT 1
-    `;
-    expect(rows).toHaveLength(1);
-    expect(Number(rows[0]!.automation_id)).toBe(automationId);
-    // A scope without a run claims none.
-    expect(rows[0]!.acting_run_id).toBeNull();
-  });
-
-  it('leaves an unattributed write as a genuine root', async () => {
-    const { organizationId } = await subscriber('Root Org', [
-      'connection.deleted',
-    ]);
-
-    // No acting scope: a person in the UI, a cron tick, a connector sync.
-    recordLifecycleEvent({
-      organizationId,
-      entityType: 'connection',
-      op: 'deleted',
-      entityId: 5,
-      summary: 'Connection deleted by a person',
-    });
-
-    const queued = await waitForActivations(organizationId, 1);
-    expect(queued[0]!.causalAutomationIds).toEqual([]);
-
-    const sql = getTestDb();
-    const rows = await sql<{ automation_id: number | null }>`
-      SELECT automation_id
-      FROM public.events
-      WHERE organization_id = ${organizationId}
-        AND metadata->>'_lobu_event_type' = 'connection.deleted'
-      ORDER BY id DESC
-      LIMIT 1
-    `;
-    expect(rows[0]!.automation_id).toBeNull();
+    // The row names it too, and a scope without a run claims none.
+    expect(await auditStamp(organizationId)).toEqual({ automationId, runId: null });
   });
 });
 
@@ -332,7 +288,6 @@ describe('audit rows inherit the producing run causal chain', () => {
         entityId: 77,
         summary: 'Connection deleted inside a woken run',
       });
-      await new Promise((resolve) => setTimeout(resolve, 300));
     });
 
     const queued = await waitForActivations(organizationId, 1);
@@ -352,14 +307,7 @@ describe('audit rows inherit the producing run causal chain', () => {
 
     // The row names the run that wrote it, so a run's changes can be read
     // back together.
-    const sql = getTestDb();
-    const rows = await sql<{ acting_run_id: string | null }>`
-      SELECT metadata->>'acting_run_id' AS acting_run_id
-      FROM public.events
-      WHERE organization_id = ${organizationId}
-        AND metadata->>'_lobu_event_type' = 'connection.deleted'
-    `;
-    expect(rows.map((row) => row.acting_run_id)).toEqual([String(runId)]);
+    expect(await auditStamp(organizationId)).toEqual({ automationId, runId: String(runId) });
   });
 
   it('commits a transactional mutation while terminating an over-broad causal chain', async () => {
@@ -433,59 +381,6 @@ describe('audit rows inherit the producing run causal chain', () => {
     expect(await queuedActivations(organizationId)).toEqual([]);
   });
 
-  it('resolves the run through the declared window when the lane has no run id', async () => {
-    const { organizationId, automationId, api, agentId } = await subscriber(
-      'Window Org',
-      ['connection.deleted']
-    );
-    const upstreamAutomationId = await secondAutomation(api, agentId, 'upstream');
-    const rootEventId = 5353;
-    const sql = getTestDb();
-    const [sourceRun] = await sql<{ id: number }[]>`
-      INSERT INTO public.runs (
-        organization_id, run_type, action_key, status, automation_id,
-        approved_input
-      ) VALUES (
-        ${organizationId}, 'automation', 'run_automation', 'running',
-        ${automationId},
-        ${sql.json({
-          trigger_signals: [
-            {
-              kind: 'event',
-              source: 'workspace',
-              event_id: rootEventId,
-              event_type: 'connection.deleted',
-              delivery_id: `workspace-event:${rootEventId}`,
-              occurred_at: new Date().toISOString(),
-              root_event_ids: [rootEventId],
-              causal_automation_ids: [upstreamAutomationId],
-              depth: 3,
-            },
-          ],
-        })}
-      ) RETURNING id
-    `;
-
-    // The declared Automation source carries the producing run.
-    await runWithActingAutomation(
-      { automationId, runId: sourceRun.id },
-      async () => {
-        recordLifecycleEvent({
-          organizationId,
-          entityType: 'connection',
-          op: 'deleted',
-          entityId: 88,
-          summary: 'Connection deleted by an agent-lane run',
-        });
-        await new Promise((resolve) => setTimeout(resolve, 300));
-      }
-    );
-
-    const queued = await waitForActivations(organizationId, 1);
-    expect(queued[0]!.depth).toBe(4);
-    expect(queued[0]!.rootEventIds).toEqual([rootEventId]);
-  });
-
   it('does not inherit when an explicit producer disagrees with the ambient scope', async () => {
     const { organizationId, automationId, api, agentId } = await subscriber(
       'Mismatch Org',
@@ -556,7 +451,6 @@ describe('audit rows inherit the producing run causal chain', () => {
           entityId: 66,
           summary: 'Connection deleted by a scheduled run',
         });
-        await new Promise((resolve) => setTimeout(resolve, 300));
       }
     );
 
@@ -606,7 +500,6 @@ describe('audit rows inherit the producing run causal chain', () => {
           entityId: 99,
           summary: 'Connection deleted by a connector-triggered run',
         });
-        await new Promise((resolve) => setTimeout(resolve, 300));
       }
     );
 
@@ -617,51 +510,32 @@ describe('audit rows inherit the producing run causal chain', () => {
     expect(queued[0]!.causalAutomationIds).toEqual([automationId]);
   });
 
-  it('does not inherit through a window belonging to another Automation', async () => {
+  it('does not inherit from a run that belongs to another Automation', async () => {
     const { organizationId, automationId, api, agentId } = await subscriber(
-      'Foreign Window Org',
+      'Foreign Run Org',
       ['connection.deleted']
     );
     const upstreamAutomationId = await secondAutomation(api, agentId, 'upstream');
-    const sql = getTestDb();
     // The declared run belongs to the other Automation. Caller input must not
     // be allowed to plant that Automation into this row's causal path.
-    const [sourceRun] = await sql<{ id: number }[]>`
-      INSERT INTO public.runs (
-        organization_id, run_type, action_key, status, automation_id,
-        approved_input
-      ) VALUES (
-        ${organizationId}, 'automation', 'run_automation', 'running',
-        ${upstreamAutomationId},
-        ${sql.json({
-          trigger_signals: [
-            {
-              kind: 'event',
-              source: 'workspace',
-              event_id: 7575,
-              event_type: 'connection.deleted',
-              delivery_id: 'workspace-event:7575',
-              occurred_at: new Date().toISOString(),
-              root_event_ids: [7575],
-              causal_automation_ids: [upstreamAutomationId],
-              depth: 5,
-            },
-          ],
-        })}
-      ) RETURNING id
-    `;
+    const { runId } = await runWokenByWorkspaceEvent({
+      organizationId,
+      automationId: upstreamAutomationId,
+      upstreamAutomationId,
+      rootEventId: 7575,
+      depth: 5,
+    });
 
     await runWithActingAutomation(
-      { automationId, runId: sourceRun.id },
+      { automationId, runId },
       async () => {
         recordLifecycleEvent({
           organizationId,
           entityType: 'connection',
           op: 'deleted',
           entityId: 111,
-          summary: 'Connection deleted with a foreign declared window',
+          summary: 'Connection deleted under a foreign run',
         });
-        await new Promise((resolve) => setTimeout(resolve, 300));
       }
     );
 

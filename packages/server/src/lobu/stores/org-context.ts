@@ -19,6 +19,14 @@ export function tryGetOrgId(): string | null {
 }
 
 /**
+ * Run `fn` inside `organizationId` when the caller knows it; otherwise keep
+ * whatever context is already ambient.
+ */
+export function runInKnownOrg<T>(organizationId: string | null | undefined, fn: () => T): T {
+  return organizationId ? orgContext.run({ organizationId }, fn) : fn();
+}
+
+/**
  * Resolve the org id from an explicit argument, falling back to the ambient
  * request context. Returns null when neither is available.
  *

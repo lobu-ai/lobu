@@ -1,4 +1,4 @@
-import { createBuiltinSecretRef, createLogger } from "@lobu/core";
+import { createLogger } from "@lobu/core";
 import type { WritableSecretStore } from "../secrets/index.js";
 
 const logger = createLogger("system-env-store");
@@ -12,38 +12,6 @@ export class SystemEnvStore {
   private cache: Map<string, string> = new Map();
 
   constructor(private readonly secretStore: WritableSecretStore) {}
-
-  async get(key: string): Promise<string | null> {
-    try {
-      return await this.secretStore.get(
-        createBuiltinSecretRef(`${KEY_PREFIX}${key}`)
-      );
-    } catch (error) {
-      logger.error("Failed to get env var", { key, error });
-      return null;
-    }
-  }
-
-  async set(key: string, value: string): Promise<void> {
-    try {
-      await this.secretStore.put(`${KEY_PREFIX}${key}`, value);
-      this.cache.set(key, value);
-      logger.info(`Set system env var: ${key}`);
-    } catch (error) {
-      logger.error("Failed to set env var", { key, error });
-      throw error;
-    }
-  }
-
-  async delete(key: string): Promise<void> {
-    try {
-      await this.secretStore.delete(`${KEY_PREFIX}${key}`);
-      this.cache.delete(key);
-      logger.info(`Deleted system env var: ${key}`);
-    } catch (error) {
-      logger.error("Failed to delete env var", { key, error });
-    }
-  }
 
   async listAll(): Promise<Record<string, string>> {
     const result: Record<string, string> = {};

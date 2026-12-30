@@ -9,7 +9,6 @@ import type { AuthProfilesManager } from "../settings/auth-profiles-manager.js";
 const BEDROCK_ROUTE_PREFIX = "/api/bedrock/openai";
 const BEDROCK_BASE_URL_ENV = "AMAZON_BEDROCK_BASE_URL";
 const BEDROCK_CREDENTIAL_ENV = "AMAZON_BEDROCK_API_KEY";
-const WORKER_TOKEN_ENV = "WORKER_TOKEN";
 
 function hasAwsCredentialHint(): boolean {
   // Explicit opt-in always wins
@@ -60,25 +59,8 @@ export class BedrockProviderModule extends BaseProviderModule {
   override injectSystemKeyFallback(
     envVars: Record<string, string>
   ): Record<string, string> {
-    // The Bedrock service authenticates callers with a worker JWT, so the
-    // SDK-facing "API key" is populated with the worker's own token. That
-    // way the OpenAI SDK's `Authorization: Bearer <key>` header carries a
-    // verifiable worker credential to /api/bedrock/*.
-    const workerToken = envVars[WORKER_TOKEN_ENV];
-    if (workerToken) {
-      envVars[BEDROCK_CREDENTIAL_ENV] = workerToken;
-    }
-    return envVars;
-  }
-
-  override async buildEnvVars(
-    _agentId: string,
-    envVars: Record<string, string>
-  ): Promise<Record<string, string>> {
-    const workerToken = envVars[WORKER_TOKEN_ENV];
-    if (workerToken) {
-      envVars[BEDROCK_CREDENTIAL_ENV] = workerToken;
-    }
+    // Bedrock has no key to fall back to: the gateway signs with its own AWS
+    // credentials, and a caller presents its worker token instead.
     return envVars;
   }
 
@@ -101,12 +83,8 @@ export class BedrockProviderModule extends BaseProviderModule {
     _agentId: string,
     context?: import("../../embedded.js").ProviderCredentialContext
   ): string {
-    // The /api/bedrock/* route authenticates callers with a worker JWT.
-    // Workers forward their WORKER_TOKEN as the Bearer credential via the
-    // OpenAI SDK's `Authorization` header, so the "placeholder" handed to
-    // the runtime is the worker's own token. Orchestrated deploys inject
-    // the same value through `buildEnvVars` / `injectSystemKeyFallback`;
-    // isolate turns receive it through the turn envelope.
+    // The /api/bedrock/* route authenticates callers with a worker JWT, so the
+    // "placeholder" a turn receives in its envelope is the turn's own token.
     return context?.workerToken ?? "";
   }
 

@@ -64,9 +64,19 @@ describe("createWorkspace tools", () => {
   test("blocks package installation before running any command segment", async () => {
     const t = toolMap(createWorkspace(["bash"]).tools);
     expect(await run(t.bash, { command: "echo ok" })).toBe("ok\n");
-    for (const command of ["pip install requests", "echo hi && pip install requests", "apt update", "brew install jq", "nix profile install nixpkgs#jq"]) {
+    for (const command of ["pip install requests", "echo hi && pip install requests", "apt update", "brew install jq", "nix profile install nixpkgs#jq",
+      // A substitution inside double quotes runs its whole body, not only its first command.
+      'out="$(cd app && npm install left-pad 2>&1)"; echo done',
+      'out="$( (cd app; ls); echo "$(true)"; npm install left-pad)"',
+      'out="`cd app; npm install left-pad`"',
+      'out="`echo \\`npm install left-pad\\``"',
+      'out="`echo \\$(npm install left-pad)`"',
+    ]) {
       await expect(run(t.bash, { command })).rejects.toThrow("DIRECT PACKAGE INSTALL BLOCKED");
     }
+    // The same words as quoted data install nothing.
+    expect(await run(t.bash, { command: 'echo "a \\" b; npm install x"' })).toBe('a " b; npm install x\n');
+    expect(await run(t.bash, { command: 'echo "$(echo ok) ; npm install x"' })).toBe("ok ; npm install x\n");
   });
 
   test("describes a remote bash separately from the in-memory file workspace", async () => {

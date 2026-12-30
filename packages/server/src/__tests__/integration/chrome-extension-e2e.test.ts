@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BROWSER_VERIFY_ACTION, BROWSER_VERIFY_OPERATION } from "@lobu/connector-sdk";
 import { chromium, type BrowserContext, type Page } from "playwright-vanilla";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { generateSecureToken, hashToken } from "../../auth/oauth/utils";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import { ArtifactStore, eventArtifactBinding } from "../../gateway/files/artifact-store";
@@ -48,7 +48,7 @@ declare const chrome: {
 };
 
 beforeEach(cleanupTestDatabase);
-afterEach(cleanupTestDatabase);
+afterAll(cleanupTestDatabase);
 
 type TestOrg = Awaited<ReturnType<typeof seedOwnerContext>>["org"];
 type TestUser = Awaited<ReturnType<typeof seedOwnerContext>>["user"];

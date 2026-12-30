@@ -154,6 +154,7 @@ describe('external MCP claim then completion', () => {
     // ChatGPT opens a new MCP session per tool call, so the session that claims
     // a window is never the session that completes it. An owner encoding that
     // included `mcp_session_id` made the pairing structurally impossible.
+    // The window is empty, and its completion must still advance the arrival mark.
     const claimSession: ToolContext = { ...ownerCtx, mcpSessionId: 'session-claim' };
     const completeSession: ToolContext = { ...ownerCtx, mcpSessionId: 'session-complete' };
 
@@ -176,26 +177,6 @@ describe('external MCP claim then completion', () => {
     )) as { run_id: number; completed_now: boolean };
 
     expect(completed).toMatchObject({ run_id: claimed.run_id, completed_now: true });
-
-    const [after] = await sql<{ next_window_start: string | Date }>`
-      SELECT next_window_start FROM automations WHERE id = ${automationId}
-    `;
-    expect(new Date(after.next_window_start).toISOString()).toBe(claimed.context.window_end);
-  });
-
-  it('completes an empty window so the arrival mark still advances', async () => {
-    const claimed = (await api.automations.claimNextWindow({
-      automation_id: String(automationId),
-    })) as AutomationClaimNextWindowResult;
-
-    const completed = (await api.automations.completeWindow({
-      automation_id: String(automationId),
-      run_id: claimed.run_id,
-      window_token: claimed.context.window_token,
-      extracted_data: { signals: [] },
-    })) as { completed_now: boolean };
-
-    expect(completed.completed_now).toBe(true);
 
     const [after] = await sql<{ next_window_start: string | Date }>`
       SELECT next_window_start FROM automations WHERE id = ${automationId}

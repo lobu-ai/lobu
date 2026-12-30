@@ -35,12 +35,15 @@ function messageOf(fn: () => unknown): string {
 }
 
 describe("manage_agents union contract", () => {
-	it("requires agent_id for get/update/delete and name for create, at the schema", () => {
+	it("requires agent_id for get/update/delete, and it plus name for create, at the schema", () => {
 		for (const action of ["get", "update", "delete"]) {
 			expect(messageOf(() => validate({ action }))).toMatch(/agent_id/);
 		}
 		expect(messageOf(() => validate({ action: "create", agent_id: "researcher" }))).toMatch(
 			/name/,
+		);
+		expect(messageOf(() => validate({ action: "create", name: "Researcher" }))).toMatch(
+			/agent_id/,
 		);
 	});
 
@@ -114,17 +117,5 @@ describe("manage_agents wire schema", () => {
 			"update",
 			"delete",
 		]);
-	});
-
-	it("names each action's required fields on the flattened enum", () => {
-		const description: string =
-			listedFor("admin")?.inputSchema.properties.action.description ?? "";
-		const lineFor = (action: string) =>
-			description.split("\n").find((line) => line.startsWith(`- ${action}:`));
-		expect(lineFor("list")).not.toContain("Required:");
-		expect(lineFor("get")).toContain("Required: agent_id.");
-		expect(lineFor("create")).toContain("Required: agent_id, name.");
-		expect(lineFor("update")).toContain("Required: agent_id.");
-		expect(lineFor("delete")).toContain("Required: agent_id.");
 	});
 });

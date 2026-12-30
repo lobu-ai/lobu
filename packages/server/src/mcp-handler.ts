@@ -42,7 +42,7 @@ import {
   isPublicReadable,
   resolveMaxAccessLevel,
 } from './auth/tool-access';
-import { createDbClientFromEnv } from './db/client';
+import { getDb } from './db/client';
 import { type AbortableStream, bindRequestAbortToStream, onEventStreamsEnd } from './events/sse-abort-bridge';
 import { formatToolResult } from './formatting/markdown-formatter';
 import type { Env } from './index';
@@ -783,7 +783,7 @@ function createServerForContext(
       const rawJson = mcpRequestContext.getStore()?.rawJson ?? false;
       const text = rawJson
         ? JSON.stringify(publicResult)
-        : formatToolResult(name, publicResult, { includeRawJson: false });
+        : formatToolResult(name, publicResult);
       // A direct client learns here, about once a minute, what is waiting for
       // it: as `structuredContent.attention` for clients that read structured
       // results, and as a text line for those that read content. The line
@@ -1141,12 +1141,11 @@ async function deletePersistedSession(sessionId: string | null | undefined): Pro
 }
 
 async function resolveMembershipRole(
-  env: Env,
   organizationId: string | null,
   userId: string | null
 ): Promise<string | null> {
   if (!organizationId || !userId) return null;
-  const sql = createDbClientFromEnv(env);
+  const sql = getDb();
   const rows = await sql`
     SELECT m.role
     FROM "member" m
@@ -1260,34 +1259,35 @@ function restrictBoundIdentityWorkspaceAccess(authCtx: AuthContext): void {
  * Anonymous public-workspace browse (no userId) keeps a null role by design —
  * `resolveMembershipRole` returns null for a null user, so this is a no-op there.
  */
-async function hydrateScopedMemberRole(env: Env, authCtx: AuthContext): Promise<void> {
+async function hydrateScopedMemberRole(authCtx: AuthContext): Promise<void> {
   if (!authCtx.scopedToOrg || !authCtx.isAuthenticated) return;
   if (!authCtx.organizationId || !authCtx.userId) return;
-  authCtx.memberRole = await resolveMembershipRole(env, authCtx.organizationId, authCtx.userId);
+  authCtx.memberRole = await resolveMembershipRole(authCtx.organizationId, authCtx.userId);
 }
 
-const RECOVERY_OAUTH_BEARER_REQUIRED = Symbol('recovery-oauth-bearer-required');
+const RECOVERY_BEARER_REQUIRED = Symbol('recovery-bearer-required');
 
 async function recoverSessionAuthContext(
   c: Context<{ Bindings: Env }>,
   sessionId: string
-): Promise<SessionAuthContext | typeof RECOVERY_OAUTH_BEARER_REQUIRED | null> {
+): Promise<SessionAuthContext | typeof RECOVERY_BEARER_REQUIRED | null> {
   const persisted = await mcpSessionStore.getSession(sessionId);
   if (!persisted) return null;
 
   const authCtx = await resolveSessionAuth(c);
 
   // OAuth sessions are identifiable by their persisted client FK. A missing
-  // (or non-OAuth) bearer is an authentication failure, not evidence that the
-  // server-issued session id is invalid. Preserve the row so an unauthenticated
-  // request cannot terminate a victim's cross-replica session and a bearer
-  // retry can recover it normally.
-  if (persisted.isAuthenticated && persisted.clientId && authCtx.tokenType !== 'oauth') {
-    return RECOVERY_OAUTH_BEARER_REQUIRED;
+  // (or, for them, non-OAuth) bearer is an authentication failure, not evidence
+  // that the server-issued session id is invalid, so a retry with the bearer
+  // recovers the session normally.
+  if (
+    persisted.isAuthenticated &&
+    (!authCtx.isAuthenticated || (persisted.clientId && authCtx.tokenType !== 'oauth'))
+  ) {
+    return RECOVERY_BEARER_REQUIRED;
   }
 
   if (persisted.isAuthenticated) {
-    if (!authCtx.isAuthenticated) return null;
     if (persisted.userId && persisted.userId !== authCtx.userId) return null;
     if (persisted.clientId && persisted.clientId !== authCtx.clientId) return null;
   }
@@ -1314,11 +1314,10 @@ async function recoverSessionAuthContext(
     }
     // Scoped sessions must resolve the caller's membership role too — otherwise
     // role-gated actions deny a legitimate owner/admin over `/mcp/{slug}`.
-    await hydrateScopedMemberRole(c.env, authCtx);
+    await hydrateScopedMemberRole(authCtx);
   } else {
     if (authCtx.organizationId !== persisted.organizationId) return null;
     authCtx.memberRole = await resolveMembershipRole(
-      c.env,
       persisted.organizationId,
       authCtx.userId
     );
@@ -1358,8 +1357,8 @@ export async function resolveRestToolAuthContext(c: Context<{ Bindings: Env }>):
   // Always use persisted recovery, even on the pod owning the MCP transport:
   // current request auth and the shared row are authoritative for every call.
   const authCtx = await recoverSessionAuthContext(c, sessionId);
-  if (authCtx === RECOVERY_OAUTH_BEARER_REQUIRED) {
-    throw new ToolUserError('A valid OAuth bearer token is required to use this MCP session.', 401);
+  if (authCtx === RECOVERY_BEARER_REQUIRED) {
+    throw new ToolUserError('This MCP session requires a valid bearer token of the type it was initialized with.', 401);
   }
   // Update-only: a revoke committed during validation must deny execution,
   // never recreate the session. A mismatch must not revoke the owner's row.
@@ -1371,7 +1370,6 @@ export async function resolveRestToolAuthContext(c: Context<{ Bindings: Env }>):
 }
 
 async function recordMcpClientActivity(
-  env: Env,
   authCtx: AuthContext,
   req: Request,
   initialize?: {
@@ -1381,7 +1379,7 @@ async function recordMcpClientActivity(
 ): Promise<void> {
   if (!authCtx.clientId || authCtx.tokenType !== 'oauth') return;
 
-  const sql = createDbClientFromEnv(env);
+  const sql = getDb();
   const clientsStore = new OAuthClientsStore(sql);
 
   await clientsStore.touchClientActivity({
@@ -2010,11 +2008,10 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
         // `freshCtx` (scoped) carries a null memberRole — extractAuthContext
         // never looks up membership — so resolve it before it reaches the
         // role-gated tools, mirroring the unscoped branch below.
-        await hydrateScopedMemberRole(c.env, freshCtx);
+        await hydrateScopedMemberRole(freshCtx);
         requestAuthCtx.memberRole = freshCtx.memberRole;
       } else if (requestAuthCtx.organizationId && freshCtx.userId) {
         requestAuthCtx.memberRole = await resolveMembershipRole(
-          c.env,
           requestAuthCtx.organizationId,
           freshCtx.userId
         );
@@ -2029,7 +2026,7 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
       }
     }
 
-    await recordMcpClientActivity(c.env, requestAuthCtx, req);
+    await recordMcpClientActivity(requestAuthCtx, req);
 
     // An older request must not undo an identity upgrade published while it
     // awaited its membership and activity writes. Persist the current session binding, while tools
@@ -2084,52 +2081,55 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
 
   // Stale session ID with non-initialize request → require a fresh initialize.
   if (sessionId && !sessions.has(sessionId) && req.method === 'POST') {
+    let isInitialize = true;
     try {
       const body = await req.clone().json();
       const messages = Array.isArray(body) ? body : [body];
-      const isInitialize = messages.some((m: any) => m.method === 'initialize');
-      if (!isInitialize) {
-        // Recover ONLY from a persisted, server-issued session row — e.g. a
-        // cross-replica hop or pod restart within the TTL, where `getSession`
-        // proves the id was genuinely issued and is still valid. We deliberately
-        // do NOT re-mint a session from request auth alone for an id with no
-        // persisted record: that would accept (and persist a row under) any
-        // caller-supplied session id. Per the MCP Streamable HTTP spec, an
-        // unknown/expired session must instead yield 404 so the client starts a
-        // fresh session via `initialize` with a new server-generated id.
-        const recoveredAuthCtx = await recoverSessionAuthContext(c, sessionId);
-        if (recoveredAuthCtx === RECOVERY_OAUTH_BEARER_REQUIRED) {
-          return buildUnauthorizedResponse(
-            req,
-            'oauth_bearer_required',
-            'A valid OAuth bearer token is required on every authenticated MCP request.'
-          );
-        }
-        if (recoveredAuthCtx) {
-          const { transport, server } = createSessionTransport(
-            c.env,
-            recoveredAuthCtx,
-            () => sessionId
-          );
-          await server.connect(transport);
-          await initializeRecoveredSession(transport, sessionId, req.url);
-          // Recovery may only refresh the row that authorized it. A revoke can
-          // delete that row after recoverSessionAuthContext reads it; an upsert
-          // here would resurrect the revoked session.
-          if (!(await refreshSessionState(sessionId, recoveredAuthCtx))) {
-            sessions.delete(sessionId);
-            transport.close?.();
-            return buildSessionNotFoundResponse(req, 'row_missing');
-          }
-          await recordMcpClientActivity(c.env, recoveredAuthCtx, req);
-          return handleTransportRequest(transport, req, clientIP, c.var.mcpAuthInfo?.agentTurn ?? null, recoveredAuthCtx);
-        }
-
-        await deletePersistedSession(sessionId);
-        return buildSessionNotFoundResponse(req, 'not_recoverable');
-      }
+      isInitialize = messages.some((m: any) => m.method === 'initialize');
     } catch {
       // Body parse failure — fall through to create new session
+    }
+    if (!isInitialize) {
+      // Recover ONLY from a persisted, server-issued session row — e.g. a
+      // cross-replica hop or pod restart within the TTL, where `getSession`
+      // proves the id was genuinely issued and is still valid. We deliberately
+      // do NOT re-mint a session from request auth alone for an id with no
+      // persisted record: that would accept (and persist a row under) any
+      // caller-supplied session id. Per the MCP Streamable HTTP spec, an
+      // unknown/expired session must instead yield 404 so the client starts a
+      // fresh session via `initialize` with a new server-generated id.
+      const recoveredAuthCtx = await recoverSessionAuthContext(c, sessionId);
+      if (recoveredAuthCtx === RECOVERY_BEARER_REQUIRED) {
+        return c.var.mcpIsAuthenticated
+          ? buildUnauthorizedResponse(
+              req,
+              'oauth_bearer_required',
+              'A valid OAuth bearer token is required on every authenticated MCP request.'
+            )
+          : buildUnauthorizedResponse(req, 'missing_token', 'Valid authentication is required on every authenticated MCP request.');
+      }
+      if (recoveredAuthCtx) {
+        const { transport, server } = createSessionTransport(
+          c.env,
+          recoveredAuthCtx,
+          () => sessionId
+        );
+        await server.connect(transport);
+        await initializeRecoveredSession(transport, sessionId, req.url);
+        // Recovery may only refresh the row that authorized it. A revoke can
+        // delete that row after recoverSessionAuthContext reads it; an upsert
+        // here would resurrect the revoked session.
+        if (!(await refreshSessionState(sessionId, recoveredAuthCtx))) {
+          sessions.delete(sessionId);
+          transport.close?.();
+          return buildSessionNotFoundResponse(req, 'row_missing');
+        }
+        await recordMcpClientActivity(recoveredAuthCtx, req);
+        return handleTransportRequest(transport, req, clientIP, c.var.mcpAuthInfo?.agentTurn ?? null, recoveredAuthCtx);
+      }
+
+      // Keep the row: this caller may not be the session's owner.
+      return buildSessionNotFoundResponse(req, 'not_recoverable');
     }
   }
 
@@ -2174,11 +2174,11 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
     // Resolve the caller's membership role for scoped `/mcp/{slug}` sessions
     // before the session is created/persisted — extractAuthContext leaves it
     // null, which would deny role-gated actions to a real owner/admin.
-    await hydrateScopedMemberRole(c.env, authCtx);
+    await hydrateScopedMemberRole(authCtx);
     // Instructions reach the client only in this initialize response, so they
     // are built here and nowhere else.
     authCtx.instructions = await buildSessionInstructions(authCtx);
-    await recordMcpClientActivity(c.env, authCtx, req, initialize);
+    await recordMcpClientActivity(authCtx, req, initialize);
     authCtx.supportsMcpApps = supportsMcpApps(initialize?.capabilities);
     authCtx.supportsAppSandboxDomain = supportsAppSandboxDomain(initialize?.capabilities);
     authCtx.toolLevelAuth = keepsToolLevelAuth(initialize?.clientInfo);

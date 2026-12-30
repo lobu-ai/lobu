@@ -30,7 +30,7 @@
  * authorizeRunForWorker's read, in the TOCTOU window before the UPDATE).
  */
 
-import { Hono, type Context } from 'hono';
+import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import logger from '../../utils/logger';
 import type { Env } from '../../index';
@@ -38,6 +38,7 @@ import { buildWrapperApp } from '../../server-lifecycle';
 import { completeAuthRun, completeWorkerJob } from '../../worker-api';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import { createTestOrganization } from '../setup/test-fixtures';
+import { mockWorkerCtx } from '../setup/worker-ctx';
 
 const WORKER_ID = 'worker-late';
 
@@ -51,22 +52,6 @@ function terminalFailureLogs() {
       && TERMINAL_FAILURE_SOURCES.has(String(record.source)));
 }
 
-
-function mockWorkerCtx(body: unknown): {
-  ctx: Context<{ Bindings: Env }>;
-  result: () => { body: unknown; status: number };
-} {
-  let captured: { body: unknown; status: number } = { body: undefined, status: 200 };
-  const ctx = {
-    req: { json: async () => body },
-    var: {},
-    json: (b: unknown, status?: number) => {
-      captured = { body: b, status: status ?? 200 };
-      return captured as unknown as Response;
-    },
-  } as unknown as Context<{ Bindings: Env }>;
-  return { ctx, result: () => captured };
-}
 
 async function insertConnection(organizationId: string): Promise<number> {
   const sql = getTestDb();

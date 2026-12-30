@@ -16,7 +16,7 @@ import type { Sql } from 'postgres';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { DbClient } from '../../../db/client';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
-import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
+import { cleanupTestDatabase, getTestDb, waitForLockWait } from '../../setup/test-db';
 import { TestWorkspace } from '../../setup/test-mcp-client';
 import type { ToolContext } from '../../../tools/registry';
 
@@ -32,31 +32,6 @@ const KEYED_OUTPUT = {
   event: 'voice_profile',
   key: ['channel', 'mode'],
 } as const;
-
-/**
- * Block until some backend is waiting on a transaction lock — the state a
- * conflicting INSERT enters while the tuple it collides with is still
- * uncommitted. Polls on a THIRD connection, so it observes A and B rather than
- * participating. Throws instead of hanging, so a version of this suite where the
- * race stops being reachable fails loudly rather than silently testing nothing.
- */
-async function waitForBlockedInsert(sql: Sql, timeoutMs = 10_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const rows = await sql<{ n: number }[]>`
-      SELECT count(*)::int AS n
-      FROM pg_stat_activity
-      WHERE datname = current_database()
-        AND wait_event_type = 'Lock'
-        AND query ILIKE '%INSERT INTO events%'
-    `;
-    if (rows[0].n > 0) return;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(
-    'no INSERT ever blocked on the identity constraint — the concurrent interleaving was not reached, so this test would prove nothing'
-  );
-}
 
 /**
  * A real `automations` row. `events.automation_id` is FK'd to it, so the fabricated
@@ -92,6 +67,82 @@ async function createResultRun(
   return Number(run.id);
 }
 
+/** One Automation run persisting a single keyed draft. */
+const persistRun = (
+  tx: DbClient, organizationId: string, automationId: number, runId: number
+) =>
+  persistAutomationEventOutput({
+    tx,
+    rows: [
+      {
+        title: 'Voice profile',
+        content: `Refinement from run ${runId}.`,
+        metadata: { channel: 'x', mode: 'taste' },
+      },
+    ],
+    outputName: 'profiles',
+    output: KEYED_OUTPUT,
+    automationId,
+    versionId: null,
+    organizationId,
+    runId,
+    boundEntityIds: [],
+    ctx: UNLINKED_ROWS_CTX,
+    validContentIds: new Set<number>(),
+    occurredAt: new Date().toISOString(),
+  });
+
+/** Two runs write the same key, the second while the first is still uncommitted. */
+async function raceTwoRuns(sql: Sql, organizationId: string, automationId: number): Promise<void> {
+  // ── Force the interleaving ────────────────────────────────────────────
+  // A inserts, then parks with its transaction still OPEN. B therefore probes
+  // against a database where A's row is not yet visible.
+  let signalAInserted!: () => void;
+  const aInserted = new Promise<void>((resolve) => {
+    signalAInserted = resolve;
+  });
+  let releaseA!: () => void;
+  const aMayCommit = new Promise<void>((resolve) => {
+    releaseA = resolve;
+  });
+
+  const runAId = await createResultRun(sql, organizationId, automationId);
+  const runBId = await createResultRun(sql, organizationId, automationId);
+  const runA = sql.begin(async (tx) => {
+    await persistRun(tx as unknown as DbClient, organizationId, automationId, runAId);
+    signalAInserted();
+    await aMayCommit;
+  });
+
+  await aInserted;
+  // B must NOT be awaited before A is released: once the identity constraint
+  // exists, B's insert blocks on A's uncommitted conflicting tuple — which is
+  // the constraint working — so awaiting B here would deadlock the test
+  // against itself rather than exercise the race.
+  const runB = sql.begin(async (tx) => {
+    await persistRun(tx as unknown as DbClient, organizationId, automationId, runBId);
+  });
+
+  // Releasing A here directly would be a COIN FLIP, not a race: A usually
+  // commits while B is still acquiring its connection, so B's probe finds the
+  // committed head and performs an ordinary supersede. Measured — the retry
+  // branch was entered 0 times in 3 runs, i.e. the interesting path was never
+  // executed and a mutation to it did not fail this test.
+  //
+  // Wait for B to be genuinely BLOCKED on A's uncommitted tuple instead. That
+  // state is only reachable once B has already probed and seen no head (a
+  // READ COMMITTED SELECT never blocks), so it pins the exact interleaving:
+  // both runs believe they are creating the first version of this key.
+  // releaseA in finally: if the wait times out, A must still commit so the
+  // failure surfaces as the timeout's message, not as a hung pool teardown.
+  try {
+    await waitForLockWait('%INSERT INTO events%');
+  } finally {
+    releaseA();
+  }
+  await Promise.all([runA, runB]);
+}
+
 describe('Automation keyed event outputs > concurrent runs', () => {
   beforeEach(async () => {
     await cleanupTestDatabase();
@@ -103,76 +154,7 @@ describe('Automation keyed event outputs > concurrent runs', () => {
     const organizationId = workspace.org.id;
     const automationId = await createRaceAutomation(sql, organizationId);
 
-    /** One Automation run persisting a single keyed draft. */
-    const persistRun = (tx: DbClient, runId: number) =>
-      persistAutomationEventOutput({
-        tx,
-        rows: [
-          {
-            title: 'Voice profile',
-            content: `Refinement from run ${runId}.`,
-            metadata: { channel: 'x', mode: 'taste' },
-          },
-        ],
-        outputName: 'profiles',
-        output: KEYED_OUTPUT,
-        automationId,
-        versionId: null,
-        organizationId,
-        runId,
-        boundEntityIds: [],
-        ctx: UNLINKED_ROWS_CTX,
-        validContentIds: new Set<number>(),
-        occurredAt: new Date().toISOString(),
-      });
-
-    // ── Force the interleaving ────────────────────────────────────────────
-    // A inserts, then parks with its transaction still OPEN. B therefore probes
-    // against a database where A's row is not yet visible.
-    let signalAInserted!: () => void;
-    const aInserted = new Promise<void>((resolve) => {
-      signalAInserted = resolve;
-    });
-    let releaseA!: () => void;
-    const aMayCommit = new Promise<void>((resolve) => {
-      releaseA = resolve;
-    });
-
-    const runAId = await createResultRun(sql, organizationId, automationId);
-    const runBId = await createResultRun(sql, organizationId, automationId);
-    const runA = sql.begin(async (tx) => {
-      await persistRun(tx as unknown as DbClient, runAId);
-      signalAInserted();
-      await aMayCommit;
-    });
-
-    await aInserted;
-    // B must NOT be awaited before A is released: once the identity constraint
-    // exists, B's insert blocks on A's uncommitted conflicting tuple — which is
-    // the constraint working — so awaiting B here would deadlock the test
-    // against itself rather than exercise the race.
-    const runB = sql.begin(async (tx) => {
-      await persistRun(tx as unknown as DbClient, runBId);
-    });
-
-    // Releasing A here directly would be a COIN FLIP, not a race: A usually
-    // commits while B is still acquiring its connection, so B's probe finds the
-    // committed head and performs an ordinary supersede. Measured — the retry
-    // branch was entered 0 times in 3 runs, i.e. the interesting path was never
-    // executed and a mutation to it did not fail this test.
-    //
-    // Wait for B to be genuinely BLOCKED on A's uncommitted tuple instead. That
-    // state is only reachable once B has already probed and seen no head (a
-    // READ COMMITTED SELECT never blocks), so it pins the exact interleaving:
-    // both runs believe they are creating the first version of this key.
-    // releaseA in finally: if the wait times out, A must still commit so the
-    // failure surfaces as the timeout's message, not as a hung pool teardown.
-    try {
-      await waitForBlockedInsert(sql);
-    } finally {
-      releaseA();
-    }
-    await Promise.all([runA, runB]);
+    await raceTwoRuns(sql, organizationId, automationId);
 
     const live = await sql<{ id: number; supersedes_event_id: number | null }[]>`
       SELECT id, supersedes_event_id
@@ -208,77 +190,24 @@ describe('Automation keyed event outputs > concurrent runs', () => {
     const organizationId = workspace.org.id;
     const automationId = await createRaceAutomation(sql, organizationId);
 
-    /** One Automation run persisting a single keyed draft. */
-    const persistRun = (tx: DbClient, runId: number) =>
-      persistAutomationEventOutput({
-        tx,
-        rows: [
-          {
-            title: 'Voice profile',
-            content: `Refinement from run ${runId}.`,
-            metadata: { channel: 'x', mode: 'taste' },
-          },
-        ],
-        outputName: 'profiles',
-        output: KEYED_OUTPUT,
-        automationId,
-        versionId: null,
-        organizationId,
-        runId,
-        boundEntityIds: [],
-        ctx: UNLINKED_ROWS_CTX,
-        validContentIds: new Set<number>(),
-        occurredAt: new Date().toISOString(),
-      });
-
     // Seed a committed head for the key first — the state two runs then both
     // probe and both try to supersede. (The first test starts from NO head,
     // which collides on the ROOT index; this one needs a head so both inserts
     // are successors of the SAME row and collide on idx_events_superseded_by.)
     const seedRunId = await createResultRun(sql, organizationId, automationId);
-    await sql.begin(async (tx) => {
-      await persistRun(tx as unknown as DbClient, seedRunId);
-    });
+    await sql.begin((tx) =>
+      persistRun(tx as unknown as DbClient, organizationId, automationId, seedRunId)
+    );
     const seedHead = await sql<{ id: number }[]>`
       SELECT id FROM events
       WHERE organization_id = ${organizationId} AND identity_key IS NOT NULL
     `;
     expect(seedHead).toHaveLength(1);
 
-    // ── Force the interleaving ────────────────────────────────────────────
-    // A inserts a successor of the committed head and parks. B probes against
-    // that state (A's row is not yet visible), sees the SAME committed head,
-    // and inserts its own successor of it — which blocks on A's uncommitted
-    // tuple in idx_events_superseded_by. That is the first-attempt collision
-    // the recovery path must also handle.
-    let signalAInserted!: () => void;
-    const aInserted = new Promise<void>((resolve) => {
-      signalAInserted = resolve;
-    });
-    let releaseA!: () => void;
-    const aMayCommit = new Promise<void>((resolve) => {
-      releaseA = resolve;
-    });
-
-    const runAId = await createResultRun(sql, organizationId, automationId);
-    const runBId = await createResultRun(sql, organizationId, automationId);
-    const runA = sql.begin(async (tx) => {
-      await persistRun(tx as unknown as DbClient, runAId);
-      signalAInserted();
-      await aMayCommit;
-    });
-
-    await aInserted;
-    const runB = sql.begin(async (tx) => {
-      await persistRun(tx as unknown as DbClient, runBId);
-    });
-
-    try {
-      await waitForBlockedInsert(sql);
-    } finally {
-      releaseA();
-    }
-    await Promise.all([runA, runB]);
+    // A inserts a successor of the committed head and parks. B sees the SAME
+    // head and blocks on A's uncommitted tuple in idx_events_superseded_by: the
+    // first-attempt collision the recovery path must also handle.
+    await raceTwoRuns(sql, organizationId, automationId);
 
     const all = await sql<{ id: number; supersedes_event_id: number | null }[]>`
       SELECT id, supersedes_event_id FROM events

@@ -23,7 +23,6 @@
  */
 import { beforeAll, describe, expect, it } from "vitest";
 import type { AutomationTrigger } from "@lobu/core/contracts/tools/manage-automations";
-import type { Env } from "../../../index";
 import type { AuthContext } from "../../../tools/execute";
 import { executeTool } from "../../../tools/execute";
 import { DEFAULT_AUTOMATION_SOURCE_QUERY } from "../../../automations/source-refs";
@@ -34,36 +33,17 @@ import {
 	addUserToOrganization,
 	createTestAgent,
 	createTestEntity,
+	createTestEnv,
 	createTestOrganization,
 	createTestUser,
 	insertChatConnectionRow,
+	ownerAuthContext,
 } from "../../setup/test-fixtures";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 
-const baseCtx = (orgIdValue: string, userId: string): AuthContext => ({
-	organizationId: orgIdValue,
-	tokenOrganizationId: orgIdValue,
-	userId,
-	memberRole: "owner",
-	agentId: null,
-	requestedAgentId: null,
-	isAuthenticated: true,
-	clientId: null,
-	scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-	tokenType: "oauth",
-	requestUrl: `http://localhost/api/${orgIdValue}`,
-	baseUrl: "",
-	scopedToOrg: true,
-	allowCrossOrg: false,
-});
+const baseCtx = (orgIdValue: string, userId: string): AuthContext =>
+	ownerAuthContext(orgIdValue, userId);
 
 describe("manage_automations update — version-owned fields are not silently dropped", () => {
 	let orgId: string;
@@ -200,54 +180,21 @@ describe("manage_automations update — version-owned fields are not silently dr
 		expect(cleared.automation?.execution_config).toBeNull();
 	});
 
-	it("rejects `update` with name only (version-owned) — points to create_version", async () => {
+	it.each([
+		{ name: "Renamed" },
+		{ description: "New desc" },
+		{ prompt: "New prompt" },
+		{ sources: [{ name: "content", query: "SELECT id FROM events" }] },
+	])("rejects `update` with only the version-owned %o and points to create_version", async (patch) => {
 		await expect(
 			executeTool(
 				"manage_automations",
-				{ action: "update", automation_id: automationId, name: "Renamed" },
+				{ action: "update", automation_id: automationId, ...patch },
 				TEST_ENV,
 				ownerCtx
 			)
 		).rejects.toThrow(/create_version/i);
-		// Name unchanged — no silent partial apply.
 		expect(await fetchAutomationName()).toBe("Original");
-	});
-
-	it("rejects `update` with description only — points to create_version", async () => {
-		await expect(
-			executeTool(
-				"manage_automations",
-				{ action: "update", automation_id: automationId, description: "New desc" },
-				TEST_ENV,
-				ownerCtx
-			)
-		).rejects.toThrow(/create_version/i);
-	});
-
-	it("rejects `update` with prompt only — points to create_version", async () => {
-		await expect(
-			executeTool(
-				"manage_automations",
-				{ action: "update", automation_id: automationId, prompt: "New prompt" },
-				TEST_ENV,
-				ownerCtx
-			)
-		).rejects.toThrow(/create_version/i);
-	});
-
-	it("rejects `update` with sources only — points to create_version", async () => {
-		await expect(
-			executeTool(
-				"manage_automations",
-				{
-					action: "update",
-					automation_id: automationId,
-					sources: [{ name: "content", query: "SELECT id FROM events" }],
-				},
-				TEST_ENV,
-				ownerCtx
-			)
-		).rejects.toThrow(/create_version/i);
 	});
 
 	it("rejects `update` with name even when a real patch field is also present (no silent drop)", async () => {
@@ -481,11 +428,6 @@ describe("manage_automations create_version — source replacement semantics (#2
 			ownerCtx,
 		)) as { automation_id?: string };
 		automationId = created.automation_id!;
-	});
-
-	it("baseline: the created automation has the two explicit sources", async () => {
-		const names = (await fetchSources()).map((s) => s.name).sort();
-		expect(names).toEqual(["alpha", "beta"]);
 	});
 
 	it("preserves stored sources when only plain prompt text changes", async () => {

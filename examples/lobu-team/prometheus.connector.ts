@@ -4,6 +4,7 @@ import {
   type QueryResult,
   type RuntimeConnectorDefinition,
 } from "@lobu/connector-sdk";
+import { readBoundedJson } from "./bounded-json.ts";
 
 interface PrometheusConfig {
   PROMETHEUS_URL: string;
@@ -17,7 +18,6 @@ type FetchLike = (
 type JsonObject = Record<string, unknown>;
 
 const MAX_QUERY_BYTES = 8 * 1024;
-const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_ROWS = 500;
 const MAX_OFFSET = 10_000;
 
@@ -211,43 +211,6 @@ function parseOffset(raw: unknown): number {
   return value;
 }
 
-async function readJson(response: Response): Promise<unknown> {
-  if (!response.body) throw new Error("Prometheus returned no response body");
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      size += next.value.byteLength;
-      if (size > MAX_RESPONSE_BYTES)
-        throw new Error("Prometheus response exceeds 2 MiB");
-      chunks.push(next.value);
-    }
-  } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      // Keep the original read failure.
-    }
-    reader.releaseLock();
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.length;
-  }
-  const text = new TextDecoder().decode(bytes);
-  if (!text.trim()) throw new Error("Prometheus returned an empty response");
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new Error("Prometheus returned invalid JSON");
-  }
-}
-
 function errorFromResponse(response: Response, payload: unknown): Error {
   if (response.status === 401 || response.status === 403) {
     return Object.assign(new Error("Prometheus authorization failed"), {
@@ -333,7 +296,7 @@ export async function queryPrometheus(
 
   let payload: unknown;
   try {
-    payload = await readJson(response);
+    payload = await readBoundedJson(response, "Prometheus");
   } catch (error) {
     if (!response.ok) throw errorFromResponse(response, null);
     throw error;
@@ -420,7 +383,7 @@ export default class PrometheusConnector extends ConnectorRuntime<
   > = {
     key: "prometheus",
     name: "Prometheus",
-    version: "1.0.1",
+    version: "1.0.2",
     description:
       "Run read-only PromQL against an organization-owned Prometheus HTTP API. Plain PromQL runs an instant query; a JSON object {query,start,end,step} runs a bounded range query. Only /api/v1/query and /api/v1/query_range are reachable; admin, target, config and lifecycle APIs are never called. Results are flattened series rows with label columns plus sample timestamp and value. Labels named timestamp or value gain label_ prefixes until unused; other label names stay unchanged. Sort by returned column names.",
     authSchema: {

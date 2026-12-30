@@ -10,11 +10,10 @@
  * `while !aborted` loop running forever. Issue lobu-ai/lobu#782.
  *
  * The invalidation-event streams already use a raw `ReadableStream` with the
- * same bridge wired inline (`events/sse.ts`, fixed in PR #833). The two
- * remaining Hono-streaming routes — the agent SSE channel at
- * `/api/v1/agents/:agentId/events` and the worker SSE channel at
- * `/worker/stream` — need the same bridge. This helper centralizes it so
- * the pattern doesn't drift again the next time we add an SSE route.
+ * same bridge wired inline (`events/sse.ts`, fixed in PR #833). The remaining
+ * Hono-streaming route — the agent SSE channel at
+ * `/api/v1/agents/:agentId/events` — needs the same bridge. This helper keeps
+ * the pattern from drifting the next time we add an SSE route.
  *
  * Caller contract:
  *   const detach = bindRequestAbortToStream(c.req.raw.signal, stream);

@@ -103,6 +103,17 @@ describe('LinearConnector.sync resumable traversal', () => {
     expect(result.checkpoint).toEqual({ last_sync_at: '2026-02-01T00:00:00.000Z' });
   });
 
+  test('stores only the issues the configured query and team select', async () => {
+    const { connector, queries } = connectorWith([{ ids: ['1'] }]);
+
+    await runSync(connector, { ...ctx(null), config: { team_key: 'ENG', query: 'billing' } });
+
+    expect(queries[0]).toContain('team: { key: { eq: "ENG" } }');
+    expect(queries[0]).toContain(
+      'or: [ { title: { containsIgnoreCase: "billing" } }, { description: { containsIgnoreCase: "billing" } } ]'
+    );
+  });
+
   test('does not checkpoint a malformed non-terminal page', async () => {
     const connector = new LinearConnector();
     connector.graphql = async () => ({

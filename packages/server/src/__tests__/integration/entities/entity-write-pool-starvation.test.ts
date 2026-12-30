@@ -24,8 +24,10 @@
  * handle parameter is required, so a regression is a compile error.
  */
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as dbClient from "../../../db/client";
 import type { DbClient } from "../../../db/client";
+import { manageEntitySchema } from "../../../tools/admin/manage_entity_schema";
 import {
 	applyEventAttributions,
 	clearEntityLinkRulesCache,
@@ -38,6 +40,7 @@ import {
 	createTestConnectorDefinition,
 	createTestOrganization,
 	createTestUser,
+	ownerToolContext,
 } from "../../setup/test-fixtures";
 
 const connectorKey = "pool-starvation";
@@ -69,6 +72,7 @@ const matched = (statements: string[], pattern: RegExp): boolean =>
 
 describe("entity write transactions never reach for a pooled connection", () => {
 	let orgId: string;
+	let userId: string;
 
 	beforeEach(async () => {
 		await cleanupTestDatabase();
@@ -78,6 +82,7 @@ describe("entity write transactions never reach for a pooled connection", () => 
 		const org = await createTestOrganization({ name: "Pool Starvation Org" });
 		orgId = org.id;
 		const user = await createTestUser();
+		userId = user.id;
 		await addUserToOrganization(user.id, orgId, "owner");
 		await ensureMemberEntityType(orgId);
 		await getTestDb()`
@@ -117,6 +122,52 @@ describe("entity write transactions never reach for a pooled connection", () => 
 		// statements below and the assertion would pass vacuously.
 		expect(typeof entityId).toBe("number");
 		expect(matched(statements, /FROM "member"/)).toBe(true);
+	});
+
+	it("updates an entity type without a second connection while it holds the organization lock", async () => {
+		const onPool: string[] = [];
+		let transactionOpen = false;
+		const text = (query: unknown) =>
+			Array.isArray(query) ? query.join(" ? ") : String(query);
+		const pool = new Proxy(getTestDb(), {
+			apply(target, thisArg, args) {
+				if (transactionOpen && Array.isArray((args[0] as TemplateStringsArray | undefined)?.raw))
+					onPool.push(text(args[0]));
+				return Reflect.apply(target as never, thisArg, args);
+			},
+			get(target, key) {
+				const value = Reflect.get(target, key);
+				if (key === "unsafe") {
+					return (...args: unknown[]) => {
+						if (transactionOpen) onPool.push(text(args[0]));
+						return Reflect.apply(value, target, args);
+					};
+				}
+				if (key === "begin") {
+					return async (...args: unknown[]) => {
+						transactionOpen = true;
+						try {
+							return await Reflect.apply(value, target, args);
+						} finally {
+							transactionOpen = false;
+						}
+					};
+				}
+				return value;
+			},
+		});
+		const getDb = vi.spyOn(dbClient, "getDb").mockReturnValue(pool as DbClient);
+		try {
+			const result = await manageEntitySchema(
+				{ schema_type: "entity_type", action: "update", slug: "person", name: "Human" },
+				{},
+				ownerToolContext(orgId, userId),
+			);
+			expect(result).toMatchObject({ entity_type: { name: "Human", entity_count: 0 } });
+			expect(onPool).toEqual([]);
+		} finally {
+			getDb.mockRestore();
+		}
 	});
 
 	it("loads attribution rules through the caller's transaction, not the pool", async () => {

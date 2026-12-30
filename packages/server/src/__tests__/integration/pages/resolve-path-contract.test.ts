@@ -170,6 +170,32 @@ describe('resolve_path contract', () => {
     expect(resolved.entity?.json_template ?? null).toBeNull();
   });
 
+  it('stops listing a deleted record under its parent and beside its siblings', async () => {
+    const api = await TestApiClient.for({
+      organizationId: fixture.orgId,
+      userId: fixture.ownerId,
+      memberRole: 'owner',
+    });
+    const brand = `/${fixture.orgSlug}/brand/acme-brand`;
+    const parent = (await resolvePath(fixture, { path: brand })) as { entity: { id: number } };
+    const create = async (name: string) =>
+      ((await api.entities.create({ entity_type: 'product', name, parent_id: parent.entity.id })) as {
+        entity: { id: number };
+      }).entity.id;
+    const kept = await create('Kept Product');
+    const gone = await create('Gone Product');
+    await api.entities.delete({ entity_id: gone });
+
+    const page = (await resolvePath(fixture, { path: brand })) as { children: Array<{ id: number }> };
+    const beside = (await resolvePath(fixture, { path: `${brand}/product/kept-product` })) as {
+      siblings: Array<{ id: number }>;
+    };
+    for (const listed of [page.children, beside.siblings]) {
+      expect(listed.map((row) => row.id)).toContain(kept);
+      expect(listed.map((row) => row.id)).not.toContain(gone);
+    }
+  });
+
   it('keeps identity member URLs exact and omits retired merge undo details', async () => {
     const member = (await resolvePath(fixture, {
       path: `/${fixture.orgSlug}/deal/acme-deal-import`,

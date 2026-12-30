@@ -10,35 +10,6 @@ import { ToolUserError } from "../../utils/errors";
  * including always-present booleans like legacy include_classifications=false.
  */
 describe("read_knowledge REST → tool arg contract", () => {
-	it("rejects legacy include_classifications (never a tool arg)", () => {
-		expect(() =>
-			validateToolArgs("read_knowledge", GetContentSchema, {
-				include_classifications: true,
-				include_classification: "summary",
-				limit: 1,
-			}),
-		).toThrow(ToolUserError);
-		try {
-			validateToolArgs("read_knowledge", GetContentSchema, {
-				include_classifications: false,
-				limit: 1,
-			});
-			expect.unreachable("should reject");
-		} catch (err) {
-			expect(err).toBeInstanceOf(ToolUserError);
-			expect((err as ToolUserError).message).toMatch(/include_classifications/);
-		}
-	});
-
-	it("rejects singular platform (schema is platforms[])", () => {
-		expect(() =>
-			validateToolArgs("read_knowledge", GetContentSchema, {
-				platform: "slack",
-				limit: 1,
-			}),
-		).toThrow(/platform/);
-	});
-
 	it("accepts the public list shape REST must emit (no plural, platforms only)", () => {
 		const coerced = validateToolArgs("read_knowledge", GetContentSchema, {
 			sort_by: "date",

@@ -29,8 +29,6 @@ describe('Jira OAuth callback stamps cloud_id (e2e)', () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
-    delete process.env.JIRA_CLIENT_ID;
-    delete process.env.JIRA_CLIENT_SECRET;
   });
 
   beforeEach(async () => {

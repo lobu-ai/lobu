@@ -207,8 +207,7 @@ type TurnDeltaOutcome = { published: boolean };
  *
  * Called from the heartbeat the turn already sends. Everything about WHERE the
  * text goes is read from the run's own row, never from the worker's body: a
- * worker may be compromised, and this is the same rule `/worker/response`
- * applies when it rebuilds routing from the signed token.
+ * worker may be compromised.
  *
  * The row is an ordinary non-terminal `thread_response`, so every renderer —
  * web, Slack, Telegram — already knows how to present it, and it inherits that

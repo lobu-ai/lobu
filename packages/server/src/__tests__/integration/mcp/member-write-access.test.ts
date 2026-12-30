@@ -7,7 +7,6 @@ import {
   createTestOrganization,
   createTestSession,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 
@@ -21,7 +20,6 @@ describe('MCP member write access', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Member Write Org', slug: 'member-write-org' });
     publicOrg = await createTestOrganization({
       name: 'Public Read Org',
@@ -172,16 +170,21 @@ describe('MCP member write access', () => {
     });
     const sessionId = await initializeScopedSession(`/mcp/${org.slug}`, token);
 
-    const beforeResponse = await post(`/mcp/${org.slug}`, {
-      body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const beforeBody = await beforeResponse.json();
-    const beforeNames = beforeBody.result.tools.map((tool: any) => tool.name);
-    // query_sql is read-tier — visible to members and admins alike.
-    expect(beforeNames).toContain('query_sql');
-    expect(beforeNames).toContain('run_sdk');
+    // `manage_schedules` is admin-only in every action.
+    const listSchedules = async () => {
+      const response = await post(`/mcp/${org.slug}`, {
+        body: {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'manage_schedules', arguments: { action: 'list' } },
+        },
+        headers: { 'mcp-session-id': sessionId },
+        token,
+      });
+      return (await response.json()).result;
+    };
+    expect((await listSchedules()).isError).not.toBe(true);
 
     const downgradeResponse = await post('/api/auth/organization/update-member-role', {
       body: {
@@ -193,18 +196,9 @@ describe('MCP member write access', () => {
     });
     expect(downgradeResponse.status).toBe(200);
 
-    const afterResponse = await post(`/mcp/${org.slug}`, {
-      body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const afterBody = await afterResponse.json();
-    const afterTools = afterBody.result.tools.map((tool: any) => tool.name);
-    expect(afterTools).toContain('save_memory');
-    // query_sql is read-tier, so it stays visible after a downgrade; the
-    // auth/identity tables it can reach stay admin-only via the per-query
-    // restriction (covered in scoped-query-schema-rejection.test.ts).
-    expect(afterTools).toContain('query_sql');
+    const denied = await listSchedules();
+    expect(denied.isError).toBe(true);
+    expect(denied.content[0].text).toMatch(/admin or owner access/);
   });
 
   it('applies member removal immediately to existing MCP sessions', async () => {

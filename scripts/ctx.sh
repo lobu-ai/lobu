@@ -6,6 +6,8 @@
 # origin-ref refresh, but a stale base has produced false PR-gate verdicts.
 set -uo pipefail
 
+# shellcheck source=scripts/lib/review-github.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/review-github.sh"
 cd "$(git rev-parse --show-toplevel 2>/dev/null)" || {
   echo "not inside a git worktree" >&2
   exit 1
@@ -88,8 +90,9 @@ if git config --file .gitmodules --get-regexp path >/dev/null 2>&1; then
 fi
 
 hdr "PR"
-if ! pr="$(gh pr list --head "$branch" --state all --json number,state,title,url,isDraft \
-  --jq '.[0] | select(.) | "\(.number)\t\(.state)\t\(.isDraft)\t\(.title)\t\(.url)"')"; then
+if ! pr="$(github_branch_pr all | jq -r '[.number,
+  (if .merged_at then "MERGED" else .state | ascii_upcase end), .draft,
+  .head.sha, .base.ref, .html_url, .title] | @tsv')"; then
   echo "!! could not query GitHub for this branch" >&2
   echo
   exit 1
@@ -97,15 +100,14 @@ fi
 if [ -z "$pr" ]; then
   echo "no PR for $branch"
 else
-  IFS=$'\t' read -r num state draft title url <<<"$pr"
+  IFS=$'\t' read -r num state draft pr_head pr_base url title <<<"$pr"
   printf '#%s  %s%s  %s\n%s\n' "$num" "$state" \
     "$([ "$draft" = "true" ] && echo ' (draft)')" "$title" "$url"
 
-  required="$(gh api "repos/:owner/:repo/branches/main/protection/required_status_checks" \
-    --jq '.contexts[]?' 2>/dev/null | sort -u)"
+  required="$(github_required_checks "$pr_base" 2>/dev/null)"
   required_rc=$?
-  rollup="$(gh pr checks "$num" --required --json name,bucket \
-    --jq '.[] | "\(.name)\t\(.bucket)"' 2>/dev/null)"
+  rollup="$(awk -F'\t' 'NR==FNR {required[$0]=1;next} $1 in required' \
+    <(printf '%s\n' "$required") <(github_checks "$pr_head" 2>/dev/null))"
 
   if [ -n "$rollup" ]; then
     echo "--- required checks ---"
@@ -115,7 +117,7 @@ else
     echo "!! could not read branch-protection required checks" >&2
     exit 1
   else
-    # A required check that has not started is absent from `gh pr checks`.
+    # GitHub does not report a required check that has not started.
     # Compare the configured floor with only merge-satisfying results.
     satisfied="$(printf '%s\n' "$rollup" | awk -F'\t' '$2=="pass" || $2=="skipping" {print $1}' | sort -u)"
     missing="$(comm -23 <(printf '%s\n' "$required") \

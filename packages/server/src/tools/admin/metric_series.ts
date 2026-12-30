@@ -189,13 +189,16 @@ async function metricSeriesImpl(
     entityReadRestrictions: readRestrictions,
   });
   const db = getDb();
+  // One row past the cap tells "too many" apart without loading the rest. The
+  // newline keeps a trailing `--` comment from swallowing the parenthesis.
+  const cappedSql = `SELECT * FROM (${scopedSql.replace(/;\s*$/, '')}\n) AS __q LIMIT ${MAX_ROWS + 1}`;
 
   // The member SQL runner: a read-only transaction (a data-modifying CTE passes
   // the SELECT/WITH guard, so the database must refuse the write), the
   // statement cap, and cancellation when the caller leaves.
   let rows: Record<string, unknown>[];
   try {
-    rows = (await boundedQuery(db, scopedSql, params as unknown[], {
+    rows = (await boundedQuery(db, cappedSql, params as unknown[], {
       signal: ctx.abortSignal,
       statementTimeoutMs: QUERY_SQL_STATEMENT_TIMEOUT_MS,
       fence: scope,
@@ -211,7 +214,7 @@ async function metricSeriesImpl(
 
   if (rows.length > MAX_ROWS) {
     throw new ToolUserError(
-      `metric_series: query returned ${rows.length} rows (cap ${MAX_ROWS}). Bucket the result further or narrow the time window.`
+      `metric_series: query returned more than ${MAX_ROWS} rows. Bucket the result further or narrow the time window.`
     );
   }
 

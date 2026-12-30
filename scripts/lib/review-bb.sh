@@ -37,6 +37,8 @@
 
 # shellcheck source=scripts/lib/review-cache.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/review-cache.sh"
+# shellcheck source=scripts/lib/review-github.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/review-github.sh"
 
 # Owned BB child for cancellation. Set on spawn, cleared on settle.
 REVIEW_BB_CHILD_ID=""
@@ -410,7 +412,7 @@ review_bb_inline_prompt() {
 # review_bb_pr_number: best-effort PR number for titles; empty when unknown.
 review_bb_pr_number() {
   command -v gh >/dev/null 2>&1 || return 0
-  gh pr view --json number --jq '.number // empty' 2>/dev/null || true
+  github_branch_pr open 2>/dev/null | jq -r .number || true
 }
 
 # Correct representation/decision inconsistencies in the completed review only.

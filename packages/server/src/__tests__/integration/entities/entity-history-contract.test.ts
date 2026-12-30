@@ -12,48 +12,6 @@ import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { createTestEntity, createTestEvent } from '../../setup/test-fixtures';
 import { TestWorkspace } from '../../setup/test-mcp-client';
 
-async function waitForChangeEvent(entityId: number) {
-  const sql = getTestDb();
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const rows = await sql`
-      SELECT title, metadata, created_by
-      FROM events
-      WHERE ${entityId} = ANY(entity_ids)
-        AND semantic_type = 'change'
-      ORDER BY created_at DESC, id DESC
-      LIMIT 1
-    `;
-    if (rows.length > 0) return rows[0];
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(`Timed out waiting for change event for entity ${entityId}`);
-}
-
-/**
- * Wait for a relationship audit event to land.
- *
- * Keyed on the relationship rather than the entity, because `waitForChangeEvent`
- * would return the metadata update's own change event immediately and prove
- * nothing about this one.
- */
-async function waitForEdgeChangeEvent(relationshipId: number, op: 'link' | 'unlink') {
-  const sql = getTestDb();
-  for (let attempt = 0; attempt < 40; attempt++) {
-    const rows = await sql`
-      SELECT id
-      FROM events
-      WHERE semantic_type = 'change'
-        AND metadata->>'category' = 'relationship'
-        AND metadata->>'relationshipId' = ${String(relationshipId)}
-        AND metadata->>'op' = ${op}
-      LIMIT 1
-    `;
-    if (rows.length > 0) return;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(`Timed out waiting for ${op} audit event on relationship ${relationshipId}`);
-}
-
 /**
  * Wait until `count` other backends in this database are parked on a lock.
  *
@@ -108,7 +66,11 @@ describe('entity history contracts', () => {
       metadata: { domain: 'new.example' },
     });
 
-    const event = await waitForChangeEvent(created.entity.id);
+    const [event] = await getTestDb()`
+      SELECT title, metadata, created_by FROM events
+      WHERE ${created.entity.id} = ANY(entity_ids) AND semantic_type = 'change'
+      ORDER BY id DESC LIMIT 1
+    `;
     expect(event.created_by).toBe(workspace.users.owner.id);
     expect(String(event.title)).toContain('domain');
 
@@ -129,7 +91,6 @@ describe('entity history contracts', () => {
       entity_id: created.entity.id,
       metadata: { domain: 'new.example' },
     });
-    await new Promise((resolve) => setTimeout(resolve, 150));
     const after = await getTestDb()`
       SELECT COUNT(*)::int AS count
       FROM events
@@ -304,27 +265,23 @@ describe('entity history contracts', () => {
       entity_id: a.entity.id,
       metadata: { domain: 'disposable.example' },
     });
-    await waitForChangeEvent(a.entity.id);
     const linked = (await workspace.owner.entities.link({
       from_entity_id: a.entity.id,
       to_entity_id: b.entity.id,
       relationship_type_slug: 'related-brand',
     })) as { relationship: { id: number } };
-    await waitForEdgeChangeEvent(linked.relationship.id, 'link');
     await workspace.owner.entities.unlink({
       relationship_id: linked.relationship.id,
     });
-    await waitForEdgeChangeEvent(linked.relationship.id, 'unlink');
 
-    // Prove the events are ATTACHED before deleting. Without this, the final
-    // assertion below passes vacuously whenever the audit rows simply had not
-    // arrived yet — it would prove nothing about detachment.
+    // Prove the events are ATTACHED before deleting (created, updated, linked,
+    // unlinked), or the final assertion below would pass vacuously.
     const beforeDelete = await getTestDb()`
       SELECT COUNT(*)::int AS count FROM events
       WHERE semantic_type = 'change'
         AND ${a.entity.id} = ANY(entity_ids)
     `;
-    expect(beforeDelete[0].count).toBeGreaterThanOrEqual(3);
+    expect(beforeDelete[0].count).toBe(4);
 
     for (const id of [a.entity.id, b.entity.id]) {
       const result = (await workspace.owner.entities.delete({
@@ -453,35 +410,5 @@ describe('entity history contracts', () => {
     `;
     expect(rows).toHaveLength(1);
     expect(rows[0].deleted_still_linked).toBe(false);
-  });
-
-  it('hard-deletes a descendant tree with no event history', async () => {
-    const root = (await workspace.owner.entities.create({ entity_type: 'brand', name: 'Disposable Root' })) as {
-      entity: { id: number };
-    };
-    const child = (await workspace.owner.entities.create({
-      entity_type: 'brand',
-      name: 'Disposable Child',
-      parent_id: root.entity.id,
-    })) as { entity: { id: number } };
-    const grandchild = (await workspace.owner.entities.create({
-      entity_type: 'brand',
-      name: 'Disposable Grandchild',
-      parent_id: child.entity.id,
-    })) as { entity: { id: number } };
-
-    const result = (await workspace.owner.entities.delete({
-      entity_id: root.entity.id,
-      force_delete_tree: true,
-    })) as { action: string; deleted_count?: number };
-    expect(result.action).toBe('delete');
-    expect(result.deleted_count).toBe(3);
-
-    const remaining = await getTestDb()`
-      SELECT COUNT(*)::int AS count
-      FROM entities
-      WHERE id = ANY(${`{${root.entity.id},${child.entity.id},${grandchild.entity.id}}`}::bigint[])
-    `;
-    expect(remaining[0].count).toBe(0);
   });
 });

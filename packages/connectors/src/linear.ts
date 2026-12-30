@@ -29,9 +29,9 @@ interface LinearConfig {
   /** Optional team filter (Linear team key, e.g. "ENG"). */
   team_key?: string;
   /**
-   * Optional free-text scope for direct source reads (`config.query`).
-   * Combined with the caller's `ctx.query` as containsIgnoreCase on
-   * title/description.
+   * Optional free-text scope for sync and direct source reads, matched as
+   * containsIgnoreCase on title/description. A read adds the caller's
+   * `ctx.query` to it.
    */
   query?: string;
   lookback_days?: number;
@@ -346,6 +346,7 @@ export default class LinearConnector extends ConnectorRuntime<LinearCheckpoint, 
 
     const filter = buildLinearIssueFilter({
       teamKey: asString(ctx.config.team_key),
+      textTerms: [asString(ctx.config.query) ?? ''],
       updatedAfterIso: since,
       updatedBeforeIso: startedAt,
     });

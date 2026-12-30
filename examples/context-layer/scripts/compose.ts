@@ -38,7 +38,7 @@
  */
 
 import { WAREHOUSE_CONNECTION_SLUG } from "./lib/env.ts";
-import { callTool, connectLocalGateway } from "./lib/gateway.ts";
+import { callTool, connectLocalGateway, runSdkSource } from "./lib/gateway.ts";
 
 // ── Types shared between the two phases ────────────────────────────────────
 
@@ -265,17 +265,7 @@ const gw = await connectLocalGateway();
 console.log(`Connected to local gateway (org: ${gw.org})`);
 
 // Phase 1: the context layer.
-const ctxResult = await callTool<{
-  return_value?: ContextLayer;
-  success: boolean;
-  error?: { message: string };
-}>(gw, "run_sdk", { script: CONTEXT_SCRIPT, timeout_ms: 60_000 });
-if (!ctxResult.success || !ctxResult.return_value) {
-  throw new Error(
-    `context read failed: ${ctxResult.error?.message ?? "unknown"}`
-  );
-}
-const ctx = ctxResult.return_value;
+const ctx = await runSdkSource<ContextLayer>(gw, CONTEXT_SCRIPT);
 
 // Phase 2: GENERATE the governed SQL from that context, run it LIVE.
 const governedSql = buildGovernedSql(ctx);

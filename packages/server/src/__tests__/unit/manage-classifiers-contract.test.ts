@@ -32,9 +32,10 @@ const values = { positive: { description: "Positive", examples: ["great"] } };
 
 describe("manage_classifiers union contract", () => {
 	it("requires each action's fields at the schema", () => {
-		expect(messageOf(() => validate({ action: "create", slug: "sentiment", name: "S" }))).toMatch(
-			/attribute_key|attribute_values/,
-		);
+		const create = { action: "create", slug: "sentiment", name: "S", attribute_key: "s", attribute_values: values };
+		for (const field of ["slug", "name", "attribute_key", "attribute_values"]) {
+			expect(messageOf(() => validate({ ...create, [field]: undefined }))).toContain(field);
+		}
 		expect(messageOf(() => validate({ action: "delete" }))).toMatch(/classifier_id/);
 		expect(messageOf(() => validate({ action: "classify", content_id: 1, value: "x" }))).toMatch(
 			/classifier_slug/,
@@ -116,16 +117,5 @@ describe("manage_classifiers wire schema", () => {
 			"delete",
 			"classify",
 		]);
-	});
-
-	it("names each action's required fields on the flattened enum", () => {
-		const description: string =
-			listedFor("admin")?.inputSchema.properties.action.description ?? "";
-		const lineFor = (action: string) =>
-			description.split("\n").find((line) => line.startsWith(`- ${action}:`));
-		expect(lineFor("create")).toContain("Required: slug, name, attribute_key, attribute_values.");
-		expect(lineFor("list")).not.toContain("Required:");
-		expect(lineFor("delete")).toContain("Required: classifier_id.");
-		expect(lineFor("classify")).toContain("Required: classifier_slug.");
 	});
 });

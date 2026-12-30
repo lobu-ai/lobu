@@ -1,17 +1,13 @@
 /**
- * Shared claim extraction for the two worker-token mints — the per-run
- * `runJobToken` (message-consumer) and the deployment-lifetime `WORKER_TOKEN`
- * (deployment-manager). Both read the SAME routing claims off the message;
- * the #1274 P0 was an omitted-claim divergence between exactly these two mints
- * (the per-run mint dropped `connectionId`, so every chat `ask_user` 500'd at
- * `assertRoutableInteraction`).
+ * Shared claim extraction for the worker-token mints: an agent turn's
+ * (`mintTurnToken`) and an Automation run's (`run-worker-access.ts`).
  *
- * Keeping the common bag here makes that parity invariant structural: any
- * routing claim a downstream consumer reads off the verified token
+ * Any routing claim a downstream consumer reads off the verified token
  * (channelId, teamId, platform, agentId, organizationId, connectionId,
- * responseThreadId, source) is set in ONE place for both mints. Mint-specific
- * claims (runId+messageId for the per-run token, traceId for the deployment
- * token) stay with each caller.
+ * responseThreadId, source) is set in ONE place, so a mint cannot omit one:
+ * a mint that dropped `connectionId` made every chat `ask_user` fail at
+ * `assertRoutableInteraction` (#1274). Mint-specific claims (runId, messageId)
+ * stay with each caller.
  */
 
 import type { ExecutionMode } from "../../runs/run-types.js";
@@ -79,12 +75,12 @@ export function interactionTeamId(
 }
 
 /**
- * The routing claims common to both worker-token mints, in the exact shape the
+ * The routing claims common to the worker-token mints, in the exact shape the
  * `generateWorkerToken` options object expects. `connectionId`,
  * `responseThreadId`, and `source` are lifted off `platformMetadata`
  * (string-guarded — all default to `undefined` when absent or non-string).
  *
- * `connectionId`: PRIMARY/fallback auth must carry it or interaction posts
+ * `connectionId`: the token must carry it or interaction posts
  * (ask_user / tool approval / link button) hit `assertRoutableInteraction`,
  * which rejects a chat-platform interaction with no connectionId (#1274).
  *

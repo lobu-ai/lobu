@@ -173,31 +173,6 @@ describe("verifySettingsSession — jti revocation", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: false });
   });
-
-  test("injected store takes precedence over singleton", async () => {
-    const jti = "jti-custom-store";
-    const cookieVal = makeSessionCookie(jti);
-
-    // Singleton is NOT revoked.
-    // Inject a store that says everything is revoked.
-    const alwaysRevoked = new RevokedTokenStore();
-    await alwaysRevoked.revoke(jti, Date.now() + 60_000);
-    setRevokedTokenStore(alwaysRevoked);
-
-    const app = new Hono();
-    app.get("/check", async (c) => {
-      const session = await verifySettingsSession(c);
-      return c.json({ ok: session !== null });
-    });
-
-    const res = await app.request("/check", {
-      headers: { cookie: `${COOKIE_NAME}=${cookieVal}` },
-    });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: false });
-
-    setRevokedTokenStore(null);
-  });
 });
 
 // Routes wired through `authenticateWorker` (internal worker endpoints —

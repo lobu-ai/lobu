@@ -41,7 +41,6 @@
         "packages/plugin-conversations/src/index.ts"
       ],
       "@lobu/plugin-media": ["packages/plugin-media/src/index.ts"],
-      "@lobu/plugin-mcp": ["packages/plugin-mcp/src/index.ts"],
       "@lobu/connector-sdk": ["packages/connector-sdk/src/index.ts"],
       "@lobu/connector-sdk/*": ["packages/connector-sdk/src/*"],
       "@lobu/device-connectors": ["packages/device-connectors/src/index.ts"],

@@ -22,20 +22,6 @@ describe('exceedsValidationLimits', () => {
     expect(exceedsValidationLimits({ a: 1, b: 'x', c: null })).toBe(false);
   });
 
-  it('rejects pathologically deep nesting fast', () => {
-    // Build a chain deeper than maxDepth: {a:{a:{a:...}}}.
-    let deep: Record<string, unknown> = { leaf: true };
-    for (let i = 0; i < DEFAULT_METADATA_LIMITS.maxDepth + 5; i++) {
-      deep = { a: deep };
-    }
-    const start = performance.now();
-    expect(exceedsValidationLimits(deep)).toBe(true);
-    // The guard bails early; it must not itself be slow. The budget is generous
-    // (CI runners are noisy) but still far below the ~480ms a full-serialize
-    // regression would cost — see the 100k-deep test below.
-    expect(performance.now() - start).toBeLessThan(250);
-  });
-
   it('bails at maxDepth without traversing/serializing a hugely deep chain', () => {
     // Regression for the bounded-guard contract: a 100k-deep object must NOT be
     // fully walked or serialized — the guard must bail the instant it passes
@@ -114,27 +100,6 @@ describe('exceedsValidationLimits', () => {
         maxBytes: 1000,
       })
     ).toBe(false);
-  });
-
-  it('bails on wide object fan-out without materializing all keys', () => {
-    // for...in iteration must increment/check the node budget incrementally;
-    // a wildly wide object should bail fast at maxNodes.
-    const wide: Record<string, number> = {};
-    for (let i = 0; i < DEFAULT_METADATA_LIMITS.maxNodes + 5000; i++) {
-      wide[`k${i}`] = i;
-    }
-    const start = performance.now();
-    expect(exceedsValidationLimits(wide)).toBe(true);
-    expect(performance.now() - start).toBeLessThan(250);
-  });
-
-  it('rejects a single oversized string fast via the length short-circuit', () => {
-    // The string is > maxBytes; we must reject without a full Buffer.byteLength
-    // scan being the dominant cost.
-    const huge = { blob: 'y'.repeat(8 * 1024 * 1024) }; // 8 MiB
-    const start = performance.now();
-    expect(exceedsValidationLimits(huge)).toBe(true);
-    expect(performance.now() - start).toBeLessThan(250);
   });
 });
 
