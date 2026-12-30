@@ -12,7 +12,9 @@ import { pgTextArray, parsePgTextArray } from '../../db/client';
 import { recordLifecycleEvent } from '../../utils/insert-event';
 import { deriveAppPrincipalId } from '../app-principal';
 import { assertMayGrantWorkspaces } from '../sso/access';
-import { canonicalizeOAuthScopeGrant, DEFAULT_SCOPES } from './scopes';
+import { ToolUserError } from '../../utils/errors';
+import { organizationLiveSql } from '../../workspace/deletion-state';
+import { canonicalizeOAuthScopeGrant } from './scopes';
 import type { OAuthClient, OAuthClientMetadata, StoredOAuthClient } from './types';
 import { generateClientId, generateClientSecret, parseScopes } from './utils';
 
@@ -51,9 +53,12 @@ export function connectedAppIdentity(client: OrganizationClient) {
 
 const MCP_LEVELS: readonly OAuthMcpLevel[] = ['read', 'write', 'admin'];
 
-export type WidenLoginResult =
-  | { status: 'ok'; updatedTokens: number; level: OAuthMcpLevel | null }
+export type UpdateLoginResult =
+  | { status: 'ok'; disconnected: boolean }
   | { status: 'not_found' }
+  | { status: 'would_disconnect' }
+  | { status: 'home_workspace'; organizationId: string }
+  | { status: 'sso_required'; organizationId: string; message: string }
   | { status: 'too_many_workspaces'; limit: number };
 
 export interface LiveLogin {
@@ -65,6 +70,8 @@ export interface LiveLogin {
   lastUsedAt: string | null;
   level: OAuthMcpLevel | null;
   grantedOrganizationIds: string[];
+  /** Workspaces a live token is bound to (a device's home, a one-workspace login). */
+  homeOrganizationIds: string[];
 }
 
 /**
@@ -81,16 +88,13 @@ export function mcpLevelOf(scope: string | null | undefined): OAuthMcpLevel | nu
 }
 
 /**
- * Raise a stored scope's MCP level, never lower it, in the cumulative form
- * consent persists (`canonicalizeOAuthScopeGrant`). Other scopes are kept.
+ * Set a stored scope's MCP level, up or down, in the cumulative form consent
+ * persists (`canonicalizeOAuthScopeGrant`). Other scopes are kept.
  */
-function raiseMcpScope(scope: string | null | undefined, level: OAuthMcpLevel | null): string | null {
-  if (!level) return scope ?? null;
-  const current = mcpLevelOf(scope);
-  if (current && MCP_LEVELS.indexOf(current) >= MCP_LEVELS.indexOf(level)) return scope ?? null;
-  // A missing scope authenticates as the default grant; raise from that.
-  const effective = scope || DEFAULT_SCOPES.join(' ');
-  return canonicalizeOAuthScopeGrant(`${effective} mcp:${level}`);
+function withMcpLevel(scope: string | null | undefined, level: OAuthMcpLevel | null): string | null {
+  if (!level || mcpLevelOf(scope) === level) return scope ?? null;
+  const others = parseScopes(scope).filter((value) => !value.startsWith('mcp:'));
+  return canonicalizeOAuthScopeGrant([`mcp:${level}`, ...others].join(' '));
 }
 
 // Unauthenticated callers reach these checks; the synchronous form would hold
@@ -636,119 +640,174 @@ export class OAuthClientsStore {
   }
 
   /**
-   * Widen one person's live login for a client: add a workspace to its grant
-   * and, when `level` is higher, raise its MCP scope. The mirror of
-   * {@link revokeClientForOrganization}: it edits the live token rows (and any
-   * unexpired code still in flight) in place, so the app's next request sees
-   * the wider grant with no reconnect. It never lowers access and never
-   * touches non-MCP scopes. Membership and role checks belong to the caller.
+   * Change one person's live login for a client, all or nothing: add
+   * workspaces, remove workspaces, and set its MCP level up or down. It edits
+   * the live token rows (and any unexpired code still in flight) in place, so
+   * the app's next request sees the change with no reconnect. It never touches
+   * another person's grants or non-MCP scopes. Membership and role checks
+   * belong to the caller.
+   *
+   * A change that leaves the login no workspace ends it, and needs
+   * `disconnect`. A workspace a token is bound to cannot be dropped on its own.
    */
-  async widenLogin(params: {
+  async updateLogin(params: {
     clientId: string;
     userId: string;
-    organizationId: string;
+    add: readonly string[];
+    remove: readonly string[];
     level: OAuthMcpLevel | null;
+    disconnect: boolean;
     maxWorkspaces: number;
-  }): Promise<WidenLoginResult> {
-    const { clientId, userId, organizationId, level, maxWorkspaces } = params;
+  }): Promise<UpdateLoginResult> {
+    const { clientId, userId, add, remove, level, disconnect, maxWorkspaces } = params;
     return this.sql.begin(async (tx) => {
-      // Workspace before client, the order "require company sign-in" locks in.
-      await assertMayGrantWorkspaces(tx, userId, [organizationId]);
+      const readGrants = async () => {
+        const live = await tx`
+          SELECT id, scope, organization_id, granted_organization_ids
+          FROM oauth_tokens
+          WHERE client_id = ${clientId}
+            AND user_id = ${userId}
+            AND revoked_at IS NULL
+            AND expires_at > NOW()
+        `;
+        const authorizationCodes = await tx`
+          SELECT code, scope, organization_id, granted_organization_ids FROM oauth_authorization_codes
+          WHERE client_id = ${clientId}
+            AND user_id = ${userId}
+            AND expires_at > NOW()
+            AND granted_organization_ids IS NOT NULL
+        `;
+        const deviceCodes = await tx`
+          SELECT device_code, scope, organization_id, granted_organization_ids FROM oauth_device_codes
+          WHERE client_id = ${clientId}
+            AND user_id = ${userId}
+            AND expires_at > NOW()
+            AND granted_organization_ids IS NOT NULL
+        `;
+        return { live, authorizationCodes, deviceCodes };
+      };
+      const grantedIds = (row: Record<string, unknown>) =>
+        parsePgTextArray(row.granted_organization_ids as string | null);
+      const workspacesToGrant = (rows: readonly Record<string, unknown>[]) => new Set([
+        ...add,
+        ...rows.flatMap((row) => {
+          const current = mcpLevelOf(row.scope as string | null);
+          if (!level || (current && MCP_LEVELS.indexOf(level) <= MCP_LEVELS.indexOf(current))) {
+            return [];
+          }
+          return [...grantedIds(row), ...(row.organization_id ? [row.organization_id as string] : [])]
+            .filter((id) => !remove.includes(id));
+        }),
+      ]);
+      // A level-only save can widen an older token or a pending code even
+      // when the login's highest retained level already matches the request.
+      const before = level ? await readGrants() : null;
+      const checkedWorkspaces = workspacesToGrant(before
+        ? [...before.live, ...before.authorizationCodes, ...before.deviceCodes]
+        : []);
+      // Workspace before client, the order "require company sign-in" locks in,
+      // and in id order so two saves cannot deadlock.
+      for (const organizationId of [...checkedWorkspaces].sort()) {
+        try {
+          await assertMayGrantWorkspaces(tx, userId, [organizationId]);
+        } catch (error) {
+          if (!(error instanceof ToolUserError)) throw error;
+          return { status: 'sso_required' as const, organizationId, message: error.message };
+        }
+      }
       // Same mutex as revoke, refresh, and code exchange.
       const clientLock = await tx`
         SELECT id FROM oauth_clients WHERE id = ${clientId} FOR UPDATE
       `;
       if (clientLock.length === 0) return { status: 'not_found' as const };
 
-      const live = await tx`
-        SELECT id, scope, granted_organization_ids
-        FROM oauth_tokens
-        WHERE client_id = ${clientId}
-          AND user_id = ${userId}
-          AND revoked_at IS NULL
-          AND expires_at > NOW()
-      `;
+      // A code still in flight must not mint a token with the old grant
+      // afterwards, so it changes too. That includes a code already claimed
+      // whose exchange is waiting on this lock: the exchange re-reads the
+      // code's grant and scope once it holds it.
+      const { live, authorizationCodes, deviceCodes } = await readGrants();
       if (live.length === 0) return { status: 'not_found' as const };
 
-      // A code still in flight must not mint a narrower token afterwards, so it
-      // is widened too. That includes a code already claimed whose exchange is
-      // waiting on this lock: the exchange re-reads the code's grant and scope
-      // once it holds it.
-      const authorizationCodes = await tx`
-        SELECT code, scope, granted_organization_ids FROM oauth_authorization_codes
-        WHERE client_id = ${clientId}
-          AND user_id = ${userId}
-          AND expires_at > NOW()
-          AND granted_organization_ids IS NOT NULL
-      `;
-      const deviceCodes = await tx`
-        SELECT device_code, scope, granted_organization_ids FROM oauth_device_codes
-        WHERE client_id = ${clientId}
-          AND user_id = ${userId}
-          AND expires_at > NOW()
-          AND granted_organization_ids IS NOT NULL
-      `;
+      const grants = [...live, ...authorizationCodes, ...deviceCodes];
+      // Re-read after the client lock, as refresh and code exchange do. Never
+      // take another workspace lock in the opposite order if a concurrent
+      // grant introduced a new target; abort before changing any access.
+      if ([...workspacesToGrant(grants)].some((id) => !checkedWorkspaces.has(id))) {
+        throw new Error('The login changed while checking grant permission. Retry the access update.');
+      }
+      const nextIds = (row: Record<string, unknown>) => [
+        ...new Set([...grantedIds(row).filter((id) => !remove.includes(id)), ...add]),
+      ];
+
+      if (remove.length > 0) {
+        // Only workspaces the person can still reach keep a login alive.
+        const remaining = await tx`
+          SELECT 1 FROM member m JOIN organization o ON o.id = m."organizationId"
+          WHERE m."userId" = ${userId}
+            AND o.id = ANY(${pgTextArray([...new Set(live.flatMap(nextIds))])}::text[])
+            AND ${tx.unsafe(organizationLiveSql('o'))}
+          LIMIT 1
+        `;
+        if (remaining.length === 0) {
+          if (!disconnect) return { status: 'would_disconnect' as const };
+          await tx`
+            UPDATE oauth_tokens SET revoked_at = NOW()
+            WHERE client_id = ${clientId} AND user_id = ${userId} AND revoked_at IS NULL
+          `;
+          await tx`DELETE FROM oauth_authorization_codes WHERE client_id = ${clientId} AND user_id = ${userId}`;
+          await tx`DELETE FROM oauth_device_codes WHERE client_id = ${clientId} AND user_id = ${userId}`;
+          await tx`DELETE FROM mcp_sessions WHERE client_id = ${clientId} AND user_id = ${userId}`;
+          return { status: 'ok' as const, disconnected: true };
+        }
+        const home = live.find((row) => remove.includes(row.organization_id as string));
+        if (home) {
+          return { status: 'home_workspace' as const, organizationId: home.organization_id as string };
+        }
+      }
 
       // Every grant this widens must stay within the limit, or a pending code
       // would be widened into a grant its exchange then rejects.
-      const workspaces = new Set<string>([organizationId]);
-      for (const row of [...live, ...authorizationCodes, ...deviceCodes]) {
-        for (const id of parsePgTextArray(row.granted_organization_ids as string | null)) workspaces.add(id);
-      }
-      if (workspaces.size > maxWorkspaces) {
+      if (
+        grants.some((row) => {
+          const next = nextIds(row).length;
+          return next > maxWorkspaces && next > grantedIds(row).length;
+        })
+      ) {
         return { status: 'too_many_workspaces' as const, limit: maxWorkspaces };
       }
 
-      let updatedTokens = 0;
+      // Added workspaces go in before removed ones come out, so a connection
+      // that swaps its only workspace survives.
+      const widened = (row: Record<string, unknown>) =>
+        pgTextArray([...new Set([...grantedIds(row), ...add])]);
       for (const row of live) {
-        const scope = raiseMcpScope(row.scope as string | null, level);
-        const updated = await tx`
+        await tx`
           UPDATE oauth_tokens
-          SET
-            granted_organization_ids = CASE
-              WHEN COALESCE(granted_organization_ids, '{}'::text[]) @> ${pgTextArray([organizationId])}::text[]
-                THEN granted_organization_ids
-              ELSE array_append(COALESCE(granted_organization_ids, '{}'::text[]), ${organizationId})
-            END,
-            scope = ${scope}
+          SET granted_organization_ids = ${widened(row)}::text[],
+              scope = ${withMcpLevel(row.scope as string | null, level)}
           WHERE id = ${row.id as string}
-          RETURNING id
         `;
-        updatedTokens += updated.length;
       }
-
-      for (const code of authorizationCodes) {
+      for (const row of authorizationCodes) {
         await tx`
           UPDATE oauth_authorization_codes
-          SET
-            granted_organization_ids = CASE
-              WHEN granted_organization_ids @> ${pgTextArray([organizationId])}::text[]
-                THEN granted_organization_ids
-              ELSE array_append(granted_organization_ids, ${organizationId})
-            END,
-            scope = ${raiseMcpScope(code.scope as string | null, level)}
-          WHERE code = ${code.code as string}
+          SET granted_organization_ids = ${widened(row)}::text[],
+              scope = ${withMcpLevel(row.scope as string | null, level)}
+          WHERE code = ${row.code as string}
         `;
       }
-      for (const code of deviceCodes) {
+      for (const row of deviceCodes) {
         await tx`
           UPDATE oauth_device_codes
-          SET
-            granted_organization_ids = CASE
-              WHEN granted_organization_ids @> ${pgTextArray([organizationId])}::text[]
-                THEN granted_organization_ids
-              ELSE array_append(granted_organization_ids, ${organizationId})
-            END,
-            scope = ${raiseMcpScope(code.scope as string | null, level)}
-          WHERE device_code = ${code.device_code as string}
+          SET granted_organization_ids = ${widened(row)}::text[],
+              scope = ${withMcpLevel(row.scope as string | null, level)}
+          WHERE device_code = ${row.device_code as string}
         `;
       }
-
-      return {
-        status: 'ok' as const,
-        updatedTokens,
-        level: mcpLevelOf(raiseMcpScope(live[0]?.scope as string | null, level)),
-      };
+      for (const organizationId of remove) {
+        await this.revokeClientForOrganization(clientId, organizationId, userId, tx);
+      }
+      return { status: 'ok' as const, disconnected: false };
     });
   }
 
@@ -762,7 +821,7 @@ export class OAuthClientsStore {
   async getLiveLogin(clientId: string, userId: string): Promise<LiveLogin | null> {
     const rows = await this.sql`
       SELECT
-        t.scope, t.granted_organization_ids, t.authorization_grant_type,
+        t.scope, t.organization_id, t.granted_organization_ids, t.authorization_grant_type,
         c.client_name, c.redirect_uris, c.created_at, c.metadata
       FROM oauth_tokens t
       JOIN oauth_clients c ON c.id = t.client_id
@@ -789,6 +848,9 @@ export class OAuthClientsStore {
       lastUsedAt: typeof metadata.last_seen_at === 'number' ? new Date(metadata.last_seen_at).toISOString() : null,
       level,
       grantedOrganizationIds: [...grantedOrganizationIds],
+      homeOrganizationIds: [...new Set(rows.flatMap((token) =>
+        token.organization_id ? [token.organization_id as string] : []
+      ))],
     };
   }
 

@@ -10,6 +10,7 @@ import { clearAuthCacheForTests } from '../../../auth/index';
 import { withRequestPerson } from '../../../auth/sso/access';
 import { noteBearerHolder } from '../../../auth/sso/bearer';
 import { OAuthProvider } from '../../../auth/oauth/provider';
+import { pgTextArray } from '../../../db/client';
 import { PersonalAccessTokenService } from '../../../auth/tokens';
 import { UserAgentsStore } from '../../../gateway/auth/user-agents-store';
 import { verifySettingsToken } from '../../../gateway/routes/public/settings-auth';
@@ -502,6 +503,68 @@ describe('requiring company sign-in', () => {
     expect(token.status, token.text).toBe(403);
     const bypasses = (await auditTrail()).filter((entry) => entry.includes('without company sign-in'));
     expect(bypasses).toHaveLength(1);
+  });
+
+  it.each(['token', 'authorization_code', 'device_code'] as const)(
+    'requires company sign-in to raise a retained workspace on a login %s', async (kind) => {
+      await requireCompanySignIn();
+      const sql = getTestDb();
+      const client = await createTestOAuthClient();
+      const other = await createTestOrganization({ slug: 'other' });
+      await addUserToOrganization(bob.id, other.id, 'owner');
+      await createTestAccessToken(bob.id, kind === 'token' ? acme.id : other.id, client.client_id, {
+        scope: kind === 'token' ? 'mcp:read' : 'mcp:read mcp:write',
+      });
+      if (kind === 'authorization_code') {
+        await new OAuthProvider(sql, ORIGIN).createAuthorizationCode({
+          client_id: client.client_id, redirect_uri: 'https://app.example.com/callback',
+          response_type: 'code', code_challenge: 'synthetic-challenge', code_challenge_method: 'S256',
+          scope: 'mcp:read',
+        }, bob.id, null, [acme.id]);
+      } else if (kind === 'device_code') {
+        const device = await createTestDeviceCode(client.client_id, { scope: 'mcp:read' });
+        await sql`
+          UPDATE oauth_device_codes SET user_id = ${bob.id}, status = 'approved',
+            granted_organization_ids = ${pgTextArray([acme.id])}::text[]
+          WHERE device_code = ${device.deviceCode}
+        `;
+      }
+      const scopes = () => sql`
+        SELECT 'token' AS kind, id AS key, scope FROM oauth_tokens WHERE client_id = ${client.client_id}
+        UNION ALL SELECT 'authorization_code', code, scope FROM oauth_authorization_codes WHERE client_id = ${client.client_id}
+        UNION ALL SELECT 'device_code', device_code, scope FROM oauth_device_codes WHERE client_id = ${client.client_id}
+        ORDER BY kind, key
+      `;
+      const change = (level: string) =>
+        call('POST', `/api/me/logins/${client.client_id}/access`, bobCookie, { level });
+      const before = await scopes();
+      const refused = await change('write');
+      expect(refused).toMatchObject({ status: 403, json: { error: 'sso_required' } });
+      expect(await scopes()).toEqual(before);
+
+      // Keeping or lowering access never needs company sign-in.
+      const lowered = await change('read');
+      expect(lowered.status, lowered.text).toBe(200);
+      expect((await scopes()).every((row) => row.scope === 'mcp:read')).toBe(true);
+    },
+  );
+
+  it('lets ordinary sign-in remove a company workspace while raising only the retained workspace', async () => {
+    await requireCompanySignIn();
+    const sql = getTestDb();
+    const other = await createTestOrganization({ slug: 'other' });
+    await addUserToOrganization(bob.id, other.id, 'owner');
+    const client = await createTestOAuthClient();
+    await createTestAccessToken(bob.id, acme.id, client.client_id, {
+      scope: 'mcp:read', grantedOrganizationIds: [acme.id, other.id],
+    });
+    await sql`UPDATE oauth_tokens SET organization_id = NULL WHERE client_id = ${client.client_id}`;
+    const changed = await call('POST', `/api/me/logins/${client.client_id}/access`, bobCookie, {
+      remove: [acme.slug], level: 'write',
+    });
+    expect(changed.status, changed.text).toBe(200);
+    expect(changed.json).toMatchObject({ level: 'write', workspaces: [{ id: other.id }] });
+    expect(changed.json.workspaces).toHaveLength(1);
   });
 
   it.each(['pat', 'sso-pat', 'oauth', 'wide-oauth'] as const)('rechecks an in-flight %s before minting a replacement', async (kind) => {

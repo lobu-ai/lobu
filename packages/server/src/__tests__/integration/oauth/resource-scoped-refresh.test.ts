@@ -149,11 +149,13 @@ describe("resource-scoped refresh grant", () => {
 
 		const secondOrg = await createTestOrganization({ name: "Added workspace" });
 		await addUserToOrganization(user.id, secondOrg.id, "owner");
-		const widened = await provider.clientsStore.widenLogin({
+		const widened = await provider.clientsStore.updateLogin({
 			clientId: client.client_id,
 			userId: user.id,
-			organizationId: secondOrg.id,
+			add: [secondOrg.id],
+			remove: [],
 			level: null,
+			disconnect: false,
 			maxWorkspaces: 10,
 		});
 		expect(widened).toMatchObject({ status: "ok" });

@@ -45,7 +45,7 @@ export function canonicalizeGrantedOrganizationIds(
 	return unique;
 }
 
-/** Decode the stored grant (widened only by its owner, `OAuthClientsStore.widenLogin`); missing snapshots grant no workspaces. */
+/** Decode the stored grant (changed in place only by its owner, `OAuthClientsStore.updateLogin`); missing snapshots grant no workspaces. */
 export function normalizeStoredGrantedOrganizationIds(value: unknown): string[] {
 	let parsed: string[] = [];
 	if (Array.isArray(value)) {
