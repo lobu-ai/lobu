@@ -4,46 +4,54 @@ import logger from '../utils/logger';
 
 const CHANNEL = notifyChannelFor('device_action_settled');
 
-type WakeChannel = { callbacks: Map<number, Set<() => void>> };
-const channels = new WeakMap<ReturnType<typeof getDbListener>, Promise<WakeChannel>>();
-const readyChannels = new WeakMap<ReturnType<typeof getDbListener>, WakeChannel>();
+type WakeChannel = {
+  callbacks: Map<number, Set<() => void>>;
+  pendingRegistered: Set<() => void>;
+  live: boolean;
+};
+const channels = new WeakMap<ReturnType<typeof getDbListener>, WakeChannel>();
 
-function deviceRunChannel(): Promise<WakeChannel> {
+function deviceRunChannel(): WakeChannel {
   const listener = getDbListener();
-  let pending = channels.get(listener);
-  if (!pending) {
-    const state: WakeChannel = { callbacks: new Map() };
-    const broadcast = () => {
-      for (const callbacks of [...state.callbacks.values()]) {
-        for (const callback of [...callbacks]) callback();
-      }
-    };
-    const changed = (payload: unknown) => {
-      const runId = typeof payload === 'string' || typeof payload === 'number'
-        ? Number(payload)
-        : Number.NaN;
-      if (!Number.isSafeInteger(runId) || runId <= 0) return;
-      const callbacks = state.callbacks.get(runId);
-      if (!callbacks) return;
+  let state = channels.get(listener);
+  if (state) return state;
+  state = { callbacks: new Map(), pendingRegistered: new Set(), live: false };
+  channels.set(listener, state);
+  const broadcast = () => {
+    for (const callbacks of [...state!.callbacks.values()]) {
       for (const callback of [...callbacks]) callback();
-    };
-    // One subscription per gateway DB client, owned by that client's lifetime.
-    // Per-wait callbacks below are ephemeral wake hints, never durable work.
-    // onListen fires on first subscribe and again on every reconnect; after a
-    // reconnect gap any waiter may have missed its hint, so recheck durable
-    // state instead of waiting for the next safety poll.
-    pending = listener.listen(CHANNEL, changed, broadcast)
-      .then(() => {
-        readyChannels.set(listener, state);
-        return state;
-      })
-      .catch((error) => {
-        channels.delete(listener);
-        throw error;
-      });
-    channels.set(listener, pending);
-  }
-  return pending;
+    }
+  };
+  const changed = (payload: unknown) => {
+    const runId = typeof payload === 'string' || typeof payload === 'number'
+      ? Number(payload)
+      : Number.NaN;
+    if (!Number.isSafeInteger(runId) || runId <= 0) return;
+    const callbacks = state!.callbacks.get(runId);
+    if (!callbacks) return;
+    for (const callback of [...callbacks]) callback();
+  };
+  // One registration per gateway DB client, owned by that client's lifetime.
+  // Keep it even when LISTEN fails: postgres.js caches the channel's rejected
+  // setup result and appends every new callback to the old listener list, so
+  // re-registering would leak listeners without issuing another LISTEN. A
+  // reconnect retries this retained callback; until then waiters poll.
+  const onListen = () => {
+    if (!state!.live) {
+      state!.live = true;
+      const pending = [...state!.pendingRegistered];
+      state!.pendingRegistered.clear();
+      for (const callback of pending) callback();
+      return;
+    }
+    broadcast();
+  };
+  void Promise.resolve()
+    .then(() => listener.listen(CHANNEL, changed, onListen))
+    .catch((error) => {
+      logger.warn({ error }, 'Device action wake listener unavailable; retaining 500ms polling');
+    });
+  return state;
 }
 
 /**
@@ -64,59 +72,44 @@ export async function notifyDeviceActionSettled(sql: DbClient, runId: number): P
  * Register a best-effort wake callback scoped to one run without waiting for
  * LISTEN setup — a slow or failing listener must never stall polling, deadline
  * handling or abort. Returns a synchronous idempotent unsubscribe function; an
- * unsubscribe that races late setup still prevents registration. `onRegistered`
- * fires once when this callback is actually attached to a live listener (late
- * registration included), so a caller can recheck durable state for any hint
- * sent before LISTEN was live.
+ * unsubscribe that races late setup still removes both the wake callback and
+ * its pending registration callback. `onRegistered` fires once when the
+ * listener is live (immediately if already live, otherwise on first successful
+ * LISTEN, including reconnect recovery), so the caller can recheck durable
+ * state for any hint sent before LISTEN was live.
  */
 export function subscribeDeviceActionSettled(
   runId: number,
   onSettled: () => void,
   onRegistered?: () => void
 ): () => void {
-  let active = true;
-  let channelRef: WakeChannel | undefined;
-  let callbacksRef: Set<() => void> | undefined;
-  const unsubscribe = () => {
-    if (!active) return;
-    active = false;
-    if (!channelRef || !callbacksRef) return;
-    callbacksRef.delete(onSettled);
-    if (callbacksRef.size === 0) channelRef.callbacks.delete(runId);
-    channelRef = undefined;
-    callbacksRef = undefined;
-  };
-  const attach = (channel: WakeChannel) => {
-    if (!active) return;
-    let callbacks = channel.callbacks.get(runId);
-    if (!callbacks) {
-      callbacks = new Set();
-      channel.callbacks.set(runId, callbacks);
-    }
-    callbacks.add(onSettled);
-    channelRef = channel;
-    callbacksRef = callbacks;
-    onRegistered?.();
-  };
+  let channel: WakeChannel;
   try {
-    const listener = getDbListener();
-    const ready = readyChannels.get(listener);
-    if (ready) {
-      attach(ready);
-      return unsubscribe;
-    }
-    const pending = deviceRunChannel();
-    void pending.then(
-      (channel) => attach(channel),
-      (error) => {
-        if (active) {
-          logger.warn({ error, run_id: runId }, 'Device action wake listener unavailable; retaining 500ms polling');
-        }
-      }
-    );
+    channel = deviceRunChannel();
   } catch (error) {
     logger.warn({ error, run_id: runId }, 'Device action wake listener unavailable; retaining 500ms polling');
     return () => {};
   }
-  return unsubscribe;
+  let callbacks = channel.callbacks.get(runId);
+  if (!callbacks) {
+    callbacks = new Set();
+    channel.callbacks.set(runId, callbacks);
+  }
+  callbacks.add(onSettled);
+  const registered = onRegistered ? () => onRegistered() : undefined;
+  if (registered) {
+    if (channel.live) registered();
+    else channel.pendingRegistered.add(registered);
+  }
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const set = channel.callbacks.get(runId);
+    if (set) {
+      set.delete(onSettled);
+      if (set.size === 0) channel.callbacks.delete(runId);
+    }
+    if (registered) channel.pendingRegistered.delete(registered);
+  };
 }
