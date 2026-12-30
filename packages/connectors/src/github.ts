@@ -1278,8 +1278,8 @@ export default class GitHubConnector extends ConnectorRuntime {
           });
           commits = compared?.commits;
         } catch (error) {
-          if (!(error instanceof HttpStatusError)) throw error;
-          // GitHub cannot compare them, e.g. a force push dropped the old head.
+          if (!(error instanceof HttpStatusError) || error.status !== 404) throw error;
+          // The range is missing, e.g. a force push dropped the old head.
           progress.base_sha = undefined;
           progress.next_page = 1;
           continue;
