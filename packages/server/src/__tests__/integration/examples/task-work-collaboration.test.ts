@@ -1079,6 +1079,34 @@ describe("assistants building on each other's task work (real Postgres e2e)", ()
     });
     await f.runReconciler(after(NEEDS_DECISION_WINDOW_MS + 60_000));
     expect((await f.getTaskMeta(closed)).work?.phase).toBe("stopped");
+
+    // Work that is ready exactly at an answered question's deadline is still announced.
+    const day = NEEDS_DECISION_WINDOW_MS;
+    const answered = await f.createTask("Answered task");
+    const a1 = await saveVersion(answered, f.patCtx());
+    await saveReview(answered, a1, codex, "needs_decision", "Which region?");
+    await f.runReconciler(after(3 * day));
+    expect((await f.getTaskMeta(answered)).work).toMatchObject({
+      phase: "needs_decision",
+      deadline_at: after(4 * day).toISOString(),
+    });
+    await clickInWeb(f, answered, {
+      id: "dec-answered",
+      action: "revise",
+      note: "Use the EU region",
+    });
+    await f.runReconciler(after(3 * day + 60_000));
+    const a2 = await saveVersion(answered, f.patCtx(), { replaces: a1 });
+    await saveReview(answered, a2, codex);
+    await f.runReconciler(after(4 * day));
+    expect((await f.getTaskMeta(answered)).work).toMatchObject({
+      phase: "ready",
+      phase_at: after(4 * day).toISOString(),
+    });
+    const announced = await f.ownerSdk.notifications.list({ limit: 20 });
+    expect(announced.notifications.map((n) => n.title)).toContain(
+      "Ready for you: Answered task"
+    );
   }, 60_000);
 
   it("drains a backlog larger than 15 tasks across consecutive runs well below 200 SDK calls", async () => {

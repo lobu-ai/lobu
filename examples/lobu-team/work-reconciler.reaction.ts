@@ -1074,8 +1074,9 @@ export default async function reconcileTaskWork(
           recipients: "admins",
           resource_url: entity.view_url,
           // One per phase change or reminder, also when a crash makes a later
-          // run send it.
-          idempotency_key: `task-work-decision:${task.id}:${work.deadline_at ?? work.phase_at}`,
+          // run send it. A reminder's deadline can equal a later phase_at, so
+          // the key needs both.
+          idempotency_key: `task-work-decision:${task.id}:${work.phase_at}:${work.deadline_at}`,
         });
         totals.notified++;
         await writeWork(task, work, { ...work, notified: true });
