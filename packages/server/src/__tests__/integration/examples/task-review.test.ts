@@ -405,6 +405,14 @@ describe("lobu-team task review", () => {
     job.metadata.home_cycle.phase = "paused";
     expect(render()).toContain(">Retry</button>");
 
+    // A finished draft can be accepted while its task is blocked.
+    job.metadata.home_cycle.phase = "decision";
+    const parentStatus = parent.metadata.status;
+    parent.metadata.status = "blocked";
+    expect(render()).toContain("Accept result");
+    expect(render()).not.toContain(">Retry</button>");
+    parent.metadata.status = parentStatus;
+
     // A queued choice hides the decision, but running work can still be stopped.
     job.metadata.home_choice = "accept/synthetic-choice";
     expect(render()).not.toContain("Stop work");
@@ -596,6 +604,17 @@ describe("lobu-team task review", () => {
       to_entity_id: f.parent,
       relationship_type_slug: "blocks",
     });
+    // Without a person's click it keeps waiting, even once the blocker clears.
+    const waiting = await f.state();
+    const acted = "retry/synthetic-app-choice";
+    await f.alpha.edit(f.job, { home_choice: acted });
+    await f.beta.run(() => ({}));
+    expect(await f.state()).toEqual({ ...waiting, acted });
+    await f.sdk.entities.update({ entity_id: blocker, metadata: { status: "done" } });
+    await f.beta.run(() => ({}));
+    expect(await f.state()).toEqual({ ...waiting, acted });
+    await f.sdk.entities.update({ entity_id: blocker, metadata: { status: "open" } });
+
     await f.choose(f.job, "accept/synthetic-choice");
     await f.beta.run(() => ({}));
     expect(await f.state()).toMatchObject({ status: "done", phase: "done" });

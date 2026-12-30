@@ -3075,7 +3075,8 @@ WHERE id=${c.origin} AND entity_type='task' AND deleted_at IS NULL LIMIT 1`
                   primary
                   disabled={
                     busy ||
-                    (choice !== "stop" && (uncertain || outdated || blocked))
+                    (choice !== "stop" && (uncertain || outdated)) ||
+                    (choice === "retry" && blocked)
                   }
                   onClick={() => {
                     decide(task, choice);
@@ -3091,7 +3092,6 @@ WHERE id=${c.origin} AND entity_type='task' AND deleted_at IS NULL LIMIT 1`
               {showButtons &&
                 !uncertain &&
                 !outdated &&
-                !blocked &&
                 c.phase === "decision" &&
                 c.draft && (
                   <ShellButton

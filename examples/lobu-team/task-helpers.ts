@@ -557,6 +557,7 @@ async function advance(
   // forever and hide the buttons a person needs to decide.
   const handled = !!meta.home_choice && meta.home_choice !== cycle.acted;
   const acted = handled ? { acted: meta.home_choice } : {};
+  const waitsForBlocker = cycle.reason === BLOCKED_REASON;
   let next: Cycle | null = null;
   if (state === "obsolete" || command === "stop") {
     next = {
@@ -575,8 +576,15 @@ async function advance(
   ) {
     // The draft is finished either way, so a blocked parent does not matter.
     next = { ...cycle, ...acted, phase: "done", reason: "Accepted on Home" };
+  } else if (
+    !isRunning(cycle.phase) &&
+    command !== "retry" &&
+    (state === "blocked" || !waitsForBlocker)
+  ) {
+    // Nobody restarted it, so work waiting for a person keeps waiting.
+    if (!handled) return cycle.phase;
+    next = { ...cycle, ...acted };
   } else if (state === "blocked") {
-    if (cycle.reason === BLOCKED_REASON && !handled) return state;
     next = {
       ...cycle,
       ...acted,
@@ -585,17 +593,14 @@ async function advance(
       reason: BLOCKED_REASON,
     };
   } else if (!isRunning(cycle.phase)) {
-    if (command === "retry" || cycle.reason === BLOCKED_REASON) {
-      if (!hasRoom) return "capacity";
-      next = {
-        ...cycle,
-        ...acted,
-        phase: cycle.resume ?? (cycle.draft ? "review" : "write"),
-        retries: 0,
-        reason: "Resumed",
-      };
-    } else if (handled && !command) next = { ...cycle, ...acted };
-    else return cycle.phase;
+    if (!hasRoom) return "capacity";
+    next = {
+      ...cycle,
+      ...acted,
+      phase: cycle.resume ?? (cycle.draft ? "review" : "write"),
+      retries: 0,
+      reason: "Resumed",
+    };
   } else {
     const claimed =
       responded(meta)?.action === "claim" &&
