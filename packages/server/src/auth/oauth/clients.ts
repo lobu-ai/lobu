@@ -661,9 +661,53 @@ export class OAuthClientsStore {
   }): Promise<UpdateLoginResult> {
     const { clientId, userId, add, remove, level, disconnect, maxWorkspaces } = params;
     return this.sql.begin(async (tx) => {
+      const readGrants = async () => {
+        const live = await tx`
+          SELECT id, scope, organization_id, granted_organization_ids
+          FROM oauth_tokens
+          WHERE client_id = ${clientId}
+            AND user_id = ${userId}
+            AND revoked_at IS NULL
+            AND expires_at > NOW()
+        `;
+        const authorizationCodes = await tx`
+          SELECT code, scope, organization_id, granted_organization_ids FROM oauth_authorization_codes
+          WHERE client_id = ${clientId}
+            AND user_id = ${userId}
+            AND expires_at > NOW()
+            AND granted_organization_ids IS NOT NULL
+        `;
+        const deviceCodes = await tx`
+          SELECT device_code, scope, organization_id, granted_organization_ids FROM oauth_device_codes
+          WHERE client_id = ${clientId}
+            AND user_id = ${userId}
+            AND expires_at > NOW()
+            AND granted_organization_ids IS NOT NULL
+        `;
+        return { live, authorizationCodes, deviceCodes };
+      };
+      const grantedIds = (row: Record<string, unknown>) =>
+        parsePgTextArray(row.granted_organization_ids as string | null);
+      const workspacesToGrant = (rows: readonly Record<string, unknown>[]) => new Set([
+        ...add,
+        ...rows.flatMap((row) => {
+          const current = mcpLevelOf(row.scope as string | null);
+          if (!level || (current && MCP_LEVELS.indexOf(level) <= MCP_LEVELS.indexOf(current))) {
+            return [];
+          }
+          return [...grantedIds(row), ...(row.organization_id ? [row.organization_id as string] : [])]
+            .filter((id) => !remove.includes(id));
+        }),
+      ]);
+      // A level-only save can widen an older token or a pending code even
+      // when the login's highest retained level already matches the request.
+      const before = level ? await readGrants() : null;
+      const checkedWorkspaces = workspacesToGrant(before
+        ? [...before.live, ...before.authorizationCodes, ...before.deviceCodes]
+        : []);
       // Workspace before client, the order "require company sign-in" locks in,
       // and in id order so two saves cannot deadlock.
-      for (const organizationId of [...add].sort()) {
+      for (const organizationId of [...checkedWorkspaces].sort()) {
         try {
           await assertMayGrantWorkspaces(tx, userId, [organizationId]);
         } catch (error) {
@@ -677,37 +721,20 @@ export class OAuthClientsStore {
       `;
       if (clientLock.length === 0) return { status: 'not_found' as const };
 
-      const live = await tx`
-        SELECT id, scope, organization_id, granted_organization_ids
-        FROM oauth_tokens
-        WHERE client_id = ${clientId}
-          AND user_id = ${userId}
-          AND revoked_at IS NULL
-          AND expires_at > NOW()
-      `;
-      if (live.length === 0) return { status: 'not_found' as const };
-
       // A code still in flight must not mint a token with the old grant
       // afterwards, so it changes too. That includes a code already claimed
       // whose exchange is waiting on this lock: the exchange re-reads the
       // code's grant and scope once it holds it.
-      const authorizationCodes = await tx`
-        SELECT code, scope, granted_organization_ids FROM oauth_authorization_codes
-        WHERE client_id = ${clientId}
-          AND user_id = ${userId}
-          AND expires_at > NOW()
-          AND granted_organization_ids IS NOT NULL
-      `;
-      const deviceCodes = await tx`
-        SELECT device_code, scope, granted_organization_ids FROM oauth_device_codes
-        WHERE client_id = ${clientId}
-          AND user_id = ${userId}
-          AND expires_at > NOW()
-          AND granted_organization_ids IS NOT NULL
-      `;
+      const { live, authorizationCodes, deviceCodes } = await readGrants();
+      if (live.length === 0) return { status: 'not_found' as const };
 
-      const grantedIds = (row: Record<string, unknown>) =>
-        parsePgTextArray(row.granted_organization_ids as string | null);
+      const grants = [...live, ...authorizationCodes, ...deviceCodes];
+      // Re-read after the client lock, as refresh and code exchange do. Never
+      // take another workspace lock in the opposite order if a concurrent
+      // grant introduced a new target; abort before changing any access.
+      if ([...workspacesToGrant(grants)].some((id) => !checkedWorkspaces.has(id))) {
+        throw new Error('The login changed while checking grant permission. Retry the access update.');
+      }
       const nextIds = (row: Record<string, unknown>) => [
         ...new Set([...grantedIds(row).filter((id) => !remove.includes(id)), ...add]),
       ];
@@ -740,7 +767,6 @@ export class OAuthClientsStore {
 
       // Every grant this widens must stay within the limit, or a pending code
       // would be widened into a grant its exchange then rejects.
-      const grants = [...live, ...authorizationCodes, ...deviceCodes];
       if (
         grants.some((row) => {
           const next = nextIds(row).length;
