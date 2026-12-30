@@ -2,6 +2,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getDb } from '../../../db/client';
 import type { Env } from '../../../index';
 import { type AuthContext, executeTool } from '../../../tools/execute';
+import { anonymousEventReadScope } from '../../../authz/event-read-scope';
 import { buildContentItems } from '../../../tools/get_content/render';
 import type { ContentRow } from '../../../tools/get_content/types';
 import logger from '../../../utils/logger';
@@ -141,10 +142,9 @@ describe('PAT calls name their token in the feed', () => {
     // A non-member read (public workspace) gets no private attribution.
     const [raw] = await getDb()<ContentRow[]>`SELECT * FROM events WHERE id = ${row.id}`;
     const [publicItem] = await buildContentItems({
-      readRestrictions: [],
+      read: anonymousEventReadScope(org.id),
       sql: getDb(),
       rawContent: [raw],
-      organizationId: org.id,
       ownerSlug: org.slug,
       baseUrl: undefined,
       includePrivateAttribution: false,

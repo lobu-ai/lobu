@@ -335,6 +335,11 @@ function validateKindAgainstDefinitions(
   return { valid: false, errors, validKinds, expectedSchema: metadataSchema, suggestion: null };
 }
 
+/** Saving is write access, registering a kind is admin access: say who can fix it, and how. */
+const REGISTER_KIND_HINT =
+  "To use a new kind, a workspace owner or admin must register it first: read '$member' (or a linked record's type) " +
+  'with entitySchema.getType, merge the kind into its event_kinds, then call entitySchema.updateType (needs mcp:admin).';
+
 /**
  * Validate kind + metadata for user/automation content.
  * Resolves against the org's $member.event_kinds and every linked entity
@@ -372,6 +377,9 @@ export async function validateSaveContentSemanticType(
   // error instead of the fallback's unknown-kind error.
   if (!memberResult.valid && declaredMismatch && !memberKinds?.[semanticType]) {
     return declaredMismatch;
+  }
+  if (memberKinds && !memberKinds[semanticType]) {
+    return { ...memberResult, errors: [...memberResult.errors, REGISTER_KIND_HINT] };
   }
   return memberResult;
 }

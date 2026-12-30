@@ -25,6 +25,8 @@
  * check `signal.aborted` and bail before doing real work.
  */
 
+import { eventStreamsEndSignal } from '../lifecycle-state';
+
 /** Minimal shape we need off Hono's `StreamingApi` / `SSEStreamingApi`. */
 export interface AbortableStream {
   readonly aborted: boolean;
@@ -61,4 +63,21 @@ export function bindRequestAbortToStream(
     detached = true;
     signal.removeEventListener('abort', onAbort);
   };
+}
+
+/**
+ * End a long-lived event stream when the server stops listening. An open stream
+ * keeps the listener from closing, so shutdown would otherwise spend its whole
+ * HTTP close budget on it. `end` must finish the stream cleanly, not error it:
+ * the client then sees an ended response and reconnects. Runs `end` at once if
+ * the server already stopped listening. Returns an idempotent `detach`.
+ */
+export function onEventStreamsEnd(end: () => void): () => void {
+  const signal = eventStreamsEndSignal();
+  if (signal.aborted) {
+    end();
+    return () => {};
+  }
+  signal.addEventListener('abort', end, { once: true });
+  return () => signal.removeEventListener('abort', end);
 }

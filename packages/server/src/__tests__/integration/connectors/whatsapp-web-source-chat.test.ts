@@ -179,8 +179,14 @@ async function startWorker(): Promise<void> {
 
 /** Wait until every ingress job is terminal. */
 async function drain(): Promise<void> {
-  await expect.poll(async () => (await ingressJobs()).filter((job) =>
-    ["pending", "claimed", "running"].includes(job.status)).length, { timeout: 20_000, interval: 100 }).toBe(0);
+  // Not `expect.poll`: under a faked `Date` it advances the clock by its interval
+  // each round, which can carry a test over a rate-limit window it froze.
+  for (let round = 0; round < 200; round += 1) {
+    const open = (await ingressJobs()).filter((job) => ["pending", "claimed", "running"].includes(job.status));
+    if (open.length === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error("ingress jobs did not settle within 20s");
 }
 
 /** The agent answers each dispatched turn; its completion is delivered by the chat bridge. */

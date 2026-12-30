@@ -118,10 +118,9 @@ function buildWorkspacePlatformEventTypes(): Map<string, string> {
 		);
 	}
 	// Entity rows report under one subject; `entity_type` on the trigger is what
-	// narrows a subscription to invoices or tickets. Only `updated` is emitted —
-	// the entity-row writer stamps updates alone; entity creates and deletes
-	// carry no `<subject>.<op>` audit event at all.
-	add("entity", ["updated"], "Entity record");
+	// narrows a subscription to invoices or tickets. Entity deletes carry no
+	// `<subject>.<op>` audit event at all.
+	add("entity", ["created", "updated"], "Entity record");
 	add("relationship", EDGE_OPS, "Entity relationship");
 	return types;
 }

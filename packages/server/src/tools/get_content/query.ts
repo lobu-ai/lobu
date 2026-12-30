@@ -4,31 +4,27 @@
  * stats aggregation).
  */
 
-import { type EntityReadRestrictions, eventReadPolicySql } from '../../authz/entity-read-policy';
+import { type EventReadScope, eventReadSql } from '../../authz/event-read-scope';
 import { type DbClient, pgBigintArray, pgTextArray } from '../../db/client';
 import { automationNameColumn, automationNameJoin } from '../../utils/automation-attribution-sql';
 import {
-  buildConnectionVisibilityClause,
   buildEntityLinkUnion,
-  buildOrgScopeWhere,
   buildFutureOccurredAtClause,
   fetchEntityIdentityScopes,
 } from '../../utils/content-search';
 import { buildClassificationOrderSql } from '../../utils/content-search/classification';
 import { buildSemanticTypeFilterSql } from '../../utils/content-search/params';
 import { buildEventResourceFilterClause } from '../../utils/content-search/resource-filter';
-import { buildEventReadPolicyClause } from '../../utils/content-search/visibility';
 import {
   INTERNAL_OPS_EXCLUSION_SQL,
   mcpActivityFilterSql,
   mcpActivityScopeParam,
   type McpActivityScope,
-  operationalTrailExclusionSql,
 } from '../../utils/content-search/sql-fragments';
 import logger from '../../utils/logger';
 import { validateNumericId } from '../../utils/sql-validation';
 import { boundedQuery, boundedRead, cancellable } from '../../utils/bounded-read';
-import { getConfiguredEmbeddingModel, hasEmbeddableTextSql, needsEmbeddingSql } from '../../utils/embeddings';
+import { getConfiguredEmbeddingModel, embeddableEventSql, needsEmbeddingSql } from '../../utils/embeddings';
 import { ToolUserError } from '../../utils/errors';
 import {
   CONTENT_READ_STATEMENT_TIMEOUT_MS,
@@ -38,13 +34,6 @@ import {
 } from '../../utils/content-read-bounds';
 import type { GetContentArgs } from './schema';
 import type { ClassificationStatsRow, ContentRow, GetContentResult } from './types';
-
-/** Connection-visibility scope derived from the tool context. */
-interface VisibilityScope {
-  organizationId: string;
-  userId: string | null;
-  personalMemoryPrincipal?: string | null;
-}
 
 /** Shared shape returned by the direct list branches. */
 interface ListPageResult {
@@ -59,63 +48,29 @@ interface ListPageResult {
   pageInfo: GetContentResult['page'];
 }
 
-/** Shared row-visibility predicates for exact-id reads and event-view probes.
- * Callers use event alias `f`, connection alias `c`, and bind from baseParamIndex.
- * MCP scopes and entity read policy remain the handler's responsibility. */
-export async function buildExactIdScopeWhere(
+/** The caller's event read scope on alias `f`, narrowed to one entity's identity bridges when given. */
+async function exactIdReadSql(
   sql: DbClient,
-  opts: {
-    organizationId: string;
-    visibilityScope: VisibilityScope;
-    /** Narrows to one entity's identity bridges; omit for the unscoped probe. */
-    entityId?: number | null;
-    excludeWorkspaceAudit: boolean | undefined;
-    excludeOperationalTrail: boolean | undefined;
-    baseParamIndex: number;
-  }
-): Promise<{ sql: string; params: Array<string | number | null> }> {
-  const params: Array<string | number | null> = [];
-  const orgScope = buildOrgScopeWhere({
-    organization_id: opts.organizationId,
-    baseParamIndex: opts.baseParamIndex + params.length,
+  eventRead: EventReadScope,
+  entityId: number | undefined,
+  params: unknown[]
+): Promise<string> {
+  const readable = eventReadSql(eventRead, 'f', params);
+  if (!entityId) return readable;
+  // Use the trimmed entity-link UNION when we know the entity id —
+  // skips namespaces this entity doesn't claim. Identifier values are
+  // bound params; entity id is inlined as a literal so the planner
+  // sees the actual selectivity.
+  const validatedId = validateNumericId(entityId, 'entity_id');
+  const link = buildEntityLinkUnion({
+    entityIdLiteral: validatedId,
+    scopes: await fetchEntityIdentityScopes(sql, validatedId),
+    alias: 'f',
+    baseParamIndex: params.length + 1,
+    ownerOrganizationId: eventRead.scope.organizationId,
   });
-  params.push(...orgScope.params);
-
-  let entityFilter = '';
-  if (opts.entityId) {
-    // Use the trimmed entity-link UNION when we know the entity id —
-    // skips namespaces this entity doesn't claim. Identifier values are
-    // bound params; entity id is inlined as a literal so the planner
-    // sees the actual selectivity.
-    const validatedId = validateNumericId(opts.entityId, 'entity_id');
-    const scopes = await fetchEntityIdentityScopes(sql, validatedId);
-    const link = buildEntityLinkUnion({
-      entityIdLiteral: validatedId,
-      scopes,
-      alias: 'f',
-      baseParamIndex: opts.baseParamIndex + params.length,
-      ownerOrganizationId: opts.organizationId,
-    });
-    entityFilter = ` AND ${link.sql}`;
-    params.push(...link.params);
-  }
-
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: opts.visibilityScope.organizationId,
-    userId: opts.visibilityScope.userId,
-    personalMemoryPrincipal: opts.visibilityScope.personalMemoryPrincipal,
-    baseParamIndex: opts.baseParamIndex + params.length,
-  });
-  params.push(...visibility.params);
-
-  return {
-    sql: `${orgScope.sql}${entityFilter} ${visibility.sql}${
-      opts.excludeWorkspaceAudit
-        ? ` AND NOT (f.metadata ? '_lobu_workspace_audit')`
-        : ''
-    }${opts.excludeOperationalTrail ? ` AND ${operationalTrailExclusionSql('f')}` : ''}`,
-    params,
-  };
+  params.push(...link.params);
+  return `${readable} AND ${link.sql}`;
 }
 
 /**
@@ -274,8 +229,10 @@ function buildContentQuery(opts: {
  * key: a connector feed sync writes many unrelated source items under one run,
  * so expanding by run would make a permalink for one item return the whole
  * batch. Operation lifecycle rows already carry explicit supersede edges.
- * Chains are bounded (normally 2–3 hops; the forward edge is uniquely indexed),
- * so the recursion terminates cheaply.
+ * Most chains are 2–3 hops, but a source item that keeps being re-synced collects
+ * thousands of versions, so the walk carries only the requested id: each event is
+ * then visited once per request. Carrying a value that changes along the way (the
+ * lowest id so far) re-walks the whole chain for every version.
  *
  * `$1` must be a bigint[] bind param of the requested ids. Emits a CTE named
  * `resolved_ids(id, chain_key)` — `id` is an event id in a resolved chain and
@@ -291,23 +248,23 @@ const RESOLVED_IDS_CTE = `
     -- chain shares regardless of which id the caller entered from.
     SELECT walked.id, 'ev:' || walked.root AS chain_key
     FROM (
-      WITH RECURSIVE lineage(id, root) AS (
-        -- Seed each requested id with itself as the provisional root; MIN()
-        -- over the connected component finalizes the oldest ancestor below.
-        SELECT s.id, s.id AS root
+      WITH RECURSIVE lineage(id, seed) AS (
+        SELECT s.id, s.id AS seed
         FROM events s
         WHERE s.id = ANY($1::bigint[])
         UNION
-        SELECT nxt.id, LEAST(l.root, nxt.id)
+        SELECT nxt.id, l.seed
         FROM lineage l
         JOIN events cur ON cur.id = l.id
         JOIN events nxt
           ON nxt.id = cur.superseded_by        -- forward: newer
           OR nxt.id = cur.supersedes_event_id  -- backward: older
       )
-      -- A component can be reached from multiple seeds / hop orders; collapse to
-      -- one row per event with the smallest root so the chain key is stable.
-      SELECT id, MIN(root) AS root FROM lineage GROUP BY id
+      -- The oldest event a seed reaches is its chain's root. Several seeds can
+      -- share a chain; collapse to one row per event so the chain key is stable.
+      SELECT id, MIN(root) AS root
+      FROM (SELECT id, MIN(id) OVER (PARTITION BY seed) AS root FROM lineage) rooted
+      GROUP BY id
     ) walked
   )
 `;
@@ -321,17 +278,12 @@ const RESOLVED_IDS_CTE = `
 export async function fetchByContentIds(opts: {
   args: GetContentArgs;
   sql: DbClient;
-  organizationId: string;
-  visibilityScope: VisibilityScope;
-  excludeWorkspaceAudit?: boolean;
-  /** Hide the operational trail from readers outside a public workspace. */
-  excludeOperationalTrail?: boolean;
   /**
-   * The caller's record read blocks. The handler checks only the requested
+   * The handler checks the caller's record read blocks only on the requested
    * ids; this withholds every other member of their supersede chains that
    * links a record the caller may not read.
    */
-  restrictions: EntityReadRestrictions;
+  eventRead: EventReadScope;
   limit: number;
   offset: number;
   /** The caller's lifetime. Its abort cancels these statements on Postgres. */
@@ -340,11 +292,7 @@ export async function fetchByContentIds(opts: {
   const {
     args,
     sql,
-    organizationId,
-    visibilityScope,
-    excludeWorkspaceAudit,
-    excludeOperationalTrail,
-    restrictions,
+    eventRead,
     limit,
     offset,
   } = opts;
@@ -359,7 +307,7 @@ export async function fetchByContentIds(opts: {
   // $1 is the requested-id array, consumed by RESOLVED_IDS_CTE. All later
   // filters bind from $2 onward and read the expanded chain set, so org scope,
   // entity link, and visibility apply to every resolved row, not just the seed.
-  const queryParams: Array<string | number | null> = [pgBigintArray(contentIdsArray)];
+  const queryParams: unknown[] = [pgBigintArray(contentIdsArray)];
   const idFilter = 'f.id IN (SELECT id FROM resolved_ids)';
 
   // Exact-id reads use the same workspace boundary as ordinary memory
@@ -368,23 +316,12 @@ export async function fetchByContentIds(opts: {
   // authorization precheck (which already accepted those bridges), causing a
   // permitted exact event to disappear after policy validation. An explicit
   // organization id is always supplied, so this can never degrade to an
-  // unscoped read. Shared with the event-subject fast probe so the two agree
-  // row-for-row on visibility.
-  const scope = await buildExactIdScopeWhere(sql, {
-    organizationId,
-    visibilityScope,
-    entityId: args.entity_id as number | null | undefined,
-    excludeWorkspaceAudit,
-    excludeOperationalTrail,
-    baseParamIndex: queryParams.length + 1,
-  });
-  queryParams.push(...scope.params);
+  // unscoped read.
+  const readable = await exactIdReadSql(sql, eventRead, args.entity_id, queryParams);
 
   const resource = buildEventResourceFilterClause(args, queryParams.length + 1);
   queryParams.push(...resource.params);
-  const readPolicy = buildEventReadPolicyClause(restrictions, queryParams.length + 1);
-  queryParams.push(...readPolicy.params);
-  const where = `${idFilter} ${scope.sql} ${resource.sql}${readPolicy.sql}`;
+  const where = `${idFilter} ${readable} ${resource.sql}`;
 
   // Read the full chain from `events` (not the masked view — superseded rows are
   // what we're here for). The list query JOINs resolved_ids so it can order by
@@ -453,32 +390,20 @@ const PENDING_TOTAL_LIMIT = 10_000;
 export async function fetchPendingContent(opts: {
   args: GetContentArgs;
   sql: DbClient;
-  visibilityScope: VisibilityScope;
-  excludeWorkspaceAudit: boolean;
-  excludeOperationalTrail: boolean;
-  restrictions: EntityReadRestrictions;
+  eventRead: EventReadScope;
   limit: number;
   offset: number;
   signal?: AbortSignal;
 }): Promise<Omit<ListPageResult, 'total'> & { total: number | null }> {
-  const { args, sql, visibilityScope, limit, offset, signal } = opts;
+  const { args, sql, eventRead, limit, offset, signal } = opts;
   const model = getConfiguredEmbeddingModel();
   const exact = Boolean(args.content_ids?.length);
   const params: unknown[] = [
-    visibilityScope.organizationId,
+    eventRead.scope.organizationId,
     args.agent_id || null,
     exact ? pgBigintArray(args.content_ids!) : null,
   ];
-  const scope = await buildExactIdScopeWhere(sql, {
-    organizationId: visibilityScope.organizationId,
-    visibilityScope,
-    entityId: args.entity_id,
-    excludeWorkspaceAudit: opts.excludeWorkspaceAudit,
-    excludeOperationalTrail: opts.excludeOperationalTrail,
-    baseParamIndex: params.length + 1,
-  });
-  params.push(...scope.params);
-  const policy = eventReadPolicySql(opts.restrictions, 'f', params);
+  const readable = await exactIdReadSql(sql, eventRead, args.entity_id, params);
   // The lateral lookup keeps the workspace queue on the outside of the join.
   // A plan driven by historical events could scan far beyond the pending work.
   // LIMIT 1 fences the lookup so its only predicate is the primary key: queued
@@ -498,12 +423,11 @@ export async function fetchPendingContent(opts: {
       AND ($3::bigint[] IS NULL OR q.event_id = ANY($3::bigint[]))
       AND f.superseded_by IS NULL
       AND ($2::text IS NULL OR f.metadata->>'agent_id' = $2::text)
-      AND ${hasEmbeddableTextSql('f')}
+      AND ${embeddableEventSql('f')}
       AND ${needsEmbeddingSql('f', model)}
-      AND ${policy}
-      ${scope.sql}
+      ${readable}
       ${exact ? '' : buildFutureOccurredAtClause(null, null).sql}
-      ${!exact && opts.excludeWorkspaceAudit ? `AND ${INTERNAL_OPS_EXCLUSION_SQL}` : ''}
+      ${!exact && eventRead.excludeWorkspaceAudit ? `AND ${INTERNAL_OPS_EXCLUSION_SQL}` : ''}
   `;
   const direction = args.sort_order === 'asc' ? 'ASC' : 'DESC';
   const orderBy = `COALESCE(f.occurred_at, f.created_at) ${direction}, f.id ${direction}`;
@@ -568,19 +492,13 @@ export async function fetchPendingContent(opts: {
 export async function fetchIncludeSuperseded(opts: {
   args: GetContentArgs;
   sql: DbClient;
-  organizationId: string;
   entityId: number | undefined;
   effectiveConnectionIds: number[] | undefined;
   effectivePlatform: string | undefined;
   sinceDate: Date | null;
   untilDate: Date | null;
-  visibilityScope: VisibilityScope;
+  eventRead: EventReadScope;
   mcpActivity: McpActivityScope | undefined;
-  excludeWorkspaceAudit?: boolean;
-  /** Hide the operational trail from readers outside a public workspace. */
-  excludeOperationalTrail?: boolean;
-  /** The caller's record read blocks; see `ContentSearchOptions.read_restrictions`. */
-  restrictions: EntityReadRestrictions;
   limit: number;
   offset: number;
   /** The caller's lifetime. Its abort cancels these statements on Postgres. */
@@ -589,17 +507,13 @@ export async function fetchIncludeSuperseded(opts: {
   const {
     args,
     sql,
-    organizationId,
     entityId,
     effectiveConnectionIds,
     effectivePlatform,
     sinceDate,
     untilDate,
-    visibilityScope,
+    eventRead,
     mcpActivity,
-    excludeWorkspaceAudit,
-    excludeOperationalTrail,
-    restrictions,
     limit,
     offset,
   } = opts;
@@ -617,18 +531,12 @@ export async function fetchIncludeSuperseded(opts: {
     entityIdLiteral: supersededValidatedId,
     scopes: supersededScopes,
     alias: 'e',
-    baseParamIndex: 2, // org=$1; identifier params start at $2
+    baseParamIndex: 1,
   });
 
-  const conditions: string[] = [
-    'e.organization_id = $1',
-    supersededLink.sql,
-  ];
-  const queryParams: Array<string | number | null> = [
-    organizationId,
-    ...supersededLink.params,
-  ];
-  let paramIndex = 2 + supersededLink.params.length;
+  const conditions: string[] = [supersededLink.sql];
+  const queryParams: unknown[] = [...supersededLink.params];
+  let paramIndex = 1 + supersededLink.params.length;
 
   if (effectiveConnectionIds && effectiveConnectionIds.length > 0) {
     const placeholders = effectiveConnectionIds.map(() => `$${paramIndex++}`).join(',');
@@ -732,37 +640,11 @@ export async function fetchIncludeSuperseded(opts: {
     queryParams.push(args.interaction_status);
     paramIndex += 1;
   }
-  if (excludeWorkspaceAudit) {
-    conditions.push(`NOT (e.metadata ? '_lobu_workspace_audit')`);
-  }
-  if (excludeOperationalTrail) {
-    conditions.push(operationalTrailExclusionSql('e'));
-  }
-
-  // Visibility: events from connections the caller can't see drop out.
-  // The clause is appended as an `AND (…)` fragment so it folds cleanly
-  // into the existing `conditions.join(' AND ')`.
-  const visibility = buildConnectionVisibilityClause(
-    {
-      organizationId: visibilityScope.organizationId,
-      userId: visibilityScope.userId,
-      personalMemoryPrincipal: visibilityScope.personalMemoryPrincipal,
-      baseParamIndex: paramIndex,
-    },
-    'e'
-  );
-  if (visibility.sql) {
-    // strip the leading "AND " that buildConnectionVisibilityClause emits
-    // since we're joining conditions with ' AND ' ourselves.
-    conditions.push(visibility.sql.replace(/^AND\s+/, ''));
-    queryParams.push(...visibility.params);
-    paramIndex += visibility.params.length;
-  }
 
   const resource = buildEventResourceFilterClause(args, queryParams.length + 1, 'e');
   conditions.push(...resource.conditions);
   queryParams.push(...resource.params);
-  conditions.push(eventReadPolicySql(restrictions, 'e', queryParams));
+  const where = `${conditions.join(' AND ')} ${eventReadSql(eventRead, 'e', queryParams)}`;
   const orderDirection = args.sort_order === 'asc' ? 'ASC' : 'DESC';
   const orderBySql = `e.occurred_at ${orderDirection} NULLS LAST, e.id ${orderDirection}`;
 
@@ -771,7 +653,7 @@ export async function fetchIncludeSuperseded(opts: {
     buildContentQuery({
       table: 'events',
       alias: 'e',
-      where: conditions.join(' AND '),
+      where,
       orderBy: orderBySql,
       limit,
       offset,
@@ -786,7 +668,7 @@ export async function fetchIncludeSuperseded(opts: {
     SELECT COUNT(*) as total
     FROM events e
     LEFT JOIN connections c ON c.id = e.connection_id
-    WHERE ${conditions.join(' AND ')}
+    WHERE ${where}
   `,
     queryParams,
     read
@@ -819,13 +701,9 @@ export async function fetchClassificationStats(opts: {
   effectivePlatform: string | undefined;
   sinceDate: Date | null;
   untilDate: Date | null;
-  visibilityScope: VisibilityScope;
+  /** An event the caller may not read must not skew the distribution. */
+  eventRead: EventReadScope;
   mcpActivity: McpActivityScope | undefined;
-  excludeWorkspaceAudit?: boolean;
-  /** Hide the operational trail from readers outside a public workspace. */
-  excludeOperationalTrail?: boolean;
-  /** The caller's record read blocks: a withheld event must not skew the distribution. */
-  restrictions: EntityReadRestrictions;
   /** The caller's lifetime. Its abort cancels these statements on Postgres. */
   signal?: AbortSignal;
 }): Promise<NonNullable<GetContentResult['classification_stats']>> {
@@ -836,25 +714,15 @@ export async function fetchClassificationStats(opts: {
     effectivePlatform,
     sinceDate,
     untilDate,
-    visibilityScope,
+    eventRead,
     mcpActivity,
-    excludeWorkspaceAudit,
-    excludeOperationalTrail,
-    restrictions,
   } = opts;
   const read = { signal: opts.signal, statementTimeoutMs: CONTENT_READ_STATEMENT_TIMEOUT_MS };
 
   // Build dynamic WHERE conditions using inline SQL
-  const conditions: string[] = ['1=1'];
-  const params: Array<string | number | null> = [];
-  let paramIndex = 1;
-
-  if (excludeWorkspaceAudit) {
-    conditions.push(`NOT (f.metadata ? '_lobu_workspace_audit')`);
-  }
-  if (excludeOperationalTrail) {
-    conditions.push(operationalTrailExclusionSql('f'));
-  }
+  const params: unknown[] = [];
+  const conditions = [eventReadSql(eventRead, 'f', params).replace(/^AND\s+/, '')];
+  let paramIndex = params.length + 1;
 
   if (args.entity_id) {
     // Use the trimmed UNION here too so the stats CTE doesn't pay for
@@ -948,24 +816,9 @@ export async function fetchClassificationStats(opts: {
     params.push(mcpActivityScopeParam(mcpActivity));
   }
 
-  // Visibility: events from connections the caller can't see must not
-  // skew the classification distribution.
-  const statsVisibility = buildConnectionVisibilityClause({
-    organizationId: visibilityScope.organizationId,
-    userId: visibilityScope.userId,
-    personalMemoryPrincipal: visibilityScope.personalMemoryPrincipal,
-    baseParamIndex: paramIndex,
-  });
-  if (statsVisibility.sql) {
-    conditions.push(statsVisibility.sql.replace(/^AND\s+/, ''));
-    params.push(...statsVisibility.params);
-    paramIndex += statsVisibility.params.length;
-  }
-
   const resource = buildEventResourceFilterClause(args, paramIndex);
   conditions.push(...resource.conditions);
   params.push(...resource.params);
-  conditions.push(eventReadPolicySql(restrictions, 'f', params));
 
   // Stats query WITHOUT classification filters (to show full distribution)
   const statsQueryResult = await boundedQuery(

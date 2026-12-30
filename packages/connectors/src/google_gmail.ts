@@ -24,6 +24,7 @@ import {
   type SyncContext,
   type SyncResult,
 } from '@lobu/connector-sdk';
+import { refusalResult } from './action-refusal';
 import { compileGoogleActions, executeGoogleAction, oauthScopes } from './_google/actions';
 import type { DiscoveryDocument } from './_google/discovery';
 import gmailDiscovery from './_google/discovery/gmail_v1.json';
@@ -182,7 +183,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     name: 'Gmail',
     description:
       'Syncs Gmail threads, live-reads matching messages, and supports sending, drafts, and replies.',
-    version: '1.1.0',
+    version: '1.1.1',
     faviconDomain: 'mail.google.com',
     authSchema: {
       methods: [
@@ -690,7 +691,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     try {
       const token = ctx.credentials?.accessToken;
       if (!token) {
-        return { success: false, error: 'Gmail actions require Google OAuth credentials.' };
+        return { success: false, error: 'Gmail actions require Google OAuth credentials.', error_code: 'AUTH_MISSING' };
       }
 
       const http = this.createClient(token);
@@ -712,13 +713,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
           return await executeGoogleAction(GMAIL, ctx, http);
       }
     } catch (error) {
-      // An upstream HTTP failure reaches the runtime with its status, which
-      // classifies it; only this connector's own refusals become a result.
-      if (error instanceof HttpStatusError) throw error;
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return refusalResult(error);
     }
   }
 
@@ -861,7 +856,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const bcc = input.bcc as string | undefined;
 
     if (!to || !subject || !body) {
-      return { success: false, error: 'to, subject, and body are required.' };
+      return { success: false, error: 'to, subject, and body are required.', error_code: 'VALIDATION' };
     }
 
     const sendUrl = `${this.BASE_URL}/messages/send`;
@@ -890,9 +885,9 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const bcc = input.bcc as string | undefined;
     const threadId = input.thread_id as string | undefined;
 
-    if (!body) return { success: false, error: 'body is required.' };
+    if (!body) return { success: false, error: 'body is required.', error_code: 'VALIDATION' };
     if (!threadId && (!to || !subject)) {
-      return { success: false, error: 'to and subject are required unless thread_id is given.' };
+      return { success: false, error: 'to and subject are required unless thread_id is given.', error_code: 'VALIDATION' };
     }
 
     const headers = threadId
@@ -929,13 +924,13 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const threadId = request.thread_id as string;
     const body = request.body as string;
     const cc = request.cc as string | undefined;
-    if (!threadId || !body) return { success: false, error: 'thread_id and body are required.' };
+    if (!threadId || !body) return { success: false, error: 'thread_id and body are required.', error_code: 'VALIDATION' };
 
     let headers: ReturnType<typeof gmailReplyHeaders>;
     if (approved) {
       const live = await resolveGmailReply(http, request);
       if (Object.entries(live.review).some(([key, value]) => approved.review[key] !== value)) {
-        return { success: false, error: 'This reply has changed. Queue it again for review.' };
+        return { success: false, error: 'This reply has changed. Queue it again for review.', error_code: 'PRECONDITION_FAILED' };
       }
       headers = live.headers;
     } else {
@@ -965,7 +960,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const maxResults = (input.max_results as number) || 10;
 
     if (!query) {
-      return { success: false, error: 'query is required.' };
+      return { success: false, error: 'query is required.', error_code: 'VALIDATION' };
     }
 
     const params = new URLSearchParams({
@@ -1017,11 +1012,11 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const threadId = input.thread_id as string;
 
     if (!threadId) {
-      return { success: false, error: 'thread_id is required.' };
+      return { success: false, error: 'thread_id is required.', error_code: 'VALIDATION' };
     }
 
     const thread = await this.loadThread(http, threadId);
-    if (!thread) return { success: false, error: 'Gmail thread error (404): thread not found' };
+    if (!thread) return { success: false, error: 'Gmail thread error (404): thread not found', error_code: 'NOT_FOUND' };
     const subject = this.getHeader(thread.messages[0], 'Subject') || '(no subject)';
 
     const messages = [];
@@ -1358,8 +1353,8 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
   ): Promise<ActionResult> {
     const messageId = input.message_id as string;
     const attachmentId = input.attachment_id as string;
-    if (!messageId) return { success: false, error: 'message_id is required.' };
-    if (!attachmentId) return { success: false, error: 'attachment_id is required.' };
+    if (!messageId) return { success: false, error: 'message_id is required.', error_code: 'VALIDATION' };
+    if (!attachmentId) return { success: false, error: 'attachment_id is required.', error_code: 'VALIDATION' };
 
     const envelope = await http.json<{ data?: string; size?: number }>(
       `${this.BASE_URL}/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`
@@ -1372,7 +1367,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     // decoded bytes and the base64 copy `fileDownloadOutput` re-encodes from
     // ever existing alongside it — three copies of the file is the OOM.
     const declaredTooBig = downloadSizeError(envelope.size, filename);
-    if (declaredTooBig) return { success: false, error: declaredTooBig };
+    if (declaredTooBig) return { success: false, error: declaredTooBig, error_code: 'ACTION_FAILED' };
 
     if (!envelope.data) {
       return { success: false, error: `Gmail attachment ${filename} returned no data.` };
@@ -1382,12 +1377,12 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     // both alphabets, so no translation is needed.
     const bytes = Buffer.from(envelope.data, 'base64');
     if (bytes.length === 0) {
-      return { success: false, error: `Gmail attachment ${filename} is empty.` };
+      return { success: false, error: `Gmail attachment ${filename} is empty.`, error_code: 'ACTION_FAILED' };
     }
     // Gmail's `size` is the decoded length, but it is advisory: an attachment
     // that omits it only reveals its real size here.
     const receivedTooBig = downloadSizeError(bytes.length, filename);
-    if (receivedTooBig) return { success: false, error: receivedTooBig };
+    if (receivedTooBig) return { success: false, error: receivedTooBig, error_code: 'ACTION_FAILED' };
 
     return {
       success: true,

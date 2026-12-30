@@ -65,7 +65,7 @@ export const SaveContentSchema = Type.Object({
       ],
       {
         description:
-          "Content format. 'text' (default): plain text. 'markdown': rendered as rich text. 'media': media-focused display. 'empty': metadata only.",
+          "Content format. 'text' (default): plain text. 'markdown': rendered as rich text. 'media': media-focused display. 'empty': no body; the event renders payload_data (or metadata) with its kind's jsonTemplate, which text and markdown bodies bypass.",
       }
     )
   ),

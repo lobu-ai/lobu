@@ -402,13 +402,6 @@ describe("acl observability", () => {
 				config: { consent_only: true },
 				createDefaultFeed: false,
 			});
-			// A NORMAL connection that has no feeds must still fail closed; the skip
-			// is scoped to consent-only, never a blanket "empty means fine".
-			const regular = await createTestConnection({
-				organization_id: org.id,
-				connector_key: "github",
-				createDefaultFeed: false,
-			});
 
 			await runGithubAclSyncTick();
 
@@ -416,15 +409,74 @@ describe("acl observability", () => {
         SELECT error_message FROM connections WHERE id = ${consentOnly.id}
       `;
 			expect(consentRow?.error_message).toBeNull();
+		});
 
-			const [regularRow] = await sql`
-        SELECT error_message FROM connections WHERE id = ${regular.id}
+		it("fails a feedless connection only when it has something to fence", async () => {
+			const sql = getTestDb();
+			const org = await createTestOrganization({ name: "Acl Feedless Org" });
+			const connect = () =>
+				createTestConnection({
+					organization_id: org.id,
+					connector_key: "github",
+					createDefaultFeed: false,
+				});
+			const reason = "GitHub ACL sync unavailable: no repository feeds configured";
+			const errorOf = async (id: number) =>
+				(await sql`SELECT error_message FROM connections WHERE id = ${id}`)[0]
+					?.error_message;
+			const generation = async () =>
+				Number(
+					(await sql`SELECT acl_generation FROM organization WHERE id = ${org.id}`)[0]
+						?.acl_generation,
+				);
+
+			// Used only for actions: never given a feed and never graphed. Two of
+			// them still carry text an earlier tick, or another subsystem, wrote.
+			const actionsOnly = await connect();
+			const withResidue = await connect();
+			await markConnectionAclFailed(org.id, String(withResidue.id), reason);
+			const withOtherError = await connect();
+			await sql`
+        UPDATE connections SET error_message = 'oauth: token expired' WHERE id = ${withOtherError.id}
       `;
-			expect(regularRow?.error_message).toBe(
-				formatAclErrorMessage(
-					"GitHub ACL sync unavailable: no repository feeds configured",
-				),
-			);
+			const before = await generation();
+
+			await runGithubAclSyncTick();
+
+			expect(await errorOf(actionsOnly.id)).toBeNull();
+			expect(await errorOf(withResidue.id)).toBeNull();
+			expect(await errorOf(withOtherError.id)).toBe("oauth: token expired");
+			expect(await generation()).toBe(before);
+
+			// Still fails closed: a graph to downgrade, a removed repository to
+			// retract, and a live feed whose repository cannot be read.
+			const graphed = await connect();
+			await sql`
+        INSERT INTO authz_source_acl_state (organization_id, connection_id, acl_support, freshness_state, last_synced_at)
+        VALUES (${org.id}, ${String(graphed.id)}, 'full', 'fresh', now())
+      `;
+			const retired = await connect();
+			await sql`
+        INSERT INTO feeds (organization_id, connection_id, feed_key, status, config, deleted_at)
+        VALUES (${org.id}, ${retired.id}, 'issues', 'active',
+          ${sql.json({ repo_owner: "synthetic-owner", repo_name: "synthetic-repo" })}, now())
+      `;
+			const unreadable = await connect();
+			await sql`
+        INSERT INTO feeds (organization_id, connection_id, feed_key, status)
+        VALUES (${org.id}, ${unreadable.id}, 'issues', 'active')
+      `;
+
+			await runGithubAclSyncTick();
+
+			for (const conn of [graphed, retired, unreadable]) {
+				expect(await errorOf(conn.id)).toBe(formatAclErrorMessage(reason));
+			}
+			const [state] = await sql`
+        SELECT freshness_state FROM authz_source_acl_state
+        WHERE organization_id = ${org.id} AND connection_id = ${String(graphed.id)}
+      `;
+			expect(state?.freshness_state).toBe("failed");
 		});
 
 		it("releases ACL residue a consent-only grant-holder can no longer clear", async () => {

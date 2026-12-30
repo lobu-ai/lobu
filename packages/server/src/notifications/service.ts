@@ -9,6 +9,10 @@ import {
   storedDeliveryRecords,
 } from "./delivery";
 import type { AdapterPostableMessage, CardElement } from "chat";
+import { connectionFkVisibilitySql, inlineSqlParams, sqlLiteral } from "../authz/connection-visibility";
+import { resourceVisibilitySql } from "../authz/resource-visibility";
+import { inheritEventAccess, loadRunSourceAccess } from "../authz/event-inheritance";
+import { type EntityReadRestrictions, eventReadPolicySql } from "../authz/entity-read-policy";
 import { loadConfiguredAutomationDeliveryTarget } from "../automations/delivery-target";
 import {
 	type DbClient,
@@ -26,6 +30,7 @@ import type { McpActivityAttribution } from "../lobu/stores/mcp-client-conversat
 import { resolveChatUserIdForUser } from "../lobu/stores/chat-identity.js";
 import { runtimeConnectionIdToSlug } from "../lobu/stores/connections-projection.js";
 import { getPlatformDescriptor } from "../gateway/connections/platforms/index.js";
+import type { ExpiredConnectionApprovals } from "../operations/settle-connection-holds";
 import { insertEvent } from "../utils/insert-event";
 import { automationNameColumn, automationNameJoin } from "../utils/automation-attribution-sql";
 import {
@@ -35,6 +40,8 @@ import {
 } from "../utils/url-builder";
 import logger from "../utils/logger";
 import { isUniqueViolation } from "../utils/pg-errors";
+import { withdrawUnopenedDraft } from "./browser-handoff";
+import { type ConversationAudience, conversationMayReadEvent } from "./event-audience";
 import { buildEventChatMessage } from "./event-card";
 import { CONNECTOR_OPERATION_APPROVAL_KIND } from "../utils/platform-notification-kinds";
 import {
@@ -528,13 +535,15 @@ interface StoredEventPresentationParams {
 	channelKey: string;
 	conversationId: string;
 	threadId?: string;
+	audience: ConversationAudience;
 }
 
 /**
  * Present an event summary and its canonical Lobu link in the invoking
  * conversation. Custom interactions live in the event's React view.
  * The worker supplies only an event id; destination and workspace come from
- * signed turn claims. The row-locked receipt deduplicates concurrent retries.
+ * signed turn claims, and an event the conversation's audience may not read
+ * answers like a missing one. The row-locked receipt deduplicates concurrent retries.
  */
 export async function presentStoredEventToConversation(
 	params: StoredEventPresentationParams,
@@ -562,7 +571,11 @@ async function presentStoredEventToConversationLocked(
     LIMIT 1
     FOR UPDATE
   `;
-	if (!row || row.superseded_by !== null) {
+	if (
+		!row ||
+		row.superseded_by !== null ||
+		!(await conversationMayReadEvent(sql, params, params.eventId))
+	) {
 		return { ok: false, reason: "not_found" };
 	}
 
@@ -614,6 +627,7 @@ async function presentStoredEventToConversationLocked(
 				conversationId: params.conversationId,
 				messageId: sent.messageId,
 				threadId: sent.threadId,
+				audience: params.audience,
 			},
 		],
 		card,
@@ -796,6 +810,13 @@ export function queueApprovalNotificationCardRefresh(
 	);
 }
 
+/** The same refresh for approvals that expired because their connection was removed. */
+export function queueExpiredApprovalCardRefresh(expired: ExpiredConnectionApprovals[]): void {
+	for (const { organizationId, runIds } of expired) {
+		queueApprovalNotificationCardRefresh(organizationId, runIds);
+	}
+}
+
 export interface InteractiveEventCardRefreshTaskPayload {
 	organizationId: string;
 	replacementEventId: number;
@@ -808,7 +829,8 @@ export interface InteractiveEventCardRefreshTaskPayload {
  * Tasks commit atomically with successor events. The advisory lock serializes
  * old/new tasks across pods, and each task resolves the live head only after it
  * acquires that lock. An older delayed task can therefore repeat the newest
- * edit, but cannot move a card back to stale controls. Gateway, edit, and
+ * edit, but cannot move a card back to stale controls. A conversation that may
+ * not read the live head keeps the version it was shown. Gateway, edit, and
  * metadata failures throw so the shared runs queue retries them.
  */
 export async function refreshInteractiveEventCardTask(
@@ -898,8 +920,19 @@ export async function refreshInteractiveEventCardTask(
 			body: row.payload_text,
 			url,
 		});
+		// Receipts older than recorded audiences have none and keep updating.
+		const readable: PersistedNotificationDeliveryRecord[] = [];
+		for (const delivery of deliveries) {
+			if (!delivery.audience || await conversationMayReadEvent(sql, {
+				organizationId: payload.organizationId,
+				connectionId: delivery.connectionId,
+				platform: delivery.channelKey?.split(":")[0],
+				channelId: delivery.channelKey,
+				audience: delivery.audience,
+			}, row.id)) readable.push(delivery);
+		}
 		await Promise.all(
-			deliveries.map((delivery) =>
+			readable.map((delivery) =>
 				manager.editMessageContent(delivery.connectionId, {
 					threadId: delivery.threadId,
 					messageId: delivery.messageId,
@@ -1278,6 +1311,20 @@ export async function deliverNotificationTask(
 					) {
 						throw new NotificationDeliveryError("binding_unavailable", "Notification destination is no longer authorized");
 					}
+					// The binding identifies the channel, not who may read the content.
+					// Recheck at dispatch, including retries after a permission change.
+					if (context.automationId != null &&
+						(row.metadata.notification_type === "generic" || row.metadata.notification_type === "agent_message") &&
+						!(await conversationMayReadEvent(tx, {
+							organizationId: input.organizationId, connectionId: target.connectionId,
+							platform: target.platform, channelId: request.ownerDm ? undefined : target.channelKey,
+							audience: {
+								userId: request.ownerDm ? context.ownerUserId ?? null : null,
+								agentId: null, automationId: context.automationId, teamId: target.teamId,
+							},
+						}, input.eventId))) {
+						throw new NotificationDeliveryError("audience_denied", "Destination cannot read this Automation notification", false);
+					}
 					const manager = getChatInstanceManager();
 					if (!manager) throw new NotificationDeliveryError("gateway_unavailable", "Notification chat gateway is unavailable");
 					const params: Omit<CreateNotificationParams, "userId"> = {
@@ -1374,12 +1421,59 @@ export async function deliverNotificationTask(
 	}
 }
 
+/** A completed run's digest or reaction can repeat its input or a keyed
+ * output. Use only the server's run links and pinned feed receipts. */
+async function runNoticeAccess(params: CreateNotificationParams, sql: DbClient) {
+	if (params.automationId == null || params.runId == null ||
+		(params.type !== "generic" && params.type !== "agent_message")) return null;
+	const [run] = await sql<{ event_ids: unknown; coverage: Array<{ feed_id: number }> | null }>`
+		SELECT ARRAY(
+			SELECT event_id FROM automation_run_events WHERE run_id = r.id
+			UNION ALL
+			SELECT id FROM events WHERE run_id = r.id AND organization_id = r.organization_id
+				AND metadata ? 'automation_output'
+		) AS event_ids, r.run_metadata->'source_coverage' AS coverage
+		FROM runs r WHERE r.organization_id = ${params.organizationId}
+			AND r.id = ${params.runId} AND r.automation_id = ${params.automationId}
+			AND r.run_type = 'automation' AND r.status = 'completed'
+	`;
+	if (!run) return null;
+	const sources = await loadRunSourceAccess(sql, params.organizationId,
+		parsePgNumberArray(run.event_ids), (run.coverage ?? []).map(source => source.feed_id));
+	return inheritEventAccess(sql, params.organizationId, params.entityIds ?? [], undefined, undefined, sources);
+}
+
+/**
+ * What a notice takes over from the card it is about, because it repeats the
+ * card's content: the record links, so an agent blocked from a record cannot
+ * read the notice either, and a connection that is not shared. The links are
+ * for access only (see `approvalNoticeExclusionSql`).
+ */
+async function subjectNoticeAccess(
+	params: Pick<CreateNotificationParams, "organizationId" | "resourceType" | "resourceId">,
+	sql: DbClient,
+): Promise<{ connectionId: number | null; entityIds: number[] }> {
+	const [card] = params.resourceType === "event" && params.resourceId
+		? await sql<{ connection_id: number | null; entity_ids: unknown }>`
+			SELECT e.entity_ids,
+				CASE WHEN c.visibility IS DISTINCT FROM 'org' THEN e.connection_id END AS connection_id
+			FROM events e
+			LEFT JOIN connections c ON c.id = e.connection_id
+			WHERE e.id = ${params.resourceId}::bigint AND e.organization_id = ${params.organizationId}
+		`
+		: [];
+	return {
+		connectionId: card?.connection_id == null ? null : Number(card.connection_id),
+		entityIds: parsePgNumberArray(card?.entity_ids),
+	};
+}
+
 /**
  * Notifications are events + per-user targets.
  *
- * The `events` table stores the notification's content (org-wide visibility,
- * searchable, addressable from the knowledge view); `notification_targets`
- * scopes inbox / read-state to the addressed users. "Send to admins" inserts
+ * The `events` table stores the notification's content (searchable, addressable
+ * from the knowledge view, readable org-wide unless its subject is not);
+ * `notification_targets` scopes inbox / read-state to the addressed users. "Send to admins" inserts
  * ONE event + N targets; "mark read" updates a target row; "unread count"
  * counts target rows without `read_at`.
  *
@@ -1443,6 +1537,9 @@ export async function createNotificationForUsers(
 		params.inboxSubmission ? { ...params, automationId: null } : params,
 		sql,
 	);
+	const access = await subjectNoticeAccess(params, sql);
+	const runAccess = await runNoticeAccess(params, sql);
+	if (runAccess) Object.assign(metadata, runAccess.metadata);
 
 	let eventId: number;
 	try {
@@ -1453,7 +1550,8 @@ export async function createNotificationForUsers(
 				: metadata;
 			const event = await insertEvent(
 				{
-					entityIds: params.entityIds ?? [],
+					entityIds: [...new Set([...(runAccess?.entityIds ?? params.entityIds ?? []), ...access.entityIds])],
+					connectionId: runAccess?.connectionId ?? access.connectionId,
 					organizationId: params.organizationId,
 					// Notifications are minted here, not synced from a source, so there
 					// is no upstream identity to carry. A fresh uuid gives every
@@ -1537,7 +1635,12 @@ function connectionAuthorizationSql(sql: DbClient, userId: string) {
 				)) IS TRUE AS pending
 			FROM connections c
 			LEFT JOIN auth_profiles ap ON ap.id = c.auth_profile_id AND ap.organization_id = c.organization_id
-			WHERE c.id::text = e.metadata->>'resource_id'
+			-- Probe the primary key only for requests. Keep exact text equality
+			-- so alternative spellings such as '001' cannot match connection 1.
+			WHERE c.id = CASE WHEN ${isRequest}
+				AND pg_input_is_valid(e.metadata->>'resource_id', 'bigint')
+				THEN (e.metadata->>'resource_id')::bigint END
+				AND c.id::text = e.metadata->>'resource_id'
 				AND c.organization_id = e.organization_id
 		) auth_request ON (${isRequest})`,
 		visible: sql`(${isRequest}) IS NOT TRUE OR auth_request.owner_user_id = ${userId}`,
@@ -1563,6 +1666,7 @@ function approvalDecisionSql(sql: DbClient, userId: string) {
      -- sit inside the CASE: as a sibling AND, the planner uses the cast as the
      -- index key for every outer row before the guard ever runs.
      AND pe.id = CASE WHEN e.metadata->>'resource_id' ~ '^[0-9]+$'
+       AND pg_input_is_valid(e.metadata->>'resource_id', 'bigint')
        THEN (e.metadata->>'resource_id')::bigint END
      AND pe.organization_id = e.organization_id
      AND pe.interaction_type = 'approval'
@@ -1583,9 +1687,33 @@ function approvalDecisionSql(sql: DbClient, userId: string) {
 }
 
 /**
+ * A browser draft that asks nothing more of its reader, unless the same notice
+ * still asks for a decision. Either its box was filled, so the open tab holds
+ * it, or it expired or was withdrawn before its page was ever opened. A draft
+ * whose page was opened but could not be filled is not settled.
+ */
+function draftSettledSql(
+	sql: DbClient,
+	approval: ReturnType<typeof approvalDecisionSql>,
+) {
+	return sql`(${approval.pending} IS NOT TRUE AND EXISTS (
+		SELECT 1 FROM runs draft
+		WHERE draft.id = t.browser_run_id
+			AND draft.organization_id = e.organization_id
+			AND (draft.status = 'completed' OR (
+				draft.activation_kind = 'page_visit'
+				AND draft.activated_at IS NULL
+				AND (draft.status IN ('timeout', 'cancelled')
+					OR (draft.status = 'pending' AND draft.expires_at <= current_timestamp))
+			))
+	))`;
+}
+
+/**
  * Unread, and still something the reader can act on. A connection
  * authorization request or an approval stops counting once it is resolved
- * (authorized, decided, expired, or unreachable); it stays in history.
+ * (authorized, decided, expired, or unreachable), and a browser draft once it
+ * is settled ({@link draftSettledSql}); each stays in history.
  */
 function unreadSql(
 	sql: DbClient,
@@ -1594,18 +1722,43 @@ function unreadSql(
 ) {
 	return sql`(t.read_at IS NULL
 		AND ((${authorization.isRequest}) IS NOT TRUE OR ${authorization.pending})
-		AND ((${approval.isApproval}) IS NOT TRUE OR ${approval.pending}))`;
+		AND ((${approval.isApproval}) IS NOT TRUE OR ${approval.pending})
+		AND NOT ${draftSettledSql(sql, approval)})`;
+}
+
+/**
+ * Which inbox a read covers. Name the workspace whenever the read has one:
+ * {@link reachableNotificationSql} explains the cost of leaving it out.
+ */
+interface InboxScope {
+	/** The one workspace read, or null for an inbox that spans workspaces. */
+	organizationId: string | null;
+	/** The record read blocks of an agent reading its user's inbox. */
+	restrictions?: EntityReadRestrictions;
 }
 
 /**
  * A notification its reader may still see: one from a workspace the reader is
  * a member of right now, or an invitation addressed to the reader, which
  * arrives before membership. So a reader removed from a workspace stops
- * seeing and counting its notices at once, wherever they are shown. Queries
- * alias the target `t` and its event `e`.
+ * seeing and counting its notices at once, wherever they are shown. An agent
+ * reading its user's inbox passes its record read blocks (`restrictions`).
+ * Queries alias the target `t` and its event `e`.
  */
-function reachableNotificationSql(sql: DbClient, userId: string) {
-	return sql`(
+function reachableNotificationSql(sql: DbClient, userId: string, { organizationId, restrictions = [] }: InboxScope) {
+	const params: unknown[] = [];
+	const readable = eventReadPolicySql(restrictions, "e", params);
+	// Decision notices keep their separate approver audience.
+	const principal = sqlLiteral(userId);
+	// The access rules are sets built from the organization alone. A fixed one
+	// lets Postgres build each set once per read; the row's own rebuilds them for
+	// every notification, so only an inbox that spans workspaces uses it.
+	const organization = organizationId === null ? "e.organization_id" : sqlLiteral(organizationId);
+	const access = connectionFkVisibilitySql("e", organization, principal)
+		+ resourceVisibilitySql("e", organization, principal, "NULL::text");
+	return sql`${sql.unsafe(inlineSqlParams(readable, params))}
+	AND (e.automation_id IS NULL OR e.metadata->>'notification_type' NOT IN ('generic', 'agent_message')
+		OR (TRUE ${sql.unsafe(access)})) AND (
 		EXISTS (
 			SELECT 1 FROM public."member" reader
 			WHERE reader."organizationId" = e.organization_id
@@ -1619,22 +1772,29 @@ function reachableNotificationSql(sql: DbClient, userId: string) {
 
 /**
  * What every unread notification read shares: the joins, the reader's
- * visibility (including {@link reachableNotificationSql}), and "unread and
- * still actionable". Queries alias the target `t` and its event `e`.
+ * visibility (including {@link reachableNotificationSql}), "unread and still
+ * actionable", and the per-row read state. Queries alias the target `t` and its
+ * event `e`.
  */
-export function unreadNotificationFilter(sql: DbClient, userId: string) {
+export function unreadNotificationFilter(sql: DbClient, userId: string, scope: InboxScope) {
 	const authorization = connectionAuthorizationSql(sql, userId);
 	const approval = approvalDecisionSql(sql, userId);
 	return {
 		join: sql`${authorization.join} ${approval.join}`,
-		visible: sql`(${authorization.visible}) AND ${reachableNotificationSql(sql, userId)}`,
+		visible: sql`(${authorization.visible}) AND ${reachableNotificationSql(sql, userId, scope)}`,
 		unread: unreadSql(sql, authorization, approval),
+		isRead: sql`(t.read_at IS NOT NULL OR ${draftSettledSql(sql, approval)})`,
 	};
 }
+
+const UNOPENED_DRAFT_EXPIRED =
+	"This draft expired before the page was opened. Recreate it to continue.";
 
 export async function listNotifications(opts: {
 	organizationId: string;
 	userId: string;
+	/** The record read blocks of the agent reading its user's inbox; none for the user. */
+	restrictions?: EntityReadRestrictions;
 	cursor?: number | null;
 	limit?: number;
 	unreadOnly?: boolean;
@@ -1670,8 +1830,7 @@ export async function listNotifications(opts: {
 		AND browser_run.approval_status IN ('auto', 'approved')
 		AND browser_run.activation_kind = 'page_visit'
 		AND (
-			browser_run.status = 'completed'
-			OR (browser_run.status IN ('pending', 'running') AND browser_run.activated_at IS NOT NULL)
+			(browser_run.status IN ('pending', 'running') AND browser_run.activated_at IS NOT NULL)
 			OR (browser_run.status = 'pending' AND browser_run.activated_at IS NULL
 				AND browser_run.run_metadata->>'page_activation_identity' = 'exact'
 				AND browser_run.expires_at > current_timestamp)
@@ -1715,6 +1874,17 @@ export async function listNotifications(opts: {
           'expires_at', NULL,
           'error_message', 'This browser handoff is no longer linked to a draft. Open the page yourself, or ask for a fresh draft.'
         )
+        -- Nobody opened the page in time. The stored reason is the sweep's own
+        -- code for an unclaimed run, which tells the reader nothing.
+        WHEN browser_run.status = 'timeout'
+          AND browser_run.activation_kind = 'page_visit'
+          AND browser_run.activated_at IS NULL THEN
+          jsonb_build_object(
+            'run_id', browser_run.id,
+            'state', 'expired',
+            'expires_at', browser_run.expires_at,
+            'error_message', ${UNOPENED_DRAFT_EXPIRED}::text
+          )
         WHEN browser_run.status IN ('failed', 'timeout', 'cancelled')
           OR browser_run.approval_status NOT IN ('auto', 'approved') THEN
           jsonb_build_object(
@@ -1768,11 +1938,12 @@ export async function listNotifications(opts: {
           'expires_at', browser_run.expires_at,
           'error_message', COALESCE(
             browser_run.error_message,
-            'This draft expired before the page was opened. Recreate it to continue.'
+            ${UNOPENED_DRAFT_EXPIRED}
           )
         )
       END AS browser_handoff,
-      e.connector_key AS platform,
+      -- A draft notice is about the app its draft is for, whoever sent it.
+      COALESCE(e.connector_key, browser_run.connector_key) AS platform,
       e.connection_id,
       source_connection.display_name AS connection_name,
       e.feed_id,
@@ -1830,7 +2001,7 @@ export async function listNotifications(opts: {
          AND ar.expires_at IS NOT NULL
         THEN pe.metadata->>'on_expire'
       END AS approval_on_expire,
-      (t.read_at IS NOT NULL) AS is_read,
+      (t.read_at IS NOT NULL OR ${draftSettledSql(sql, approval)}) AS is_read,
       t.delivered_at AS created_at
     FROM notification_targets t
     JOIN events e ON e.id = t.event_id
@@ -1867,7 +2038,7 @@ export async function listNotifications(opts: {
     WHERE e.organization_id = ${opts.organizationId}
       AND t.user_id = ${opts.userId}
       AND (${authorization.visible})
-      AND ${reachableNotificationSql(sql, opts.userId)}
+      AND ${reachableNotificationSql(sql, opts.userId, opts)}
       AND (${cursor}::bigint IS NULL OR e.id < ${cursor})
       AND (${!unreadOnly} OR ${unread})
       ${
@@ -1922,7 +2093,7 @@ export async function getUnreadCount(
 	userId: string,
 ): Promise<number> {
 	const sql = getDb();
-	const filter = unreadNotificationFilter(sql, userId);
+	const filter = unreadNotificationFilter(sql, userId, { organizationId });
 	const rows = (await sql`
     SELECT COUNT(*)::int AS count
     FROM notification_targets t
@@ -1977,22 +2148,28 @@ export async function markAllAsRead(
 /**
  * "Deleting" a notification is a per-user concern — the event stays in the
  * org-wide knowledge stream. We just drop the target row so it disappears
- * from this user's inbox.
+ * from this user's inbox. A browser draft the notice was still holding for them
+ * is withdrawn with it, so a later visit to its page fills nothing.
  */
 export async function deleteNotification(
 	organizationId: string,
 	userId: string,
 	notificationId: number,
 ): Promise<boolean> {
-	const sql = getDb();
-	const rows = (await sql`
+	return getDb().begin(async (tx) => {
+		const rows = (await tx`
     DELETE FROM notification_targets t
     USING events e
     WHERE t.event_id = e.id
       AND e.id = ${notificationId}
       AND e.organization_id = ${organizationId}
       AND t.user_id = ${userId}
-    RETURNING t.event_id
-  `) as unknown as Array<{ event_id: number }>;
-	return rows.length > 0;
+    RETURNING t.browser_run_id
+  `) as unknown as Array<{ browser_run_id: number | null }>;
+		const browserRunId = rows[0]?.browser_run_id;
+		if (browserRunId != null) {
+			await withdrawUnopenedDraft(tx, organizationId, userId, Number(browserRunId));
+		}
+		return rows.length > 0;
+	});
 }

@@ -107,6 +107,7 @@ import {
 } from "../../utils/entity-write-denial-audit";
 import {
 	insertEdgeChangeEventInTransaction,
+	insertEntityCreatedEventInTransaction,
 	insertEntityUpdatedEventInTransaction,
 	stableJson,
 } from "../../utils/insert-event";
@@ -562,6 +563,18 @@ async function handleCreate(
 				principal: ctx,
 				actorSource: deriveToolActorSource(ctx),
 				env,
+			},
+			afterPersist: async (created, tx) => {
+				await insertEntityCreatedEventInTransaction(
+					{
+						entityId: Number(created.id),
+						organizationId: ctx.organizationId,
+						name: created.name,
+						createdBy: ctx.userId ?? null,
+						clientId: eventClientId(ctx),
+					},
+					tx,
+				);
 			},
 		});
 	} catch (err) {
@@ -1327,10 +1340,16 @@ async function handleDelete(
 	// Preflight: report what the delete would remove/detach without mutating.
 	// Runs after the gate's deny check (a denied principal gets no preview) but
 	// before defer queues anything — a dry run must never create an approval.
+	// When policy defers the delete, preview the approval replay's scoped grant:
+	// `$deleted` escalations are approvable and the approving person is the one
+	// the type's hooks judge, while denies and other escalations still refuse.
+	const previewOptions = {
+		dryRun: true,
+		approvedFields:
+			deleteDecision.outcome === "defer" ? [RESERVED_COLUMN_NAMES.softDelete] : [],
+	};
 	if (args.dry_run) {
-		const preview = await deleteEntity(entityId, force, env, ctx, {
-			dryRun: true,
-		});
+		const preview = await deleteEntity(entityId, force, env, ctx, previewOptions);
 		return {
 			action: "delete",
 			success: true,
@@ -1349,12 +1368,7 @@ async function handleDelete(
 	}
 	// A deferred force delete must not queue a proposal that cannot be applied.
 	if (force && deleteDecision.outcome === "defer") {
-		// Preview the approval replay's scoped grant: `$deleted` escalations are
-		// approvable, while denies and escalations on other fields still refuse.
-		const preview = await deleteEntity(entityId, force, env, ctx, {
-			dryRun: true,
-			approvedFields: [RESERVED_COLUMN_NAMES.softDelete],
-		});
+		const preview = await deleteEntity(entityId, force, env, ctx, previewOptions);
 		if (preview.refused) throw new ToolUserError(preview.message, 400, "VALIDATION");
 	}
 	if (deleteDecision.outcome === "defer") {

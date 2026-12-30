@@ -1,10 +1,10 @@
-import { WorkerHttpError, type ExecutorClient } from './client.js';
+import { WorkerHttpError, type LaneClient } from './client.js';
 import { log } from './log.js';
 
 /** Action work stops when its durable lease is revoked. Network failures alone
  * do not prove revocation; the gateway's structured 409 does. */
 export function monitorActionRun(
-  client: ExecutorClient,
+  client: LaneClient,
   runId: number,
   cfg: { heartbeatIntervalMs: number; shutdownSignal?: AbortSignal }
 ) {

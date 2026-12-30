@@ -15,11 +15,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  assertBundlePortable,
-  bundleViewFromFile,
-  collectViewWatchFiles,
-} from "../view-bundler.js";
+import { bundleViewFromFile, collectViewWatchFiles } from "../view-bundler.js";
+import { assertBundlePortable } from "../source-bundler.js";
 
 const tempDirs: string[] = [];
 

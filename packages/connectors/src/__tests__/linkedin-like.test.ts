@@ -131,3 +131,19 @@ test("re-reads after reload and closes only its scratch tab on verification fail
   ]);
   expect(calls.at(-1)?.input.tab_id).toBe(99);
 });
+
+test("reports a like the page confirmed even when its tab will not close", async () => {
+  const browser: any = {
+    dispatch: async (key: string) => {
+      if (key === "navigate") return { tab_id: 99 };
+      if (key === "evaluate")
+        return { value: { post_url: postUrl, liked: true, changed: false } };
+      if (key === "close_tab") throw new Error("No tab with id: 99");
+      return {};
+    },
+  };
+  await expect(setLinkedInLike(browser, postUrl, true)).resolves.toMatchObject({
+    liked: true,
+    verified: true,
+  });
+});

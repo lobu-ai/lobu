@@ -1,9 +1,15 @@
-# Workspace deletion as a background purge
+# Workspace deletion: hidden at once, erased by hand
 
 Status: implemented (`auth/organization-delete.ts`, `workspace/deletion.ts`,
-`workspace/purge.ts`). No new table and no new public route. The existing
-delete endpoint changes from synchronous to "deleting". See "Implementation
-notes" at the end for where the build differs from the plan below.
+`workspace/credentials.ts`, `workspace/purge.ts`,
+`packages/server/scripts/purge-deleted-workspace.ts`). No
+new table and no new public route. See "Implementation notes" at the end for
+where the build differs from the plan below.
+
+Changed on 2026-12-22: deleting a workspace no longer erases it. The delete
+hides and stops the workspace, removes the credentials it saved, and keeps its
+other data. An operator starts the erase by hand. Until then the delete also
+queued the erase.
 
 Evidence checked on 2026-10-15 against `origin/main` at
 [`9ac7d26500227d09ec0c52fa5468ba7e2ca78472`](https://github.com/lobu-ai/lobu/tree/9ac7d26500227d09ec0c52fa5468ba7e2ca78472).
@@ -38,35 +44,40 @@ That workspace was removed by hand instead. The steps were:
 2. Delete the rows in the tables listed above.
 3. Delete the `organization` row.
 
-This design turns those steps into the product's delete.
+This design turns those steps into one task that an operator queues.
 
 ## Decision
 
 **Who starts a delete, and where it runs, are separate.**
 
-- **Who starts it:** the workspace owner, from Settings → Delete. There is no
-  platform-admin command (decided 2026-10-15): an abandoned or abusive
-  workspace is removed by an operator directly in the production database.
-- **Where it runs:** on the server, as one background task.
+- **Who deletes:** the workspace owner, from Settings → Delete. This hides and
+  stops the workspace and removes its saved credentials. It erases nothing else.
+- **Who erases:** an operator, with
+  `packages/server/scripts/purge-deleted-workspace.ts`. The script refuses a
+  workspace its owner has not deleted. No API, SDK or CLI command starts an
+  erase.
+- **Where the erase runs:** on the server, as one background task.
 
 ### Flow
 
 1. **Request.**
    - The delete endpoint, still owner-only and still refusing personal workspaces (`isPersonalOrgDeletionBlocked`), records the request on `organization.metadata` (`deletion_requested_at`, `deletion_requested_by`). That is an existing text column storing JSON, so there is no schema change.
-   - It writes the audit row and enqueues one `workspace-purge` task on the existing runs queue.
-   - It returns at once. The UI shows the workspace as deleting.
+   - A personal workspace closes only with its owner's account: `POST /api/auth/delete-user` (`auth/account-delete.ts`) sets `user.deletion_requested_at` and makes the same request for it. Erasing the account's own rows is a separate step, as it is for the workspace.
+   - It writes the audit row, removes the saved credentials, stops the workspace's work and gives other workspaces their own copies of any public type they borrowed. All of it commits together, or the workspace stays live.
 2. **Hidden immediately.** A workspace with `deletion_requested_at` set is excluded from:
    - workspace listings;
    - membership and access checks;
    - scheduled Automations and feed syncs;
    - chat routing.
 
-   From the user's point of view it is gone. The purge only reclaims storage.
-3. **`workspace-purge` task.** It is resumable and lease-fenced with a heartbeat, like other queue tasks. Every step is idempotent, so a lost lease just resumes.
+   From the user's point of view it is gone. The rows stay in the database, and
+   so does the slug: no other workspace can take it until the erase.
+3. **`workspace-purge` task, when an operator queues it.** It is resumable and lease-fenced with a heartbeat, like other queue tasks. Every step is idempotent, so a lost lease just resumes.
    1. Delete `events` in batches. Each batch is its own transaction with `SET LOCAL lobu.allow_event_delete = 'on'`; embeddings, classifications and other event children cascade per batch.
    2. Delete the workspace's rows in every org-scoped table without a cascading foreign key (the list above).
    3. Settle the OAuth registrations homed in the workspace, so the organization delete cannot cascade into other workspaces. See "OAuth registrations" under "Implementation notes".
    4. `DELETE FROM organization`. Only the workspace's own remaining rows cascade, which is small by now and fits easily inside the statement timeout.
+   5. Delete the workspace's connector sign-ins from `account`, which has no organization column. The request already removes them; this covers a request that raced it and workspaces deleted before it did.
 4. **Completion.** The audit trail records start, progress (rows removed) and finish.
 
 ### Guard against future orphans
@@ -109,6 +120,38 @@ failure like the 2026-10-15 500 is no longer silent.
   chat-claim pickers), the due-Automation, due-feed and `scheduled_jobs`
   materializers, and the chat connection store. The request also cancels the
   workspace's pending runs.
+- **Stopped.** A deleted workspace can stay in the database indefinitely, so the
+  request switches its work off instead of relying on every reader to filter.
+  Active feeds and every connection become `paused`, and active Automations
+  become `archived`. Connections waiting for a sign-in or in error are paused
+  too, because a sign-in that finishes later turns those active. Live listeners, webhooks, membership syncs, event triggers, and
+  the health and overdue-schedule notices act on active rows only. The rows
+  stopped this way have `updated_at` equal to `deletion_requested_at`, which
+  tells them apart from rows the workspace had already switched off.
+- **Credentials.** The request removes them in its own transaction
+  (`removeWorkspaceCredentials`): open sign-in links, everything stored on auth
+  profiles, connector sign-ins in `account`, model provider sign-ins, and
+  `agent_secrets` (which also holds chat bot tokens and connection secrets).
+  Company sign-in goes too (`deleteCompanySignIn`), with the sessions and tokens
+  its people had for the workspace, so another workspace can verify the same
+  email domain.
+  Auth profiles stay as empty `revoked` rows, because deleting one would delete
+  its runs. App installations become `suspended`, so the same GitHub or Slack
+  account can be connected to another workspace. The bot token an unfinished
+  Slack install keeps on that row goes too. Kept: a person's own Lobu
+  sign-in (any `account` row not named `lobu-connector:<organization>:…`), and a
+  connector sign-in that another workspace uses.
+
+  A run already executing at the delete finishes, but fails if it still needs a
+  credential. Work that waits on another service can outlast the delete: a
+  sign-in, sync, app install, model token refresh, model provider or chat
+  connection save, or webhook registration. It then stores nothing, because each
+  checks that the workspace is live while it holds the organization row or the
+  auth profile the delete must lock (`lockLiveOrganization`,
+  `isOrganizationLive`).
+
+  Tokens are removed from Lobu, not revoked at the provider. The person can
+  still see and remove the grant in that provider's settings.
 - **Better Auth endpoints.** Its organization endpoints read through its own
   adapter, so one plugin before hook guards every `/organization/*` endpoint
   (delete checks its own target), before it runs. The target is every
@@ -125,7 +168,13 @@ failure like the 2026-10-15 500 is no longer silent.
   The request also sets `visibility = 'private'`: every anonymous read (public
   REST, public pages, sitemap, cross-workspace schema and search reads)
   filters on `visibility = 'public'`, so that one write hides the workspace
-  from all of them. Deletion is terminal, so nothing restores it.
+  from all of them. No product surface restores it.
+- **Borrowed types.** Creating a record falls back to a public workspace's type
+  with that slug, so other workspaces' rows can use this workspace's types.
+  Once it stops being public they could no longer resolve them. The request
+  therefore copies each borrowed type to its borrower and moves the rows onto
+  the copy (`rehomeBorrowedTypes`). The purge repeats the step for rows that
+  raced the request and for workspaces deleted before it did this.
   The embedded gateway's default-workspace lookup lost its per-replica cache,
   so the next request after the deletion (or after a member is removed)
   already resolves elsewhere on every replica. The member-role
@@ -136,12 +185,25 @@ failure like the 2026-10-15 500 is no longer silent.
   enumerates every registered organization endpoint off the live auth
   instance. Residual: a request that passed the check just before the
   deletion committed can still land after it.
+- **Running an erase.** Run the script with the server's environment, for
+  example in the server pod:
+
+  ```bash
+  # List deleted workspaces that are still in the database.
+  bun packages/server/scripts/purge-deleted-workspace.ts
+  # Show what an erase would remove.
+  bun packages/server/scripts/purge-deleted-workspace.ts --organization <id>
+  # Queue the erase. It cannot be undone.
+  bun packages/server/scripts/purge-deleted-workspace.ts --organization <id> --execute
+  ```
+
+  If the task runs out of attempts, run the last command again. It resumes.
 - **Purge order.** Events, then runs (both unbounded per workspace), then
   identity associations are retired through the governed unlink path (a live
   one blocks both entity and organization deletes), then entities leaf-first
   (`parent_id` is `ON DELETE RESTRICT`; authorization edges need the ACL
   switch), then the OAuth registrations homed in the workspace, then
-  `organization`, then the explicit no-FK tables.
+  `organization`, then the explicit no-FK tables, then connector sign-ins.
   `device_workers` must follow the organization delete because
   `automations.device_worker_id` references it.
 - **OAuth registrations.** `oauth_clients.organization_id` is only the first

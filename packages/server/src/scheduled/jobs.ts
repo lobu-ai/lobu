@@ -68,7 +68,7 @@ import {
 import { runOperationAdmissionRetryTask } from '../tools/admin/manage_operations/handlers/approvals';
 import { embedBackfillCron, triggerEmbedBackfill } from './trigger-embed-backfill';
 import { logInstallTelemetryNotice, sendInstallPing } from '../telemetry/install-ping';
-import { runMemberClaimDriftCheck } from './member-claim-drift';
+import { runMemberClaimRepair } from './member-claim-drift';
 import { runReapStaleDeviceWorkers } from './reap-stale-device-workers';
 import { runReapExpiredPendingInstalls } from './reap-expired-pending-installs';
 import { sweepEndedOAuthTokens } from './sweep-ended-oauth-tokens';
@@ -93,8 +93,7 @@ import { QueueReportedError } from '../gateway/infrastructure/queue/types';
 import { emit } from '../events/emitter';
 import { buildAgentSettingsUrl, renderAgentError } from '../utils/url-builder';
 import { migrateLegacyPlaintextAuthData } from '../utils/auth-credential-secrets';
-import type { WorkspacePurgeTaskPayload } from '../workspace/deletion';
-import { runWorkspacePurgeTask } from '../workspace/purge';
+import { runWorkspacePurgeTask, type WorkspacePurgeTaskPayload } from '../workspace/purge';
 
 function asDeliveryContext(value: unknown): ScheduledDeliveryContext | null {
   if (!value || typeof value !== 'object') return null;
@@ -414,15 +413,18 @@ function registerMaintenanceTasks(
     { cron: '*/15 * * * *' },
   );
 
-  // Read-only detector for members whose trusted $member claim is missing or
-  // blocked by another live claim. Cron dispatch is single-claimant per tick.
+  // Re-provisions members whose trusted $member claim was lost, and names the
+  // ones it must leave to a person. Cron dispatch is single-claimant per tick.
   scheduler.register(
     'member-claim-drift',
     async () => {
-      const result = await runMemberClaimDriftCheck();
-      if (result.missingClaim > 0 || result.poisonClaim > 0) {
+      const { repaired, unrepaired } = await runMemberClaimRepair();
+      if (repaired > 0) {
+        logger.info({ repaired }, '[task] member-claim-drift repaired $member claims');
+      }
+      if (unrepaired.length > 0) {
         logger.error(
-          { ...result },
+          { unrepaired },
           '[task] member-claim-drift found members without a resolvable $member claim',
         );
       }
@@ -644,7 +646,8 @@ function registerMaintenanceTasks(
     }
   });
 
-  // Reclaim a requested workspace's rows in lease-fenced, resumable batches.
+  // Erase a deleted workspace's rows in lease-fenced, resumable batches. Only
+  // an operator queues it (scripts/purge-deleted-workspace.ts).
   scheduler.register(WORKSPACE_PURGE_TASK, async (ctx) => {
     await runWorkspacePurgeTask(ctx.payload as WorkspacePurgeTaskPayload, {
       taskRunId: ctx.taskRunId,

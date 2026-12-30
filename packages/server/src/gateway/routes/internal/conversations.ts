@@ -3,7 +3,7 @@ import { createLogger, type WorkerTokenData } from "@lobu/core";
 import { TURN_INPUT_RUN_HEADER } from "@lobu/core/agent-tooling";
 import { Hono, type Context } from "hono";
 import { getDb } from "../../../db/client.js";
-import { CHAT_SENDER_NOT_LINKED, isConfinedChatTurn } from "../../orchestration/chat-turn-actor.js";
+import { CHAT_SENDER_NOT_LINKED, chatTurnAccessOf, isConfinedChatTurn } from "../../orchestration/chat-turn-actor.js";
 import {
   resolveAddressableTargets,
   resolveAuthorizedTarget,
@@ -495,6 +495,17 @@ export function createConversationsRoutes(): Hono<WorkerContext> {
           threadId:
             worker.responseThreadId ??
             parseConversationRef(worker.conversationId)?.threadId,
+          audience: {
+            userId:
+              chatTurnAccessOf(worker) === "member"
+                ? (worker.actorUserId ?? null)
+                : null,
+            agentId: signed.agentId,
+            automationId:
+              parseAutomationRunConversationId(worker.conversationId)
+                ?.automationId ?? null,
+            teamId: worker.teamId ?? null,
+          },
         });
         if (!presentation.ok) {
           if (presentation.reason === "not_found") {

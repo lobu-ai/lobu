@@ -19,9 +19,10 @@ import type { Env } from '../../../index';
 import { formatToolResult } from '../../../formatting/markdown-formatter';
 import { getContent } from '../../../tools/get_content';
 import { getTool, type ToolContext } from '../../../tools/registry';
+import { search as searchMemory } from '../../../tools/search';
 import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
 import { listContentInternal } from '../../../utils/content-search/list-path';
-import { FederatedPhrase, runBoundedRecallQuery, searchContentBySingleQuery, selectQueryTsqueries } from '../../../utils/content-search/search-path';
+import { FederatedPhrase, runBoundedRecallQuery, searchContentBySingleQuery } from '../../../utils/content-search/search-path';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -74,7 +75,7 @@ function capturingClient(
 
 function substringFault(fault: string) {
   return (query: string) => query.replace(
-    /WHERE ([a-z]+\.payload_text ILIKE)/g,
+    /WHERE ([a-z]+\.(?:payload_text ILIKE|search_tsv @@ plainto_tsquery))/g,
     fault === 'failure' ? 'WHERE (SELECT 1 / 0) = 1 AND $1' : 'WHERE (SELECT pg_sleep(7)) IS NOT NULL AND $1'
   );
 }
@@ -108,6 +109,11 @@ async function planOf({ query, params }: CapturedQuery, analyze = false, recall 
   };
   visit(rows[0]['QUERY PLAN'][0].Plan);
   return nodes;
+}
+
+/** The phrase lookup, through either the trigram index or the word index. */
+function isPhraseLookup(query: string): boolean {
+  return query.includes('WHERE f.payload_text ILIKE') || query.includes('WHERE f.search_tsv @@ plainto_tsquery');
 }
 
 function expectIndexConditions(plan: PlanNode[], indexName: string, condition: RegExp): void {
@@ -362,7 +368,7 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(result.content.map((row) => row.origin_id).sort()).toEqual([
       'own-1', 'own-2', 'own-3', 'own-4',
     ]);
-    const search = captured.find((c) => c.query.includes('WHERE f.payload_text ILIKE'));
+    const search = captured.find((c) => isPhraseLookup(c.query));
     if (!search) throw new Error('search did not issue a substring candidate query');
     const plan = await planOf(search, true);
     const substringScans = plan.filter((node) =>
@@ -423,7 +429,7 @@ describe('activity feed queries stay organization-bounded', () => {
       }
       for (const statement of statements) {
         const kind = /search_candidates AS/.test(statement.query) ? 'recall'
-          : statement.query.includes('WHERE f.payload_text ILIKE') ? 'substring' : null;
+          : isPhraseLookup(statement.query) ? 'substring' : null;
         if (!kind) continue;
         const rows = rowsRead(await planOf(statement, true, true));
         if (rows > scope) overScope.push({ query, statement: kind, rows });
@@ -432,21 +438,61 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(overScope).toEqual([]);
   });
 
-  it('uses a selective trigram probe and rechecks the whole phrase before the candidate limit', async () => {
+  it('answers a common word from the newest rows, and still finds one they do not hold', async () => {
     const sql = getTestDb();
-    const org = await createTestOrganization({ name: 'Selective phrase' });
-    const core = 'Oriole %_ Meadow Quill';
-    const query = 'where was the ' + core;
-    await sql`INSERT INTO events (organization_id, semantic_type, payload_text, origin_id)
-      VALUES (${org.id}, 'content', ${query.toUpperCase()}, 'whole-phrase'),
-        (${org.id}, 'content', ${query.replace('%_', 'any')}, 'wildcard')`;
-    // More recent hits on the same words must not displace the one literal
-    // match. The original can still enter from the phrase arm after the
-    // full-text arm has filled with newer items.
-    await sql`INSERT INTO events (organization_id, semantic_type, payload_text, origin_id)
-      SELECT ${org.id}, 'content', ${core}, 'overlap-' || g FROM generate_series(1, 240) g`;
+    const [{ id: orgId }] = await sql`
+      SELECT organization_id AS id FROM events WHERE origin_id = 'other-1'`;
+    const search = async (query: string, organizationId = orgId as string) => {
+      const captured: CapturedQuery[] = [];
+      const result = await searchContentBySingleQuery(capturingClient(sql, captured), query, {
+        read_restrictions: [],
+        organization_id: organizationId,
+        sort_by: 'score',
+        limit: 5,
+        approximate_candidate_search: true,
+        query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+      });
+      expect(result.partial_recall).not.toBe(true);
+      const lookup = captured.find((c) => isPhraseLookup(c.query))!;
+      const candidates = await runBoundedRecallQuery(sql as unknown as DbClient, lookup.query, lookup.params);
+      return { lookup, ids: candidates.map((row) => Number(row.id)) };
+    };
+
+    // Every row of this workspace holds the word, so the newest ones fill the
+    // candidate limit and the index lookup never starts.
+    const common = await search('xrarecorpz');
+    const newest = await sql`SELECT id FROM events WHERE organization_id = ${orgId}
+      ORDER BY id DESC LIMIT 200`;
+    expect(common.ids).toEqual(newest.map((row) => Number(row.id)));
+    const checked = (await planOf(common.lookup, true))
+      .filter((node) => /payload_text ~~\*/.test(`${node.Filter} ${node['Recheck Cond']}`))
+      .reduce((rows, node) => rows + Number(node['Actual Loops'])
+        * (Number(node['Actual Rows']) + Number(node['Rows Removed by Filter'] ?? 0)), 0);
+    expect(checked).toBeLessThanOrEqual(1_000);
+
+    // The same word in a workspace that holds it once, inside a longer word.
+    const rare = await createTestOrganization({ name: 'Common word held once' });
+    const [held] = await sql`INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, origin_id)
+      VALUES (${rare.id}, 'content', 'see (docs/Subxrarecorpzed.md)', now(), 'held-once') RETURNING id`;
+    expect((await search('xrarecorpz', rare.id)).ids).toEqual([Number(held.id)]);
+  });
+
+  it('looks a phrase of common words up inside the workspace, and still finds it without that index', async () => {
+    const sql = getTestDb();
+    const org = await createTestOrganization({ name: 'Common words' });
+    // Every row of every workspace holds both words. Two rows here hold the
+    // phrase, one of them only across the ends of longer words.
+    await sql`INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, origin_id)
+      SELECT ${org.id}, 'content', 'feed plan row ' || g || ' plan-marker '
+          || CASE g WHEN 7 THEN 'a marker feed' WHEN 9 THEN 'see (Submarker feeds/notes.md)' ELSE repeat('filler ', 40) END,
+        now(), 'common-' || g
+      FROM generate_series(1, 20000) g`;
+    // Rows an index has not merged yet add to its cost, and how many there are
+    // depends on what ran before. Merge them, so the plan does not.
+    await sql`SELECT gin_clean_pending_list('idx_events_live_org_content_trgm')`;
+    await sql`ANALYZE events`;
     const captured: CapturedQuery[] = [];
-    const result = await searchContentBySingleQuery(capturingClient(sql, captured), query, {
+    const result = await searchContentBySingleQuery(capturingClient(sql, captured), 'marker feed', {
       read_restrictions: [],
       organization_id: org.id,
       sort_by: 'score',
@@ -454,14 +500,90 @@ describe('activity feed queries stay organization-bounded', () => {
       approximate_candidate_search: true,
       query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
     });
-    expect(result.content[0]?.origin_id).toBe('whole-phrase');
-    const lookup = captured.find(c => c.query.includes('WHERE f.payload_text ILIKE'))!;
-    const rows = await runBoundedRecallQuery(sql, lookup.query, lookup.params);
-    expect(rows).toHaveLength(1);
-    const selection = await selectQueryTsqueries(query, {
-      candidateArm: true, read: (text, params) => runBoundedRecallQuery(sql, text, params),
+    expect(result.partial_recall).not.toBe(true);
+    const lookup = captured.find((c) => isPhraseLookup(c.query))!;
+    // The planner settings hold for the lookup's own transaction only.
+    const settings = captured[captured.indexOf(lookup) - 1].query;
+    expect(settings).toContain('SET LOCAL parallel_setup_cost = 0');
+    expect(await sql`SHOW parallel_setup_cost`).toEqual([{ parallel_setup_cost: '1000' }]);
+    const expected = (await sql`SELECT id FROM events WHERE origin_id IN ('common-7', 'common-9') ORDER BY id DESC`)
+      .map((row) => String(row.id));
+
+    const run = (indexed: boolean) => sql.begin(async (tx) => {
+      if (!indexed) await tx`DROP INDEX idx_events_live_org_content_trgm`;
+      await tx.unsafe(settings);
+      const params = lookup.params as never[];
+      const ids = (await tx.unsafe(lookup.query, params)).map((row) => String(row.id));
+      const plan = JSON.stringify(await tx.unsafe(`EXPLAIN (FORMAT JSON) ${lookup.query}`, params));
+      throw Object.assign(new Error('rollback'), { ids, plan });
+    }).catch((error) => {
+      if (error.message !== 'rollback') throw error;
+      return error as { ids: string[]; plan: string };
     });
-    expect(selection.substringProbe).toBe(core);
+    const indexed = await run(true);
+    expect(indexed.plan).toContain('idx_events_live_org_content_trgm');
+    expect(indexed.ids).toEqual(expected);
+    // While the index is absent or still building, the search is only slower.
+    expect((await run(false)).ids).toEqual(expected);
+  });
+
+  it('narrows a phrase by its inner words and checks the whole phrase before the candidate limit', async () => {
+    const sql = getTestDb();
+    const org = await createTestOrganization({ name: 'Selective phrase' });
+    const core = 'Oriole %_ Meadow Quill';
+    // Copied text can start and end inside a word.
+    const query = 'pected the ' + core;
+    await sql`INSERT INTO events (organization_id, semantic_type, payload_text, origin_id)
+      VALUES (${org.id}, 'content', ${`They ins${query}ton`.toUpperCase()}, 'whole-phrase'),
+        (${org.id}, 'content', ${query.replace('%_', 'any')}, 'wildcard')`;
+    // More recent hits on the same words must not displace the one literal
+    // match. The original can still enter from the phrase arm after the
+    // full-text arm has filled with newer items.
+    await sql`INSERT INTO events (organization_id, semantic_type, payload_text, origin_id)
+      SELECT ${org.id}, 'content', ${core}, 'overlap-' || g FROM generate_series(1, 240) g`;
+    // The seeded corpus repeats a few words in most rows, so set how many rows
+    // the words are expected to match: few for the word index, many for trigrams.
+    for (const [rows, route] of [
+      [1_000, 'WHERE f.search_tsv @@ plainto_tsquery'],
+      [1_000_000, 'WHERE f.payload_text ILIKE'],
+    ] as const) {
+      const captured: CapturedQuery[] = [];
+      const client = capturingClient(sql, captured, text =>
+        text.replace('SELECT c.reltuples', `SELECT ${rows}::real`));
+      const result = await searchContentBySingleQuery(client, query, {
+        read_restrictions: [],
+        organization_id: org.id,
+        sort_by: 'score',
+        limit: 5,
+        approximate_candidate_search: true,
+        query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+      });
+      expect(result.content[0]?.origin_id).toBe('whole-phrase');
+      const lookup = captured.find(c => isPhraseLookup(c.query))!;
+      expect(lookup.query).toContain(route);
+      expect(await runBoundedRecallQuery(sql, lookup.query, lookup.params)).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    ['a tag', 'error in <CheckoutForm> component'],
+    ['an entity', 'sales &amp; marketing'],
+    ['a relative path', 'run ./scripts/deploy.sh staging now'],
+    ['a bare link scheme', 'the https:// scheme'],
+    ['non-breaking spaces', 'cobalt heron\u00a0quill lantern ridge'],
+  ])('finds a phrase whose words full text reads differently: %s', async (_name, query) => {
+    const sql = getTestDb();
+    const org = await createTestOrganization({ name: 'Phrase parsing' });
+    await createTestEvent({ organization_id: org.id, content: `Seen: ${query} today`, origin_id: 'exact' });
+    const captured: CapturedQuery[] = [];
+    const client = capturingClient(sql, captured, text =>
+      text.replace('SELECT c.reltuples', 'SELECT 1000::real'));
+    await searchContentBySingleQuery(client, query, {
+      read_restrictions: [], organization_id: org.id, sort_by: 'score', approximate_candidate_search: true,
+      query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+    });
+    const lookup = captured.find(c => isPhraseLookup(c.query))!;
+    expect(await runBoundedRecallQuery(sql, lookup.query, lookup.params)).toHaveLength(1);
   });
 
   it('scans the phrase index once across workspaces, including later waves', async () => {
@@ -489,7 +611,7 @@ describe('activity feed queries stay organization-bounded', () => {
     };
     await Promise.all(orgs.slice(0, 2).map(run));
     await run(orgs[2]);
-    const scans = captured.filter(c => c.query.includes('WHERE f.payload_text ILIKE'));
+    const scans = captured.filter(c => isPhraseLookup(c.query));
     expect(scans.length).toBe(1);
     expect(await runBoundedRecallQuery(sql, scans[0].query, scans[0].params)).toHaveLength(3);
   });
@@ -518,7 +640,7 @@ describe('activity feed queries stay organization-bounded', () => {
       expect(result.partial_recall).toBe(true);
       expect(result.content.map(row => row.origin_id).sort()).toEqual(['keyword', 'vector']);
     }
-    expect(captured.filter(c => c.query.includes('WHERE f.payload_text ILIKE'))).toHaveLength(1);
+    expect(captured.filter(c => isPhraseLookup(c.query))).toHaveLength(1);
   });
 
   it('lets a workspace leave a shared phrase scan while request cancellation stops all waiters', async () => {
@@ -531,7 +653,7 @@ describe('activity feed queries stay organization-bounded', () => {
       const cancelled = cancelRequest ? request : first;
       const reason = new Error('cancelled');
       const sql = capturingClient(getTestDb(), [], text => {
-        if (text.includes('WHERE f.payload_text ILIKE')) cancelled.abort(reason);
+        if (isPhraseLookup(text)) cancelled.abort(reason);
         return text;
       });
       const shared = new FederatedPhrase(query, [feedOrgId, other.id], request.signal);
@@ -555,7 +677,7 @@ describe('activity feed queries stay organization-bounded', () => {
   it('shares substring capacity across a burst without losing substring-only hits', async () => {
     const sql = capturingClient(getTestDb(), [], (query) =>
       query.replace(
-        /WHERE ([a-z]+\.payload_text ILIKE)/g,
+        /WHERE ([a-z]+\.(?:payload_text ILIKE|search_tsv @@ plainto_tsquery))/g,
         'WHERE (SELECT pg_sleep(0.6)) IS NOT NULL AND $1'
       )
     );
@@ -634,7 +756,7 @@ describe('activity feed queries stay organization-bounded', () => {
       const debug = db.options.debug;
       let scans = 0;
       db.options.debug = (_connection, text) => {
-        if (text.includes('WHERE f.payload_text ILIKE')) scans++;
+        if (isPhraseLookup(text)) scans++;
       };
       try {
         const result = await getTool('query_sdk')!.handler({
@@ -1020,5 +1142,99 @@ describe('activity feed queries stay organization-bounded', () => {
     const unwindowed = await recall({});
     expect(unwindowed.ids).toEqual(Array.from({ length: 10 }, (_, i) => `window-${4501 + i}`));
     expect(unwindowed.largestScopeRead).toBeLessThanOrEqual(4_097);
+  }, 120_000);
+
+  it('reports older rows it did not check for text the trigram index cannot hold', async () => {
+    const sql = getTestDb();
+    const org = await createTestOrganization({ name: 'No trigrams' });
+    const insert = async (text: string, daysAgo: number) => {
+      const [row] = await sql`INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, origin_id)
+        VALUES (${org.id}, 'content', ${text}, now() - (${daysAgo} * interval '1 day'), ${text}) RETURNING id`;
+      return Number(row.id);
+    };
+    const fill = (count: number, prefix: string) => sql`
+      INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, origin_id)
+      SELECT ${org.id}, 'content', 'заметка' || g, now() - interval '1 day', ${prefix} || g FROM generate_series(1, ${count}::int) g`;
+    const embedding = Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0);
+    const search = async (query: string, window: { since?: string; until?: string } = {}) => {
+      const captured: CapturedQuery[] = [];
+      const result = await searchContentBySingleQuery(capturingClient(sql, captured), query, {
+        read_restrictions: [],
+        organization_id: org.id,
+        sort_by: 'score',
+        limit: 5,
+        approximate_candidate_search: true,
+        query_embedding: embedding,
+        federatedPhrase: new FederatedPhrase(query, [org.id, feedOrgId]),
+        ...window,
+      });
+      let checked = 0;
+      for (const lookup of captured.filter((c) => c.query.includes('payload_text ILIKE') && !c.query.includes('result_set'))) {
+        checked += (await planOf(lookup, true))
+          .filter((node) => /payload_text ~~\*/.test(`${node.Filter} ${node['Recheck Cond']}`))
+          .reduce((rows, node) => rows + Number(node['Actual Loops'])
+            * (Number(node['Actual Rows']) + Number(node['Rows Removed by Filter'] ?? 0)
+              + Number(node['Rows Removed by Index Recheck'] ?? 0)), 0);
+      }
+      return { ids: result.content.map((row) => Number(row.id)), partial: result.partial_recall === true, checked };
+    };
+    const daysAgo = (count: number) => new Date(Date.now() - count * 86_400_000).toISOString();
+    const oldWindow = { since: daysAgo(500), until: daysAgo(300) };
+
+    // No locale makes trigrams of symbols. Whether letters beyond ASCII have them
+    // depends on the cluster: not in production's C locale, but in a UTF-8 one.
+    const [{ unindexed }] = await sql<{ unindexed: boolean }[]>`SELECT show_trgm('同模板') = '{}' AS unindexed`;
+
+    // `合同模板` is inside a longer word, so only the literal check can find it.
+    // `протокол` is a whole word, which the word index finds.
+    const oldest = await insert('旧版合同模板在此 протокол 🟩🟨🟪', 400);
+    await fill(50_000, 'fill-a-');
+    for (const query of ['🟩🟨🟪', '合同模板']) {
+      expect(await search(query), query).toMatchObject({ ids: [oldest], partial: false });
+    }
+
+    // Past the size read whole, only the newest rows are, and the search says so.
+    await fill(100_000, 'fill-b-');
+    const newest = await insert('新版合同编号在此 субдоговоры 5月合同编 🟥🟦🟧', 0);
+    // A lone ASCII digit at the start makes no trigram either.
+    for (const query of ['🟥🟦🟧', '合同编号', 'договор', '5月合同']) {
+      const { ids, partial, checked } = await search(query);
+      expect.soft({ ids, partial }, query).toEqual({
+        ids: [newest],
+        partial: unindexed || query === '🟥🟦🟧',
+      });
+      expect.soft(checked, query).toBeGreaterThan(0);
+      expect.soft(checked, query).toBeLessThanOrEqual(40_000);
+    }
+    expect(await search('🟩🟨🟪')).toMatchObject({ ids: [], partial: true });
+    expect(await search('合同模板')).toMatchObject({ ids: unindexed ? [] : [oldest], partial: unindexed });
+    expect((await search('протокол')).ids).toEqual([oldest]);
+    // A window small enough to read whole finds the old row and is complete.
+    for (const query of ['🟩🟨🟪', '合同模板']) {
+      expect(await search(query, oldWindow), query).toMatchObject({ ids: [oldest], partial: false });
+    }
+    // The newest matches alone fill the arm, so no older row could change the answer.
+    expect((await search('аметк')).partial).toBe(false);
+
+    // search_memory passes the gap on instead of presenting a finished search.
+    const user = await createTestUser();
+    await addUserToOrganization(user.id, org.id, 'owner');
+    const ctx: ToolContext = {
+      organizationId: org.id,
+      userId: user.id,
+      memberRole: 'owner',
+      isAuthenticated: true,
+      tokenType: 'oauth',
+      scopedToOrg: true,
+      allowCrossOrg: false,
+      scopes: ['mcp:read'],
+    };
+    const recall = { query_embedding: embedding, include_content: true };
+    const missed = await searchMemory({ query: '🟩🟨🟪', ...recall }, {} as Env, ctx);
+    expect(missed).toMatchObject({ coverage: { status: 'partial' }, discovery_status: 'discovering' });
+    expect(missed.suggestion).toContain('since');
+    const found = await searchMemory({ query: '🟥🟦🟧', ...recall }, {} as Env, ctx);
+    expect(found.content?.map((row) => row.id)).toEqual([newest]);
+    expect(found.coverage?.status).toBe('partial');
   }, 120_000);
 });

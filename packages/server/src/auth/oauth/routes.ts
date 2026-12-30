@@ -14,7 +14,7 @@ import type { Env } from '../../index';
 import { getClientIP, getRateLimiter, RateLimitPresets } from '../../utils/rate-limiter';
 import { resolveBaseUrl, safeOrigin, safeParseUrl } from '../base-url';
 import { createAuth } from '../index';
-import { requireAuth } from '../middleware';
+import { requireWorkspaceAuth } from '../middleware';
 import { findExistingPersonalOrg } from '../personal-org-provisioning';
 import {
   createAuthorizationIntent,
@@ -42,8 +42,10 @@ import type { AuthorizationParams, OAuthClientMetadata, TokenRequestParams } fro
 import {
   createOAuthError,
   deviceCodeCorrelationId,
+  getOAuthRejection,
   isSupportedTokenEndpointAuthMethod,
   readBasicClientCredentials,
+  type OAuthError,
   sanitizeClientAssetUrl,
   TOKEN_ENDPOINT_AUTH_METHODS,
   validateRedirectUri,
@@ -57,12 +59,16 @@ import {
 } from './workspace-grants';
 import { getConfiguredPublicOrigin } from '../../utils/public-origin';
 import { resolveSession } from '../resolve-session';
+import { confinedWorkspaceOf, isExpiredSsoSession, ssoWorkspaceOfSession } from '../sso/access';
 import { recordOAuthClient, recordOAuthConsentDecision } from '../span-attributes';
+import { getWorkspaceRole } from '../../utils/organization-access';
 import { organizationLiveSql } from '../../workspace/deletion-state';
 import { isManagedAuthLenderSlug } from '../../workspace/managed-auth-discovery';
 import { routeFailure } from '../../diagnostics';
+import { ToolUserError } from '../../utils/errors';
 
 const oauthRoutes = new Hono<{ Bindings: Env }>();
+const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 const INVALID_DEVICE_CODE_MESSAGE = 'Invalid or expired user code';
 
 function getAuthorizationIntentSecret(env: Env): string | null {
@@ -180,6 +186,39 @@ async function parseTokenRequestBody(request: Request): Promise<Record<string, u
     return invalidTokenRequest('Token request body must be an object');
   }
   return parsed as Record<string, unknown>;
+}
+
+/**
+ * One record per refused token request, naming the client and the branch that
+ * refused it. Never log the credentials themselves. A device poll that is still
+ * waiting is normal traffic, and `oauth.device.exchange_result` covers it.
+ */
+function logTokenRejection(
+  c: { req: { header: (name: string) => string | undefined } },
+  error: OAuthError,
+  params?: TokenRequestParams
+): void {
+  if (error.error === 'authorization_pending') return;
+  const rejection = getOAuthRejection(error);
+  const resource = safeParseUrl(params?.resource);
+  logger.info(
+    {
+      event: 'oauth.token.rejected',
+      error: error.error,
+      reason: rejection?.reason ?? null,
+      grantType: params?.grant_type ?? null,
+      clientId: params?.client_id ?? null,
+      userId: rejection?.userId ?? null,
+      // Only origin and path: a refused URL can carry credentials in spellings
+      // the log scrubber does not recognise.
+      resource:
+        resource && /^https?:$/.test(resource.protocol)
+          ? `${resource.origin}${resource.pathname}`.slice(0, 300)
+          : null,
+      userAgent: c.req.header('user-agent')?.slice(0, 200) ?? null,
+    },
+    'OAuth token request refused'
+  );
 }
 
 function validateTokenRequestParameters(params: Record<string, unknown>): Response | null {
@@ -562,6 +601,15 @@ oauthRoutes.post('/oauth/register', async (c) => {
       );
 
       if (!rateLimit.allowed) {
+        c.header('Retry-After', String(Math.max(1, rateLimit.resetInSeconds)));
+        logger.info(
+          {
+            event: 'oauth.register.rate_limited',
+            retryAfterSeconds: rateLimit.resetInSeconds,
+            userAgent: c.req.header('user-agent')?.slice(0, 200) ?? null,
+          },
+          'OAuth client registration rate limited'
+        );
         return c.json(createOAuthError('invalid_request', rateLimit.errorMessage), 429);
       }
     } catch (err) {
@@ -760,8 +808,11 @@ oauthRoutes.get('/oauth/authorize', async (c) => {
     // Check if user has an active session
     const auth = await createAuth(c.env);
     try {
-      const session = await resolveSession(auth, c.req.raw.headers);
+      const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
       if (session?.user) {
+        if (await confinedWorkspaceOf(session.user.id)) {
+          return c.json(createOAuthError('access_denied', 'Company sign-in opens only its own workspace. Sign in to your Lobu account to continue.'), 403);
+        }
         if (isTokenDerivedSession(session.session)) {
           return c.json(createOAuthError('human_session_required', 'Sign in in your browser to authorize a new client'), 403);
         }
@@ -847,7 +898,7 @@ oauthRoutes.get('/oauth/authorize', async (c) => {
  * Called by the consent page after user approves.
  * Requires authenticated session.
  */
-oauthRoutes.post('/oauth/authorize/consent', requireAuth, async (c) => {
+oauthRoutes.post('/oauth/authorize/consent', requireWorkspaceAuth, async (c) => {
   const provider = getProvider(c);
   const user = c.get('user');
   const session = c.get('session');
@@ -1074,6 +1125,9 @@ oauthRoutes.post('/oauth/authorize/consent', requireAuth, async (c) => {
     // This is needed because fetch() doesn't handle cross-origin redirects well
     return c.json({ redirect_url: redirectUrl.toString() });
   } catch (error) {
+    if (error instanceof ToolUserError) {
+      return c.json(createOAuthError('access_denied', error.message), 403);
+    }
     throw routeFailure(c, c.json(createOAuthError('server_error', 'Failed to create authorization code'), 500), error,
       '[OAuth] Failed to create authorization code');
   }
@@ -1304,7 +1358,7 @@ oauthRoutes.post('/oauth/device/email', async (c) => {
  * than approving a blind code. Auth-gated: only the (authenticated) user on the
  * consent page needs this, and it avoids leaking client/scope by user_code.
  */
-oauthRoutes.get('/oauth/device/info', requireAuth, async (c) => {
+oauthRoutes.get('/oauth/device/info', requireWorkspaceAuth, async (c) => {
   const userCode = c.req.query('user_code')?.trim();
   if (!userCode) {
     return c.json(createOAuthError('invalid_request', 'user_code is required'), 400);
@@ -1358,7 +1412,7 @@ async function recordDeviceCodeClient(provider: OAuthProvider, clientId: string)
  *
  * Called by the web app after user authenticates and approves the device code.
  */
-oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
+oauthRoutes.post('/oauth/device/approve', requireWorkspaceAuth, async (c) => {
   const provider = getProvider(c);
   const user = c.get('user');
   const session = c.get('session');
@@ -1490,12 +1544,8 @@ oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
       }
       homeOrgId = personalOrg.id;
     }
-    const memberRow = (await sql`
-      SELECT role FROM "member"
-      WHERE "organizationId" = ${homeOrgId} AND "userId" = ${user.id}
-      LIMIT 1
-    `) as unknown as Array<{ role: string | null }>;
-    if (memberRow.length === 0) {
+    const memberRole = await getWorkspaceRole(sql, homeOrgId, user.id);
+    if (!memberRole) {
       // Never bind a device to a workspace the user can't act on. Unknown and
       // non-member workspaces collapse to one answer (same as the MCP picker),
       // so approval cannot be used as an organization oracle.
@@ -1504,7 +1554,6 @@ oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
         403
       );
     }
-    const memberRole = memberRow[0]?.role ?? null;
     organizationId = homeOrgId;
     grantedOrganizationIds = [homeOrgId];
     let submittedGrantWorkspaces: GrantedMemberWorkspace[] | null = null;
@@ -1580,13 +1629,21 @@ oauthRoutes.post('/oauth/device/approve', requireAuth, async (c) => {
     // NOT request it simply doesn't get it.
   }
 
-  const approvedUserCode = await provider.approveDeviceCode(
-    body.user_code,
-    user.id,
-    organizationId,
-    scopeOverride,
-    grantedOrganizationIds
-  );
+  let approvedUserCode: string | null;
+  try {
+    approvedUserCode = await provider.approveDeviceCode(
+      body.user_code,
+      user.id,
+      organizationId,
+      scopeOverride,
+      grantedOrganizationIds
+    );
+  } catch (error) {
+    if (error instanceof ToolUserError) {
+      return c.json(createOAuthError('access_denied', error.message), 403);
+    }
+    throw error;
+  }
   if (approvedUserCode === null) {
     return c.json(createOAuthError('invalid_grant', INVALID_DEVICE_CODE_MESSAGE), 400);
   }
@@ -1630,10 +1687,14 @@ oauthRoutes.post('/oauth/token', async (c) => {
 
   const authHeader = c.req.header('authorization');
   if (authHeader && Buffer.byteLength(authHeader, 'utf8') > MAX_TOKEN_AUTHORIZATION_BYTES) {
+    logTokenRejection(c, createOAuthError('invalid_request', undefined, { reason: 'request_malformed' }));
     return invalidTokenRequest('Token authorization header is too large');
   }
   const parsed = await parseTokenRequestBody(c.req.raw);
-  if (parsed instanceof Response) return parsed;
+  if (parsed instanceof Response) {
+    logTokenRejection(c, createOAuthError('invalid_request', undefined, { reason: 'request_malformed' }));
+    return parsed;
+  }
   const params = parsed as unknown as TokenRequestParams;
 
   const basic = readBasicClientCredentials(authHeader);
@@ -1641,23 +1702,42 @@ oauthRoutes.post('/oauth/token', async (c) => {
   if (basic?.clientSecret && !params.client_secret) params.client_secret = basic.clientSecret;
 
   const parameterError = validateTokenRequestParameters(parsed);
-  if (parameterError) return parameterError;
+  if (parameterError) {
+    // The parameters failed validation, so none of them are safe to log.
+    logTokenRejection(c, createOAuthError('invalid_request', undefined, { reason: 'request_malformed' }));
+    return parameterError;
+  }
+
+  const refuse = (error: OAuthError) => {
+    logTokenRejection(c, error, params);
+    // An agent stopped here has only this body to go on, so link the recovery
+    // steps for the grants auth.md documents.
+    const documented =
+      (error.error === 'invalid_grant' || error.error === 'invalid_client') &&
+      (params.grant_type === 'refresh_token' || params.grant_type === DEVICE_CODE_GRANT);
+    return c.json(documented ? { ...error, error_uri: `${getBaseUrl(c)}/auth.md` } : error, 400);
+  };
 
   // Validate required params
   if (!params.grant_type) {
-    return c.json(createOAuthError('invalid_request', 'grant_type is required'), 400);
+    return refuse(
+      createOAuthError('invalid_request', 'grant_type is required', { reason: 'grant_type_missing' })
+    );
   }
 
   if (!params.client_id) {
-    return c.json(createOAuthError('invalid_request', 'client_id is required'), 400);
+    return refuse(
+      createOAuthError('invalid_request', 'client_id is required', { reason: 'client_id_missing' })
+    );
   }
 
   if (params.resource) {
     const resource = canonicalizeMcpResource(params.resource, publicMcpRequestUrl(c.req.raw));
     if (!resource) {
-      return c.json(
-        createOAuthError('invalid_request', 'The MCP resource must be a valid trusted URI'),
-        400
+      return refuse(
+        createOAuthError('invalid_request', 'The MCP resource must be a valid trusted URI', {
+          reason: 'resource_untrusted',
+        })
       );
     }
     params.resource = resource;
@@ -1676,19 +1756,20 @@ oauthRoutes.post('/oauth/token', async (c) => {
       result = await provider.refreshAccessToken(params);
       break;
 
-    case 'urn:ietf:params:oauth:grant-type:device_code':
+    case DEVICE_CODE_GRANT:
       result = await provider.exchangeDeviceCode(params);
       break;
 
     default:
-      return c.json(
-        createOAuthError('unsupported_grant_type', `Unsupported grant_type: ${params.grant_type}`),
-        400
+      return refuse(
+        createOAuthError('unsupported_grant_type', `Unsupported grant_type: ${params.grant_type}`, {
+          reason: 'grant_type_unsupported',
+        })
       );
   }
 
   if ('error' in result) {
-    return c.json(result, 400);
+    return refuse(result);
   }
 
   return c.json(result);
@@ -1725,8 +1806,11 @@ oauthRoutes.get('/oauth/userinfo', async (c) => {
         if (isAPIError(error) && error.statusCode === 401) return null;
         throw error;
       });
-    if (session?.user?.id && session.session) {
-      const sessionUserInfo = await provider.getUserInfoForSession(session.user.id);
+    if (session?.user?.id && session.session && !isExpiredSsoSession(session.session)) {
+      const sessionUserInfo = await provider.getUserInfoForSession(
+        session.user.id,
+        ssoWorkspaceOfSession(session.session)
+      );
       if (sessionUserInfo !== 'invalid_token') {
         return c.json(sessionUserInfo);
       }

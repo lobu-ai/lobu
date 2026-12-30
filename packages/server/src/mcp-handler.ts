@@ -43,7 +43,7 @@ import {
   resolveMaxAccessLevel,
 } from './auth/tool-access';
 import { createDbClientFromEnv } from './db/client';
-import { type AbortableStream, bindRequestAbortToStream } from './events/sse-abort-bridge';
+import { type AbortableStream, bindRequestAbortToStream, onEventStreamsEnd } from './events/sse-abort-bridge';
 import { formatToolResult } from './formatting/markdown-formatter';
 import type { Env } from './index';
 import { TEMPLATE_ACTION_CAPABILITY_META_KEY } from './interactions/template-action-capability';
@@ -75,7 +75,7 @@ import {
   toToolContext,
 } from './tools/execute';
 import { resolveViewWorkspace } from './tools/open_view';
-import { pickSoleGrant, resolveSoleGrant } from './tools/workspace-targets';
+import { resolveSoleGrant } from './tools/workspace-targets';
 import { VIEW_WORKSPACE_META_KEY } from '@lobu/core/contracts/tools/view-runtime';
 import { getMcpResultContent } from './tools/mcp-result-content';
 import { getMcpResultMeta, mcpScopeDenial } from './tools/mcp-result-meta';
@@ -101,7 +101,6 @@ import {
   buildWorkspaceInstructions,
   directMcpInstructions,
 } from './utils/workspace-instructions';
-import { listLiveGrantedMemberWorkspaces } from './auth/oauth/workspace-grants';
 import logger from './utils/logger';
 import { getClientIP } from './utils/rate-limiter';
 import { organizationIdLiveSql } from './workspace/deletion-state';
@@ -941,13 +940,37 @@ function createServerForContext(
   return server;
 }
 
+/**
+ * 404 for a session id that no longer resolves: spec-compliant clients answer
+ * it with a fresh `initialize`. The log says which check failed, so a client
+ * that keeps retrying a dead session can be told from a session lost on a deploy.
+ */
+function buildSessionNotFoundResponse(
+  req: Request,
+  reason: 'row_missing' | 'not_recoverable' | 'stream_without_session'
+): Response {
+  logger.info(
+    {
+      event: 'mcp.session.not_found',
+      reason,
+      userAgent: req.headers.get('user-agent')?.slice(0, 200) ?? null,
+    },
+    'MCP session not found'
+  );
+  return buildJsonRpcErrorResponse(
+    'MCP session expired or not recognized. Start a new session by sending an initialize request — spec-compliant clients re-initialize automatically on 404.',
+    null,
+    404
+  );
+}
+
 function buildUnauthorizedResponse(
   req: Request,
   reason: AuthRejectReason,
   description: string,
   token?: { userId: string | null; clientId: string | null }
 ): Response {
-  recordAuthRejection(reason, token);
+  recordAuthRejection(reason, req, token);
   return new Response(
     JSON.stringify({
       error: 'unauthorized',
@@ -1199,53 +1222,19 @@ async function listsAsSoleGrant(authCtx: AuthContext): Promise<boolean> {
   }
 }
 
+/**
+ * Hosts treat `initialize` instructions as server metadata: ChatGPT scans them
+ * with one login and shows that copy to every user of the connector. Never put
+ * the caller's workspaces, role or scope here; tool results and errors name the
+ * workspaces a caller can target.
+ */
 async function buildSessionInstructions(authCtx: AuthContext): Promise<string | undefined> {
   // Only verified worker-originated requests carry sourceContext. A client may
   // request an agent binding in initialize metadata, but that must not grant it
   // the tenant-authored agent instructions intended for Lobu-managed workers.
-  const audience =
-    authCtx.sourceContext != null || authCtx.actingAutomationId != null
-      ? 'managed-agent'
-      : 'direct-mcp';
-  const base = authCtx.organizationId
-    ? ((await buildWorkspaceInstructions(authCtx.organizationId, { audience })) ?? '')
-    : directMcpInstructions();
-  const workspaces =
-    authCtx.tokenType === 'oauth' && authCtx.userId && authCtx.grantedOrganizationIds !== null
-      ? await listLiveGrantedMemberWorkspaces({
-          userId: authCtx.userId,
-          grantedOrganizationIds:
-            authCtx.agentId || authCtx.actingAutomationId
-              ? authCtx.organizationId
-                ? [authCtx.organizationId]
-                : []
-              : authCtx.grantedOrganizationIds,
-        })
-      : [];
-  if (!workspaces.length) return base || undefined;
-  const consented = (['admin', 'write', 'read'] as const).find((level) =>
-    hasRequiredMcpScope(level, authCtx.scopes)
-  );
-  const labels = workspaces.map((workspace) => {
-    const roleCeiling = isAdminOrOwnerRole(workspace.role) ? 'admin' : 'write';
-    const level = consented === 'admin' && roleCeiling === 'write' ? 'write' : consented;
-    const qualifiers = [
-      workspace.personal ? 'personal' : null,
-      level ?? null,
-    ].filter((value): value is string => value !== null);
-    return qualifiers.length > 0
-      ? `${workspace.slug} (${qualifiers.join(', ')})`
-      : workspace.slug;
-  });
-  const soleGrant = pickSoleGrant(toAccountToolContext(authCtx), workspaces);
-  const grantLine =
-    `Granted workspaces: ${labels.join(', ')}. ` +
-    (soleGrant
-      ? `The default workspace is ${soleGrant.slug}. Views require explicit workspace selection.`
-      : authCtx.directSearchFederation
-      ? 'Unqualified memory searches span granted workspaces. Workspace-specific actions require an explicit target.'
-      : 'This connection operates in its explicitly bound workspace.');
-  return [base, grantLine].filter(Boolean).join('\n\n');
+  const managedAgent = authCtx.sourceContext != null || authCtx.actingAutomationId != null;
+  if (!managedAgent || !authCtx.organizationId) return directMcpInstructions();
+  return (await buildWorkspaceInstructions(authCtx.organizationId)) ?? undefined;
 }
 
 /** Agent/Automation policy is workspace-bound; it must never inherit a user's
@@ -1533,7 +1522,16 @@ export function withSSEHeartbeat(
   }, MCP_HEARTBEAT_INTERVAL_MS);
   intervalId.unref();
 
-  detachAbortBridge = bindRequestAbortToStream(signal, adapter);
+  const detachRequestAbort = bindRequestAbortToStream(signal, adapter);
+  const detachStreamsEnd = onEventStreamsEnd(() => {
+    closeWriter();
+    // Release the SDK's GET stream slot; the writer has already ended cleanly.
+    sourceAbort.abort();
+  });
+  detachAbortBridge = () => {
+    detachRequestAbort();
+    detachStreamsEnd();
+  };
 
   response.body
     .pipeTo(
@@ -1771,6 +1769,8 @@ function createSessionTransport(
   sessionIdGenerator: () => string
 ): { transport: WebStandardStreamableHTTPServerTransport; server: Server } {
   const transport = new WebStandardStreamableHTTPServerTransport({
+    // withSSEHeartbeat already does this, and refreshes the session as it does.
+    keepAliveMs: 0,
     sessionIdGenerator,
     // Keep request/response traffic in-band. Inspector and other clients keep
     // one standalone GET SSE stream open for server notifications; finite
@@ -1916,11 +1916,7 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
     if (!(await mcpSessionStore.refreshActivity(sessionId))) {
       sessions.delete(sessionId);
       session.transport.close?.();
-      return buildJsonRpcErrorResponse(
-        'MCP session expired or not recognized. Start a new session by sending an initialize request — spec-compliant clients re-initialize automatically on 404.',
-        null,
-        404
-      );
+      return buildSessionNotFoundResponse(req, 'row_missing');
     }
 
     const clearSession = () => {
@@ -2046,11 +2042,7 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
       tokenType: session.authCtx.tokenType,
     }, session.lastAccessedAt))) {
       clearSession();
-      return buildJsonRpcErrorResponse(
-        'MCP session expired or not recognized. Start a new session by sending an initialize request — spec-compliant clients re-initialize automatically on 404.',
-        null,
-        404
-      );
+      return buildSessionNotFoundResponse(req, 'row_missing');
     }
 
     // Anonymous root /mcp session: any follow-up GET or tool call must upgrade to auth.
@@ -2127,22 +2119,14 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
           if (!(await refreshSessionState(sessionId, recoveredAuthCtx))) {
             sessions.delete(sessionId);
             transport.close?.();
-            return buildJsonRpcErrorResponse(
-              'MCP session expired or not recognized. Start a new session by sending an initialize request — spec-compliant clients re-initialize automatically on 404.',
-              null,
-              404
-            );
+            return buildSessionNotFoundResponse(req, 'row_missing');
           }
           await recordMcpClientActivity(c.env, recoveredAuthCtx, req);
           return handleTransportRequest(transport, req, clientIP, c.var.mcpAuthInfo?.agentTurn ?? null, recoveredAuthCtx);
         }
 
         await deletePersistedSession(sessionId);
-        return buildJsonRpcErrorResponse(
-          'MCP session expired or not recognized. Start a new session by sending an initialize request — spec-compliant clients re-initialize automatically on 404.',
-          null,
-          404
-        );
+        return buildSessionNotFoundResponse(req, 'not_recoverable');
       }
     } catch {
       // Body parse failure — fall through to create new session
@@ -2215,11 +2199,7 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
   // We don't delete any persisted row here — a within-TTL row stays recoverable
   // by a subsequent POST.
   if (req.method === 'GET') {
-    return buildJsonRpcErrorResponse(
-      'MCP session expired or not recognized. Start a new session by sending an initialize request — spec-compliant clients re-initialize automatically on 404.',
-      null,
-      404
-    );
+    return buildSessionNotFoundResponse(req, 'stream_without_session');
   }
 
   return new Response('Method not allowed', { status: 405 });

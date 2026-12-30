@@ -14,6 +14,11 @@
  */
 
 import { isManualUserEdit } from '../../auth/direct-user-context';
+import {
+  type EventReadScope,
+  eventReadScopeFromToolContext,
+  eventReadSqlLiteral,
+} from '../../authz/event-read-scope';
 import { policyRuleUsingClassifier } from '../../authz/policy-classify';
 import {
   ClassifyContentAction,
@@ -316,6 +321,7 @@ async function handleClassify(
       };
     }
     const source = args.source ?? (humanCaller ? 'user' : 'llm');
+    const eventRead = await eventReadScopeFromToolContext(sql, ctx);
 
     if (isSingleMode) {
       if (args.content_id === undefined)
@@ -323,7 +329,7 @@ async function handleClassify(
       if (args.value === undefined)
         return { success: false, action: 'classify', message: 'value is required' };
 
-      const result = await writeLabel(sql, ctx, args.content_id, classifier.classifier_id, {
+      const result = await writeLabel(sql, ctx, eventRead, args.content_id, classifier.classifier_id, {
         value: args.value,
         confidence: args.confidence,
         source,
@@ -346,7 +352,7 @@ async function handleClassify(
     if (isBatchMode && args.classifications) {
       const results = await Promise.allSettled(
         args.classifications.map((item) =>
-          writeLabel(sql, ctx, item.content_id, classifier.classifier_id, {
+          writeLabel(sql, ctx, eventRead, item.content_id, classifier.classifier_id, {
             value: item.value,
             confidence: item.confidence,
             source,
@@ -416,6 +422,7 @@ async function handleClassify(
 async function writeLabel(
   sql: DbClient,
   ctx: ToolContext,
+  eventRead: EventReadScope,
   contentId: number,
   classifierId: number,
   label: {
@@ -425,9 +432,11 @@ async function writeLabel(
     reasoning?: string;
   }
 ): Promise<{ success: boolean; message?: string }> {
+  // Owner/admin role is no access to private connections: an event this caller
+  // cannot read answers like a missing one, before any label is written or read.
   const contentCheck = await sql`
-    SELECT id FROM events
-    WHERE id = ${contentId} AND organization_id = ${ctx.organizationId}
+    SELECT e.id FROM events e
+    WHERE e.id = ${contentId} ${sql.unsafe(eventReadSqlLiteral(eventRead, 'e'))}
   `;
   if (contentCheck.length === 0) {
     return { success: false, message: `Content not found: ${contentId}` };

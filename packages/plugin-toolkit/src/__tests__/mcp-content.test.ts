@@ -77,6 +77,42 @@ test("does not fetch resource links or describe them as pixels", () => {
   expect(result.content.some((part) => part.type === "image")).toBe(false);
 });
 
+test("names files it cannot deliver in one line, without their links", () => {
+  const link = (name: string) => ({
+    type: "resource_link",
+    name,
+    mimeType: "application/pdf",
+    uri: `https://private.example.test/${name}?token=secret`,
+  });
+  const result = mcpToolResult(
+    [
+      { type: "text", text: "2 records" },
+      link("contract.pdf"),
+      {
+        type: "resource",
+        resource: {
+          uri: "https://private.example.test/x?token=secret",
+          mimeType: "application/zip",
+          blob: "UEsDBA==",
+        },
+      },
+      { type: "audio", mimeType: "audio/wav", data: "UklGRg==" },
+      ...["a", "b", "c", "d"].map((name) => link(`${name}.pdf`)),
+    ],
+    "empty"
+  );
+  expect(result.content).toHaveLength(2);
+  const note = JSON.stringify(result.content[1]);
+  for (const label of [
+    "contract.pdf",
+    "application/zip",
+    "audio/wav",
+    "2 more",
+  ])
+    expect(note).toContain(label);
+  expect(note).not.toContain("private.example.test");
+});
+
 test("reports a model without image support instead of silently dropping pixels", () => {
   const result = mcpToolResult([image()], "empty", false);
   expect(JSON.stringify(result)).toContain(

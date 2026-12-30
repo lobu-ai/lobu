@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { buildClientSDK } from "../../../sandbox/client-sdk";
+import { METHOD_METADATA } from "../../../sandbox/method-metadata";
+import { getSdkPreflight } from "../../../sandbox/sdk-preflight";
 import type { ToolContext } from "../../../tools/registry";
 import { isSdkOnlyDiscoveryQuery, sdkSearch } from "../../../tools/sdk_search";
 
@@ -309,5 +312,78 @@ describe("sdkSearch", () => {
 		);
 		expect(result.match_count).toBe(1);
 		expect(result.results[0]).toContain("authProfiles.get");
+	});
+});
+
+describe("sdkSearch signatures", () => {
+	async function signatureOf(path: string): Promise<string> {
+		const { results } = await sdkSearch({ query: path }, stubEnv, adminCtx);
+		return (
+			results[0]
+				?.split("\n")
+				.find((line) => line.startsWith("  signature: "))
+				?.slice("  signature: ".length) ?? ""
+		);
+	}
+
+	it.each([
+		["schedules.update", ["timezone?: string | null", "until_at?: string | null"]],
+		["connections.list", ["input?: {", "entity_id?: number", "created_by?: string", "connection_ids?: number[]"]],
+		["feeds.list", ["include_event_count?: boolean"]],
+		["entities.delete", ["entity_id: number | string", "entity_type?: string"]],
+		["connections.create", ["connector_key: string", "display_name?: string", "config?: object"]],
+		["knowledge.search", ["query?: string", "metadata_filter?: Record<string, string>"]],
+		["entitySchema.listRelTypes", ["include_deleted?: boolean"]],
+		["entitySchema.createRelType", ["slug: string", "name: string", "is_symmetric?: boolean"]],
+		["automations.update", ["automation_id: string", "tags?: string[]"]],
+		// The schema marks both optional; the handler needs exactly one.
+		["skills.get", ["input: {", "id?: string", "name?: string"]],
+	])("names every field %s accepts", async (path, fields) => {
+		const signature = await signatureOf(path);
+		expect(signature).toStartWith(`${path}(`);
+		for (const field of fields) expect(signature).toContain(field);
+	});
+
+	it("leaves out what the method does not take", async () => {
+		// One flat contract serves every Automation action, so its other fields
+		// must not read as arguments of this one.
+		expect(await signatureOf("automations.update")).not.toContain("reaction_script");
+		// `read_knowledge` accepts these from the server only.
+		expect(await signatureOf("knowledge.read")).toContain("content_ids?: number[]");
+		expect(await signatureOf("knowledge.read")).not.toContain("query_embedding");
+		expect(await signatureOf("feeds.get")).not.toContain("action");
+		expect(await signatureOf("views.list")).toBe("views.list(): Promise<unknown>");
+	});
+
+	it("shows a signature wherever an argument error sends the caller for one", async () => {
+		const sdk = buildClientSDK(adminCtx, stubEnv, { mode: "full" }) as unknown as Record<
+			string,
+			Record<string, unknown>
+		>;
+		const pointed: string[] = [];
+		const missing: string[] = [];
+		for (const path of Object.keys(METHOD_METADATA)) {
+			const [namespace, method] = path.split(".");
+			const preflight = method && getSdkPreflight(sdk[namespace!]?.[method]);
+			if (!preflight) continue;
+			let message = "";
+			try {
+				preflight({ not_a_field: 1 });
+			} catch (error) {
+				message = (error as Error).message;
+			}
+			const target = /run search_sdk '([^']+)' for the public signature/.exec(message)?.[1];
+			if (!target) continue;
+			pointed.push(target);
+			if (!(await signatureOf(target))) missing.push(target);
+		}
+		expect(pointed).toContain("automations.update");
+		expect(missing).toEqual([]);
+	});
+
+	it("keeps every signature short enough to read in one result", async () => {
+		for (const path of Object.keys(METHOD_METADATA)) {
+			expect((await signatureOf(path)).length, path).toBeLessThan(2_000);
+		}
 	});
 });

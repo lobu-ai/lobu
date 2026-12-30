@@ -15,6 +15,9 @@ import { runAutomationReactionTask } from '../../../automations/reaction-task';
 import { runAutomationScriptTask } from '../../../automations/script-task';
 import { enqueueAutomationScript, reconcileAutomationScriptRuns } from '../../../automations/script-enqueue';
 import type { Env } from '../../../index';
+import { buildAutomationRunConversationId } from '../../../gateway/permissions/automation-run-intent';
+import { getContent } from '../../../tools/get_content';
+import type { ToolContext } from '../../../tools/registry';
 import { RunsQueue } from '../../../gateway/infrastructure/queue/runs-queue';
 import { TaskScheduler } from '../../../scheduled/task-scheduler';
 import { AUTOMATION_PREPARATION_TASK, AUTOMATION_SCRIPT_TASK } from '../../../scheduled/task-definitions';
@@ -236,6 +239,54 @@ describe('Automation script executor', () => {
     expect(last.sources.finance_snapshot).toEqual([{ total: 126 }]);
     expect(last.sources_page.finance_snapshot.has_more).toBe(false);
     await expect(seed.workspace.owner.knowledge.read({ automation_id: seed.automationId, run_id: seed.runId + 1000, source_name: 'finance_snapshot', source_cursor: first.sources_page.finance_snapshot.next_cursor })).rejects.toThrow();
+  });
+
+  it('returns prepared sources only to the authority that prepared them', async () => {
+    const seed = await seedPreparedAutomation(`export async function prepare(ctx, client) {
+      return { snapshot: await client.query("SELECT title FROM events WHERE title LIKE 'Prepared secret%' ORDER BY title") };
+    }`);
+    const { workspace } = seed;
+    const owner = workspace.users.owner;
+    const connection = await createTestConnection({ organization_id: workspace.org.id, connector_key: 'test.mailbox', created_by: owner.id, visibility: 'private', createDefaultFeed: false });
+    for (const n of [1, 2]) await createTestEvent({ organization_id: workspace.org.id, connection_id: connection.id, title: `Prepared secret ${n}`, content: 'Synthetic body' });
+    await seed.prepare();
+    expect(await seed.sql.begin(tx => claimPendingAutomationRun(tx, { runId: seed.runId, automationId: seed.automationId, claimedBy: 'native-fixture', status: 'running' }))).toBe(true);
+
+    const args = { automation_id: seed.automationId, run_id: seed.runId, limit: 1 };
+    const mine = await workspace.owner.knowledge.read(args) as any;
+    expect(mine.sources.snapshot).toEqual([{ title: 'Prepared secret 1' }]);
+    const next = { ...args, source_name: 'snapshot', source_cursor: mine.sources_page.snapshot.next_cursor };
+    expect((await workspace.owner.knowledge.read(next) as any).sources.snapshot).toEqual([{ title: 'Prepared secret 2' }]);
+
+    for (const other of [workspace.member, workspace.admin]) {
+      const theirs = await other.knowledge.read(args) as any;
+      expect(theirs.window_token).toEqual(expect.any(String));
+      expect(theirs.sources).not.toHaveProperty('snapshot');
+      expect(theirs.sources_page).not.toHaveProperty('snapshot');
+      expect(JSON.stringify(theirs)).not.toContain('Prepared secret');
+      await expect(other.knowledge.read(next)).rejects.toThrow('no next page');
+    }
+
+    // The run itself reads as its creator, and so does the creator's own agent.
+    const agent = await createTestAgent({ organizationId: workspace.org.id, ownerUserId: owner.id, agentId: 'chat-agent', name: 'Chat Agent' });
+    const readAs = async (extra: Partial<ToolContext>) => (await getContent(args as never, { ...TEST_ENV, JWT_SECRET: 'test-jwt-secret-for-testing-only' } as Env, {
+      organizationId: workspace.org.id, userId: owner.id, memberRole: 'owner', isAuthenticated: true, tokenType: 'oauth',
+      scopedToOrg: true, allowCrossOrg: false, scopes: ['mcp:read'], ...extra,
+    } as ToolContext)).sources;
+    const runCaller = { agentId: 'prepared-owner', sourceContext: { source: 'automation-run', conversationId: buildAutomationRunConversationId('prepared-owner', seed.automationId, seed.runId) } } as Partial<ToolContext>;
+    expect(await readAs(runCaller)).toHaveProperty('snapshot');
+    expect(await readAs({ agentId: agent.agentId })).toHaveProperty('snapshot');
+
+    // The completed run keeps the same rows in its metadata.
+    await workspace.owner.automations.completeWindow({ automation_id: String(seed.automationId), run_id: seed.runId, window_token: mine.window_token, extracted_data: { summary: 'Reviewed' }, run_metadata: { note: 'kept' } });
+    const metadataFor = async (client: typeof workspace.owner) =>
+      (await client.automations.get({ automation_id: String(seed.automationId) } as never) as any).windows[0].run_metadata;
+    expect(await metadataFor(workspace.owner)).toMatchObject({ note: 'kept', preparation_sources: { snapshot: [{ title: 'Prepared secret 1' }, { title: 'Prepared secret 2' }] } });
+    for (const other of [workspace.member, workspace.admin]) {
+      const metadata = await metadataFor(other);
+      expect(metadata.note).toBe('kept');
+      expect(metadata).not.toHaveProperty('preparation_sources');
+    }
   });
 
   it('freezes preparation code at activation and reuses successful preparation', async () => {
@@ -802,6 +853,7 @@ describe('Automation script executor', () => {
       organization_id: orgId,
       title: AUDIT_PROBE_TITLE,
       content: 'Probe Member joined the workspace.',
+      semantic_type: 'change',
       metadata: { _lobu_workspace_audit: true, category: 'workspace' },
     });
     const creatorId = creator === 'member' ? workspace.users.member.id : workspace.users.admin.id;

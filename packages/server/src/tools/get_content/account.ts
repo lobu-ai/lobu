@@ -119,12 +119,9 @@ async function readAccountContent(
   if (after) rawContent.reverse();
   const baseUrl = getPublicWebUrl(ctx.requestUrl, ctx.baseUrl);
   const content = await buildContentItems({
-    sql, rawContent, organizationId: null, ownerSlug: 'me',
+    sql, rawContent, read: null, ownerSlug: 'me',
     baseUrl,
     includePrivateAttribution: true,
-    // Agents and Automations are refused above, and a human has no record
-    // read blocks.
-    readRestrictions: [],
   });
   for (const item of content) {
     item.permalink = `${baseUrl ?? ''}/me/events?content_ids=${item.id}`;

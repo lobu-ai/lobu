@@ -32,37 +32,67 @@ function registryProbe(reply: (url: string, call: number) => Response) {
         time += ms;
       },
       log: () => undefined,
-      fetchImpl: async (url: string) => {
-        calls.push(url);
+      fetchImpl: async (url: string, init?: RequestInit) => {
+        calls.push(init?.method === "HEAD" ? `HEAD ${url}` : url);
         return reply(url, calls.length);
       },
     },
   };
 }
 
+const TARBALL = "https://registry.npmjs.org/example/-/example.tgz";
+
 function available(component: (typeof components)[number]) {
   return Response.json({
     ...component,
-    dist: { tarball: "https://registry.npmjs.org/example/-/example.tgz" },
+    dist: { tarball: TARBALL },
   });
 }
 
 describe("published runtime readiness", () => {
   it("waits for a delayed component without checking already visible components again", async () => {
-    const probe = registryProbe((url, call) =>
-      url.includes("runtime-two")
-        ? available(components[1])
-        : call < 3
-          ? new Response("not propagated", { status: 404 })
-          : available(components[0])
-    );
+    let firstReads = 0;
+    const probe = registryProbe((url) => {
+      if (url === TARBALL) return new Response(null);
+      if (url.includes("runtime-two")) return available(components[1]);
+      firstReads += 1;
+      return firstReads === 1
+        ? new Response("not propagated", { status: 404 })
+        : available(components[0]);
+    });
     await waitForRuntimeComponents(components, probe.options);
     expect(probe.sleeps).toEqual([10]);
     expect(probe.calls).toEqual([
       "https://registry.npmjs.org/%40example%2Fruntime-one/1.2.3-canary.7",
       "https://registry.npmjs.org/%40example%2Fruntime-two/4.5.6",
+      `HEAD ${TARBALL}`,
       "https://registry.npmjs.org/%40example%2Fruntime-one/1.2.3-canary.7",
+      `HEAD ${TARBALL}`,
     ]);
+  });
+
+  it("keeps waiting while the metadata is visible but the package file is not", async () => {
+    let fileReads = 0;
+    const probe = registryProbe((url) => {
+      if (url !== TARBALL) return available(components[0]);
+      fileReads += 1;
+      return new Response(null, { status: fileReads < 3 ? 404 : 200 });
+    });
+    await waitForRuntimeComponents([components[0]], probe.options);
+    expect(fileReads).toBe(3);
+    expect(probe.sleeps).toEqual([10, 10]);
+  });
+
+  it("does not wait when the package file is refused rather than missing", async () => {
+    const probe = registryProbe((url) =>
+      url === TARBALL
+        ? new Response(null, { status: 403 })
+        : available(components[0])
+    );
+    await expect(
+      waitForRuntimeComponents([components[0]], probe.options)
+    ).rejects.toThrow("HTTP 403");
+    expect(probe.sleeps).toEqual([]);
   });
 
   it("shares one deadline across components and caps the final wait", async () => {

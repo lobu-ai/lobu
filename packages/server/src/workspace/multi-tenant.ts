@@ -10,6 +10,7 @@ import { formatUngrantedMemberMessage } from '../auth/oauth/workspace-grants';
 import {
   buildMcpBearerChallenge,
   getMcpResourceForRequest,
+  isBareResourceOfWorkspaceRequest,
   publicMcpRequestUrl,
 } from '../auth/oauth/resource-indicator';
 import type { AuthInfo } from '../auth/oauth/types';
@@ -43,9 +44,10 @@ import {
   listedPublicOrganizationsParam,
 } from './discoverable-workspaces';
 import { listManagedAuthConnectorOffers } from './managed-auth-discovery';
-import { organizationIdLiveSql, organizationLiveSql } from './deletion-state';
+import { organizationLiveSql } from './deletion-state';
 import { getLiveOrganizationSlug } from './organization-slug';
 import { resolveSession, sessionCookieCandidates } from '../auth/resolve-session';
+import { confinedWorkspaceOf, needsCompanySignIn, noteTokenHolder, roleForRequest } from '../auth/sso/access';
 
 /**
  * Path namespaces that don't carry an org context. Authenticated requests to
@@ -64,7 +66,9 @@ const UNSCOPED_PATH_PREFIXES = ['/mcp/', '/api/me/', '/api/workers/'];
  * Authorization decisions must be fresh across replicas. A process-local role
  * cache lets a member removed on pod A keep their prior authority on pod B
  * until the TTL expires, so every authorization boundary reads Postgres.
- * A workspace with a pending deletion grants no role to anyone.
+ * A workspace with a pending deletion grants no role to anyone. When `userId`
+ * is the person behind this request, how they signed in can withhold the role
+ * (`auth/sso/access.ts`).
  */
 export async function getMembershipRole(
   organizationId: string,
@@ -73,12 +77,38 @@ export async function getMembershipRole(
   if (!userId) return null;
   const sql = getDb();
   const rows = await sql`
-      SELECT m.role FROM "member" m
+      SELECT m.role, o."ssoRequiredAt" FROM "member" m
+      JOIN organization o ON o.id = m."organizationId"
       WHERE m."organizationId" = ${organizationId} AND m."userId" = ${userId}
-        AND ${sql.unsafe(organizationIdLiveSql('m."organizationId"'))}
+        AND ${sql.unsafe(organizationLiveSql('o'))}
       LIMIT 1
     `;
-  return rows.length > 0 ? (rows[0].role as string) : null;
+  if (rows.length === 0) return null;
+  return roleForRequest({
+    organizationId,
+    userId,
+    role: rows[0].role as string,
+    ssoRequired: rows[0].ssoRequiredAt !== null,
+  });
+}
+
+/**
+ * The caller's default workspace: their oldest live membership that this
+ * sign-in opens. Read from Postgres on every call; a per-replica cache would
+ * keep serving a workspace after its deletion was requested, or after the
+ * member was removed, on every other replica.
+ */
+export async function resolveDefaultOrgId(userId: string): Promise<string | null> {
+  const rows = await getDb()<{ organization_id: string }>`
+    SELECT m."organizationId" AS organization_id
+    FROM "member" m
+    WHERE m."userId" = ${userId}
+    ORDER BY m."createdAt" ASC
+  `;
+  for (const { organization_id } of rows) {
+    if (await getMembershipRole(organization_id, userId)) return organization_id;
+  }
+  return null;
 }
 
 /**
@@ -134,6 +164,21 @@ export class MultiTenantProvider implements WorkspaceProvider {
     const isUnscopedRoute =
       UNSCOPED_PATH_PREFIXES.some((prefix) => requestPath.startsWith(prefix)) ||
       requestPath === '/mcp';
+    // Account-wide data, which company sign-in may not read. The device and
+    // activity routes stay open: their handlers limit themselves to one workspace.
+    const isAccountRoute =
+      requestPath.startsWith('/api/me/') &&
+      requestPath !== '/api/me/clients/activity-scopes' &&
+      requestPath !== '/api/me/devices' &&
+      !requestPath.startsWith('/api/me/devices/');
+    const accountRouteRefused = () =>
+      c.json(
+        {
+          error: 'forbidden',
+          error_description: 'Company sign-in opens only its own workspace. Sign in to your Lobu account to use this.',
+        },
+        403
+      );
     const requestedOrgSlug = c.req.param('orgSlug') || c.get('subdomainOrg') || null;
     const requestedToolName = c.req.param('toolName') || null;
     const organizationNotFound = () =>
@@ -190,6 +235,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       requestedOrgMissing &&
       (!bearerToken || bearerToken.startsWith('owl_pat_') || looksLikeWorkerToken(bearerToken))
     ) {
+      recordAuthRejection('workspace_not_found', c.req.raw);
       return organizationNotFound();
     }
 
@@ -529,7 +575,10 @@ export class MultiTenantProvider implements WorkspaceProvider {
         // unknown-workspace 404 for invalid and Better Auth bearer tokens.
         // Valid OAuth tokens take the indistinguishable grant-denial path
         // below.
-        if (requestedOrgMissing) return organizationNotFound();
+        if (requestedOrgMissing) {
+          recordAuthRejection('workspace_not_found', c.req.raw);
+          return organizationNotFound();
+        }
 
         // PATs are recognisable by their `owl_pat_` prefix — if one is sent
         // and verify fails, it's truly invalid, refuse fast. For everything
@@ -539,7 +588,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
         // a session lookup, so menu-bar / CLI clients holding a session
         // token from POST /api/local-init resolve there.
         if (isPat) {
-          recordAuthRejection('invalid_token');
+          recordAuthRejection('invalid_token', c.req.raw);
           return c.json(
             { error: 'invalid_token', error_description: 'Invalid or expired access token' },
             401,
@@ -552,11 +601,16 @@ export class MultiTenantProvider implements WorkspaceProvider {
       } else {
 
       if (!authInfo.userId) {
-        recordAuthRejection('token_missing_user', authInfo);
+        recordAuthRejection('token_missing_user', c.req.raw, authInfo);
         return c.json(
           { error: 'invalid_token', error_description: 'Token missing user context' },
           401
         );
+      }
+
+      noteTokenHolder(authInfo, (tx) => new OAuthProvider(tx, baseUrl).verifyAccessToken(token));
+      if (isAccountRoute && (await confinedWorkspaceOf(authInfo.userId))) {
+        return accountRouteRefused();
       }
 
       // Deleting a workspace detaches its PATs via ON DELETE SET NULL. A
@@ -564,7 +618,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       // an existing MCP session. Legacy device grants still use the unscoped
       // account/worker endpoints, whose own middleware checks their scopes.
       if (isPat && !authInfo.organizationId && (requestedOrgId || isMcpRoute || !isUnscopedRoute)) {
-        recordAuthRejection('pat_unscoped', authInfo);
+        recordAuthRejection('pat_unscoped', c.req.raw, authInfo);
         return c.json(
           {
             error: 'invalid_token',
@@ -575,16 +629,26 @@ export class MultiTenantProvider implements WorkspaceProvider {
         );
       }
 
-      // RFC 8707-bound OAuth tokens are valid only for the exact MCP resource
-      // named during authorization and cannot be replayed against REST routes.
-      // Legacy unbound tokens remain accepted for the device/CLI compatibility
-      // flow, subject to their immutable workspace grant below.
-      if (!isPat && authInfo.resource) {
+      // A token for the bare `/mcp` also covers the URL of a workspace it was
+      // granted. Membership is still checked below. Tokens from the retired
+      // default-workspace model stay refused, as they are on `/mcp`.
+      const bareTokenCoversWorkspace =
+        isMcpRoute &&
+        !authInfo.organizationId &&
+        requestedOrgId !== null &&
+        (authInfo.grantedOrganizationIds ?? []).includes(requestedOrgId) &&
+        isBareResourceOfWorkspaceRequest(authInfo.resource, publicMcpRequestUrl(c.req.raw));
+
+      // Otherwise RFC 8707-bound OAuth tokens are valid only for the exact MCP
+      // resource named during authorization and cannot be replayed against REST
+      // routes. Legacy unbound tokens remain accepted for the device/CLI
+      // compatibility flow, subject to their immutable workspace grant below.
+      if (!isPat && authInfo.resource && !bareTokenCoversWorkspace) {
         const requestedResource = isMcpRoute
           ? getMcpResourceForRequest(publicMcpRequestUrl(c.req.raw))
           : null;
         if (!requestedResource || authInfo.resource !== requestedResource) {
-          recordAuthRejection('resource_mismatch', authInfo);
+          recordAuthRejection('resource_mismatch', c.req.raw, authInfo);
           return c.json(
             {
               error: 'invalid_token',
@@ -597,7 +661,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       }
 
       if (!isPat && requestedOrgMissing) {
-        recordAuthRejection('workspace_not_found', authInfo);
+        recordAuthRejection('workspace_not_found', c.req.raw, authInfo);
         return oauthWorkspaceUnavailable();
       }
 
@@ -639,7 +703,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       if (authInfo.organizationId) {
         if (requestedOrgId && requestedOrgId !== authInfo.organizationId) {
           if (isPat) {
-            recordAuthRejection('token_org_mismatch', authInfo);
+            recordAuthRejection('token_org_mismatch', c.req.raw, authInfo);
             return c.json(
               {
                 error: 'forbidden',
@@ -679,12 +743,13 @@ export class MultiTenantProvider implements WorkspaceProvider {
       const role = await getMembershipRole(effectiveOrgId, authInfo.userId);
       const allowPublicOrgWithoutMembership =
         !role &&
+        !bareTokenCoversWorkspace &&
         requestedOrgId === effectiveOrgId &&
         requestedOrgVisibility === 'public' &&
         isMcpRoute;
 
       if (!oauthTargetGranted && !allowPublicOrgWithoutMembership) {
-        recordAuthRejection('workspace_not_granted', authInfo);
+        recordAuthRejection('workspace_not_granted', c.req.raw, authInfo);
         // A live member whose grant predates the membership gets the
         // re-consent fix. Everyone else keeps the answer an unknown slug
         // gets, so the grant gate never confirms a workspace exists.
@@ -695,7 +760,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       }
 
       if (!role && !allowPublicOrgWithoutMembership) {
-        recordAuthRejection('not_a_member', authInfo);
+        recordAuthRejection('not_a_member', c.req.raw, authInfo);
         return c.json(
           {
             error: 'forbidden',
@@ -746,11 +811,14 @@ export class MultiTenantProvider implements WorkspaceProvider {
     // Postgres-backed store so a logout/revocation on another replica takes
     // effect on the next request here too.
     const auth = await createAuth(c.env);
-    const session = await resolveSession(auth, c.req.raw.headers);
+    const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
 
     if (session?.user && session.session) {
       if (!requestedOrgId) {
         if (isUnscopedRoute) {
+          if (isAccountRoute && (await confinedWorkspaceOf(session.session.userId))) {
+            return accountRouteRefused();
+          }
           return setContextAndContinue({
             mcpIsAuthenticated: true,
             organizationId: null,
@@ -780,6 +848,15 @@ export class MultiTenantProvider implements WorkspaceProvider {
 
       // Non-member: only allow through for public-readable endpoints
       if (!allowOrgLevelPublicRead && !allowAnonymousPublicOrgMcp) {
+        if (await needsCompanySignIn(requestedOrgId, session.session.userId)) {
+          return c.json(
+            {
+              error: 'sso_required',
+              error_description: 'This workspace requires company sign-in.',
+            },
+            403
+          );
+        }
         return c.json(
           {
             error: 'forbidden',
@@ -805,7 +882,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
     // standards-compliant clients surface "bad token" rather than mistaking
     // it for "no auth needed."
     if (authHeader?.startsWith('Bearer ')) {
-      recordAuthRejection('invalid_token');
+      recordAuthRejection('invalid_token', c.req.raw);
       return c.json(
         { error: 'invalid_token', error_description: 'Invalid or expired access token' },
         401,
@@ -832,7 +909,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
     }
 
     if (!allowOrgLevelPublicRead && !allowAnonymousPublicOrgMcp) {
-      recordAuthRejection('missing_token');
+      recordAuthRejection('missing_token', c.req.raw);
       return c.json(
         {
           error: 'unauthorized',
@@ -885,6 +962,11 @@ export class MultiTenantProvider implements WorkspaceProvider {
       )) as unknown as OrgInfo[];
     }
 
+    const confinedTo = userId ? await confinedWorkspaceOf(userId) : null;
+    if (confinedTo) {
+      organizations = organizations.filter((organization) => organization.id === confinedTo);
+    }
+
     const offers = await listManagedAuthConnectorOffers(
       organizations.map((organization) => organization.id)
     );
@@ -935,52 +1017,10 @@ export class MultiTenantProvider implements WorkspaceProvider {
 
   async resolveOwner(slug: string, type: 'organization'): Promise<ResolvedOwner | null> {
     const sql = getDb();
-    const rows = await sql`
-      SELECT
-        n.slug,
-        n.type,
-        n.ref_id,
-        o.name as org_name
-      FROM namespace n
-      JOIN organization o ON n.type = 'organization' AND n.ref_id = o.id AND ${sql.unsafe(organizationLiveSql('o'))}
-      WHERE n.slug = ${slug}
-        AND n.type = ${type}
+    const [org] = await sql<{ id: string; name: string | null; slug: string }>`
+      SELECT id, name, slug FROM organization
+      WHERE slug = ${slug} AND ${sql.unsafe(organizationLiveSql('organization'))}
     `;
-    if (rows.length === 0) {
-      // Fallback: namespace entry may be missing, query organization table directly
-      const orgRows = await sql`
-        SELECT id, name, slug FROM organization o WHERE o.slug = ${slug} AND ${sql.unsafe(organizationLiveSql('o'))} LIMIT 1
-      `;
-      if (orgRows.length > 0) {
-        const org = orgRows[0] as { id: string; name: string; slug: string };
-        // Self-heal: backfill the missing namespace entry
-        await sql`
-          INSERT INTO namespace (slug, type, ref_id)
-          VALUES (${slug}, 'organization', ${org.id})
-          ON CONFLICT (slug) DO NOTHING
-        `;
-        const result: ResolvedOwner = {
-          slug: org.slug,
-          type: 'organization',
-          id: org.id,
-          name: org.name,
-        };
-        return result;
-      }
-      return null;
-    }
-    const row = rows[0] as {
-      slug: string;
-      type: 'organization';
-      ref_id: string;
-      org_name: string | null;
-    };
-    const result: ResolvedOwner = {
-      slug: row.slug,
-      type: row.type,
-      id: row.ref_id,
-      name: row.org_name,
-    };
-    return result;
+    return org ? { slug: org.slug, type, id: org.id, name: org.name } : null;
   }
 }

@@ -1,8 +1,14 @@
-import type { PollResponse, ExecutorClient } from './client.js';
-import { completeActionOnce, completeAgentTurnOnce } from './terminal-delivery.js';
+import type { LaneClient, PollResponse } from './client.js';
+import {
+  completeActionOnce,
+  completeAgentTurnOnce,
+  completeAuthOnce,
+  completeAutomationOnce,
+  completeSyncOnce,
+} from './terminal-delivery.js';
 
 export async function reportTerminalFailure(
-  client: ExecutorClient,
+  client: LaneClient,
   job: PollResponse,
   message: string,
   exitReason: 'error_message' | 'crash' = 'crash',
@@ -18,7 +24,7 @@ export async function reportTerminalFailure(
     return;
   }
   if (job.run_type === 'auth') {
-    await client.completeAuth({
+    await completeAuthOnce(client, {
       run_id: job.run_id,
       worker_id: client.id,
       status: 'failed',
@@ -39,7 +45,7 @@ export async function reportTerminalFailure(
     return;
   }
   if (job.run_type === 'automation') {
-    await client.completeAutomation(job.run_id, {
+    await completeAutomationOnce(client, job.run_id, {
       worker_id: client.id,
       output: '',
       error: message,
@@ -48,7 +54,7 @@ export async function reportTerminalFailure(
     });
     return;
   }
-  await client.complete({
+  await completeSyncOnce(client, {
     run_id: job.run_id,
     worker_id: client.id,
     status: 'failed',

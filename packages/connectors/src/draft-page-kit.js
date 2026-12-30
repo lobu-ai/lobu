@@ -63,8 +63,26 @@ export function draftPageKit(textMatches, label) {
   }
   return {
     fail,
+    textMatches,
     holdsDraft,
     holdsThisDraft,
+    /**
+     * Wait until `read` returns something, up to `ms` with the tab in front.
+     * Sites hold back parts of a page until then, so `backgroundMs` is the
+     * longest wait for the user to come back. Chrome slows timers in a
+     * background tab, so this measures time, not turns.
+     */
+    async waitFor(read, ms, backgroundMs = ms) {
+      const latest = performance.now() + backgroundMs;
+      let deadline = performance.now() + ms;
+      for (;;) {
+        const found = read();
+        const now = performance.now();
+        if (document.hidden) deadline = Math.min(now + ms, latest);
+        if (found || now >= deadline) return found;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    },
     /** Never overwrite what the user or an earlier run left in the composer. */
     refuseExistingDraft(editor) {
       if (holdsDraft(editor)) fail("The composer already contains a draft");
@@ -74,6 +92,22 @@ export function draftPageKit(textMatches, label) {
       editor.focus();
       if (!document.execCommand("insertText", false, body))
         fail("The browser could not fill the draft");
+    },
+    /**
+     * Paste the draft, for editors that lose line breaks in inserted text.
+     * Works without page focus, and never presses Enter.
+     */
+    pasteDraftText(editor, body) {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", body);
+      editor.focus();
+      editor.dispatchEvent(
+        new ClipboardEvent("paste", {
+          clipboardData,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
     },
     /** Read the composer back; a draft that did not land fails loudly. */
     verifyDraftText(editor, body) {

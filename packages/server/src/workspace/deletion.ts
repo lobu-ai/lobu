@@ -1,42 +1,33 @@
 /**
  * Workspace deletion request.
  *
- * Deleting a workspace is two steps (docs/design/workspace-deletion.md):
- *  1. The request stamps `organization.metadata.deletion_requested_at`, writes
- *     the audit row and enqueues one `workspace-purge` task, all in one
- *     transaction. Readers using `workspace/deletion-state.ts` then hide it.
- *  2. The task (`workspace/purge.ts`) reclaims the storage in the background.
+ * Deleting a workspace hides and stops it, removes the credentials it saved,
+ * and keeps the rest of its data (docs/design/workspace-deletion.md). One
+ * transaction stamps `organization.metadata.deletion_requested_at`, writes the
+ * audit row, removes the credentials and stops the workspace's work; readers
+ * using `workspace/deletion-state.ts` then hide it. No other data is erased
+ * here: an operator starts the erase by hand (`requestWorkspacePurge` in
+ * `workspace/purge.ts`).
  */
 
+import { deleteCompanySignIn, lockWorkspace } from '../auth/sso/removal';
 import type { DbClient } from '../db/client';
-import { enqueueTasksInTransaction } from '../scheduled/task-scheduler';
-import { WORKSPACE_PURGE_TASK } from '../scheduled/task-definitions';
 import type { ConfigActorSource } from '../utils/apply-context';
 import { insertWorkspaceChangeEventInTransaction } from '../utils/insert-event';
+import { removeWorkspaceCredentials } from './credentials';
 import {
   DELETION_REQUESTED_AT_KEY,
   DELETION_REQUESTED_BY_KEY,
 } from './deletion-state';
-
-export interface WorkspacePurgeTaskPayload {
-  organizationId: string;
-}
-
-export function workspacePurgeIdempotencyKey(organizationId: string): string {
-  return `workspace-purge:${organizationId}`;
-}
+import { rehomeBorrowedTypes } from './purge';
 
 /**
- * Record a deletion request and hand the purge to the task queue.
+ * Record a deletion request: hide the workspace, remove its saved credentials
+ * and stop its work.
  *
- * Idempotent: a repeated request for a workspace that is already deleting
- * keeps the first request's marker and re-enqueues nothing while the task is
- * still active (the idempotency key dedups it). Authorization is the caller's
- * job — this function trusts that the actor may delete the workspace.
- *
- * The task row carries no `organization_id` on purpose: `runs` cascades from
- * `organization`, and the purge's final step deletes that row. Keeping the
- * task row org-less lets it survive as the durable record of the purge.
+ * Idempotent: a repeated request for a deleted workspace keeps the first
+ * request's marker and stops anything that started since. Authorization is the
+ * caller's job — this function trusts that the actor may delete the workspace.
  */
 export async function requestWorkspaceDeletion(
   sql: DbClient,
@@ -47,6 +38,11 @@ export async function requestWorkspaceDeletion(
   },
 ): Promise<{ alreadyRequested: boolean } | null> {
   return sql.begin(async (tx) => {
+    // Company sign-in goes first, because its locks must come before the
+    // stronger one below. This also ends its claim on the email domain, so
+    // another workspace can verify it.
+    await lockWorkspace(tx, params.organizationId);
+    await deleteCompanySignIn(tx, params.organizationId);
     const [org] = await tx<{
       id: string;
       name: string;
@@ -74,7 +70,7 @@ export async function requestWorkspaceDeletion(
             -- Every anonymous read of a workspace (public REST, public pages,
             -- sitemap, cross-workspace schema and search reads) filters on
             -- visibility = 'public', so this hides it from all of them at
-            -- once. Deletion is terminal: nothing restores it.
+            -- once. No product surface restores it.
             visibility = 'private'
         WHERE id = ${org.id}
       `;
@@ -93,9 +89,22 @@ export async function requestWorkspaceDeletion(
         tx,
       );
     }
-    // Work already queued for the workspace must not run after it is gone:
-    // the schedulers stop materializing new runs, and this drops the queued
-    // ones. Runs already executing finish; the purge removes every run row.
+    // Other workspaces may use this one's public types. Hiding it takes those
+    // types away from them, so they get their own copies in the same commit.
+    await rehomeBorrowedTypes(tx, org.id);
+    // Data is kept, credentials are not: a workspace nobody can open must not
+    // go on holding live access to someone's accounts. Its sources stop here
+    // too. Rows stopped by this request carry its own timestamp in
+    // `updated_at`, which tells them apart from ones the workspace had already
+    // switched off.
+    await removeWorkspaceCredentials(tx, org.id);
+    // Event triggers and the overdue-schedule sweep act on active rows only.
+    await tx`
+      UPDATE automations SET status = 'archived', updated_at = now()
+      WHERE organization_id = ${org.id} AND status = 'active'
+    `;
+    // Work already queued for the workspace must not run either. Runs already
+    // executing finish, though one that still needs a credential will fail.
     await tx`
       UPDATE runs
       SET status = 'cancelled',
@@ -111,18 +120,6 @@ export async function requestWorkspaceDeletion(
       UPDATE session SET "activeOrganizationId" = NULL
       WHERE "activeOrganizationId" = ${org.id}
     `;
-    await enqueueTasksInTransaction<WorkspacePurgeTaskPayload>(tx, [
-      {
-        name: WORKSPACE_PURGE_TASK,
-        payload: { organizationId: org.id },
-        opts: {
-          idempotencyKey: workspacePurgeIdempotencyKey(org.id),
-          // Every attempt resumes where the last one stopped, so a generous
-          // budget only buys more progress, never repeated work.
-          maxAttempts: 20,
-        },
-      },
-    ]);
     return { alreadyRequested };
   });
 }

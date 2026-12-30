@@ -149,13 +149,26 @@ async function checkDatabaseAndPgvector(databaseUrl: string): Promise<Check[]> {
   return results;
 }
 
-async function checkPortAvailability(port: number): Promise<Check> {
-  const free = await isPortFree(port);
-  return {
-    name: `port:${port}`,
-    status: free ? "ok" : "fail",
-    detail: free ? "available" : "in use",
-  };
+export async function checkPortAvailability(port: number): Promise<Check> {
+  const name = `port:${port}`;
+  if (await isPortFree(port)) {
+    return { name, status: "ok", detail: "available" };
+  }
+  return (await isLobuServer(port))
+    ? { name, status: "ok", detail: "in use by a running Lobu server" }
+    : { name, status: "fail", detail: "in use by another process" };
+}
+
+async function isLobuServer(port: number): Promise<boolean> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    const body = (await res.json()) as { service?: unknown } | null;
+    return body?.service === "lobu-api";
+  } catch {
+    return false;
+  }
 }
 
 async function checkProviderKeys(

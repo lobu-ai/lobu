@@ -25,7 +25,7 @@ import {
 import { createMiddleware } from 'hono/factory';
 import { createAuth } from '../auth';
 import { resolveSharedOAuthCallbackRequest } from '../auth/oauth-organization-context';
-import { getDb } from '../db/client';
+import { type DbClient, getDb } from '../db/client';
 import type { Env } from '../index';
 import {
   ensureUniqueAuthProfileSlug,
@@ -39,8 +39,10 @@ import {
   toSecretRefAuthData,
 } from '../utils/auth-credential-secrets';
 import { type ConnectTokenRow, resolveConnectToken } from '../utils/connect-tokens';
+import { lockLiveOrganization } from '../workspace/deletion-state';
 import { isManagedAuthLenderSlug } from '../workspace/managed-auth-discovery';
 import logger from '../utils/logger';
+import { getWorkspaceRole } from '../utils/organization-access';
 import { connectionAccountStamp, lockOAuthAccountBinding, OAUTH_MISSING_PERMISSIONS_ERROR_PREFIX, syncOAuthConnectionsForAuthProfile } from '../utils/oauth-connection-state';
 import {
   isPersonalCredentialKind,
@@ -120,7 +122,7 @@ function wantsHtml(c: Context<ConnectTokenEnv, string>): boolean {
 async function sessionUserId(c: Context<ConnectTokenEnv, string>): Promise<string | null> {
   try {
     const auth = await createAuth(c.env, c.req.raw);
-    const session = await resolveSession(auth, c.req.raw.headers);
+    const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
     return session?.user?.id ?? null;
   } catch {
     return null;
@@ -162,12 +164,8 @@ async function unusableConnectLink(
 
   const userId = await sessionUserId(c);
   if (row && userId) {
-    const member = await sql`
-      SELECT 1 FROM "member"
-      WHERE "userId" = ${userId} AND "organizationId" = ${row.organization_id}
-      LIMIT 1
-    `;
-    const ownerSlug = member.length > 0 ? await getOrganizationSlug(row.organization_id) : null;
+    const role = await getWorkspaceRole(sql, row.organization_id, userId);
+    const ownerSlug = role ? await getOrganizationSlug(row.organization_id) : null;
     if (ownerSlug) {
       const baseUrl = getPublicWebUrl(c.req.url) ?? '';
       return c.redirect(
@@ -203,6 +201,17 @@ async function unusableConnectLink(
 
 function getBaseUrl(c: Context<ConnectTokenEnv>): string {
   return getPublicWebUrl(c.req.url) ?? '';
+}
+
+/**
+ * First statement of a connect flow's transaction: a link belongs to a
+ * workspace that can be deleted between the request's check and its writes.
+ */
+async function requireLiveWorkspace(tx: DbClient, organizationId: string): Promise<void> {
+  if (await lockLiveOrganization(tx, organizationId)) return;
+  throw new HTTPException(404, {
+    res: Response.json({ error: 'Invalid or expired connect token' }, { status: 404 }),
+  });
 }
 
 const connectRoutes = new Hono<ConnectTokenEnv>();
@@ -424,6 +433,7 @@ connectRoutes.post('/:token/validate', requireConnectToken, async (c) => {
   // decryptable secret without the matching auth_data ref.
   const feedId = Number(feed.id);
   const created = await sql.begin(async (tx) => {
+    await requireLiveWorkspace(tx, tokenRow.organization_id);
     const credentialRefs = await toSecretRefAuthData({
       organizationId: tokenRow.organization_id,
       authProfileId,
@@ -587,6 +597,7 @@ connectRoutes.post('/:token/complete', requireConnectToken, async (c) => {
   }
 
   await sql.begin(async (tx) => {
+    await requireLiveWorkspace(tx, tokenRow.organization_id);
     await tx`
       UPDATE auth_profiles
       SET status = 'active',
@@ -631,6 +642,7 @@ connectRoutes.post('/:token/cancel', requireConnectToken, async (c) => {
   const sql = getDb();
 
   await sql.begin(async (tx) => {
+    await requireLiveWorkspace(tx, tokenRow.organization_id);
     if (tokenRow.auth_profile_id) {
       // Clear auth_data AND drop the encrypted credential rows. Setting
       // auth_data to {} alone would leave decryptable agent_secrets behind.
@@ -1005,6 +1017,8 @@ async function handleOAuthCallback(
   let resolvedAuthProfileId = tokenRow.auth_profile_id;
 
   const committed = await sql.begin(async (tx) => {
+    // The provider round trip leaves time for the workspace to be deleted.
+    if (!(await lockLiveOrganization(tx, tokenRow.organization_id))) return false;
     // Recheck the token and its target before replacing any credentials.
     // Old links must not overwrite a newer app binding.
     const pending = await tx`

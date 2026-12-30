@@ -31,8 +31,7 @@
  *                    source reads only; does not import tweet events)
  *   - home_feed:        personalized x.com home timeline (extension only — the
  *                    API does not expose the algorithmic "For you" timeline;
- *                    read via content-script scrape because CDP network capture
- *                    blocks the feed from rendering, same as LinkedIn home_feed)
+ *                    read from the page's own timeline response)
  */
 
 import {
@@ -51,7 +50,6 @@ import {
 	type EventAttributionRule,
 	type EventAttributionTargetSpec,
 	type EventEnvelope,
-	extensionDomScrape,
 	extensionNetworkSync,
 	type FeedObserveContext,
 	type FeedReadContext,
@@ -65,12 +63,14 @@ import {
 	type SyncResult,
 	truncateHandoffReason as truncateSharedHandoffReason,
 } from "@lobu/connector-sdk";
+import { ActionRefusal, InputError, refusalResult } from "./action-refusal.js";
 import {
-	draftPageKitExpression,
 	prepareActivatedDraft,
+	runDraftPageProgram,
 } from "./page-activated-draft.js";
 import { inertScriptArgument } from "./inert-script-argument.js";
 import { xDirectMessagesProgram } from "./x-dm-adapter.js";
+import { fillXReply } from "./x-draft-page.js";
 import { parseXHandleInput, setXFollow, setXLike } from "./x-like-follow.js";
 
 /** What one X sync gathers before it is committed. */
@@ -156,10 +156,11 @@ interface XTweet {
 	authorDisplayName?: string;
 	/** Profile photo URL (pbs.twimg.com) as X rendered it for this tweet. */
 	authorAvatarUrl?: string;
-	likes: number;
-	retweets: number;
-	replies: number;
-	quotes: number;
+	/** Engagement counts. Absent when the source did not send one, never 0. */
+	likes?: number;
+	retweets?: number;
+	replies?: number;
+	quotes?: number;
 	publishedAt: Date;
 	isRetweet: boolean;
 	isReply: boolean;
@@ -263,6 +264,8 @@ const X_ALLOWED_ORIGINS = ["x.com", "*.x.com", "twitter.com", "*.twitter.com"];
 const X_LIKES_INTERCEPT_PATTERN = "/i/api/graphql/[^/]+/[^?]*Like";
 // Exactly the `Following` operation; `Followers` and `FollowersYouKnow` differ.
 const X_FOLLOWING_INTERCEPT_PATTERN = "/i/api/graphql/[^/]+/Following\\?";
+/** HomeTimeline (For you) or HomeLatestTimeline (Following), whichever tab is open. */
+export const X_HOME_INTERCEPT_PATTERN = "(?:/i/api|//api\\.x\\.com)/graphql/[^/]+/Home[A-Za-z]*Timeline";
 const X_RESPONSE_SHAPE_MAX_PATHS = 20;
 const X_RESPONSE_SHAPE_MAX_DEPTH = 6;
 const X_RESPONSE_SHAPE_MAX_SAMPLES = 3;
@@ -531,24 +534,6 @@ const X_DM_COUNTERPARTY_ATTRIBUTIONS: EventAttributionRule[] = [
 	},
 ];
 
-// ── Home-feed content-script scrape contract ────────────────────
-//
-// The personalized home timeline is the ONE feed that can't be read via
-// network capture: attaching the CDP debugger stops the feed from rendering,
-// so the GraphQL responses never arrive. Instead we drive the extension's
-// `cs_scrape` op (a content script, no debugger) with a declarative selector
-// config defined here.
-
-/** A row produced by the extension's cs_scrape from HOME_FEED_SCRAPE_CONFIG. */
-interface HomeFeedRow {
-	id?: string;
-	body?: string;
-	author?: string;
-	avatar_url?: string;
-	status_path?: string;
-	published_at?: string;
-}
-
 /** Where X holds a still-signed-in account it locked until a person completes its check. */
 const X_ACCOUNT_CHECK_PATH = "/account/access";
 
@@ -565,96 +550,6 @@ const X_AUTH_WALL_PATHS = [
 	"/i/flow/signup",
 	X_ACCOUNT_CHECK_PATH,
 ] as const;
-
-/**
- * Selectors for the virtualized x.com/home DOM. These live here, not in the
- * extension — the scrape engine is site-agnostic.
- */
-const HOME_FEED_SCRAPE_CONFIG = {
-	scroll: { max: 8, stall: 3, waitMs: 1500 },
-	loggedOutWhen: { pathRegex: `^(?:${X_AUTH_WALL_PATHS.join("|")})(?:/|$)` },
-	rowSelector: 'article[data-testid="tweet"]',
-	id: {
-		source: "field",
-		field: "status_path",
-		regex: "/status/(\\d+)",
-		group: 1,
-	},
-	requireFields: ["body", "status_path"],
-	fields: {
-		body: { selector: '[data-testid="tweetText"]', take: "text" },
-		author: {
-			selector: '[data-testid="User-Name"]',
-			take: "text",
-			firstLine: true,
-		},
-		// X only loads avatar images once the tab is visible, so a background
-		// scrape can leave this empty. It is optional and never gates a row.
-		avatar_url: {
-			selector: '[data-testid="Tweet-User-Avatar"] img',
-			take: "attr",
-			attr: "src",
-		},
-		status_path: {
-			selector: 'a[href*="/status/"]',
-			take: "attr",
-			attr: "href",
-		},
-		published_at: {
-			selector: "time[datetime]",
-			take: "attr",
-			attr: "datetime",
-		},
-	},
-} as const;
-
-/** Pull @handle from a status permalink like `/alice/status/123`. */
-export function parseUsernameFromStatusPath(statusPath: string): string {
-	if (!statusPath) return "";
-	const match = statusPath.match(/\/([^/]+)\/status\//);
-	return match?.[1] ?? "";
-}
-
-/**
- * The home feed mixes in ads and suggestion noise. Drop them before emitting.
- */
-export function isHomeFeedNoise(body: string): boolean {
-	if (!body || body.trim().length < 5) return true;
-	if (/\bPromoted\b/i.test(body.slice(0, 80))) return true;
-	return false;
-}
-
-/** Map cs_scrape home-feed rows to XTweet objects for finalizeSyncResult. */
-export function buildHomeFeedTweets(rows: HomeFeedRow[]): XTweet[] {
-	const seen = new Set<string>();
-	const tweets: XTweet[] = [];
-	for (const row of rows) {
-		if (!row?.id || !row.body || seen.has(row.id)) continue;
-		if (isHomeFeedNoise(row.body)) continue;
-		seen.add(row.id);
-		const username =
-			parseUsernameFromStatusPath(row.status_path ?? "") ||
-			(row.author ?? "").replace(/^@+/, "").trim();
-		const publishedAt = row.published_at
-			? new Date(row.published_at)
-			: new Date();
-		tweets.push({
-			id: row.id,
-			text: row.body,
-			username,
-			...(row.avatar_url ? { authorAvatarUrl: row.avatar_url } : {}),
-			likes: 0,
-			retweets: 0,
-			replies: 0,
-			quotes: 0,
-			publishedAt,
-			isRetweet: false,
-			isReply: false,
-			isQuote: false,
-		});
-	}
-	return tweets;
-}
 
 // ── Helpers ────────────────────────────────────────────────────
 
@@ -715,10 +610,10 @@ function buildApiTweet(
 		text: tweet.text,
 		username,
 		authorId,
-		likes: publicMetrics.like_count ?? 0,
-		retweets: publicMetrics.retweet_count ?? 0,
-		replies: publicMetrics.reply_count ?? 0,
-		quotes: publicMetrics.quote_count ?? 0,
+		likes: publicMetrics.like_count,
+		retweets: publicMetrics.retweet_count,
+		replies: publicMetrics.reply_count,
+		quotes: publicMetrics.quote_count,
 		publishedAt: new Date(tweet.created_at),
 		isRetweet: referenced.some((ref) => ref.type === "retweeted"),
 		isReply: Boolean(inReplyToId),
@@ -744,10 +639,35 @@ function parseApiListResponse(
 		.filter((tweet): tweet is XTweet => tweet !== null);
 }
 
+/**
+ * The tweet inside a `tweet_results.result`. X's phone web app sends the same
+ * tweet with its `legacy` fields split into `details`, `counts` and `*_entities`;
+ * those are put back so every reader below sees one shape.
+ */
 function unwrapGraphqlTweetResult(result: any): any {
-	return result?.__typename === "TweetWithVisibilityResults"
-		? result.tweet
-		: result;
+	const tweet =
+		result?.__typename === "TweetWithVisibilityResults"
+			? result.tweet
+			: result;
+	const details = tweet?.details;
+	if (!details) return tweet;
+	return {
+		...tweet,
+		quoted_status_result: tweet.quoted_tweet_results,
+		legacy: {
+			...tweet.legacy,
+			...tweet.counts,
+			retweeted_status_result:
+				tweet.legacy?.retweeted_status_result ??
+				tweet.legacy?.retweeted_status_results,
+			full_text: details.full_text,
+			display_text_range: details.display_text_range,
+			created_at: details.created_at_ms,
+			in_reply_to_status_id_str: tweet.reply_to_results?.rest_id,
+			is_quote_status: Boolean(tweet.quoted_tweet_results),
+			entities: { urls: tweet.url_entities, media: tweet.media_entities2 },
+		},
+	};
 }
 
 function graphqlReferencedTweetId(result: any): string | undefined {
@@ -910,10 +830,10 @@ function extractTweetFromGraphqlResult(result: any): XTweet | null {
 		authorId: author.id,
 		authorDisplayName: author.name,
 		authorAvatarUrl: author.avatarUrl,
-		likes: legacy.favorite_count ?? 0,
-		retweets: legacy.retweet_count ?? 0,
-		replies: legacy.reply_count ?? 0,
-		quotes: legacy.quote_count ?? 0,
+		likes: legacy.favorite_count,
+		retweets: legacy.retweet_count,
+		replies: legacy.reply_count,
+		quotes: legacy.quote_count,
 		publishedAt: new Date(legacy.created_at),
 		isRetweet: !!legacy.retweeted_status_result,
 		isReply: !!legacy.in_reply_to_status_id_str,
@@ -934,44 +854,129 @@ function extractTweetFromGraphqlResult(result: any): XTweet | null {
 	};
 }
 
+/** A post's text as x.com displays it, not the raw text with t.co links. */
+function displayedTweetText(node: any): string {
+	const note = node.note_tweet?.note_tweet_results?.result;
+	const legacy = node.legacy;
+	const entities = note ? note.entity_set : legacy.entities;
+	const characters = Array.from((note?.text ?? legacy.full_text) as string);
+	const media = [
+		entities?.media,
+		note ? undefined : legacy.extended_entities?.media,
+	].flatMap((rows) => (Array.isArray(rows) ? rows : []));
+	// Media can fall inside the display range. Blank its code points without
+	// shifting the indices used by the range, before decoding or expanding URLs.
+	for (const entity of media) {
+		const [start, end] = entity?.indices ?? [];
+		if (
+			Number.isInteger(start) &&
+			Number.isInteger(end) &&
+			start >= 0 &&
+			end > start
+		) {
+			characters.fill("", start, end);
+		}
+	}
+	const text = (
+		note ? characters : characters.slice(...(legacy.display_text_range ?? []))
+	).join("");
+	const urls = extractGraphqlUrls({ entities });
+	return urls
+		.reduce(
+			(out, { url, expanded_url }) => out.replaceAll(url, () => expanded_url ?? url),
+			text
+				.replaceAll("&lt;", "<")
+				.replaceAll("&gt;", ">")
+				.replaceAll("&amp;", "&"),
+		)
+		.trim();
+}
+
 /**
- * Iterate the `instructions[].entries[]` shape shared by x.com's GraphQL
+ * Extract one home timeline post. A repost is read as the original post, which
+ * is what the timeline shows and what keeps its `origin_id` the same however
+ * many accounts repost it.
+ */
+function extractHomeTweet(result: any): XTweet | null {
+	const node = unwrapGraphqlTweetResult(result);
+	const shown = unwrapGraphqlTweetResult(
+		node?.legacy?.retweeted_status_result?.result ?? node,
+	);
+	const tweet = extractTweetFromGraphqlResult(shown);
+	return tweet && { ...tweet, text: displayedTweetText(shown) };
+}
+
+/**
+ * Every entry of a timeline response in order. Desktop and phone instructions
+ * wrap entries in different containers, and a replacement takes the place of
+ * the entry it names.
+ */
+function timelineEntries(instructions: any[]): any[] {
+	const entries: any[] = [];
+	for (const instruction of instructions) {
+		const replacedId = instruction?.entry_id_to_replace;
+		const replaced = replacedId
+			? entries.findIndex(
+					(entry) => (entry?.entryId ?? entry?.entry_id) === replacedId,
+				)
+			: -1;
+		if (replaced >= 0 && instruction.entry) {
+			entries[replaced] = instruction.entry;
+			continue;
+		}
+		for (const rows of [
+			instruction?.entries,
+			instruction?.entry ? [instruction.entry] : [],
+			instruction?.moduleItems,
+			instruction?.module_items,
+		]) {
+			if (Array.isArray(rows)) entries.push(...rows);
+		}
+	}
+	return entries;
+}
+
+/**
+ * Iterate the instruction containers shared by x.com's GraphQL
  * timelines (search + home). Entries may be tweet items, conversation modules
  * (a root + its threaded replies), or cursors — we only want tweet items, and
  * recurse one level into module items. Promoted entries are dropped.
  */
-export function extractTweetsFromInstructions(instructions: any[]): XTweet[] {
+export function extractTweetsFromInstructions(
+	instructions: any[],
+	extractTweet = extractTweetFromGraphqlResult,
+): XTweet[] {
 	const tweets: XTweet[] = [];
 	if (!Array.isArray(instructions)) return tweets;
 
-	for (const instruction of instructions) {
-		const entries = instruction.entries ?? instruction.moduleItems ?? [];
-		for (const entry of entries) {
-			// Skip promoted entries by entryId prefix (promoted-tweet-…, promotedTweet-…).
-			const entryId: string = entry?.entryId ?? "";
-			if (/^promoted/i.test(entryId)) continue;
+	for (const entry of timelineEntries(instructions)) {
+		// Skip promoted entries by entryId prefix (promoted-tweet-…, promotedTweet-…).
+		const entryId: string = entry?.entryId ?? entry?.entry_id ?? "";
+		if (/^promoted/i.test(entryId)) continue;
 
-			// A single tweet item.
-			const itemResult =
-				entry?.content?.itemContent?.tweet_results?.result ??
-				entry?.item?.itemContent?.tweet_results?.result;
-			if (itemResult) {
-				const tweet = extractTweetFromGraphqlResult(itemResult);
+		// A single tweet item.
+		const itemResult =
+			entry?.content?.itemContent?.tweet_results?.result ??
+			entry?.content?.content?.tweet_results?.result ??
+			entry?.item?.itemContent?.tweet_results?.result ??
+			entry?.item?.content?.tweet_results?.result;
+		if (itemResult) {
+			const tweet = extractTweet(itemResult);
+			if (tweet && !tweet.promoted) tweets.push(tweet);
+			continue;
+		}
+
+		// A conversation module: a root tweet + threaded replies, each under
+		// its own `item.itemContent` (desktop) or `item.content` (phone).
+		const moduleItems = entry?.content?.items ?? entry?.items ?? [];
+		if (Array.isArray(moduleItems)) {
+			for (const modItem of moduleItems) {
+				const modResult =
+					modItem?.item?.itemContent?.tweet_results?.result ??
+					modItem?.item?.content?.tweet_results?.result ??
+					modItem?.itemContent?.tweet_results?.result;
+				const tweet = modResult && extractTweet(modResult);
 				if (tweet && !tweet.promoted) tweets.push(tweet);
-				continue;
-			}
-
-			// A conversation module: a root tweet + threaded replies, each under
-			// its own `item.itemContent.tweet_results.result`.
-			const moduleItems = entry?.content?.items ?? entry?.items ?? [];
-			if (Array.isArray(moduleItems)) {
-				for (const modItem of moduleItems) {
-					const modResult =
-						modItem?.item?.itemContent?.tweet_results?.result ??
-						modItem?.itemContent?.tweet_results?.result;
-					const tweet = modResult && extractTweetFromGraphqlResult(modResult);
-					if (tweet && !tweet.promoted) tweets.push(tweet);
-				}
 			}
 		}
 	}
@@ -1044,26 +1049,17 @@ function summarizeXResponseShape(json: unknown): string {
 
 export function extractBottomCursor(instructions: any[]): string | undefined {
 	if (!Array.isArray(instructions)) return undefined;
-	for (const instruction of instructions) {
-		const entries = [
-			...(Array.isArray(instruction?.entries) ? instruction.entries : []),
-			...(instruction?.entry ? [instruction.entry] : []),
-			...(Array.isArray(instruction?.moduleItems)
-				? instruction.moduleItems
-				: []),
-		];
-		for (const entry of entries) {
-			const content = entry?.content ?? entry?.item?.content ?? entry;
-			const cursorType = content?.cursorType ?? content?.cursor_type;
-			const value = content?.value ?? content?.cursorValue;
-			if (
-				typeof value === "string" &&
-				value.length > 0 &&
-				typeof cursorType === "string" &&
-				cursorType.toLowerCase() === "bottom"
-			) {
-				return value;
-			}
+	for (const entry of timelineEntries(instructions)) {
+		const content = entry?.content ?? entry?.item?.content ?? entry;
+		const cursorType = content?.cursorType ?? content?.cursor_type;
+		const value = content?.value ?? content?.cursorValue;
+		if (
+			typeof value === "string" &&
+			value.length > 0 &&
+			typeof cursorType === "string" &&
+			cursorType.toLowerCase() === "bottom"
+		) {
+			return value;
 		}
 	}
 	return undefined;
@@ -1260,9 +1256,11 @@ const TWEET_FIELDS =
 
 function tweetToEvent(tweet: XTweet, originType?: string): EventEnvelope {
 	const engagementData = {
-		reply_count: tweet.replies,
-		upvotes: tweet.likes,
-		score: tweet.retweets * 2 + tweet.likes,
+		...(tweet.replies !== undefined ? { reply_count: tweet.replies } : {}),
+		...(tweet.likes !== undefined ? { upvotes: tweet.likes } : {}),
+		...(tweet.likes !== undefined && tweet.retweets !== undefined
+			? { score: tweet.retweets * 2 + tweet.likes }
+			: {}),
 	};
 
 	return {
@@ -1272,13 +1270,17 @@ function tweetToEvent(tweet: XTweet, originType?: string): EventEnvelope {
 		author_name: tweet.username ? `@${tweet.username}` : undefined,
 		occurred_at: tweet.publishedAt,
 		origin_type: originType ?? (tweet.isReply ? "reply" : "tweet"),
-		score: calculateEngagementScore("x", engagementData),
+		...(engagementData.score !== undefined
+			? { score: calculateEngagementScore("x", engagementData) }
+			: {}),
 		source_url: `https://x.com/${tweet.username || "i"}/status/${tweet.id}`,
 		origin_parent_id: tweet.inReplyToId || undefined,
 		metadata: {
 			...engagementData,
-			retweet_count: tweet.retweets,
-			quote_count: tweet.quotes,
+			...(tweet.retweets !== undefined
+				? { retweet_count: tweet.retweets }
+				: {}),
+			...(tweet.quotes !== undefined ? { quote_count: tweet.quotes } : {}),
 			is_retweet: tweet.isRetweet,
 			is_reply: tweet.isReply,
 			is_quote: tweet.isQuote,
@@ -1803,8 +1805,9 @@ function requireXBrowser(
 	ctx: Pick<SyncContext, "browser">,
 ): ChromeActionDispatcher {
 	if (!ctx.browser) {
-		throw new Error(
+		throw new ActionRefusal(
 			"Use a separate X connection authenticated through your paired Chrome browser for browser-only feeds and actions.",
+			"PRECONDITION_FAILED",
 		);
 	}
 	return requireBrowser(ctx);
@@ -2972,48 +2975,65 @@ async function syncDirectMessagesViaExtension(
 	});
 }
 
+/** Shorter posts carry nothing to read, e.g. a photo without a caption. */
+const X_HOME_MIN_TEXT_LENGTH = 5;
+
 /**
- * Personalized home timeline via the extension's content-script scrape.
- * Network capture can't read it (the CDP debugger stops the feed rendering).
+ * Personalized home timeline, read from the timeline response x.com/home loads
+ * for itself. The rendered page is no source for this: X leaves avatars out of
+ * a background tab and never renders quote counts.
  */
-async function syncHomeFeedViaDomScrape(
+async function syncHomeFeedViaExtension(
 	ctx: SyncContext,
 	config: Record<string, unknown>,
 	checkpoint: XCheckpoint,
 ): Promise<XSyncPage> {
-	const maxScrolls = readScrollBudget(config, { defaultMax: 10, cap: 30 });
-	const {
-		items: rows,
-		loggedIn,
-		landedUrl,
-	} = await extensionDomScrape<HomeFeedRow>({
+	const maxPosts = readScrollBudget(config, { defaultMax: 10, cap: 30 });
+	let recognized = false;
+	const result = await extensionNetworkSync<XTweet>({
 		dispatcher: requireXBrowser(ctx),
-		url: "https://x.com/home",
 		config: {
-			...HOME_FEED_SCRAPE_CONFIG,
-			scroll: { ...HOME_FEED_SCRAPE_CONFIG.scroll, max: maxScrolls },
+			interceptPatterns: [{ regex: X_HOME_INTERCEPT_PATTERN }],
+			allowedOrigins: X_ALLOWED_ORIGINS,
+			// The first response holds more posts than the largest budget.
+			maxScrolls: 0,
+			responseTimeoutMs: 8000,
+			// Home includes full author and media objects. A single response can
+			// exceed the 1 MiB default, cutting the JSON before it can be parsed.
+			maxBodyBytes: 4 * 1024 * 1024,
 		},
-		parseRows: (raw) => raw as HomeFeedRow[],
-		allowedOrigins: X_ALLOWED_ORIGINS,
+		url: "https://x.com/home",
+		parseResponse: (_url, json) => {
+			const data = (json as any)?.data;
+			const instructions =
+				data?.home?.home_timeline_urt?.instructions ??
+				data?.home_timeline?.home_timeline_urt?.instructions;
+			if (!Array.isArray(instructions)) return [];
+			recognized = true;
+			return extractTweetsFromInstructions(instructions, extractHomeTweet);
+		},
+		checkAuth: assertXPageOpen,
 	});
-
-	assertXPageOpen(landedUrl);
-	if (!loggedIn) {
-		throw Object.assign(
-			new Error(
-				"Not logged into X. Sign in to x.com in the paired Chrome profile, then re-run the sync.",
-			),
-			{ code: "AUTH_MISSING" as const },
+	if (!recognized) {
+		throw new Error(
+			`X home timeline captured ${result.apiCallCount} matching response(s) but no recognizable timeline (pattern=${X_HOME_INTERCEPT_PATTERN})`,
 		);
 	}
 
-	const tweets = buildHomeFeedTweets(rows);
-	const page = finalizeSyncResult(tweets, checkpoint, {
-		backend: "extension-cs-scrape",
-		items_scraped: rows.length,
-		scrolls_this_run: maxScrolls,
-		timeline: "home",
-	});
+	const tweets = result.items
+		.filter((tweet) => tweet.text.length >= X_HOME_MIN_TEXT_LENGTH)
+		.slice(0, maxPosts);
+	const page = finalizeSyncResult(
+		tweets,
+		checkpoint,
+		{
+			backend: result.backend,
+			api_calls: result.apiCallCount,
+			timeline: "home",
+		},
+		// The feed declares one event kind; replies carry `is_reply`.
+		{ originType: "tweet" },
+	);
 	// Stamp the connection's author setting for the home-feed author gate.
 	const createAuthors = config.create_authors === true;
 	return {
@@ -3097,14 +3117,14 @@ const homeFeedConfigSchema = {
 			maximum: 30,
 			default: 10,
 			description:
-				"Maximum scroll iterations for the home timeline (default: 10). Upper end of the range when min_scrolls is set.",
+				"Maximum posts to keep from the top of the home timeline per run, about one per screen scrolled (default: 10). Upper end of the range when min_scrolls is set.",
 		},
 		min_scrolls: {
 			type: "integer",
 			minimum: 1,
 			maximum: 30,
 			description:
-				"Optional lower bound. When set below max_scrolls, each sync picks a uniform random scroll count in [min_scrolls, max_scrolls].",
+				"Optional lower bound. When set below max_scrolls, each sync picks a uniform random budget in [min_scrolls, max_scrolls].",
 		},
 		create_authors: {
 			type: "boolean",
@@ -3252,8 +3272,8 @@ const dmMetadataSchema = {
 // `linkedin.prepare_comment`. There is deliberately no URL-based path:
 // X ignores the `?text=` prefill parameter on /intent/post, /intent/tweet and
 // /compose/post alike, with and without `in_reply_to` (verified 2026-08-02
-// against the signed-in app). The only way to put text in X's composer is to
-// type it, so this drives the paired Owletto Chrome and stops before submit.
+// against the signed-in app). The draft has to be put in X's composer on the
+// page itself, so this drives the paired Owletto Chrome and stops before submit.
 
 /** Cap the explanation shown in the in-page banner. Mirrors linkedin. */
 export const truncateHandoffReason = truncateSharedHandoffReason;
@@ -3297,7 +3317,7 @@ export interface PrepareReplyResult {
 	tab_id?: number;
 	tweet_url: string;
 	body: string;
-	method: "type_ref";
+	method: "evaluate";
 	staged_text?: string;
 	submitted: false;
 	/** X's own Reply button was disabled — it will not accept the draft as written. */
@@ -3363,7 +3383,8 @@ export function assertXPageOpen(url: string | undefined): true {
 	const wall = X_AUTH_WALL_PATHS.find(
 		(wall) => path === wall || path.startsWith(`${wall}/`),
 	);
-	if (wall === X_ACCOUNT_CHECK_PATH) throw new Error(X_ACCOUNT_CHECK_MESSAGE);
+	if (wall === X_ACCOUNT_CHECK_PATH)
+		throw new ActionRefusal(X_ACCOUNT_CHECK_MESSAGE, "BROWSER_INTERRUPTED");
 	if (wall) {
 		throw Object.assign(
 			new Error(
@@ -3375,98 +3396,10 @@ export function assertXPageOpen(url: string | undefined): true {
 	return true;
 }
 
-interface XA11yNode {
-	ref_id: number;
-	role?: string;
-	name?: string;
-	/** Something covers the element's centre (extension 0.9.24+); a user could not reach it. */
-	obscured?: boolean;
-	disabled?: boolean;
-}
-
-/** The accessible name X gives its composer text box. */
-const X_COMPOSER_NAME = "post text";
-
 /**
- * Page code shared by both composer reads. `box` is X's composer text box when
- * the tab holds exactly one, else null: with two (the compose dialog open over
- * a reply box) no read can say which one a ref will type into. `composer` is
- * the box's ancestor holding the toolbar; X keeps attached photos, videos and
- * GIFs and the Reply button there, beside the box rather than in it.
- */
-const X_REPLY_COMPOSER_JS = `
-  const boxes = document.querySelectorAll('[data-testid="tweetTextarea_0"]');
-  const box = boxes.length === 1 ? boxes[0] : null;
-  let composer = box;
-  while (composer && !composer.querySelector('[data-testid="toolBar"]'))
-    composer = composer.parentElement;`;
-
-/**
- * The reply composer before anything is typed: how many composers the tab
- * holds, and whether the reply one already holds a draft (the shared draft
- * rule, text or embedded content, plus attachments beside the box). With no
- * toolbar ancestor the attachments cannot be read, so `holds_draft` is null and
- * the action refuses. Never the draft's text: browser action results are kept
- * with the run, and a draft the user left in X is theirs.
- */
-function buildReadComposerStateExpression(): string {
-	return `(async () => {${X_REPLY_COMPOSER_JS}
-  return {
-    composers: boxes.length,
-    holds_draft: composer
-      ? ${draftPageKitExpression("prepare_reply")}.holdsDraft(box) ||
-        Boolean(composer.querySelector('[data-testid="attachments"]'))
-      : null,
-  };
-})()`;
-}
-
-/**
- * Read back what landed in the composer after typing, so the caller can fail
- * loudly instead of reporting a staged draft that is not there.
- *
- * `submit_enabled` is X's own verdict on the draft. We never click the button —
- * we read its `aria-disabled` because X disables it when the draft breaks a rule
- * it enforces and we deliberately do not model, above all its weighted character
- * count (URLs = 23 each, CJK/emoji = 2). With non-empty text in the box, a
- * disabled button means X will not accept this draft as written.
- */
-function buildReadStagedReplyExpression(): string {
-	return `(async () => {${X_REPLY_COMPOSER_JS}
-  const btn = composer?.querySelector(
-    '[data-testid="tweetButtonInline"], [data-testid="tweetButton"]',
-  );
-  return {
-    composers: boxes.length,
-    staged_text: box ? box.innerText.replace(/\\n+$/, "") : null,
-    submit_enabled: btn ? btn.getAttribute("aria-disabled") !== "true" : null,
-  };
-})()`;
-}
-
-async function readXReplyComposer<T>(
-	dispatcher: ChromeActionDispatcher,
-	tabId: number,
-	expression: string,
-): Promise<Partial<T>> {
-	const read = await dispatcher.dispatch<{ value?: Partial<T> }>("evaluate", {
-		tab_id: tabId,
-		expression,
-		await_promise: true,
-		allowed_origins: X_ALLOWED_ORIGINS,
-	});
-	return read.value ?? {};
-}
-
-/**
- * Stage a reply draft on an X post in the paired Chrome: navigate → focus the
- * reply composer → type the draft. Then stop.
- *
- * HARD RULE — never auto-post:
- *  - never click Reply / Post / Send
- *  - never press Enter / Cmd+Enter after typing
- *  - only focus the composer and type
- * The human must click Reply themselves.
+ * Stage a reply draft on the X post the user opened, then stop. The page
+ * program (`fillXReply`) clicks nothing and presses no key; the human must
+ * click Reply themselves.
  */
 export async function prepareXReply(
 	dispatcher: ChromeActionDispatcher,
@@ -3481,7 +3414,7 @@ export async function prepareXReply(
 ): Promise<PrepareReplyResult> {
 	const body = opts.body.trim();
 	if (!body) {
-		throw new Error("prepare_reply: body must be non-empty");
+		throw new InputError("prepare_reply: body must be non-empty");
 	}
 	// No length check here on purpose. X does not count UTF-16 code units: every
 	// URL counts as 23 regardless of its real length, CJK and emoji count 2, and
@@ -3492,22 +3425,27 @@ export async function prepareXReply(
 	// whether it will accept the draft, via `submit_blocked` below.
 	const tweetUrl = normalizeXPostUrl(opts.tweetUrl);
 	if (!tweetUrl) {
-		throw new Error(
+		throw new InputError(
 			`prepare_reply: invalid tweet_url / tweet_id: ${JSON.stringify(opts.tweetUrl)}`,
 		);
 	}
 
-	const safeDispatch = guardXReplyDispatch(dispatcher);
 	const reasonPreview = truncateHandoffReason(opts.reason);
 	const { tabId, stage, bannerShown } = await prepareActivatedDraft(
-		safeDispatch,
+		dispatcher,
 		{
 			url: tweetUrl,
 			body,
 			allowedOrigins: X_ALLOWED_ORIGINS,
 			tabUnavailable: "prepare_reply: navigate did not return tab_id",
 			assertPageOpen: assertXPageOpen,
-			stage: (tabId) => stageXReply(safeDispatch, tabId, body),
+			stage: (tabId) =>
+				runDraftPageProgram(dispatcher, tabId, {
+					run: fillXReply,
+					input: { postId: tweetUrl.split("/").at(-1), body },
+					label: "prepare_reply",
+					allowedOrigins: X_ALLOWED_ORIGINS,
+				}),
 			// X normalizes the composer content, so a draft handed to us in NFD
 			// comes back re-composed; the shared comparison accepts that.
 			mismatch: (staged) =>
@@ -3529,7 +3467,7 @@ export async function prepareXReply(
 		tab_id: tabId,
 		tweet_url: tweetUrl,
 		body,
-		method: "type_ref",
+		method: "evaluate",
 		staged_text: stage.staged_text,
 		banner_shown: bannerShown,
 		...(reasonPreview ? { reason_preview: reasonPreview } : {}),
@@ -3538,183 +3476,6 @@ export async function prepareXReply(
 		message: submitBlocked
 			? `Reply draft staged on ${tweetUrl}, but X has Reply disabled — most likely over its weighted character limit (URLs count 23, CJK/emoji count 2). Trim it in the tab, then click Reply yourself.`
 			: `Reply draft staged on ${tweetUrl}. Review and click Reply yourself — Lobu never submits.`,
-	};
-}
-
-/**
- * The single chokepoint for every dispatch prepare_reply makes, the shared
- * runner's included: it refuses key presses (Enter / Cmd+Enter submits a
- * reply) and submit clicks, and strips the private guard token before
- * dispatch.
- */
-export function guardXReplyDispatch(
-	dispatcher: ChromeActionDispatcher,
-): ChromeActionDispatcher {
-	return {
-		dispatch: async (action_key, action_input) => {
-			if (action_key === "press_key") {
-				throw new Error(
-					"prepare_reply: blocked press_key — a key press can submit the reply (Enter / Cmd+Enter)",
-				);
-			}
-			if (action_key === "click_ref") {
-				if (action_input.allowed_click !== "reply_open") {
-					throw new Error(
-						"prepare_reply: blocked click_ref — only focusing the reply composer is allowed (never Reply/Post)",
-					);
-				}
-			}
-			const input = { ...action_input };
-			delete input.allowed_click;
-			return dispatcher.dispatch(action_key, input);
-		},
-	};
-}
-
-const EXISTING_X_REPLY_DRAFT =
-	"prepare_reply: The reply composer already contains a draft; finish or clear it in X, then retry. Nothing was typed.";
-
-/** Refuse unless the tab holds exactly one composer and it holds no draft. */
-async function assertEmptyXReplyComposer(
-	safeDispatch: ChromeActionDispatcher,
-	tabId: number,
-) {
-	const { composers, holds_draft } = await readXReplyComposer<{
-		composers: number;
-		holds_draft: boolean | null;
-	}>(safeDispatch, tabId, buildReadComposerStateExpression());
-	if (typeof composers === "number" && composers > 1) {
-		throw new Error(
-			`prepare_reply: the tab holds ${composers} composers (another one is open over the reply), so it cannot tell which one to type into. Close the other composer, then retry. Nothing was typed.`,
-		);
-	}
-	if (holds_draft !== false) {
-		throw new Error(
-			holds_draft
-				? EXISTING_X_REPLY_DRAFT
-				: "prepare_reply: could not read the reply composer. Nothing was typed.",
-		);
-	}
-}
-
-/**
- * Type the reply through the accessibility tree and read the composer back.
- * Not a DOM page program: type_ref is Chrome's own text input, which X's
- * composer accepts, and every click stays a dispatch safeDispatch can refuse.
- */
-async function stageXReply(
-	safeDispatch: ChromeActionDispatcher,
-	tabId: number,
-	body: string,
-) {
-	// `wait_for_load` fires long before the SPA paints — the document reports
-	// readyState "complete" with an empty body. Wait on the composer itself.
-	await safeDispatch.dispatch("wait_for_selector", {
-		tab_id: tabId,
-		selector: '[data-testid="tweetTextarea_0"]',
-		timeout_ms: 15000,
-		allowed_origins: X_ALLOWED_ORIGINS,
-	});
-
-	// Both click_ref and type_ref reject an accessibility ref after X re-renders
-	// the document (STALE_REF). Re-extract and retry the whole focus-and-type
-	// sequence once; a second stale ref still fails loudly.
-	const stageDraftOnce = async () => {
-		// Never write over what the user (or an earlier run) left in the reply.
-		// Checked before the composer is even focused. This read covers what
-		// type_ref's require_empty cannot see: X keeps attached media beside the
-		// text box, not in it.
-		await assertEmptyXReplyComposer(safeDispatch, tabId);
-		// X pushes the reply composer below the fold whenever the post is tall,
-		// one image is enough (measured 2026-08-03 on a photo post: innerHeight
-		// 779, composer top 830), and the default snapshot keeps only what is in
-		// the viewport. click_ref and type_ref scroll their target into view.
-		const tree = await safeDispatch.dispatch<{
-			tree?: XA11yNode[];
-			document_epoch?: number;
-		}>("get_accessibility_tree", {
-			tab_id: tabId,
-			filter: "interactive",
-			include_offscreen: true,
-			allowed_origins: X_ALLOWED_ORIGINS,
-		});
-		const nodes = Array.isArray(tree.tree) ? tree.tree : [];
-		// The page read saw exactly one composer box; the ref must name exactly
-		// one reachable box too, or the text could land in a box the read never
-		// checked. A relabel or another language matches nothing and refuses.
-		const candidates = nodes.filter(
-			(n) =>
-				n.role === "textbox" &&
-				n.name?.trim().toLowerCase() === X_COMPOSER_NAME &&
-				!n.obscured &&
-				!n.disabled,
-		);
-		if (candidates.length !== 1 || typeof tree.document_epoch !== "number") {
-			throw new Error(
-				candidates.length > 1
-					? `prepare_reply: found ${candidates.length} reply text boxes, so it cannot tell which one to type into. Close any other composer in the tab, then retry. Nothing was typed.`
-					: "prepare_reply: could not locate the reply composer in the accessibility tree. Nothing was typed.",
-			);
-		}
-		const ref = {
-			ref_id: candidates[0].ref_id,
-			document_epoch: tree.document_epoch,
-		};
-		await safeDispatch.dispatch("click_ref", {
-			tab_id: tabId,
-			ref,
-			allowed_click: "reply_open",
-			allowed_origins: X_ALLOWED_ORIGINS,
-		});
-		// Focusing the box is when X restores a saved draft, media included, and
-		// media lands beside the box where require_empty cannot see it.
-		await assertEmptyXReplyComposer(safeDispatch, tabId);
-		// require_empty closes the remaining gap: text that reached the box since
-		// (the user typing) is refused in the page and nothing is typed.
-		let typed: { outcome?: string };
-		try {
-			typed = await safeDispatch.dispatch<{ outcome?: string }>("type_ref", {
-				tab_id: tabId,
-				ref,
-				text: body,
-				require_empty: true,
-				clear_first: false,
-				allowed_origins: X_ALLOWED_ORIGINS,
-			});
-		} catch (error) {
-			if ((error as { code?: unknown } | null)?.code === "FIELD_NOT_EMPTY") {
-				throw new Error(EXISTING_X_REPLY_DRAFT);
-			}
-			throw error;
-		}
-		if (typed.outcome === "no_change") {
-			throw new Error(
-				"prepare_reply: the reply composer did not take the text. Nothing was typed.",
-			);
-		}
-	};
-	try {
-		await stageDraftOnce();
-	} catch (error) {
-		if ((error as { code?: unknown } | null)?.code !== "STALE_REF") throw error;
-		await stageDraftOnce();
-	}
-
-	const read = await readXReplyComposer<{
-		composers: number;
-		staged_text: string | null;
-		submit_enabled: boolean | null;
-	}>(safeDispatch, tabId, buildReadStagedReplyExpression());
-	if (read.composers !== 1) {
-		throw new Error(
-			`prepare_reply: the tab now holds ${read.composers ?? "no"} composers, so the typed reply could not be checked. Review the tab before posting. Nothing was submitted.`,
-		);
-	}
-	return {
-		prepared: true,
-		submitted: false,
-		staged_text: read.staged_text?.trim() ?? "",
-		submit_enabled: read.submit_enabled,
 	};
 }
 
@@ -3766,8 +3527,9 @@ function requireXAccount(ctx: {
 }): string {
 	const account = ctx.sessionState?.account_id;
 	if (typeof account !== "string" || !/^[0-9]{1,20}$/.test(account))
-		throw new Error(
+		throw new ActionRefusal(
 			"X saved account identity is unavailable; reconnect this connection",
+			"PRECONDITION_FAILED",
 		);
 	return account;
 }
@@ -4459,8 +4221,7 @@ export default class XConnector extends ConnectorRuntime {
 					},
 				},
 				// Org policy governs staging. Publishing still requires the human
-				// to click X's Reply button: safeDispatch rejects every click_ref
-				// except focusing the composer.
+				// to click X's Reply button: the page program clicks nothing.
 			},
 		},
 	};
@@ -4469,7 +4230,7 @@ export default class XConnector extends ConnectorRuntime {
 		try {
 			if (ctx.actionKey === "set_like") {
 				if (typeof ctx.input.liked !== "boolean")
-					return { success: false, error: "liked must be a boolean" };
+					throw new InputError("liked must be a boolean");
 				const tweetRef =
 					(typeof ctx.input.tweet_url === "string" &&
 						ctx.input.tweet_url.trim()) ||
@@ -4478,10 +4239,9 @@ export default class XConnector extends ConnectorRuntime {
 					"";
 				const tweetUrl = tweetRef ? normalizeXPostUrl(tweetRef) : null;
 				if (!tweetUrl)
-					return {
-						success: false,
-						error: "tweet_url or tweet_id must identify an exact X post",
-					};
+					throw new InputError(
+						"tweet_url or tweet_id must identify an exact X post",
+					);
 				const browser = requireXBrowser(ctx);
 				const output = await setXLike(browser, {
 					tweetUrl,
@@ -4493,16 +4253,15 @@ export default class XConnector extends ConnectorRuntime {
 			}
 			if (ctx.actionKey === "set_follow") {
 				if (typeof ctx.input.following !== "boolean")
-					return { success: false, error: "following must be a boolean" };
+					throw new InputError("following must be a boolean");
 				const handle =
 					typeof ctx.input.handle === "string"
 						? parseXHandleInput(ctx.input.handle)
 						: null;
 				if (!handle)
-					return {
-						success: false,
-						error: "handle must be an X handle or x.com profile URL",
-					};
+					throw new InputError(
+						"handle must be an X handle or x.com profile URL",
+					);
 				const browser = requireXBrowser(ctx);
 				const output = await setXFollow(browser, {
 					handle,
@@ -4534,7 +4293,7 @@ export default class XConnector extends ConnectorRuntime {
 			const body =
 				typeof ctx.input.body === "string" ? ctx.input.body.trim() : "";
 			if (!body) {
-				return { success: false, error: "body is required" };
+				throw new InputError("body is required");
 			}
 			const tweetRef =
 				(typeof ctx.input.tweet_url === "string" &&
@@ -4542,7 +4301,7 @@ export default class XConnector extends ConnectorRuntime {
 				(typeof ctx.input.tweet_id === "string" && ctx.input.tweet_id.trim()) ||
 				"";
 			if (!tweetRef) {
-				return { success: false, error: "tweet_url or tweet_id is required" };
+				throw new InputError("tweet_url or tweet_id is required");
 			}
 			const output = await prepareXReply(requireXBrowser(ctx), {
 				tweetUrl: tweetRef,
@@ -4554,15 +4313,7 @@ export default class XConnector extends ConnectorRuntime {
 			});
 			return { success: true, output: { ...output } };
 		} catch (error) {
-			// Keep a sign-in code: operation recovery reads it, never the text.
-			const code = (error as { code?: unknown } | null)?.code;
-			return {
-				success: false,
-				error: error instanceof Error ? error.message : String(error),
-				...(code === "AUTH_MISSING" || code === "AUTH_INVALID"
-					? { error_code: code }
-					: {}),
-			};
+			return refusalResult(error);
 		}
 	}
 
@@ -4586,7 +4337,7 @@ export default class XConnector extends ConnectorRuntime {
 		// This feed reads the home page through the browser, regardless of
 		// whether an OAuth token is present.
 		if (feedKey === "home_feed") {
-			return syncHomeFeedViaDomScrape(ctx, config, checkpoint);
+			return syncHomeFeedViaExtension(ctx, config, checkpoint);
 		}
 
 		if (feedKey === "my_tweets") {

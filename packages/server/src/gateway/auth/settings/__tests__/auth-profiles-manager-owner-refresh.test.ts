@@ -339,7 +339,8 @@ describe("periodic refresh stays inside the row it scanned", () => {
     });
     const db = {
       begin: async (fn: (tx: unknown) => Promise<void>) =>
-        fn({ unsafe: async () => [] }),
+        // One row: the workspace is live.
+        fn({ unsafe: async () => [{}] }),
     };
     const job = new TokenRefreshJob(
       manager,

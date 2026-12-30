@@ -1,6 +1,7 @@
 import { createLogger, isRefreshSuspended } from "@lobu/core";
 import { type DbClient, getDb } from "../../db/client.js";
 import { orgContext } from "../../lobu/stores/org-context.js";
+import { lockLiveOrganization, organizationIdLiveSql } from "../../workspace/deletion-state.js";
 import { OAuthTokenError } from "../auth/oauth/base-client.js";
 import type { OAuthCredentials } from "../auth/oauth/credentials.js";
 import type { AuthProfilesManager } from "../auth/settings/auth-profiles-manager.js";
@@ -80,7 +81,7 @@ export class TokenRefreshJob {
       // strand every later user's tokens until the next 30-min tick.
       try {
         await orgContext.run({ organizationId }, () =>
-          this.doRefresh(userId, agentId)
+          this.doRefresh(userId, agentId, organizationId)
         );
       } catch (err) {
         logger.warn(
@@ -115,14 +116,15 @@ export class TokenRefreshJob {
       return;
     }
     return orgContext.run({ organizationId }, () =>
-      this.doRefresh(userId, agentId)
+      this.doRefresh(userId, agentId, organizationId)
     );
   }
 
   /** Org-bucket agentIds (`__org_oauth__:<orgId>`, from an org-page sign-in)
    *  have no `agents` row — their org lives on the `user_auth_profiles` row's
    *  `organization_id` column (set at upsert). Read it from the store for those;
-   *  ordinary per-agent ids resolve via the agents table. */
+   *  ordinary per-agent ids resolve via the agents table, skipping a deleted
+   *  workspace that reused the id. */
   private async lookupAgentOrg(
     userId: string,
     agentId: string
@@ -134,12 +136,18 @@ export class TokenRefreshJob {
     }
     const sql = this.getDbFn();
     const rows = await sql<{ organization_id: string }>`
-      SELECT organization_id FROM agents WHERE id = ${agentId} LIMIT 1
+      SELECT organization_id FROM agents WHERE id = ${agentId}
+        AND ${sql.unsafe(organizationIdLiveSql("agents.organization_id"))}
+      LIMIT 1
     `;
     return rows[0]?.organization_id ?? null;
   }
 
-  private async doRefresh(userId: string, agentId: string): Promise<void> {
+  private async doRefresh(
+    userId: string,
+    agentId: string,
+    organizationId: string
+  ): Promise<void> {
     for (const { providerId, refresher } of this.refreshableProviders) {
       const profiles = await this.authProfilesManager.getStoredProviderProfiles(
         agentId,
@@ -166,7 +174,8 @@ export class TokenRefreshJob {
           agentId,
           providerId,
           refresher,
-          oauthProfile.id
+          oauthProfile.id,
+          organizationId
         );
       } catch (error) {
         logger.error(
@@ -189,7 +198,8 @@ export class TokenRefreshJob {
     agentId: string,
     providerId: string,
     refresher: TokenRefresher,
-    profileId: string
+    profileId: string,
+    organizationId: string
   ): Promise<void> {
     const sql = this.getDbFn();
     await sql.begin(async (tx) => {
@@ -284,6 +294,16 @@ export class TokenRefreshJob {
           return;
         }
         throw error;
+      }
+
+      // The provider call can outlast a workspace delete, which removes every
+      // saved credential. Held until this transaction ends, so a delete either
+      // is seen here or waits for the write below and removes it.
+      if (!(await lockLiveOrganization(tx, organizationId))) {
+        logger.info(
+          `Discarding refreshed ${providerId} token for user ${userId} agent ${agentId}: the workspace was deleted`
+        );
+        return;
       }
 
       await this.authProfilesManager.upsertProfile({

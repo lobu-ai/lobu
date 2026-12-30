@@ -18,6 +18,8 @@ import {
 	queryMetric,
 } from "../../tools/admin/query_metric";
 import type { ToolContext } from "../../tools/registry";
+import { getInputFields } from "../../tools/validate-args";
+import { withSdkInput } from "../sdk-preflight";
 
 export type MetricsListInput = Static<typeof ListMetricsSchema>;
 export type MetricsQueryInput = Static<typeof QueryMetricSchema>;
@@ -34,8 +36,20 @@ export function buildMetricsNamespace(
 	env: Env,
 ): MetricsNamespace {
 	return {
-		list: (input) => listMetrics(input ?? {}, env, ctx),
-		query: (input) => queryMetric(input, env, ctx),
-		series: (input) => metricSeries(input, env, ctx),
+		list: withSdkInput(
+			"metrics.list",
+			() => getInputFields(listMetrics),
+			(input) => listMetrics(input ?? {}, env, ctx),
+		),
+		query: withSdkInput(
+			"metrics.query",
+			() => getInputFields(queryMetric),
+			(input) => queryMetric(input, env, ctx),
+		),
+		series: withSdkInput(
+			"metrics.series",
+			() => getInputFields(metricSeries),
+			(input) => metricSeries(input, env, ctx),
+		),
 	};
 }

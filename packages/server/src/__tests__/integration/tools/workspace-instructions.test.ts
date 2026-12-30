@@ -354,14 +354,6 @@ describe('org-wide guidance context', () => {
     expect(ctxIdx).toBeLessThan(schemaIdx);
   });
 
-  it('does not expose admin-authored agent guidance to a direct MCP client', async () => {
-    const out = await buildWorkspaceInstructions(org.id, { audience: 'direct-mcp' });
-
-    expect(out).not.toContain('### Organization Context');
-    expect(out).not.toContain('Our fiscal year starts in February.');
-    expect(out).not.toContain('### Schema: Entity Types');
-  });
-
   it('backfills `guidance` into a pre-guidance $member registry so authorship still validates (#1913)', async () => {
     // Org provisioned before `guidance` was a built-in: a populated registry
     // that omits it. Now validated through the registry, the write is rejected

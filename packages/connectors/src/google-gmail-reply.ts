@@ -1,5 +1,6 @@
 /** Shared between the approval adapter and Gmail's send-time check. */
 import type { HttpClient } from '@lobu/connector-sdk';
+import { InputError } from './action-refusal';
 
 const BASE_URL = 'https://www.googleapis.com/gmail/v1/users/me';
 type ReplyReader = Pick<HttpClient, 'json'>;
@@ -29,7 +30,7 @@ export async function resolveGmailReply(http: ReplyReader, input: Record<string,
   if (typeof thread_id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(thread_id) ||
       typeof body !== 'string' || !body ||
       (to !== undefined && typeof to !== 'string') || (cc !== undefined && typeof cc !== 'string')) {
-    throw new Error('Invalid Gmail reply input.');
+    throw new InputError('Invalid Gmail reply input.');
   }
   const { emailAddress: from } = await http.json<{ emailAddress: string }>(`${BASE_URL}/profile`);
   const headers = gmailReplyHeaders(await loadReplyThread(http, thread_id), { to });
@@ -76,7 +77,7 @@ export function gmailReplyHeaders(
   const parent = incoming ?? delivered.at(-1);
 
   const to = explicit.to || (incoming && (getHeader(incoming, 'Reply-To') || getHeader(incoming, 'From')));
-  if (!to) throw new Error('The thread has no incoming message to reply to; pass `to` explicitly.');
+  if (!to) throw new InputError('The thread has no incoming message to reply to; pass `to` explicitly.');
 
   // Gmail's API returns payload header values already RFC 2047-decoded and
   // unfolded (a raw folded `=?UTF-8?B?...?=` Subject arrives as one line of

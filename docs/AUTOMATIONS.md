@@ -52,6 +52,12 @@ export default async function reaction(ctx, client) {
 }
 ```
 
+The module may import other files in the project and installed packages, so
+several Automations can share code. `lobu apply` merges those imports into the
+one file it uploads, which must stay under 256 KB. An import cannot leave the
+project folder; share code between projects as a package. Code saved through MCP
+or the SDK is still a single file.
+
 The runtime detects the exports when saving the module. On activation it freezes
 the code and input schema with the run, executes preparation through the durable
 task queue, and saves the result before admitting a hosted or device agent. The
@@ -261,8 +267,8 @@ workspace after `client.org(slug)`.
    run's pinned version, never a cached copy. A `status: "completed"` receipt
    needs no further call.
 3. `automations.completeWindow({ automation_id, run_id, window_token,
-   extracted_data })` finishes every claimed window, quiet ones included with
-   empty output. A 409 means the work changed or another client claimed it:
+   extracted_data })` finishes every window you processed, quiet ones included
+   with empty output. A 409 means the work changed or another client claimed it:
    refresh `listDue`.
 
 Claiming and completing a window write to the workspace, so only callers with
@@ -503,15 +509,25 @@ await client.automations.completeWindow({
 });
 ```
 
-**Every claim must end in a `completeWindow` call, including a window that held
-nothing worth acting on.** The arrival mark advances only inside the completion
-transaction, so a claim that is simply abandoned lets the lease expire, marks the
-run `timeout`, leaves the mark where it was, and serves the same arrivals again on
-the next claim — indefinitely. Submit the completion with whatever the extraction
-contract allows for an empty result rather than dropping the lease. Completion
-advances over the entire assigned arrival range, including unread rows. A partial
-read is sufficient only when it fulfills the Automation instructions; an empty
-page with a continuation does not prove an empty window.
+**Every window you processed must end in a `completeWindow` call, including one
+that held nothing worth acting on.** The arrival mark advances only inside the
+completion transaction, so submit whatever the extraction contract allows for an
+empty result. Completion advances over the entire assigned arrival range,
+including unread rows. A partial read is sufficient only when it fulfills the
+Automation instructions; an empty page with a continuation does not prove an empty
+window.
+
+**If you could not do the work, do not complete the window.** This covers a source
+or tool that is down, missing access, and work meant for another client. Completing
+it marks those arrivals handled, and no later run sees them. Stop instead: the
+lease expires, the run ends `timeout`, the mark stays where it was, and the same
+arrivals are due again. The expiry counts as a failure, so an Automation nobody
+can process pauses for a person to review instead of being skipped quietly.
+
+To leave notes for whoever takes the window next, save them with `knowledge.save`,
+and replace them with `supersedes_event_id` as the work moves on.
+`automations.submitFeedback` is not a handoff channel: it corrects the output of a
+completed run and needs owner or admin access.
 
 A feed with `readWindowAxis` uses its live reader for `@feed` sources. Other
 sync-capable feeds retain their stored-arrival read. Read-only feeds must support
@@ -655,11 +671,13 @@ Triggers with `source: "workspace"` fire only on new events from a writer that
 takes part in activation:
 
 - A declared event output from another Automation's completed window.
-- A platform change event, named `<subject>.<op>`: `entity.updated`,
-  `relationship.linked`, `relationship.unlinked`, `relationship.updated`, and
-  workspace configuration, identity and lifecycle changes
-  (`automations/platform-event-catalog.ts`). Entity creates and deletes emit
-  none.
+- A platform change event, named `<subject>.<op>`: `entity.created`,
+  `entity.updated`, `relationship.linked`, `relationship.unlinked`,
+  `relationship.updated`, and workspace configuration, identity and lifecycle
+  changes (`automations/platform-event-catalog.ts`). `entity.created` covers a record
+  created through `client.entities.create` or an approved create, and names the
+  person and the app. Records written by a connector, an Automation's declared
+  entity output or member provisioning emit none, and neither do deletes.
 - The event a view action declares with `emits`.
 - A submission to a published notification inbox.
 
@@ -847,6 +865,39 @@ trigger sources, durable outputs, or replies to an inbound chat message.
   idempotency semantics. Chaining does not make a side effect exactly-once.
 - If an output is superseded before its activation task runs, the stale output
   is skipped without activating subscribers or consuming retry attempts.
+
+### Who can read an event output
+
+An event output is made from everything its run read, so it takes on the limits
+of all of it, whether or not the row names a `parent_event_id`:
+
+- Readers need access to every private connection that contributed. If two
+  accounts contributed, sharing one leaves the digest private to the owner.
+  Replies and later digests made from it keep both requirements.
+- A chat message with neither synced permissions nor a resource stamp is private
+  to its recorded owner. Adding an unrelated group would replace that owner
+  check, so the write fails with a conflict (409). A message already stamped
+  with its own group follows that group's permissions.
+- If sources belong to restricted resources, such as channels or repositories,
+  a reader needs access to every one of them.
+- If every source is shared with the workspace, so is the output.
+
+A keyed output can become stricter from one version to the next, never looser:
+once a private source has contributed, later versions stay with its owner. The
+exception is an output the Automation can no longer read, for example because
+the connection was deleted. The next version then follows its own sources only.
+
+The change set and digest notification of a completed run inherit its source
+limits. Inbox reads and queued chat delivery check current access. If a source
+becomes private before dispatch, a shared channel cannot receive the digest.
+
+The run's event sources, triggering events and live feeds count. Sources marked
+`context: true`, channel, entity and metric sources, and anything the agent looks
+up during the run do not, and neither do entity outputs. Sharing a connection
+also shares its other content, subject to the remaining resource limits.
+
+`@connection:` sources return what the connection collected, not outputs that
+Automations made from it.
 
 ## What this composes well
 

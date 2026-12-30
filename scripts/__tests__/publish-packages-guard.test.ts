@@ -188,16 +188,22 @@ describe("publish loop (subprocess, stub npm)", () => {
   const scratch = join(REPO_ROOT, ".publish-guard-scratch");
   const binDir = join(scratch, "bin");
   const logFile = join(scratch, "publish.log");
+  const registryStub = join(scratch, "registry-stub.cjs");
 
   /**
    * Stub npm: `view` reports nothing published, `publish` returns E404 for the
    * blockNames and succeeds otherwise. Every publish attempt is appended to
    * logFile so the test can assert exactly who was and wasn't published.
    */
-  function writeStubNpm(blockNames: string[]) {
+  function writeStubNpm(blockNames: string[], tarballStatus = 200) {
     mkdirSync(binDir, { recursive: true });
     mkdirSync(join(scratch, "scripts"), { recursive: true });
-    for (const file of ["publish-packages.mjs", "runtime-components.mjs"])
+    mkdirSync(join(scratch, "scripts/lib"), { recursive: true });
+    for (const file of [
+      "publish-packages.mjs",
+      "runtime-components.mjs",
+      "lib/published-runtime-readiness.mjs",
+    ])
       copyFileSync(
         join(REPO_ROOT, "scripts", file),
         join(scratch, "scripts", file)
@@ -258,6 +264,20 @@ describe("publish loop (subprocess, stub npm)", () => {
       ].join("\n"),
       { mode: 0o755 }
     );
+    // Stub registry reads, logged beside the publishes so their order shows.
+    writeFileSync(
+      registryStub,
+      `const { appendFileSync } = require("node:fs");
+globalThis.fetch = async (url, init) => {
+  if (init?.method === "HEAD") {
+    appendFileSync(${JSON.stringify(logFile)}, "file " + url + "\\n");
+    return new Response(null, { status: ${tarballStatus} });
+  }
+  const [name, version] = new URL(url).pathname.slice(1).split("/").map(decodeURIComponent);
+  return Response.json({ name, version, dist: { tarball: "https://registry.test/" + name } });
+};
+`
+    );
     // Fail if freezing falls back to PATH npm, a floating version, or scripts.
     writeFileSync(
       join(binDir, "bunx"),
@@ -276,6 +296,8 @@ describe("publish loop (subprocess, stub npm)", () => {
     return spawnSync(
       process.execPath,
       [
+        "--preload",
+        registryStub,
         join(scratch, "scripts/publish-packages.mjs"),
         "--skip-bump",
         "--skip-build",
@@ -325,9 +347,33 @@ describe("publish loop (subprocess, stub npm)", () => {
       : [];
 
     expect(result.status).toBe(0);
-    expect(attempted.length).toBe(__testing.PACKAGES.length + 4);
+    const published = attempted.filter((line) => !line.startsWith("file "));
+    expect(published.length).toBe(__testing.PACKAGES.length + 4);
+    // Everything an installed CLI downloads is confirmed downloadable after
+    // the last sibling publish and before the CLI itself is published.
+    expect(attempted.slice(published.length - 1, -1).sort()).toEqual(
+      [
+        "@lobu/connector-sdk",
+        "@lobu/core",
+        "@lobu/runtime-device",
+        "@lobu/runtime-embeddings",
+        "@lobu/runtime-postgres",
+        "@lobu/runtime-server",
+        "@lobu/views",
+      ].map((name) => `file https://registry.test/${name}`)
+    );
     expect(attempted.at(-1)).toBe("@lobu/cli");
-    expect(attempted).toContain("@lobu/cli");
+  });
+
+  it("does not publish the CLI when a package it downloads is unavailable", () => {
+    writeStubNpm([], 500);
+    const result = runPublishScript();
+    const attempted = readFileSync(logFile, "utf8").trim().split("\n");
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("HTTP 500");
+    expect(attempted).toContain("@lobu/runtime-server");
+    expect(attempted).not.toContain("@lobu/cli");
   });
 });
 

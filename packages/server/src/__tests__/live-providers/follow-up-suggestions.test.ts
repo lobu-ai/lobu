@@ -1,5 +1,5 @@
 /**
- * Live follow-up chips from a real model, opt-in, gated on OPENAI_API_KEY.
+ * Live follow-up chips from a real model, opt-in, gated on GEMINI_API_KEY.
  *
  * The deterministic suites cover parsing and delivery of chips, never what a
  * real model does with FOLLOW_UP_SUGGESTIONS_PROMPT. This asks the prompt the
@@ -20,22 +20,24 @@ import {
 	type Model,
 } from "@mariozechner/pi-ai";
 
-const apiKey = process.env.OPENAI_API_KEY;
-const MODEL_ID = process.env.LIVE_SUGGESTIONS_MODEL || "gpt-5.4";
+const apiKey = process.env.GEMINI_API_KEY;
+const MODEL_ID = process.env.LIVE_SUGGESTIONS_MODEL || "gemini-flash-latest";
 const TIMEOUT_MS = 60_000;
 setDefaultTimeout(TIMEOUT_MS + 10_000);
 
 const model = {
 	id: MODEL_ID,
 	name: MODEL_ID,
-	api: "openai-responses",
+	api: "openai-completions",
 	provider: "openai",
-	baseUrl: "https://api.openai.com/v1",
+	baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
 	reasoning: false,
 	input: ["text"],
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 128_000,
 	maxTokens: 16_384,
+	// Gemini's OpenAI-compatible endpoint returns 400 for OpenAI's `store`.
+	compat: { supportsStore: false },
 } as Model<any>;
 
 async function chipsAfter(user: string, assistant: string) {
@@ -66,10 +68,14 @@ async function chipsAfter(user: string, assistant: string) {
 	};
 	const reply = await completeSimple(model, context, {
 		apiKey,
-		maxTokens: 400,
+		// Above production's 400: Gemini's thinking can use that up before the
+		// reply, and this checks the prompt rather than the limit.
+		maxTokens: 4_096,
 		timeoutMs: TIMEOUT_MS,
 	});
 	expect(reply.errorMessage).toBeUndefined();
+	// A reply cut off by the token limit would parse to no chips and pass.
+	expect(reply.stopReason).toBe("stop");
 	const text = reply.content
 		.flatMap((block) => (block.type === "text" ? [block.text] : []))
 		.join("");

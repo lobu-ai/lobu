@@ -46,6 +46,11 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
       visibility: 'public',
     });
     await createTestOrganization({
+      name: 'Other Public Org',
+      slug: 'other-public-org',
+      visibility: 'public',
+    });
+    await createTestOrganization({
       name: 'Private Contract Org',
       slug: 'private-contract-org',
       visibility: 'private',
@@ -88,19 +93,93 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
       organization_id: publicOrg.id,
       created_by: user.id,
     });
-    await createTestEntity({
+    const product = await createTestEntity({
       name: 'Acme Product',
       entity_type: 'product',
       organization_id: publicOrg.id,
       parent_id: brand.id,
       created_by: user.id,
     });
+    await sql`
+      UPDATE entities SET metadata = ${sql.json({ description: 'A described record.' })}
+      WHERE id IN (${brand.id}, ${product.id})
+    `;
     await createTestEvent({
       entity_id: brand.id,
       title: 'Brand launch feedback',
       content: 'Customers describe Acme Brand as polished and reliable.',
       connector_key: 'contract.public',
     });
+
+    // A type whose schema says how its fields read: hidden, titled, nested.
+    const supplierSchema = {
+      type: 'object',
+      properties: {
+        registry_code: { type: 'string', 'x-hidden': true },
+        summary: { type: 'string', 'x-hidden': true },
+        domain: { type: 'string', 'x-hidden': true },
+        founded_year: { type: 'integer', title: 'Founded' },
+        homepage: { type: 'string', format: 'uri', title: 'Website' },
+        offices: {
+          type: 'array',
+          title: 'Offices',
+          items: {
+            type: 'object',
+            properties: {
+              city: { type: 'string', title: 'City' },
+              desk_ref: { type: 'string', 'x-hidden': true },
+            },
+          },
+        },
+      },
+    };
+    await sql`
+      INSERT INTO entity_types (organization_id, slug, name, metadata_schema, created_at, updated_at)
+      VALUES (${publicOrg.id}, 'supplier', 'Supplier', ${sql.json(supplierSchema)}, NOW(), NOW())
+    `;
+    const supplier = await createTestEntity({
+      name: 'Northwind Supply',
+      entity_type: 'supplier',
+      organization_id: publicOrg.id,
+      created_by: user.id,
+    });
+    await sql`
+      UPDATE entities
+      SET metadata = ${sql.json({
+        registry_code: 'REG-HIDDEN-1',
+        founded_year: 1998,
+        homepage: 'https://northwind.example/about',
+        offices: [{ city: 'Lisbon', desk_ref: 'DESK-HIDDEN-2' }, { city: 'Oslo' }],
+      })}
+      WHERE id = ${supplier.id}
+    `;
+    const bareSupplier = await createTestEntity({
+      name: 'Bare Supply',
+      entity_type: 'supplier',
+      organization_id: publicOrg.id,
+      created_by: user.id,
+    });
+    await sql`
+      UPDATE entities SET metadata = ${sql.json({ registry_code: 'REG-HIDDEN-3', summary: 'HIDDEN prose', domain: 'HIDDEN.example' })}
+      WHERE id = ${bareSupplier.id}
+    `;
+    await createTestEntity({
+      name: 'Blank Product',
+      entity_type: 'product',
+      organization_id: publicOrg.id,
+      created_by: user.id,
+    });
+    const describedChild = await createTestEntity({
+      name: 'Bare Supply Kit',
+      entity_type: 'product',
+      organization_id: publicOrg.id,
+      parent_id: bareSupplier.id,
+      created_by: user.id,
+    });
+    await sql`
+      UPDATE entities SET metadata = ${sql.json({ description: 'A kit with its own text.' })}
+      WHERE id = ${describedChild.id}
+    `;
 
     // System built-in types are per-tenant internals and must not be advertised in the sitemap.
     await sql`
@@ -185,7 +264,7 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
 
     const body = await response.text();
     expect(response.status).toBe(200);
-    expect(response.headers.get('cache-control')).toContain('public, max-age=300');
+    expect(response.headers.get('cache-control')).toBe('no-store');
     expect(body).toContain('Public Contract Org | Lobu');
     expect(body).toContain('window.__LOBU_PUBLIC_BOOTSTRAP__');
     expect(body).toContain(
@@ -224,6 +303,50 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
     expect(missingBody).toContain('noindex,nofollow');
   });
 
+  it('renders record facts the way the type schema describes them', async () => {
+    const renderedPage = async (path: string, workspace = 'public-contract-org') => {
+      const response = await get(`/${workspace}/${path}`, {
+        headers: { Accept: 'text/html' },
+        env: { PUBLIC_GATEWAY_URL: publicGatewayUrl },
+      });
+      expect(response.status).toBe(200);
+      // The bootstrap script carries the raw record for the app; readers and
+      // crawlers get the markup and meta tags around it.
+      const [beforeBootstrap = ''] = (await response.text()).split(
+        'window.__LOBU_PUBLIC_BOOTSTRAP__'
+      );
+      return beforeBootstrap;
+    };
+
+    const page = await renderedPage('supplier/northwind-supply');
+    expect(page).toContain('Founded');
+    expect(page).toContain('1998');
+    expect(page).toContain('href="https://northwind.example/about"');
+    expect(page).toContain('City: Lisbon');
+    expect(page).toContain('City: Oslo');
+    expect(page).not.toContain('HIDDEN');
+    expect(page).not.toContain('&quot;city&quot;');
+    expect(page).toMatch(/<meta name="description" content="[^"]*Founded: 1998/);
+
+    // A record with nothing to show says what it is, not how empty it is.
+    const barePage = await renderedPage('supplier/bare-supply');
+    expect(barePage).toContain('Bare Supply, Supplier in Public Contract Org.');
+    expect(barePage).not.toContain('HIDDEN');
+    expect(barePage).not.toContain('No public items yet.');
+    expect(barePage).not.toContain('0 connectors');
+    expect(barePage).not.toContain('0 active');
+
+    // The schema is the record's own, however the URL reaches it: an encoded
+    // type segment, or another public workspace's path.
+    expect(await renderedPage('suppl%69er/bare-supply')).not.toContain('HIDDEN');
+    expect(await renderedPage('supplier/bare-supply', 'other-public-org')).not.toContain('HIDDEN');
+
+    // The type's listing takes its blurbs from the same shown fields.
+    const listing = await renderedPage('supplier');
+    expect(listing).toContain('Bare Supply');
+    expect(listing).not.toContain('HIDDEN');
+  });
+
   it('uses the derived list total on public entity-type pages', async () => {
     const response = await get('/public-contract-org/brand-directory', {
       headers: { Accept: 'text/html' },
@@ -249,6 +372,44 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
       '<loc>http://localhost/public-contract-org/brand/acme-brand/product/acme-product</loc>'
     );
     expect(sitemapXml).not.toContain('private-contract-org');
+  });
+
+  it('offers search engines only records with their own description', async () => {
+    const env = { PUBLIC_GATEWAY_URL: publicGatewayUrl };
+    const sitemapXml = await (await get('/sitemap.xml', { env })).text();
+    const robots = async (path: string) => {
+      const response = await get(path, { headers: { Accept: 'text/html' }, env });
+      expect(response.status).toBe(200);
+      return /<meta name="robots" content="([^"]*)"/.exec(await response.text())?.[1];
+    };
+
+    // The hidden `summary` on Bare Supply is not a description a visitor sees,
+    // but its described child still counts.
+    const cases = [
+      { path: '/public-contract-org/brand/acme-brand', offered: true },
+      { path: '/public-contract-org/supplier/bare-supply/product/bare-supply-kit', offered: true },
+      { path: '/public-contract-org/supplier/northwind-supply', offered: false },
+      { path: '/public-contract-org/supplier/bare-supply', offered: false },
+      // Another workspace's described record, served under this one's path.
+      { path: '/other-public-org/brand/acme-brand', offered: false },
+    ];
+    for (const { path, offered } of cases) {
+      expect(sitemapXml.includes(`<loc>http://localhost${path}</loc>`), path).toBe(offered);
+      expect(await robots(path), path).toBe(
+        offered ? 'index,follow,max-image-preview:large' : 'noindex,follow'
+      );
+    }
+    // Text that is only whitespace is no description to either side.
+    const sql = getTestDb();
+    await sql`
+      UPDATE entities SET metadata = ${sql.json({ description: ' \u00a0\u2028\f' })}
+      WHERE slug = 'blank-product'
+    `;
+    expect(await (await get('/sitemap.xml', { env })).text()).not.toContain('blank-product');
+    expect(await robots('/public-contract-org/product/blank-product')).toBe('noindex,follow');
+
+    // The type's own page stays listed.
+    expect(sitemapXml).toContain('<loc>http://localhost/public-contract-org/supplier</loc>');
   });
 
   it('sitemap omits public workspaces not named in LOBU_DISCOVERABLE_ORGS', async () => {
@@ -279,14 +440,17 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
   it('404s a deep entity route whose path contains a system type', async () => {
     // The two-segment type lookup does not cover deep paths — a $canvas child
     // hanging off a public parent must 404 on its own full route.
-    const response = await get(
-      `/public-contract-org/brand/acme-brand/${LEGACY_CANVAS_ENTITY_TYPE_SLUG}/automation-canvas`,
-      { headers: { Accept: 'text/html' }, env: { PUBLIC_GATEWAY_URL: publicGatewayUrl } }
-    );
-    const body = await response.text();
-    expect(response.status).toBe(404);
-    expect(body).toContain('noindex,nofollow');
-    expect(body).not.toContain('Automation Canvas');
+    // The resolver decodes segments, so an encoded `$` names the same type.
+    for (const type of [LEGACY_CANVAS_ENTITY_TYPE_SLUG, '%24canvas']) {
+      const response = await get(
+        `/public-contract-org/brand/acme-brand/${type}/automation-canvas`,
+        { headers: { Accept: 'text/html' }, env: { PUBLIC_GATEWAY_URL: publicGatewayUrl } }
+      );
+      const body = await response.text();
+      expect(response.status, type).toBe(404);
+      expect(body).toContain('noindex,nofollow');
+      expect(body).not.toContain('Automation Canvas');
+    }
   });
 
   it('omits system types and their entities from rendered HTML and bootstrap', async () => {

@@ -3,13 +3,16 @@ import { createAuthMiddleware, getAuthoritativeSessionFromCtx, isAPIError } from
 import { deleteSessionCookie } from "better-auth/cookies";
 import { parseUserOutput } from "better-auth/db";
 import { twoFactor } from "better-auth/plugins";
+import { ACCOUNT_DELETE_PATH } from "./account-delete";
 import { authRateKey } from "./abuse-protection";
 import { logAuthObserved } from "./auth-observed";
 import { isTokenDerivedSession } from "./oauth/scopes";
+import { isSsoCallbackPath, ssoWorkspaceOfSession } from "./sso/access";
 
 const MANAGEMENT_PATHS = new Set([
 	"/two-factor/enable", "/two-factor/disable", "/two-factor/generate-backup-codes", "/two-factor/get-totp-uri",
 	"/passkey/generate-register-options", "/passkey/verify-registration", "/passkey/update-passkey", "/passkey/delete-passkey",
+	ACCOUNT_DELETE_PATH,
 ]);
 const VERIFIED_PATHS = new Set(["/two-factor/verify-totp", "/two-factor/verify-backup-code"]);
 const FIRST_FACTOR_PATHS = new Set([
@@ -19,7 +22,7 @@ const FIRST_FACTOR_PATHS = new Set([
 type AccountSecurityContext = { accountSecurityIncoming?: Awaited<ReturnType<typeof getAuthoritativeSessionFromCtx>> };
 
 function isFirstFactorPath(path?: string): boolean {
-	return !!path && (FIRST_FACTOR_PATHS.has(path) || path.startsWith("/callback/") || path.startsWith("/oauth2/callback/"));
+	return !!path && (FIRST_FACTOR_PATHS.has(path) || path.startsWith("/callback/") || path.startsWith("/oauth2/callback/") || isSsoCallbackPath(path));
 }
 
 /** A local return path only; never forward an OAuth provider's external URL. */
@@ -49,7 +52,7 @@ export function accountSecurity(): BetterAuthPlugin {
 				if (!incoming || incoming.user.id !== session.userId || isFirstFactorPath(ctx?.path) || VERIFIED_PATHS.has(ctx?.path ?? "")) return;
 				// Replacing a session is not authentication. Carry its original age
 				// and credential provenance into every non-login replacement at insert.
-				return { data: { ...session, createdAt: incoming.session.createdAt, userAgent: incoming.session.userAgent } };
+				return { data: { ...session, createdAt: incoming.session.createdAt, userAgent: incoming.session.userAgent, ssoProviderId: incoming.session.ssoProviderId } };
 			} } } } } };
 		},
 		hooks: {
@@ -128,7 +131,8 @@ export function accountSecurity(): BetterAuthPlugin {
 					throw error;
 				}
 				const firstFactor = isFirstFactorPath(ctx.path);
-				if (created.user.twoFactorEnabled && !VERIFIED_PATHS.has(ctx.path ?? "") &&
+				// The company's provider decides how its people prove who they are.
+				if (created.user.twoFactorEnabled && !ssoWorkspaceOfSession(created.session) && !VERIFIED_PATHS.has(ctx.path ?? "") &&
 					(firstFactor || incoming?.user.id !== created.user.id)) {
 					const returned = ctx.context.returned;
 					const redirect = ctx.context.responseHeaders?.get("location") ?? (isAPIError(returned) ? new Headers(returned.headers).get("location") : null);

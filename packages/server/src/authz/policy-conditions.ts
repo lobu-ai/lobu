@@ -1,4 +1,5 @@
 import { stableStringify } from "@lobu/core/contracts/tools/view-content-hash";
+import type { CallTarget } from "../operations/review-target";
 import { scanForPii, scanForSecret } from "../utils/sensitive-content-scan";
 
 /**
@@ -10,8 +11,11 @@ import { scanForPii, scanForSecret } from "../utils/sensitive-content-scan";
  * - `{ classify, field, is, model }` asks a workspace classifier (a model call)
  *   whether the value at the pointer is one of `is`.
  * - `{ code }` runs a policy file whose default export gets the call (its
- *   input, caller, person and conversation) and returns true or false. Only
- *   permission rules on connector actions carry one.
+ *   input, target, caller, person and conversation) and returns true or false.
+ *   Only permission rules on connector actions carry one.
+ *
+ * On those rules a pointer may also read what the call acts on, which Lobu
+ * looks up itself: `/$target/label`, `/$target/role` or `/$target/url`.
  *
  * Field and scan conditions are pure and re-run wherever the evaluator runs; a
  * classify or code result is computed outside any lock and handed in by the
@@ -24,6 +28,7 @@ const POLICY_CONDITION_OPS = [
 	"in",
 	"not_in",
 	"contains",
+	"has_word",
 	"ends_with",
 	"not_ends_with",
 	"exists",
@@ -39,6 +44,12 @@ const MAX_CLASSIFY_CONDITIONS = 2;
 const MAX_CODE_SOURCE_BYTES = 16 * 1024;
 const MAX_POINTER_LENGTH = 512;
 const MAX_VALUE_BYTES = 4096;
+
+/** Where a call's looked-up target sits beside its input. A caller may not send this key. */
+export const TARGET_FIELD = "$target";
+const TARGET_POINTERS: readonly string[] = (["label", "role", "url"] satisfies (keyof CallTarget)[]).map(
+	(fact) => `/${TARGET_FIELD}/${fact}`,
+);
 
 /** `model` is the workspace default model ref, filled in when the rule is written. */
 export type PolicyClassifyCondition = {
@@ -119,8 +130,9 @@ export function resolvePointer(input: unknown, tokens: readonly string[]): unkno
 
 const sameJson = (a: unknown, b: unknown) => stableStringify(a) === stableStringify(b);
 
-function needsValue(op: PolicyConditionOp): "array" | "string" | "json" | null {
+function needsValue(op: PolicyConditionOp): "array" | "words" | "string" | "json" | null {
 	if (op === "exists") return null;
+	if (op === "has_word") return "words";
 	if (op === "in" || op === "not_in") return "array";
 	if (op === "ends_with" || op === "not_ends_with") return "string";
 	return "json";
@@ -130,10 +142,10 @@ function needsValue(op: PolicyConditionOp): "array" | "string" | "json" | null {
  * One condition from a request, validated. Throws an error whose message names
  * the offending field (`when[1].op`), so a PUT can answer 400 with it.
  */
-function parseCondition(raw: unknown, path: string, allowCode: boolean): PolicyCondition {
+function parseCondition(raw: unknown, path: string, onAction: boolean): PolicyCondition {
 	if (!isRecord(raw)) throw new Error(`${path} must be an object.`);
 	if ("code" in raw) {
-		if (!allowCode) throw new Error(`${path}.code: code conditions are only accepted on connector permission rules.`);
+		if (!onAction) throw new Error(`${path}.code: code conditions are only accepted on connector permission rules.`);
 		const extra = Object.keys(raw).find((key) => key !== "code");
 		if (extra) throw new Error(`${path}.${extra} is not accepted on a code condition (code).`);
 		if (typeof raw.code !== "string" || raw.code.trim() === "" || Buffer.byteLength(raw.code) > MAX_CODE_SOURCE_BYTES) {
@@ -147,6 +159,10 @@ function parseCondition(raw: unknown, path: string, allowCode: boolean): PolicyC
 		);
 	}
 	const field = raw.field;
+	if (typeof field === "string" && isTargetPointer(field)) {
+		if (!onAction) throw new Error(`${path}.field: ${TARGET_FIELD} is only accepted on connector permission rules.`);
+		if (!TARGET_POINTERS.includes(field)) throw new Error(`${path}.field must be one of ${TARGET_POINTERS.join(", ")}.`);
+	}
 	if ("classify" in raw) {
 		const extra = Object.keys(raw).find(
 			(key) => key !== "classify" && key !== "field" && key !== "is" && key !== "model",
@@ -199,6 +215,12 @@ function parseCondition(raw: unknown, path: string, allowCode: boolean): PolicyC
 	if (shape === "array" && (!Array.isArray(value) || value.length === 0)) {
 		throw new Error(`${path}.value must be a non-empty array with op ${op}.`);
 	}
+	if (
+		shape === "words" &&
+		(!Array.isArray(value) || value.length === 0 || !value.every((word) => typeof word === "string" && word.trim() !== ""))
+	) {
+		throw new Error(`${path}.value must be a non-empty list of non-empty text with op ${op}.`);
+	}
 	if (shape === "string" && (typeof value !== "string" || value === "")) {
 		throw new Error(`${path}.value must be a non-empty string with op ${op}.`);
 	}
@@ -219,14 +241,14 @@ function canonicalCondition(condition: PolicyCondition): PolicyCondition {
 
 /**
  * A rule's `when` from a request: 1-8 conditions, all of which must hold.
- * Throws an error naming the offending field. `code` admits a code condition,
- * which only connector permission rules may carry.
+ * Throws an error naming the offending field. `onAction` admits what only a
+ * connector permission rule may use: a code condition, and the call's target.
  */
-export function parsePolicyConditions(raw: unknown, path = "when", options: { code?: boolean } = {}): PolicyCondition[] {
+export function parsePolicyConditions(raw: unknown, path = "when", options: { onAction?: boolean } = {}): PolicyCondition[] {
 	if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_POLICY_CONDITIONS) {
 		throw new Error(`${path} must list 1-${MAX_POLICY_CONDITIONS} conditions.`);
 	}
-	const conditions = raw.map((item, index) => canonicalCondition(parseCondition(item, `${path}[${index}]`, options.code === true)));
+	const conditions = raw.map((item, index) => canonicalCondition(parseCondition(item, `${path}[${index}]`, options.onAction === true)));
 	if (conditions.filter((condition) => "classify" in condition).length > MAX_CLASSIFY_CONDITIONS) {
 		throw new Error(`${path} may hold at most ${MAX_CLASSIFY_CONDITIONS} classify conditions.`);
 	}
@@ -236,10 +258,23 @@ export function parsePolicyConditions(raw: unknown, path = "when", options: { co
 	return conditions;
 }
 
+/** The value at a condition's pointer, or undefined when missing. The whole input (`""`) never includes the target beside it. */
+function valueAt(input: Record<string, unknown>, pointer: string): unknown {
+	const tokens = pointerTokens(pointer);
+	if (tokens === null) return undefined;
+	if (tokens.length > 0) return resolvePointer(input, tokens);
+	const { [TARGET_FIELD]: _target, ...own } = input;
+	return own;
+}
+
+/** Whether a pointer reads the call's looked-up target instead of its input. */
+function isTargetPointer(pointer: string): boolean {
+	return pointerTokens(pointer)?.[0] === TARGET_FIELD;
+}
+
 /** The input text a condition judges: the value at its pointer, or undefined when missing. */
 export function policyConditionText(input: Record<string, unknown>, pointer: string): string | undefined {
-	const tokens = pointerTokens(pointer);
-	const value = tokens === null ? undefined : resolvePointer(input, tokens);
+	const value = valueAt(input, pointer);
 	if (value === undefined) return undefined;
 	// JSONB can reorder object keys between admission and replay.
 	return typeof value === "string" ? value : stableStringify(value);
@@ -250,7 +285,13 @@ export function policyConditionsKey(conditions: StoredPolicyConditions): string 
 	return conditions === null ? "" : stableStringify(conditions);
 }
 
-type PositiveOp = "eq" | "in" | "contains" | "ends_with";
+/** Whether any stored condition reads the call's target. */
+export function readsTarget(conditions: StoredPolicyConditions): boolean {
+	return (conditions ?? []).some((condition) =>
+		isRecord(condition) && typeof condition.field === "string" && isTargetPointer(condition.field));
+}
+
+type PositiveOp = "eq" | "in" | "contains" | "has_word" | "ends_with";
 
 /** Each negative op is exactly the negation of its positive op on a present field. */
 const NEGATION_OF: Partial<Record<PolicyConditionOp, PositiveOp>> = {
@@ -258,6 +299,29 @@ const NEGATION_OF: Partial<Record<PolicyConditionOp, PositiveOp>> = {
 	not_in: "in",
 	not_ends_with: "ends_with",
 };
+
+/**
+ * A letter, digit or underscore, which a whole word may not run into. Letters
+ * of a script without capitals don't count, so a word in one that puts no
+ * spaces between words (Chinese, Japanese, Thai) is found inside longer text.
+ */
+function isWordChar(char: string | undefined): boolean {
+	if (char === undefined) return false;
+	return char === "_" || (char >= "0" && char <= "9") || char.toLowerCase() !== char.toUpperCase();
+}
+
+/** Whether `text` holds `word` as a whole word; an end of `word` that is punctuation needs no gap beside it. */
+function hasWord(text: string, word: string): boolean {
+	for (let at = text.indexOf(word); at !== -1; at = text.indexOf(word, at + 1)) {
+		const runsOn = (isWordChar(text[at - 1]) && isWordChar(word[0])) ||
+			(isWordChar(word.at(-1)) && isWordChar(text[at + word.length]));
+		if (!runsOn) return true;
+	}
+	return false;
+}
+
+/** One spelling for the same visible letters, so full-width or decomposed text compares equal. */
+const foldText = (text: string) => text.normalize("NFKC").toLowerCase();
 
 function positiveHolds(op: PositiveOp, expected: unknown, value: unknown): boolean {
 	switch (op) {
@@ -268,6 +332,11 @@ function positiveHolds(op: PositiveOp, expected: unknown, value: unknown): boole
 		case "contains":
 			if (typeof value === "string") return typeof expected === "string" && value.includes(expected);
 			return Array.isArray(value) && value.some((item) => sameJson(item, expected));
+		case "has_word": {
+			if (typeof value !== "string" || !Array.isArray(expected)) return false;
+			const text = foldText(value);
+			return expected.some((word) => typeof word === "string" && hasWord(text, foldText(word.trim())));
+		}
 		case "ends_with": {
 			if (typeof expected !== "string") return false;
 			// String ops compare the raw value: a comma-joined string is never split.
@@ -304,8 +373,9 @@ function scanHolds(scan: PolicyConditionScan, value: unknown): boolean {
  * is not known (discovery), a stored condition cannot be read, or a classify
  * or code condition has no known result; the caller then decides strictly, so
  * an unknown condition never grants. A condition that is false wins over an
- * unknown one. `classified` answers a classify or code condition by its index
- * in the stored list; without it every such condition is unknown.
+ * unknown one. A target fact Lobu doesn't know is null in `input`, and any
+ * condition on it is unknown. `classified` answers a classify or code condition
+ * by its index in the stored list; without it every such condition is unknown.
  */
 export function policyConditionsHold(
 	conditions: StoredPolicyConditions,
@@ -315,20 +385,24 @@ export function policyConditionsHold(
 	if (conditions == null) return true;
 	let parsed: PolicyCondition[];
 	try {
-		parsed = parsePolicyConditions(conditions, "when", { code: true });
+		parsed = parsePolicyConditions(conditions, "when", { onAction: true });
 	} catch {
 		return "unknown";
 	}
 	if (input === undefined) return "unknown";
 	const document = input ?? {};
 	const pending: number[] = [];
+	let result: boolean | "unknown" = true;
 	for (const [index, condition] of parsed.entries()) {
 		if ("code" in condition) {
 			pending.push(index);
 			continue;
 		}
-		const tokens = pointerTokens(condition.field);
-		const value = tokens === null ? undefined : resolvePointer(document, tokens);
+		const value = valueAt(document, condition.field);
+		if (value === null && isTargetPointer(condition.field)) {
+			result = "unknown";
+			continue;
+		}
 		if ("classify" in condition) {
 			// A missing field is false without asking, like the other kinds.
 			if (value === undefined) return false;
@@ -338,7 +412,6 @@ export function policyConditionsHold(
 		const holds = "scan" in condition ? scanHolds(condition.scan, value) : fieldHolds(condition, value);
 		if (!holds) return false;
 	}
-	let result: boolean | "unknown" = true;
 	for (const index of pending) {
 		const outcome = classified?.(index, parsed[index] as DeferredPolicyCondition) ?? "unknown";
 		if (outcome === "not") return false;

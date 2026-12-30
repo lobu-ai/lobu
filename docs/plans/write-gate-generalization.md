@@ -410,10 +410,10 @@ actions are `create_type`, `update_type`, `delete_type`,
 apply. A matching approval row persists one prepared command in the existing run/card,
 and approval applies that command in the same transaction as claim and terminalization.
 
-Platform event semantics remain deliberately narrow. The canonical entity signal is
-`entity.updated`; relationship signals are `relationship.linked`,
+Platform event semantics remain deliberately narrow. The canonical entity signals are
+`entity.created` and `entity.updated`; relationship signals are `relationship.linked`,
 `relationship.unlinked`, and `relationship.updated`. We do not add
-`entity.created/deleted/merged/unmerged`: those operations continue to change durable
+`entity.deleted/merged/unmerged`: those operations continue to change durable
 world state without implicitly becoming Automation signals. Canonical signals are emitted
 only from semantic mutation boundaries, never low-level row/projection writers, and state,
 event, and workspace-event activation task commit together.

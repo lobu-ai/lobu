@@ -10,8 +10,16 @@
  */
 
 import { beforeEach, describe, expect, it } from 'vitest';
+import { activateWorkspaceEventTask } from '../../../automations/workspace-event';
+import { WORKSPACE_EVENT_ACTIVATION_TASK } from '../../../scheduled/task-definitions';
 import { getTestDb, cleanupTestDatabase } from '../../setup/test-db';
-import { createTestAgent } from '../../setup/test-fixtures';
+import {
+  createTestAccessToken,
+  createTestAgent,
+  createTestOAuthClient,
+  createTestSession,
+} from '../../setup/test-fixtures';
+import { post } from '../../setup/test-helpers';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
 
 async function orgWithAgent(name: string) {
@@ -106,14 +114,80 @@ describe('platform event subscriptions', () => {
     expect(Number(created.automation_id)).toBeGreaterThan(0);
   });
 
-  it('rolls an entity update back when its subscribed activation task cannot be persisted', async () => {
+  it('records who and which app created an entity, and activates only that type', async () => {
+    const sql = getTestDb();
+    const { agent, api, workspace } = await orgWithAgent('Entity Created Org');
+    await api.entity_schema.createType({ slug: 'invoice', name: 'Invoice' });
+    await api.entity_schema.createType({ slug: 'vendor', name: 'Vendor' });
+    await api.automations.create({
+      slug: 'new-invoice-consumer',
+      prompt: 'Handle the new invoice.',
+      triggers: workspaceTrigger(['entity.created'], 'invoice'),
+      managed_agent_id: agent.agentId,
+    });
+    const ownerId = workspace.users.owner.id;
+    const client = await createTestOAuthClient({ client_name: 'Assistant A' });
+    const { token } = await createTestAccessToken(ownerId, workspace.org.id, client.client_id);
+    const session = await createTestSession(ownerId);
+    const create = async (
+      entity_type: string,
+      name: string,
+      auth: { token?: string; cookie?: string }
+    ) => {
+      const response = await post(`/api/${workspace.org.slug}/manage_entity`, {
+        body: { action: 'create', entity_type, name },
+        ...auth,
+      });
+      const output = await response.json();
+      expect(response.status, JSON.stringify(output)).toBe(200);
+      return Number(output.entity.id);
+    };
+    const byApp = await create('invoice', 'By app', { token });
+    const byPerson = await create('invoice', 'By person', { cookie: session.cookieHeader });
+    const otherType = await create('vendor', 'Other type', { token });
+
+    const events = await sql<
+      { id: number; entity_id: number; created_by: string; client_id: string | null }[]
+    >`
+      SELECT id, entity_ids[1] AS entity_id, created_by, client_id FROM events
+      WHERE organization_id = ${workspace.org.id}
+        AND metadata->>'_lobu_event_type' = 'entity.created'
+      ORDER BY id
+    `;
+    expect(
+      events.map((event) => ({
+        entityId: Number(event.entity_id),
+        createdBy: event.created_by,
+        clientId: event.client_id,
+      }))
+    ).toEqual([
+      { entityId: byApp, createdBy: ownerId, clientId: client.client_id },
+      { entityId: byPerson, createdBy: ownerId, clientId: null },
+      { entityId: otherType, createdBy: ownerId, clientId: client.client_id },
+    ]);
+
+    const tasks = await sql<{ action_input: { payload: unknown } }[]>`
+      SELECT action_input FROM runs
+      WHERE organization_id = ${workspace.org.id}
+        AND run_type = 'task' AND action_key = ${WORKSPACE_EVENT_ACTIVATION_TASK}
+      ORDER BY id
+    `;
+    for (const task of tasks) await activateWorkspaceEventTask(task.action_input.payload);
+    const runs = await sql`
+      SELECT id FROM runs
+      WHERE organization_id = ${workspace.org.id} AND run_type = 'automation'
+    `;
+    expect(runs).toHaveLength(2);
+  });
+
+  it('rolls an entity create or update back when its subscribed activation task cannot be persisted', async () => {
     const sql = getTestDb();
     const { agent, api, workspace } = await orgWithAgent('Entity Activation Atomic Org');
     await api.entity_schema.createType({ slug: 'invoice', name: 'Invoice' });
     await api.automations.create({
       slug: 'invoice-atomic-consumer',
-      prompt: 'Handle invoice updates.',
-      triggers: workspaceTrigger(['entity.updated'], 'invoice'),
+      prompt: 'Handle invoice changes.',
+      triggers: workspaceTrigger(['entity.created', 'entity.updated'], 'invoice'),
       managed_agent_id: agent.agentId,
     });
     const created = (await api.entities.create({
@@ -142,6 +216,9 @@ describe('platform event subscriptions', () => {
           metadata: { status: 'posted' },
         })
       ).rejects.toThrow(/activation task persistence failure/i);
+      await expect(
+        api.entities.create({ entity_type: 'invoice', name: 'Lost Invoice' })
+      ).rejects.toThrow(/activation task persistence failure/i);
     } finally {
       await sql.unsafe(`
         DROP TRIGGER IF EXISTS test_fail_workspace_activation_task_trg ON runs;
@@ -161,6 +238,12 @@ describe('platform event subscriptions', () => {
         AND metadata->>'_lobu_event_type' = 'entity.updated'
     `;
     expect(events).toHaveLength(0);
+    expect(
+      await sql`
+        SELECT id FROM entities
+        WHERE organization_id = ${workspace.org.id} AND name = 'Lost Invoice'
+      `
+    ).toHaveLength(0);
   });
 
   it('refuses to let an entity type redeclare a platform event type', async () => {

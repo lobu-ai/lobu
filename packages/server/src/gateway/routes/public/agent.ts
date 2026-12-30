@@ -14,7 +14,12 @@ import {
 import { type Context, Hono } from "hono";
 import { basePath } from "hono/route";
 import { streamSSE } from "hono/streaming";
-import { bindRequestAbortToStream } from "../../../events/sse-abort-bridge.js";
+import {
+  bindRequestAbortToStream,
+  onEventStreamsEnd,
+} from "../../../events/sse-abort-bridge.js";
+import { eventStreamsEndSignal } from "../../../lifecycle-state.js";
+import { entityReadRestrictions } from "../../../authz/entity-read-policy.js";
 import { isAdminOrOwnerRole } from "../../../tools/access-control.js";
 import { resolveRunInitiator } from "../../../tools/initiator.js";
 import {
@@ -27,6 +32,7 @@ import {
   getMembershipRole,
   getOrgBySlug,
 } from "../../../workspace/multi-tenant.js";
+import { noteBearerHolder } from "../../../auth/sso/bearer.js";
 import type { AgentMetadataStore } from "../../auth/agent-metadata-store.js";
 import { getRevokedTokenStore } from "../../auth/revoked-token-store.js";
 import { AUTOMATION_RUN_SOURCE } from "../../automation-run-session.js";
@@ -761,6 +767,7 @@ export function createAgentApi(config: AgentApiConfig): Hono {
           name?: string;
         };
         if (userInfo?.sub) {
+          await noteBearerHolder(c.req.raw, bearer);
           const synthesized: SettingsTokenPayload = {
             userId: userInfo.sub,
             platform: "external",
@@ -1243,8 +1250,9 @@ export function createAgentApi(config: AgentApiConfig): Hono {
 
     return streamSSE(c, async (stream) => {
       // If the client already aborted between handler invocation and stream
-      // body execution, bail out before registering anything.
-      if (requestSignal?.aborted) {
+      // body execution, or the server stopped listening, bail out before
+      // registering anything.
+      if (requestSignal?.aborted || eventStreamsEndSignal().aborted) {
         return;
       }
 
@@ -1268,6 +1276,10 @@ export function createAgentApi(config: AgentApiConfig): Hono {
 
       stream.onAbort(cleanup);
       const detachAbortBridge = bindRequestAbortToStream(requestSignal, stream);
+      const detachStreamsEnd = onEventStreamsEnd(() => {
+        cleanup();
+        void stream.close();
+      });
 
       // Snapshot the backlog BEFORE registering, with no await in between so the
       // two run atomically on the single-threaded event loop. Otherwise a
@@ -1324,6 +1336,7 @@ export function createAgentApi(config: AgentApiConfig): Hono {
         }
       } finally {
         detachAbortBridge();
+        detachStreamsEnd();
         cleanup();
       }
     });
@@ -1702,6 +1715,12 @@ export function createAgentApi(config: AgentApiConfig): Hono {
           const { items } = await listOrgActivity({
             organizationId: messageOrganizationId,
             userId: attentionUserId,
+            // The agent reads the digest, so its own record blocks apply.
+            restrictions: await entityReadRestrictions(getDb(), {
+              organizationId: messageOrganizationId,
+              userId: attentionUserId,
+              agentId: realAgentId,
+            }),
             ownerSlug,
             limit: 12,
             aggregate: true,

@@ -979,26 +979,13 @@ export class RunsQueue implements IMessageQueue {
 
 /**
  * Terminalize expired pending work and delete terminal lobu-queue runs older than
- * the configured retention window. Called from the periodic ephemeral-table
- * sweep. RUNS_RETENTION_DAYS env override (defaults to 30).
+ * the configured retention window (`intervals.runsRetentionDays`). Called from
+ * the periodic ephemeral-table sweep.
  */
 export async function sweepCompletedRuns(): Promise<number> {
   const sql = getDb();
-  const retentionDays = (() => {
-    const raw = Number(process.env.RUNS_RETENTION_DAYS);
-    return Number.isFinite(raw) && raw > 0 ? raw : 30;
-  })();
-  // Failed runs are the dead-letter record an operator inspects/replays. Keep
-  // them at least as long as completed runs, but allow a longer, independent
-  // window via FAILED_RUNS_RETENTION_DAYS so the dead-letter lane isn't pruned
-  // at the same cadence as routine completions. Defaults to retentionDays, so
-  // execution is unchanged unless an operator opts into a longer window.
-  const failedRetentionDays = (() => {
-    const raw = Number(process.env.FAILED_RUNS_RETENTION_DAYS);
-    return Number.isFinite(raw) && raw > 0
-      ? Math.max(raw, retentionDays)
-      : retentionDays;
-  })();
+  const retentionDays = intervals.runsRetentionDays;
+  const failedRetentionDays = intervals.failedRunsRetentionDays;
 
   let total = 0;
 

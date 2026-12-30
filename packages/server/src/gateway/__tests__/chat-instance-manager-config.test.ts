@@ -763,6 +763,24 @@ describe('chat config audit transaction boundary', () => {
   });
 });
 
+test('a chat save that outlives a workspace delete stores nothing', async () => {
+  const orgId = 'org-chat-deleted';
+  const { manager, connectionStore, orgContext } = await buildManager(orgId, 'chat-deleted-agent');
+  const { createChatMutationPersistence } = await import('../connections/chat-connection-service.js');
+  const { requestWorkspaceDeletion } = await import('../../workspace/deletion.js');
+  const { getDb } = await import('../../db/client.js');
+  const sql = getDb();
+  const persistence = createChatMutationPersistence({ organizationId: orgId }, manager);
+  const create = (id: string) => manager.addConnection('webhook', undefined, { platform: 'webhook', token: 'synthetic-token-12345678901234567890' }, undefined, {}, id, undefined, persistence);
+  await orgContext.run({ organizationId: orgId }, async () => {
+    await create('chat-before');
+    expect(await sql`SELECT name FROM agent_secrets WHERE organization_id = ${orgId}`).toHaveLength(1);
+    await requestWorkspaceDeletion(sql, { organizationId: orgId, requestedBy: null, actorSource: 'ui' });
+    await expect(create('chat-after')).rejects.toThrow('This workspace has been deleted');
+    expect(await connectionStore.getConnection('chat-after')).toBeNull();
+    expect(await sql`SELECT name FROM agent_secrets WHERE organization_id = ${orgId}`).toHaveLength(0);
+  });
+});
 
 test('audited chat startup compensation commits a tombstone and preserves both history entries', async () => {
   const orgId = 'org-chat-compensation';

@@ -33,7 +33,9 @@ import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import { initWorkspaceProvider } from "../../../workspace";
 import {
 	addUserToOrganization,
+	createTestAccessToken,
 	createTestAgent,
+	createTestOAuthClient,
 	createTestOrganization,
 	createTestPAT,
 	createTestSession,
@@ -326,6 +328,48 @@ describe("approval hold vs a frozen-state rule", () => {
 		const stored = await readMetadata(invoice.id);
 		expect(stored.status).toBe('posted');
 		if (extraField) expect(stored.note).toBe('Ready');
+	}, 60_000);
+
+	it("credits a held create to the app that proposed it and the person who approved it", async () => {
+		const compiled = await compileEntityRule(`export default row => {
+  if (row.op === 'create' && row.next.amount > 50000) row.escalate(['amount'], 'Large invoices need sign-off');
+};`);
+		const { org, user } = await seed(compiled);
+		const session = await createTestSession(user.id);
+		const client = await createTestOAuthClient({ client_name: "Assistant A" });
+		const { token } = await createTestAccessToken(user.id, org.id, client.client_id);
+		const call = async (tool: string, body: Record<string, unknown>, auth: { cookie?: string; token?: string }) => {
+			const response = await post(`/api/${org.slug}/${tool}`, { body, ...auth });
+			const output = await response.json();
+			expect(response.status, JSON.stringify(output)).toBe(200);
+			return output;
+		};
+		const createdEvents = () => getTestDb()`
+      SELECT entity_ids[1] AS entity_id, created_by, client_id, metadata->'approval_applied' AS approval_applied
+      FROM events
+      WHERE organization_id = ${org.id} AND metadata->>'_lobu_event_type' = 'entity.created'
+    `;
+
+		const requested = await call('manage_entity', {
+			action: 'create', entity_type: 'invoice', name: 'INV-LARGE', metadata: { status: 'draft', amount: 60000 },
+		}, { token });
+		expect(requested.approval_queued, JSON.stringify(requested)).toBe(true);
+		// A proposal is not a record yet.
+		expect(await createdEvents()).toHaveLength(0);
+
+		const approved = await call('manage_operations', {
+			action: 'approve', run_id: Number(requested.approval_run_id),
+		}, { cookie: session.cookieHeader });
+		expect(approved.approved, JSON.stringify(approved)).toBe(true);
+		const [entity] = await getTestDb()`
+      SELECT id FROM entities WHERE organization_id = ${org.id} AND name = 'INV-LARGE'
+    `;
+		const events = await createdEvents();
+		expect(events).toHaveLength(1);
+		expect(events[0]).toMatchObject({
+			created_by: user.id, client_id: client.client_id, approval_applied: true,
+		});
+		expect(Number(events[0].entity_id)).toBe(Number(entity.id));
 	}, 60_000);
 
 	it.each([null, "result_event_id", "assignment_id", "result_artifact_id", "session_finished_at", "clock", "before_queue"])("binds native approval to the reviewed result and assignment (changed: %s)", async (changed) => {

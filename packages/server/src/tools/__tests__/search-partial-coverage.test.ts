@@ -16,7 +16,10 @@ describe('search_memory partial coverage guidance', () => {
     async (unavailable) => {
       const failure = Object.assign(new Error('synthetic database failure'), { code: '57014' });
       const sql = {
+        // Every store reads in its own capped transaction.
+        begin: vi.fn(async (...args: unknown[]) => (args.at(-1) as (tx: unknown) => Promise<unknown>)(sql)),
         unsafe: vi.fn(async (query: string) => {
+          if (query.startsWith('SET LOCAL statement_timeout')) return [];
           if (query.startsWith('SELECT f.id AS feed_id')) {
             if (unavailable === 'source_feeds' || unavailable === 'both') throw failure;
             return [];

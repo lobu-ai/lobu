@@ -68,6 +68,7 @@ export async function createConnectionSetupBundle(params: {
 				connectorKey: params.connectorKey,
 				authProfileId: profile.id,
 				createdByUserId: params.createdByUserId,
+				deviceWorkerId: (rows[0]?.device_worker_id as string | null | undefined) ?? null,
 			},
 			tx,
 		);

@@ -1,6 +1,6 @@
 import { classifyToolError, type ToolErrorCode } from '@lobu/core/connector-query-errors';
 import { monitorActionRun } from '../action-monitor.js';
-import type { ExecutorClient, PollResponse } from '../client.js';
+import type { LaneClient, PollResponse } from '../client.js';
 import { log } from '../log.js';
 import { completeActionOnce } from '../terminal-delivery.js';
 import {
@@ -170,7 +170,7 @@ export async function executeDaemonBuiltin(params: BuiltinInvocation & {
 
 /** Run one claimed built-in action and report its single terminal result. */
 export async function executeDaemonBuiltinActionRun(
-  client: ExecutorClient,
+  client: LaneClient,
   job: PollResponse,
   cfg: { heartbeatIntervalMs: number; shutdownSignal?: AbortSignal; platform?: ShellPlatform }
 ): Promise<{ itemsCollected: number; error?: string }> {

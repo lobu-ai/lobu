@@ -9,7 +9,7 @@
 import type { AccountToolContext } from "../../tools/registry";
 import { getWorkspaceProvider } from "../../workspace";
 import type { OrgInfo } from "../../workspace/types";
-import { listLiveGrantedMemberWorkspaces } from "../../auth/oauth/workspace-grants";
+import { type DiscoverableOrganization, listDiscoverableOrganizations } from "../../tools/organizations";
 
 export interface OrgSummary {
 	id: string;
@@ -17,6 +17,12 @@ export interface OrgSummary {
 	name: string;
 	is_member: boolean;
 	is_personal: boolean;
+	/**
+	 * Whether this connection can act in the workspace: its current workspace, or
+	 * one `client.org(slug)` accepts. A member workspace with `false` is only
+	 * discoverable until the user reconnects with consent for it.
+	 */
+	authorized: boolean;
 	visibility: "public" | "private";
 	managed_auth?: OrgInfo["managed_auth"];
 }
@@ -37,12 +43,13 @@ export interface OrganizationsNamespace {
 export function buildOrganizationsNamespace(
 	ctx: AccountToolContext,
 ): OrganizationsNamespace {
-	const summarize = (organization: OrgInfo): OrgSummary => ({
+	const summarize = (organization: DiscoverableOrganization): OrgSummary => ({
 		id: organization.id,
 		slug: organization.slug,
 		name: organization.name,
 		is_member: organization.is_member,
 		is_personal: organization.is_personal,
+		authorized: organization.authorized,
 		visibility: organization.visibility,
 		...(organization.managed_auth
 			? { managed_auth: organization.managed_auth }
@@ -51,33 +58,7 @@ export function buildOrganizationsNamespace(
 
 	return {
 		async list(options) {
-			const provider = getWorkspaceProvider();
-			const orgs = await provider.listOrganizations(
-				options?.search,
-				ctx.userId,
-			);
-			const allowedIds =
-				!ctx.chatSenderReach && Array.isArray(ctx.grantedOrganizationIds) && ctx.userId
-					? new Set(
-						(
-							await listLiveGrantedMemberWorkspaces({
-								userId: ctx.userId,
-								grantedOrganizationIds: ctx.grantedOrganizationIds,
-							})
-						).map((workspace) => workspace.id),
-					)
-					: null;
-			// Only PRIVATE memberships outside the grant snapshot are
-			// confidential; public workspaces stay listed for their members.
-			return orgs
-				.filter(
-					(organization) =>
-						allowedIds === null ||
-						!organization.is_member ||
-						organization.visibility === "public" ||
-						allowedIds.has(organization.id),
-				)
-				.map(summarize);
+			return (await listDiscoverableOrganizations(ctx, options?.search)).map(summarize);
 		},
 		async current() {
 			if (!ctx.organizationId) return null;
@@ -95,10 +76,11 @@ export function buildOrganizationsNamespace(
 					name: slug ?? "unknown",
 					is_member: false,
 					is_personal: false,
+					authorized: true,
 					visibility: "public",
 				};
 			}
-			return summarize(current);
+			return summarize({ ...current, authorized: true });
 		},
 	};
 }

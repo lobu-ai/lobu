@@ -47,7 +47,7 @@ import {
   createTestUser,
   seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
-import { del, ensureMcpSession, get, mcpListTools, mcpRequest, mcpToolsCall, post, testRequest } from '../../setup/test-helpers';
+import { captureLogEvents, del, ensureMcpSession, get, mcpListTools, mcpRequest, mcpToolsCall, post, testRequest } from '../../setup/test-helpers';
 import { TestMcpClient } from '../../setup/test-mcp-client';
 
 async function verifyDeviceCode(userCode: string, cookie: string): Promise<void> {
@@ -574,9 +574,21 @@ describe('MCP Authentication', () => {
         WHERE session_id = ${sessionId}
       `;
       clearInMemoryMcpSessionsForTests();
-      const stale = await post('/mcp', { token, headers, body });
+      const { result: stale, logs } = await captureLogEvents('mcp.session.not_found', () =>
+        post('/mcp', { token, headers, body }));
       expect(stale.status).toBe(404);
+      expect(logs).toEqual([expect.objectContaining({ reason: 'not_recoverable' })]);
       expect((await stale.json()).result).toBeUndefined();
+    });
+
+    it('logs which workspace a caller without a token asked for when it does not exist', async () => {
+      const { result: response, logs } = await captureLogEvents('auth.request.rejected', () =>
+        post('/mcp/no-such-workspace', { body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} } }));
+      expect(response.status).toBe(404);
+      expect(logs).toEqual([expect.objectContaining({
+        reason: 'workspace_not_found',
+        requestedResource: 'http://localhost/mcp/no-such-workspace',
+      })]);
     });
 
     it('rejects an OAuth token bound to a different MCP resource', async () => {
@@ -586,7 +598,8 @@ describe('MCP Authentication', () => {
 
       await expect(mcpListTools({ token, orgSlug: org2.slug })).rejects.toThrow();
 
-      const { result: response, attributes } = await requestSpanAttributes(() => post(`/mcp/${org2.slug}`, {
+      const { result: { result: response, attributes }, logs } = await captureLogEvents('auth.request.rejected', () => requestSpanAttributes(() => post(`/mcp/${org2.slug}`, {
+        headers: { 'User-Agent': 'audience-test/1.0' },
         body: {
           jsonrpc: '2.0',
           id: 1,
@@ -598,7 +611,17 @@ describe('MCP Authentication', () => {
           },
         },
         token,
-      }));
+      })));
+      // Naming both resources is what tells a looping client from a stolen token.
+      expect(logs).toEqual([expect.objectContaining({
+        reason: 'resource_mismatch',
+        userId: user.id,
+        clientId: client.client_id,
+        boundResource: `http://localhost/mcp/${org.slug}`,
+        requestedResource: `http://localhost/mcp/${org2.slug}`,
+        userAgent: 'audience-test/1.0',
+      })]);
+      expect(JSON.stringify(logs)).not.toContain(token);
       expect(response.status).toBe(401);
       expect(response.headers.get('WWW-Authenticate')).toBe(
         `Bearer resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp/${org2.slug}", scope="mcp:read mcp:write profile:read", error="invalid_token"`
@@ -610,6 +633,78 @@ describe('MCP Authentication', () => {
         'user.id': user.id,
         [AUTH_CLIENT_ID_ATTRIBUTE]: client.client_id,
       });
+    });
+
+    it('accepts a bare /mcp token on the URL of a workspace its grant includes, and nowhere else', async () => {
+      const foreignOrg = await createTestOrganization({ name: 'Bare Token Foreign Org' });
+      const { token } = await createAccountAccessToken(user.id, org.id, client.client_id, {
+        resource: 'http://localhost/mcp',
+      });
+      const initialize = (path: string, bearer = token) =>
+        post(path, {
+          token: bearer,
+          body: {
+            jsonrpc: '2.0',
+            id: 'bare-token-init',
+            method: 'initialize',
+            params: {
+              protocolVersion: MCP_PROTOCOL_VERSION,
+              capabilities: {},
+              clientInfo: { name: 'bare-token-test', version: '1.0' },
+            },
+          },
+        });
+
+      const granted = await initialize(`/mcp/${org.slug}`);
+      expect(granted.status).toBe(200);
+      // The session belongs to that workspace, with the member's own role.
+      const [session] = await getTestDb()`
+        SELECT organization_id, member_role, scoped_to_org FROM mcp_sessions
+        WHERE session_id = ${granted.headers.get('mcp-session-id')}
+      `;
+      expect(session).toMatchObject({
+        organization_id: org.id,
+        member_role: 'member',
+        scoped_to_org: true,
+      });
+
+      // Outside the grant nothing changes, and a workspace the caller belongs
+      // to, a private one they do not, a public one, and an unknown slug all
+      // get the same answer.
+      for (const slug of [org2.slug, foreignOrg.slug, publicOrg.slug, 'unknown-bare-token-org']) {
+        const denied = await initialize(`/mcp/${slug}`);
+        expect(denied.status).toBe(401);
+        expect(await denied.json()).toEqual({
+          error: 'invalid_token',
+          error_description: 'Access token is bound to a different MCP resource',
+        });
+      }
+      const rest = await post(`/api/${org.slug}/search_memory`, {
+        body: { query: 'bare-token-rest-probe', include_public_catalogs: false },
+        token,
+      });
+      expect(rest.status).toBe(401);
+
+      // A grant outlives the membership it was made under; access must not,
+      // even where the workspace is public.
+      for (const left of [foreignOrg, publicOrg]) {
+        const { token: formerMemberToken } = await createAccountAccessToken(
+          user.id,
+          left.id,
+          client.client_id,
+          { resource: 'http://localhost/mcp' }
+        );
+        expect((await initialize(`/mcp/${left.slug}`, formerMemberToken)).status).toBe(403);
+      }
+
+      // The retired default-workspace grant is refused here as on `/mcp`.
+      const { token: retiredToken } = await createTestAccessToken(
+        user.id,
+        org.id,
+        client.client_id,
+        { resource: 'http://localhost/mcp' }
+      );
+      expect((await initialize(`/mcp/${org.slug}`, retiredToken)).status).toBe(401);
     });
 
     it('enforces OAuth workspace grants on REST tools and rejects MCP audience replay', async () => {
@@ -2054,7 +2149,7 @@ describe('MCP Authentication', () => {
       expect(result.error).toBeUndefined();
       expect(result.rows).toEqual([{ ok: 1 }]);
 
-      const initialize = async () =>
+      const initialize = async (bearer = token) =>
         (
           await post('/mcp', {
             body: {
@@ -2067,14 +2162,45 @@ describe('MCP Authentication', () => {
                 clientInfo: { name: 'single-grant-test', version: '1.0' },
               },
             },
-            token,
+            token: bearer,
           })
         ).json();
       const initBody = await initialize();
-      // A first-run client with a single grant also receives the workspace
-      // and access guidance after the static text. Keep it within Claude Code's budget.
       expect(initBody.result?.instructions.length).toBeLessThanOrEqual(4096);
-      expect(initBody.result?.instructions).toContain(singletonOrg.slug);
+      // A host may serve one user's instructions to every user of its shared
+      // connector, so another person with other workspaces, role and scope gets
+      // the same text, and it names nobody's workspace.
+      const otherUser = await createTestUser({});
+      const otherOrgs = await Promise.all(
+        ['instructions-other-one', 'instructions-other-two'].map((slug) => createTestOrganization({ name: slug, slug }))
+      );
+      for (const other of otherOrgs) await addUserToOrganization(otherUser.id, other.id, 'owner');
+      const { token: otherToken } = await createTestAccessToken(otherUser.id, null, client.client_id, {
+        grantedOrganizationIds: otherOrgs.map((other) => other.id),
+        scope: 'mcp:read mcp:write mcp:admin',
+      });
+      const otherInstructions = (await initialize(otherToken)).result?.instructions;
+      for (const slug of [singletonOrg.slug, ...otherOrgs.map((other) => other.slug)]) {
+        expect(initBody.result?.instructions).not.toContain(slug);
+        expect(otherInstructions).not.toContain(slug);
+      }
+      expect(otherInstructions).toBe(initBody.result?.instructions);
+      // Hosts scan the tool and UI resource listings the same way.
+      for (const method of ['tools/list', 'resources/list']) {
+        for (const bearer of [token, otherToken]) {
+          const listed = await mcpRequest(method, {}, { token: bearer });
+          expect(listed.error, method).toBeUndefined();
+          for (const slug of [singletonOrg.slug, ...otherOrgs.map((other) => other.slug)]) {
+            expect(JSON.stringify(listed.result), method).not.toContain(slug);
+          }
+        }
+      }
+      // The workspaces are read at call time instead, from the caller's own grant.
+      const reachable = async (bearer: string) =>
+        (await mcpToolsCall<any>('open_view', {}, { token: bearer })).picker.workspaces
+          .map((workspace: { slug: string }) => workspace.slug).sort();
+      expect(await reachable(token)).toEqual([singletonOrg.slug]);
+      expect(await reachable(otherToken)).toEqual(otherOrgs.map((other) => other.slug).sort());
       expect(initBody.result?.instructions).not.toMatch(/connections\.|client\.|automations\.|skill:\/\/|https?:\/\//);
       const attention = await mcpToolsCall<any>('query_sdk', {
         script: `export default async (_ctx, client) => {

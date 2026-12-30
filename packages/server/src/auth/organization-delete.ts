@@ -26,7 +26,52 @@ function organizationNotFound(): APIError {
 
 export interface RequestSession {
   user: { id: string };
-  session: { activeOrganizationId?: string | null; userAgent?: string | null };
+  session: { activeOrganizationId?: string | null; userAgent?: string | null; ssoProviderId?: string | null };
+}
+
+/**
+ * Every workspace a Better Auth organization request could act on: each
+ * organization id or slug, invitation and member it names, plus the session's
+ * active organization that Better Auth falls back to. Which selector an
+ * endpoint consumes varies by endpoint, so a guard has to consider them all.
+ * The one place the fallback does not apply is Better Auth's own: set-active
+ * given an explicit target or `organizationId: null` acts on that, not on the
+ * active organization.
+ */
+export async function organizationsTargetedBy(
+  ctx: { path?: string; body?: unknown; query?: unknown },
+  activeOrganizationId: string | null | undefined,
+): Promise<Array<{ id: string; live: boolean }>> {
+  const body = (ctx.body ?? {}) as Record<string, unknown>;
+  const query = (ctx.query ?? {}) as Record<string, unknown>;
+  const strings = (...values: unknown[]) =>
+    values.filter((value): value is string => typeof value === 'string' && value.length > 0);
+
+  const organizationIds = strings(body.organizationId, query.organizationId);
+  const slugs = strings(body.organizationSlug, query.organizationSlug);
+  const invitationIds = strings(body.invitationId, query.invitationId, query.id);
+  const memberIds = strings(body.memberId, body.memberIdOrEmail);
+
+  const setsActiveExplicitly =
+    ctx.path === ORGANIZATION_SET_ACTIVE_PATH &&
+    (body.organizationId === null || organizationIds.length + slugs.length > 0);
+  if (!setsActiveExplicitly && activeOrganizationId) organizationIds.push(activeOrganizationId);
+  if (organizationIds.length + slugs.length + invitationIds.length + memberIds.length === 0) return [];
+
+  const sql = getDb();
+  return sql<{ id: string; live: boolean }>`
+    SELECT o.id, ${sql.unsafe(organizationLiveSql('o'))} AS live FROM organization o
+    WHERE o.id = ANY(${pgTextArray(organizationIds)}::text[])
+      OR o.slug = ANY(${pgTextArray(slugs)}::text[])
+      OR o.id IN (
+        SELECT i."organizationId" FROM invitation i
+        WHERE i.id = ANY(${pgTextArray(invitationIds)}::text[])
+      )
+      OR o.id IN (
+        SELECT m."organizationId" FROM member m
+        WHERE m.id = ANY(${pgTextArray(memberIds)}::text[])
+      )
+  `;
 }
 
 /**
@@ -36,10 +81,10 @@ export interface RequestSession {
  * which runs the whole FK cascade at once: a large workspace outlives the
  * statement timeout, and tables with no FK keep orphaned rows. This plugin's
  * before hook short-circuits the endpoint (the same mechanism as
- * `memberRolePlugin`) and records a deletion request instead; the
- * `workspace-purge` task removes it in the background. The organization
- * plugin sets `disableOrganizationDeletion`, so
- * the synchronous path cannot run even if this hook were bypassed.
+ * `memberRolePlugin`) and records a deletion request instead, which hides and
+ * stops the workspace and erases nothing. The organization plugin sets
+ * `disableOrganizationDeletion`, so the synchronous path cannot run even if
+ * this hook were bypassed.
  *
  * Sibling before hooks never see each other's header rewrites (Better Auth
  * merges them only after every hook ran), so the bearer plugin's token → cookie
@@ -112,7 +157,7 @@ export function workspaceDeletionPlugin(
 
   // The deletion marker is written only by `requestWorkspaceDeletion`, after
   // the owner and personal-workspace checks above. Accepting it from a client
-  // would let an admin hide a workspace with no owner decision and no purge.
+  // would let an admin hide a workspace with no owner decision.
   const refuseReservedMetadata = createAuthMiddleware(async (ctx) => {
     const metadata =
       ctx.path === ORGANIZATION_CREATE_PATH ? ctx.body?.metadata : ctx.body?.data?.metadata;
@@ -126,58 +171,13 @@ export function workspaceDeletionPlugin(
 
   // One guard for every Better Auth organization endpoint, run BEFORE the
   // endpoint so no member, invitation, role or session change is applied and
-  // then hidden. Which selector an endpoint consumes varies by endpoint (and
-  // one it ignores must not hide the workspace it acts on), so the target is
-  // every organization the request could resolve to: each organization id or
-  // slug, invitation and member it names, plus the session's active
-  // organization that Better Auth falls back to. The one place the fallback
-  // does not apply is Better Auth's own: set-active given an explicit target
-  // or `organizationId: null` acts on that, not on the active organization.
-  // `requestWorkspaceDeletion` clears every session's active organization, so
-  // only a session that raced the request still holds one, and it must switch
-  // away (or clear) before anything else.
+  // then hidden. `requestWorkspaceDeletion` clears every session's active
+  // organization, so only a session that raced the request still holds one,
+  // and it must switch away (or clear) before anything else.
   const refuseDeletingTarget = createAuthMiddleware(async (ctx) => {
-    const body = (ctx.body ?? {}) as Record<string, unknown>;
-    const query = (ctx.query ?? {}) as Record<string, unknown>;
-    const strings = (...values: unknown[]) =>
-      values.filter((value): value is string => typeof value === 'string' && value.length > 0);
-
-    const organizationIds = strings(body.organizationId, query.organizationId);
-    const slugs = strings(body.organizationSlug, query.organizationSlug);
-    const invitationIds = strings(body.invitationId, query.invitationId, query.id);
-    const memberIds = strings(body.memberId, body.memberIdOrEmail);
-
-    const setsActiveExplicitly =
-      ctx.path === ORGANIZATION_SET_ACTIVE_PATH &&
-      (body.organizationId === null || organizationIds.length + slugs.length > 0);
-    if (!setsActiveExplicitly && ctx.headers) {
-      const session = await resolveRequestSession(ctx.headers);
-      const active = session?.session.activeOrganizationId;
-      if (active) organizationIds.push(active);
-    }
-    if (organizationIds.length + slugs.length + invitationIds.length + memberIds.length === 0) {
-      return;
-    }
-
-    const sql = getDb();
-    const deleting = await sql`
-      SELECT 1 FROM organization o
-      WHERE NOT ${sql.unsafe(organizationLiveSql('o'))}
-        AND (
-          o.id = ANY(${pgTextArray(organizationIds)}::text[])
-          OR o.slug = ANY(${pgTextArray(slugs)}::text[])
-          OR o.id IN (
-            SELECT i."organizationId" FROM invitation i
-            WHERE i.id = ANY(${pgTextArray(invitationIds)}::text[])
-          )
-          OR o.id IN (
-            SELECT m."organizationId" FROM member m
-            WHERE m.id = ANY(${pgTextArray(memberIds)}::text[])
-          )
-        )
-      LIMIT 1
-    `;
-    if (deleting.length > 0) throw organizationNotFound();
+    const session = ctx.headers ? await resolveRequestSession(ctx.headers) : null;
+    const targets = await organizationsTargetedBy(ctx, session?.session.activeOrganizationId);
+    if (targets.some((target) => !target.live)) throw organizationNotFound();
   });
 
   // The two endpoints that list rows across workspaces (the caller's

@@ -54,6 +54,9 @@ import {
   RELATIONSHIP_CLAIMS_METADATA_KEY,
 } from '../utils/relationship-claims.js';
 
+/** Additional connection IDs required alongside the primary events.connection_id. */
+export const SOURCE_CONNECTIONS = '_lobu_source_connections';
+
 /** Sole ACL resource type slug, inlined as a SQL string literal (constant). */
 const RESOURCE_TYPE_SQL = `'${ACL_RESOURCE_TYPE_SLUG}'`;
 
@@ -63,6 +66,17 @@ const RESOURCE_TYPE_SQL = `'${ACL_RESOURCE_TYPE_SLUG}'`;
  * alone does not identify chat content.
  */
 const CHAT_PLATFORMS_SQL = CHAT_PLATFORMS.map((key) => `'${key}'`).join(', ');
+
+/** A chat connection. Until its source permissions are synced, only its owner reads its events. */
+export const chatConnectionSql = (alias: string) =>
+  `(${alias}.credential_mode IS NOT NULL AND ${alias}.connector_key IN (${CHAT_PLATFORMS_SQL}))`;
+
+const neverGraphedSql = (alias: 'c', orgSql: string) => `NOT EXISTS (
+              SELECT 1
+              FROM public.authz_source_acl_state s
+              WHERE s.organization_id = ${orgSql}
+                AND s.connection_id = ${aclConnectionIdSql(alias)}
+            )`;
 
 /**
  * Predicate for a table holding events (alias has `connection_id` + `entity_ids`).
@@ -86,7 +100,7 @@ export function compileResourceVisibility(
   };
 }
 
-/** Parameters are compiler-owned expressions, never values supplied by a caller. */
+/** Trusted SQL expressions, including the row's organization in a cross-workspace inbox. */
 export function resourceVisibilitySql(
   tableAlias: string, orgParam: string, userParam: string, humanParam: string,
 ): string {
@@ -213,15 +227,8 @@ export function resourceVisibilitySql(
           FROM public.connections c
           WHERE c.organization_id = ${orgParam}
             AND c.deleted_at IS NULL
-            AND (c.credential_mode IS NULL
-              OR c.connector_key NOT IN (${CHAT_PLATFORMS_SQL})
-              OR c.created_by = ${userParam})
-            AND NOT EXISTS (
-              SELECT 1
-              FROM public.authz_source_acl_state s
-              WHERE s.organization_id = ${orgParam}
-                AND s.connection_id = ${aclConnectionIdSql('c')}
-            )`;
+            AND (NOT ${chatConnectionSql('c')} OR c.created_by = ${userParam})
+            AND ${neverGraphedSql('c', orgParam)}`;
 
   const linkedIds = `COALESCE(${tableAlias}.entity_ids, '{}'::bigint[])`;
 
@@ -241,7 +248,19 @@ export function resourceVisibilitySql(
   //
   // `compileConnectionFkVisibility` is also composed at every read seam to
   // enforce connection visibility on stamped content and interaction events.
-  return `AND (
+  // Build the visible connection set once, independently of event history.
+  // The primary connection still has its own FK gate. Every additional one
+  // must also exist, be live, and permit this principal.
+  const additional = `${tableAlias}.metadata->'${SOURCE_CONNECTIONS}'`;
+  return `AND (CASE WHEN ${additional} IS NULL THEN TRUE ELSE
+      jsonb_build_object(
+        'required', ARRAY(SELECT c.id FROM public.connections c
+          WHERE c.organization_id = ${orgParam} AND c.deleted_at IS NULL
+            AND (c.created_by = ${userParam} OR c.visibility = 'org')),
+        'unstamped', ARRAY(${unstampedVisibleConnectionIds})
+      ) @> (${additional})
+    END)
+    AND (
       (${tableAlias}.interaction_type <> 'none'
       AND EXISTS (
         SELECT 1

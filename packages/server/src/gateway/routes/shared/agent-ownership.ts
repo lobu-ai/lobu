@@ -1,4 +1,5 @@
 import type { AgentConfigStore } from "@lobu/core";
+import { confinedWorkspaceOf, mayOpenWorkspace } from "../../../auth/sso/access.js";
 import type { SettingsTokenPayload } from "../../auth/settings/token-service.js";
 import type { UserAgentsStore } from "../../auth/user-agents-store.js";
 
@@ -173,6 +174,13 @@ export async function verifyOwnedAgentAccess(
   ) {
     return { authorized: false };
   }
+
+  // Owning the agent does not open a workspace the caller's sign-in is kept
+  // out of; with no workspace to check, a sign-in limited to one is refused.
+  const opensWorkspace = metadata.organizationId
+    ? await mayOpenWorkspace(metadata.organizationId, lookupUserId)
+    : (await confinedWorkspaceOf(lookupUserId)) === null;
+  if (!opensWorkspace) return { authorized: false };
 
   if (config.userAgentsStore) {
     config.userAgentsStore

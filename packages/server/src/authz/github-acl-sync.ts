@@ -113,6 +113,7 @@ async function syncGithubConnectionAclLocked(
 
   const repos = await deps.listRepos({ organizationId, connectionId });
   // Retired repos only retract; a connection with no live repo still fails closed.
+  // The tick never sends one here that has nothing to fence (`HAS_ACL_INPUT_SQL`).
   if (!repos.some((repo) => !repo.retired)) {
     const reason = 'GitHub ACL sync unavailable: no repository feeds configured';
     logger.error(
@@ -269,6 +270,21 @@ async function fetchRepoCollaborators(
 }
 
 /**
+ * Whether the ACL sweep has anything to do for connection `c`: a feed, live or
+ * deleted, that names a repository to graph or retract, or a graph an earlier
+ * sync published. Without either there is nothing to fence, so "no repository
+ * feeds" is this connection's state (it is used only for actions), not a
+ * failure. A feed whose repository cannot be read still counts, and fails.
+ */
+const HAS_ACL_INPUT_SQL = `(
+  EXISTS (SELECT 1 FROM feeds f WHERE f.connection_id = c.id)
+  OR EXISTS (
+    SELECT 1 FROM authz_source_acl_state a
+    WHERE a.organization_id = c.organization_id AND a.connection_id = c.id::text
+  )
+)`;
+
+/**
  * The periodic production caller (registered via `./acl-sync`). Re-syncs every
  * active GitHub connection's repo-membership graph so collaborator changes
  * converge within the cadence and the gate's freshness window keeps a stalled
@@ -289,13 +305,14 @@ export async function runGithubAclSyncTick(): Promise<void> {
   // ACL state row exists": a consent-only connection can legitimately hold a
   // `fresh` or `stale` enforcement row, and that row is what keeps its
   // already-synced events fenced. Matches only rows that actually carry
-  // residue, so the steady state does no work.
+  // residue, so the steady state does no work. A connection with no ACL input is
+  // skipped below for the same reason and released here the same way.
   const stale = await sql<{ id: string; organization_id: string }>`
 		SELECT c.id::text AS id, c.organization_id
 		FROM connections c
 		WHERE c.connector_key = 'github'
 		  AND c.deleted_at IS NULL
-		  AND c.config->>'consent_only' = 'true'
+		  AND (c.config->>'consent_only' = 'true' OR NOT ${sql.unsafe(HAS_ACL_INPUT_SQL)})
 		  AND left(c.error_message, ${ACL_ERROR_MESSAGE_PREFIX.length}) = ${ACL_ERROR_MESSAGE_PREFIX}
 	`;
   for (const row of stale) {
@@ -310,15 +327,17 @@ export async function runGithubAclSyncTick(): Promise<void> {
   // feeds on them by construction, so `listRepos` is empty for them on every
   // tick. Sweeping them would mark a healthy row `failed` forever (the reason
   // only clears on a successful sync, which can never happen), turning the
-  // ACL-failure signal into permanent noise. A NORMAL connection that has no
-  // feeds still fails closed below — the skip is scoped to consent-only.
-  const connections = await sql<{ id: string; organization_id: string }>`
-		SELECT id::text AS id, organization_id
-		FROM connections
-		WHERE connector_key = 'github' AND status = 'active' AND deleted_at IS NULL
-		  AND config->>'consent_only' IS DISTINCT FROM 'true'
+  // ACL-failure signal into permanent noise. They are excluded by that flag, not
+  // by `has_acl_input`: one graphed before it became consent-only keeps its
+  // enforcement row, which a sweep would mark failed.
+  const active = await sql<{ id: string; organization_id: string; has_acl_input: boolean }>`
+		SELECT c.id::text AS id, c.organization_id, ${sql.unsafe(HAS_ACL_INPUT_SQL)} AS has_acl_input
+		FROM connections c
+		WHERE c.connector_key = 'github' AND c.status = 'active' AND c.deleted_at IS NULL
+		  AND c.config->>'consent_only' IS DISTINCT FROM 'true'
 	`;
-  if (connections.length === 0) return;
+  if (active.length === 0) return;
+  const connections = active.filter((conn) => conn.has_acl_input);
 
   // One credential resolution per connection, not per repo: a managed grant or
   // App mint is a network round trip.
@@ -369,10 +388,11 @@ export async function runGithubAclSyncTick(): Promise<void> {
     else failed += 1;
   }
   logger.info('GitHub ACL sync tick complete', {
-    connections: connections.length,
+    connections: active.length,
     ok,
     failed,
     skipped,
+    not_applicable: active.length - connections.length,
   });
 }
 

@@ -1,6 +1,9 @@
 import type { ChromeActionDispatcher } from "@lobu/connector-sdk";
-
-const origins = ["linkedin.com", "*.linkedin.com"];
+import {
+  LINKEDIN_ALLOWED_ORIGINS as origins,
+  linkedInScratchTab,
+} from "./linkedin-browser-script.js";
+import { inScratchTab } from "./scratch-tab.js";
 
 /** The selector is deliberately limited to the observed top-level post button;
  * reaction buttons inside comment containers are excluded.
@@ -59,17 +62,7 @@ export async function setLinkedInLike(
   changed: boolean;
   verified: true;
 }> {
-  let tabId: number | undefined;
-  try {
-    const nav = await browser.dispatch<{ tab_id?: number }>("navigate", {
-      url: postUrl,
-      new_tab: true,
-      wait_for_load: true,
-      allowed_origins: origins,
-    });
-    tabId = nav.tab_id;
-    if (typeof tabId !== "number")
-      throw new Error("LinkedIn scratch tab was not created");
+  return inScratchTab(browser, linkedInScratchTab(postUrl), async (tabId) => {
     const read = async (desired: boolean | null) => {
       const result = await browser.dispatch<{
         value?: { liked: boolean; changed: boolean; post_url: string };
@@ -104,11 +97,5 @@ export async function setLinkedInLike(
       changed: effect.changed,
       verified: true,
     };
-  } finally {
-    if (typeof tabId === "number")
-      await browser.dispatch("close_tab", {
-        tab_id: tabId,
-        allowed_origins: origins,
-      });
-  }
+  });
 }

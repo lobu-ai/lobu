@@ -14,6 +14,8 @@ import type {
 	NotificationsSendInput as ReactionNotificationsSendInput,
 	NotificationsSendResult,
 } from "@lobu/connector-sdk";
+import { eventReadScopeFromToolContext } from "../../authz/event-read-scope";
+import { getDb } from "../../db/client";
 import type { Env } from "../../index";
 import { listNotifications, markAsRead } from "../../notifications/service";
 import { notify } from "../../tools/admin/notify";
@@ -113,6 +115,7 @@ export function buildNotificationsNamespace(
 			return listNotifications({
 				organizationId: ctx.organizationId,
 				userId,
+				restrictions: (await eventReadScopeFromToolContext(getDb(), ctx)).restrictions,
 				cursor: input?.cursor ?? null,
 				limit: input?.limit,
 				unreadOnly: input?.unread_only ?? false,

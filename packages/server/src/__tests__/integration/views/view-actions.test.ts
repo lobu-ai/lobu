@@ -40,6 +40,7 @@ import {
 	createTestOrganization,
 	createTestEntity,
 	createTestConnection,
+	createTestEvent,
 	createTestSession,
 	createTestUser,
 } from "../../setup/test-fixtures";
@@ -197,6 +198,33 @@ describe("view actions", () => {
     await expect(executeTool("invoke_view_action", {
       ...args, interaction_id: "missing-event", scope: { event: 999999999 },
     }, TEST_ENV, ownerCtx)).rejects.toMatchObject({ httpStatus: 404 });
+  });
+
+  it("keeps the event emitted from a private connection's event with that connection's creator", async () => {
+    await executeTool("manage_views", {
+      action: "set",
+      source_code: viewModule({
+        key: "event-poke", attach: [{ event: "test.poked" }], actions: { retry: { emits: "test.poked" } },
+      }, VIEW_SOURCE),
+    }, TEST_ENV, ownerCtx);
+    const poke = async (visibility: "private" | "org") => {
+      const connection = await createTestConnection({
+        organization_id: orgId, connector_key: "test.mailbox", created_by: ownerId, visibility, createDefaultFeed: false,
+      });
+      const source = await createTestEvent({
+        organization_id: orgId, connection_id: connection.id, content: "Source", semantic_type: "test.poked",
+      });
+      const receipt = await executeTool("invoke_view_action", {
+        view: "event-poke", action: "retry", value: { note: "from the source" },
+        scope: { event: source.id }, interaction_id: `${visibility}-poke`,
+      }, TEST_ENV, ownerCtx) as { event_id: number };
+      const seen = async (ctx: AuthContext) => ((await executeTool("read_knowledge", {
+        content_ids: [receipt.event_id],
+      }, TEST_ENV, ctx)) as { content: unknown[] }).content.length;
+      return { creator: await seen(ownerCtx), member: await seen(memberCtx) };
+    };
+    expect(await poke("private")).toEqual({ creator: 1, member: 0 });
+    expect(await poke("org")).toEqual({ creator: 1, member: 1 });
   });
 
   it("registers and executes an entity-qualified action without copying its kind into the workspace registry", async () => {
@@ -1039,7 +1067,7 @@ process.exit(0);`;
         ORDER BY id
       `;
 			const receipt = events.find((event) => event.id === first.event_id);
-			const change = events.find((event) => event.semantic_type === "change");
+			const change = events.find((event) => event.metadata._lobu_event_type === "entity.updated");
 			expect(receipt).toMatchObject({ origin_type: "view_interaction", semantic_type: "test.poked", entity_ids: [deal] });
 			expect(receipt?.metadata.interaction).toMatchObject({ expected: { stage: "open" }, result: { applied: first.applied } });
 			expect(change).toMatchObject({ created_by: memberCtx.userId });

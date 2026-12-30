@@ -53,6 +53,7 @@ import {
 } from "../../utils/approval-context";
 import {
 	insertChangeEventInTransaction,
+	insertEntityCreatedEventInTransaction,
 	insertEvent,
 	stableJson,
 } from "../../utils/insert-event";
@@ -963,6 +964,8 @@ export async function applyEntityChangeProposal(
 	env: Env,
 	db: DbClient,
 	postCommitEffects?: Array<() => Promise<void>>,
+	/** The app that proposed the change, credited on an approved create. */
+	proposerClientId: string | null = null,
 ): Promise<unknown> {
 	const operation = entityChangeOperation(proposal);
 	if (proposal.operation === "link" || proposal.operation === "unlink") {
@@ -1005,6 +1008,19 @@ export async function applyEntityChangeProposal(
 				// This IS the approval, scoped to what the card showed. A `deny` still
 				// throws: approval cannot make an illegal row legal.
 				approvedFields: createProposal.escalated_fields ?? [],
+				afterPersist: async (created, tx) => {
+					await insertEntityCreatedEventInTransaction(
+						{
+							entityId: Number(created.id),
+							organizationId: ctx.organizationId,
+							name: created.name,
+							createdBy: ctx.userId ?? null,
+							clientId: proposerClientId,
+							approvalApplied: true,
+						},
+						tx,
+					);
+				},
 			},
 		);
 	}

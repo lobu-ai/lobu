@@ -708,4 +708,20 @@ assert.equal(JSON.parse(fs.readFileSync(process.argv[2], 'utf8')).automations[0]
 JS
 echo "✓ stable Automation revisions, unmanaged execution options, and explicit clearing"
 
+# `lobu run` applies a saved config by itself, from the process that loaded the
+# first one. Edit without calling `lobu apply`: only the re-apply can deliver it.
+node - "$PROJ/lobu.config.ts" <<'JS'
+const fs = require('node:fs'), path = process.argv[2];
+fs.writeFileSync(path, fs.readFileSync(path, 'utf8').replace('executionConfig: null,', 'executionConfig: { timeout_seconds: 90 },'));
+JS
+SAVED=""
+for _ in $(seq 1 60); do
+  read_publisher || fail "could not read execution settings after a save"
+  SAVED="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).automations[0].execution_config?.timeout_seconds ?? ""' "$PUB_AFTER")"
+  [ "$SAVED" = 90 ] && break
+  sleep 1
+done
+[ "$SAVED" = 90 ] || fail "lobu run did not apply the saved config"
+echo "✓ lobu run applied a saved config edit without a restart"
+
 echo "✅ SDK lifecycle e2e PASSED"

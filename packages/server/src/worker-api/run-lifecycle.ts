@@ -82,6 +82,7 @@ import {
 } from "../utils/inline-attachments";
 import { insertEvent, recordLifecycleEvent } from "../utils/insert-event";
 import logger from "../utils/logger";
+import { notifyDeviceActionSettled } from "../runs/device-action-wakeup";
 import { logRunFailure } from "../runs/log-run-failure";
 import { operationFailureMessage, recordOperationFailure } from "../runs/operation-failure";
 import { recordSyncFailure, type SyncFailure } from "../runs/sync-failure";
@@ -107,6 +108,7 @@ import {
 	publishTurnToolEventsBestEffort,
 } from "./agent-turn";
 import { authorizeRunForWorker } from "./shared";
+import { lockLiveOrganization } from "../workspace/deletion-state";
 import { classifyRunOutcome } from "../runs/run-outcome";
 import { runLeaseFence, runOwnerFence } from "../runs/run-lease";
 import {
@@ -200,7 +202,7 @@ async function reactivateProfileCascade(
 	tx: DbClient,
 	authProfileId: number,
 	organizationId: string,
-	profileKind: AuthProfileKind | null,
+	profileKind: AuthProfileKind,
 	authData: {
 		credentials: Record<string, unknown>;
 		metadata: Record<string, unknown>;
@@ -250,7 +252,12 @@ async function reactivateProfileCascade(
     `;
 }
 
+/**
+ * The profile a finishing run writes back to, locked. Null once the workspace
+ * is deleted: its credentials are gone, and the run must not store one again.
+ */
 async function readCompletionAuthProfile(sql: DbClient, organizationId: string, id: number) {
+	if (!(await lockLiveOrganization(sql, organizationId))) return null;
 	const rows = (await sql`
     SELECT id, profile_kind, auth_data, slug FROM auth_profiles
     WHERE organization_id = ${organizationId} AND id = ${id}
@@ -1603,6 +1610,7 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 						exitCode: run.exit_code ?? null,
 						exitSignal: run.exit_signal ?? null,
 						dependencyReason: dependencyUnavailable?.reason ?? null,
+						errorCode: recordedCode,
 					};
 				}
 
@@ -2441,15 +2449,16 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 			try {
 				await sql.begin(async (tx) => {
 					// Serialize with insertEvent's supersede UPDATE before replacing the
-					// vectors. FOR SHARE lets different model writers coexist, but makes a
-					// concurrent superseder wait and delete anything written here after it
-					// acquires the row.
+					// vectors, so a concurrent superseder waits and deletes anything written
+					// here after it acquires the row. A worker re-sends a report whose
+					// answer it lost while this one may still be writing: the two must take
+					// turns, or the second fails on the first one's new rows.
 					const liveEvent = await tx`
 						SELECT id
 						FROM events
 						WHERE id = ${eventId}
 						  AND superseded_by IS NULL
-						FOR SHARE
+						FOR NO KEY UPDATE
 					`;
 					await tx`DELETE FROM event_embeddings WHERE event_id = ${eventId} AND embedding_model = ${model}`;
 					// Superseded between backfill selection and now: the delete above is the
@@ -2519,16 +2528,22 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
  */
 export async function emitAuthArtifact(c: Context<{ Bindings: Env }>) {
 	try {
-		const { run_id, artifact } = await c.req.json<EmitAuthArtifactRequest>();
+		const { run_id, worker_id, artifact } = await c.req.json<EmitAuthArtifactRequest>();
+		const denied = await authorizeRunForWorker(c, run_id, worker_id, { signInOnly: true });
+		if (denied) return denied;
 
 		const sql = getDb();
 
-		await sql`
+		// Fenced on the lease: the run can end or be re-claimed after the check.
+		const shown = await sql`
       UPDATE runs
       SET checkpoint = ${sql.json({ artifact, emitted_at: new Date().toISOString() })},
           last_heartbeat_at = current_timestamp
       WHERE id = ${run_id}
+        ${runLeaseFence(sql, worker_id)}
+      RETURNING id
     `;
+		if (shown.length === 0) return c.json({ error: "Run is not in progress" }, 409);
 
 		return c.json({ success: true });
 	} catch (err: unknown) {
@@ -2544,18 +2559,23 @@ export async function emitAuthArtifact(c: Context<{ Bindings: Env }>) {
  */
 export async function pollAuthSignal(c: Context<{ Bindings: Env }>) {
 	try {
-		const { run_id, signal_name } = await c.req.json<PollAuthSignalRequest>();
+		const { run_id, worker_id, signal_name } = await c.req.json<PollAuthSignalRequest>();
+		const denied = await authorizeRunForWorker(c, run_id, worker_id, { signInOnly: true });
+		if (denied) return denied;
 
 		const sql = getDb();
 
+		// Fenced on the lease: the run can end or be re-claimed after the check.
 		const consumed = await sql.begin(async (tx) => {
 			const rows = (await tx`
         SELECT auth_signal FROM runs
         WHERE id = ${run_id}
+          ${runLeaseFence(tx, worker_id)}
         FOR UPDATE
       `) as Array<{ auth_signal: Record<string, unknown> | null }>;
+			if (rows.length === 0) return undefined;
 
-			const current = rows[0]?.auth_signal ?? null;
+			const current = rows[0].auth_signal;
 			if (!current) return null;
 			if (current.name !== signal_name) return null;
 
@@ -2563,6 +2583,7 @@ export async function pollAuthSignal(c: Context<{ Bindings: Env }>) {
 			return current.payload ?? {};
 		});
 
+		if (consumed === undefined) return c.json({ error: "Run is not in progress" }, 409);
 		return c.json(consumed ? { signal: consumed } : {});
 	} catch (err: unknown) {
 		throw routeFailure(c, c.json({ error: errorMessage(err) }, 500), err);
@@ -2590,7 +2611,7 @@ export async function completeAuthRun(c: Context<{ Bindings: Env }>) {
 		// an arbitrary auth run and inject credentials into the linked auth_profiles
 		// row. authorizeRunForWorker waves through token-auth (non-'user') mode, so
 		// the claimant/status guard inside finalizeRun is what protects that path.
-		const denied = await authorizeRunForWorker(c, req.run_id, req.worker_id);
+		const denied = await authorizeRunForWorker(c, req.run_id, req.worker_id, { signInOnly: true });
 		if (denied) return denied;
 
 		const sql = getDb();
@@ -2634,36 +2655,32 @@ export async function completeAuthRun(c: Context<{ Bindings: Env }>) {
 			const authProfileId = runRows[0]?.auth_profile_id ?? null;
 			const organizationId = runRows[0]?.organization_id;
 
-			if (
-				req.status === "success" &&
-				authProfileId &&
-				req.credentials &&
-				organizationId
-			) {
+			const authProfile =
+				authProfileId && organizationId
+					? await readCompletionAuthProfile(tx, organizationId, authProfileId)
+					: null;
+			if (!authProfile) return updatedRuns;
+
+			if (req.status === "success" && req.credentials) {
 				// The profile kind decides whether the returned credentials are
 				// secret-ref'd (bearer kinds) or written through as session state
 				// (browser_session / interactive) — see reactivateProfileCascade.
-				const authProfile = await readCompletionAuthProfile(
-					tx,
-					organizationId,
-					authProfileId
-				);
 				await reactivateProfileCascade(
 					tx,
-					authProfileId,
+					Number(authProfile.id),
 					organizationId,
-					authProfile?.profile_kind ?? null,
+					authProfile.profile_kind,
 					{
 						credentials: req.credentials,
 						metadata: req.metadata ?? {},
 					}
 				);
-			} else if (req.status === "failed" && authProfileId) {
+			} else if (req.status === "failed") {
 				await tx`
 	        UPDATE auth_profiles
 	        SET status = 'error',
 	            updated_at = current_timestamp
-	        WHERE id = ${authProfileId}
+	        WHERE id = ${authProfile.id}
 	      `;
 			}
 			return updatedRuns;
@@ -2856,6 +2873,11 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 			);
 			return c.json({ success: false, reason: "already_finalized" });
 		}
+
+		// The run transaction committed; wake a waiting device-action waiter for
+		// this run. Best-effort: the row stays authoritative and the waiter's
+		// unchanged 500ms poll still observes it if the hint is lost.
+		await notifyDeviceActionSettled(sql, req.run_id);
 
 		const finalized = updatedRuns[0] as Parameters<typeof logRunFailure>[0] & {
 			organization_id: string;

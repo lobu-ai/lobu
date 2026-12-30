@@ -4,6 +4,9 @@
  * - A failure while rendering is not a missing page: it must surface as a
  *   503 with `no-store`, never as a publicly cached 404. That includes a
  *   retryable client error such as a rate limit.
+ * - A rendered page, found or not, is never stored: it names the scripts of the
+ *   release that rendered it, and the next deploy deletes them. An edge that
+ *   replays it hands visitors a page whose scripts are gone.
  * - The sitemap lists only live types (a soft-deleted type's entities used to
  *   stay listed) and dates each workspace by its newest type or entity.
  * - A public workspace left out of `LOBU_DISCOVERABLE_ORGS` is readable by
@@ -75,6 +78,7 @@ describe('public pages > crawler-facing responses', () => {
       visibility: 'public',
     });
     await createTestEntity({ name: 'Lisbon', entity_type: 'city', organization_id: org.id });
+    await createTestEntity({ name: 'Porto', entity_type: 'city', organization_id: org.id });
     await createTestEntity({ name: 'Retired Thing', entity_type: 'retired', organization_id: org.id });
     liveEntitySlug = `/${org.slug}/city/lisbon`;
     deletedTypeEntitySlug = `/${org.slug}/retired/retired-thing`;
@@ -87,8 +91,17 @@ describe('public pages > crawler-facing responses', () => {
     // The workspace was created long ago; its content changed recently.
     await sql`UPDATE "organization" SET "createdAt" = '2024-01-02' WHERE id = ${org.id}`;
     await sql`
-      UPDATE entities SET updated_at = '2026-10-01T12:00:00Z'
-      WHERE organization_id = ${org.id} AND slug = 'lisbon'
+      UPDATE entity_types SET updated_at = '2024-01-02' WHERE organization_id = ${org.id}
+    `;
+    await sql`
+      UPDATE entities SET updated_at = '2026-10-01T12:00:00Z',
+        metadata = ${sql.json({ description: 'A described record.' })}
+      WHERE organization_id = ${org.id} AND slug IN ('lisbon', 'retired-thing')
+    `;
+    // No description, so not listed itself, but its workspace page shows it.
+    await sql`
+      UPDATE entities SET updated_at = '2026-10-05T12:00:00Z'
+      WHERE organization_id = ${org.id} AND slug = 'porto'
     `;
   });
 
@@ -118,8 +131,7 @@ describe('public pages > crawler-facing responses', () => {
     it('dates a workspace by its newest type or entity, not its creation', async () => {
       const entries = await buildSitemapEntries(ORIGIN);
       const home = entries.find((entry) => entry.loc === `${ORIGIN}/${org.slug}`);
-      expect(home?.lastmod).not.toMatch(/^2024-01-02/);
-      expect(home?.lastmod && home.lastmod >= '2026-10-01').toBe(true);
+      expect(home?.lastmod).toBe('2026-10-05');
     });
   });
 
@@ -218,6 +230,18 @@ describe('public pages > crawler-facing responses', () => {
         expect(legacyWorkspaceViewRedirect(path, sub)).toBeNull();
       }
     });
+  });
+
+  it.each([
+    ['a workspace', '/seo-market', 200],
+    ['an entity type', '/seo-market/city', 200],
+    ['an entity', '/seo-market/city/lisbon', 200],
+    ['a missing entity', '/seo-market/city/atlantis', 404],
+  ])('never lets a cache store the page of %s', async (_case, path, status) => {
+    const response = await app.request(path, { headers: { accept: 'text/html' } }, env);
+    expect(response.status).toBe(status);
+    expect(await response.text()).toContain('__LOBU_PUBLIC_BOOTSTRAP__');
+    expect(response.headers.get('cache-control')).toBe('no-store');
   });
 
   describe('rendering failures', () => {

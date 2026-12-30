@@ -185,14 +185,14 @@ describe('canonical identity root list/search/count', () => {
     const scopedSuperseded = await event(b, { entity_ids: [], metadata: scopedMetadata });
     const scopedSuccessor = await event(b, { entity_ids: [], metadata: scopedMetadata });
     await supersede(scopedSuperseded, scopedSuccessor);
-    // An edgeless record with no history counts zero.
+    // An edgeless record with no history counts only its own entity.created.
     const empty = Number((await human.entities.create({ entity_type: 'contact-record', name: 'Delta' })).entity.id);
 
     // Separate roots exercise multiple batched count arms, including an
     // edgeless direct-only root and scoped/unscoped identity claims.
     for (const sort_by of ['name', 'created_at', 'domain', 'total_content']) {
       const page = await list({ sort_by });
-      expect(Number(page.entities.find(row => Number(row.id) === empty)?.total_content)).toBe(0);
+      expect(Number(page.entities.find(row => Number(row.id) === empty)?.total_content)).toBe(1);
       for (const id of [a, b, c]) {
         const history = await human.knowledge.read({ entity_id: id, limit: 100 });
         expect(Number(page.entities.find(row => Number(row.id) === id)?.total_content)).toBe(history.content.length);
@@ -216,7 +216,7 @@ describe('canonical identity root list/search/count', () => {
     for (const sort_by of ['name', 'created_at', 'domain', 'total_content']) {
       const page = await list({ sort_by });
       expect(Number(page.entities.find(row => Number(row.id) === c)?.total_content)).toBe(visibleCount);
-      expect(Number(page.entities.find(row => Number(row.id) === empty)?.total_content)).toBe(0);
+      expect(Number(page.entities.find(row => Number(row.id) === empty)?.total_content)).toBe(1);
     }
     const searched = await human.knowledge.search({ query: 'Bravo' }) as UnifiedSearchResult;
     expect(searched.matches[0].stats.content_count).toBe(visibleCount);

@@ -316,12 +316,16 @@ describe("project dependency policy", () => {
     const npm = installer();
     const session = new Map();
     const order: string[] = [];
+    const holding = Promise.withResolvers<void>();
     const first = frozen(root, session, async () => {
       order.push("first-start");
+      holding.resolve();
       await new Promise((resolve) => setTimeout(resolve, 300));
       order.push("first-end");
       throw new Error("compile failed");
     });
+    // Calls started together may take the lock in either order.
+    await Promise.race([holding.promise, first]);
     const second = frozen(root, session, async () => {
       order.push("second");
     });

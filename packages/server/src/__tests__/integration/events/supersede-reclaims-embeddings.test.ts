@@ -58,12 +58,10 @@ async function vectorRowsFor(eventId: number) {
   `) as Array<{ embedding_model: string; chunk_index: number }>;
 }
 
-// Both embedding writers lock liveness before touching event_embeddings:
-// completion uses FOR SHARE, while insertEvent uses FOR NO KEY UPDATE because
-// it may later update volatile event state. Either SELECT or — if the lock were
-// dropped — the DELETE behind it must be waiting on `blockingPid`. Accept all
-// three forms so a regression reaches the row assertion instead of dying here
-// with a misleading timeout.
+// Both embedding writers lock liveness with FOR NO KEY UPDATE before touching
+// event_embeddings. That SELECT or — if the lock were dropped — the DELETE
+// behind it must be waiting on `blockingPid`. Accept both forms so a regression
+// reaches the row assertion instead of dying here with a misleading timeout.
 async function waitForBlockedEmbeddingWriter(
   sql: ReturnType<typeof getTestDb>,
   blockingPid: number,
@@ -86,10 +84,7 @@ async function waitForBlockedEmbeddingWriter(
           OR (
             query ILIKE '%FROM events%'
             AND query ILIKE '%superseded_by IS NULL%'
-            AND (
-              query ILIKE '%FOR SHARE%'
-              OR query ILIKE '%FOR NO KEY UPDATE%'
-            )
+            AND query ILIKE '%FOR NO KEY UPDATE%'
           )
         )
         AND ${blockingPid} = ANY(pg_blocking_pids(pid))

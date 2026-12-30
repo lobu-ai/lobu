@@ -7,6 +7,7 @@ import {
 	type ListAutomationsArgs,
 	type ListAutomationsResult,
 } from "@lobu/core/contracts/tools/manage-automations";
+import { eventReadScopeFromToolContext } from "../../../authz/event-read-scope";
 import { getDb } from "../../../db/client";
 import { flagPinnedSkillCopies } from "../../../skills/workspace-skills";
 import type { Env } from "../../../index";
@@ -49,6 +50,7 @@ export async function handleList(
 		}
 	}
 
+	const read = await eventReadScopeFromToolContext(sql, ctx);
 	let query = `
     SELECT
       i.id as automation_id,
@@ -59,7 +61,8 @@ export async function handleList(
       i.created_at,
       i.updated_at,
       i.triggers,
-      i.next_run_at,
+      -- Archiving leaves the schedule cursor behind; an archived row has no next run.
+      CASE WHEN i.status <> 'archived' THEN i.next_run_at END AS next_run_at,
       i.consecutive_scheduled_failures,
       i.schedule_auto_paused_at,
       i.last_event_activation_at AS health_last_event_activation_at,
@@ -126,7 +129,7 @@ export async function handleList(
     LEFT JOIN entities parent ON e.parent_id = parent.id
     LEFT JOIN entity_types pet ON pet.id = parent.entity_type_id
     LEFT JOIN automation_versions cv ON i.current_version_id = cv.id
-    ${buildLatestAutomationRunJoinSql("i", "wr")}
+    ${buildLatestAutomationRunJoinSql(read, "i", "wr")}
   `;
 
 	const conditions: string[] = [];
@@ -195,7 +198,7 @@ export async function handleList(
 
 	let counts: Map<number, { pending: number; historical: number }>;
 	try {
-		counts = await batchCountUnanalyzedContent(automationIds);
+		counts = await batchCountUnanalyzedContent(automationIds, read);
 	} catch (error) {
 		logger.error(
 			{ error },

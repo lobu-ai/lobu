@@ -175,7 +175,8 @@ export type EntityWriteRule<Fields = Record<string, unknown>> = (
 /**
  * A local write-rule source file, compiled server-side at apply time and run at
  * the entity write seam. Carries only the path as plain data — the module is
- * NOT imported at config-eval time. Mirrors {@link ReactionSource}.
+ * NOT imported at config-eval time. Its imports are merged in at apply time, as
+ * for {@link ReactionSource}.
  */
 export interface EntityRulesSource {
   readonly kind: "entityRulesSource";
@@ -701,7 +702,8 @@ export type PreparationHandler = (
  * a default completion reaction, both run in the shared sandbox. Built with {@link reactionFromFile} and set on
  * {@link Automation.reaction}. Like {@link ConnectorSource}, this carries only the
  * path as plain data — the handler module is NOT imported at config-eval time;
- * `lobu apply` reads the raw source and the server compiles it.
+ * `lobu apply` merges in the project files and installed packages it imports,
+ * and the server compiles the result.
  */
 export interface ReactionSource {
   readonly kind: "reactionSource";
@@ -1142,10 +1144,17 @@ export type PolicyMode = "auto" | "ask" | "check" | "log" | "block";
  * is the whole input). A missing field makes every op but `exists` false.
  * `in` / `not_in` take a non-empty list, `ends_with` / `not_ends_with` a
  * non-empty string, and `exists` no value; a value is at most 4 KB of JSON.
+ * `has_word` takes a list of words and holds when the text contains one of
+ * them as a whole word, ignoring capitals.
+ *
+ * On an action that names a page element, `/$target/label`, `/$target/role`
+ * and `/$target/url` read what Lobu stored about that element. One it doesn't
+ * know makes a rule that asks or blocks apply, and a rule that allows not.
  */
 export type PolicyFieldCondition =
   | { field: string; op: "exists" }
   | { field: string; op: "in" | "not_in"; value: unknown[] }
+  | { field: string; op: "has_word"; value: string[] }
   | { field: string; op: "ends_with" | "not_ends_with"; value: string }
   | { field: string; op: "eq" | "neq" | "contains"; value: unknown };
 

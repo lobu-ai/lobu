@@ -4,9 +4,12 @@
  * Fetches posts and comments from Reddit subreddits or search queries, the
  * connected user's home feed, and inbox notification references. Supports
  * both authenticated (OAuth) and unauthenticated (public JSON API) modes.
+ * Prepares comments in the paired browser for the user to submit.
  */
 
 import {
+  type ActionContext,
+  type ActionResult,
   type RuntimeConnectorDefinition,
   ConnectorRuntime,
   calculateEngagementScore,
@@ -21,6 +24,8 @@ import {
   type SyncResult,
 } from '@lobu/connector-sdk';
 import addFormats from 'ajv-formats';
+import { refusalResult } from './action-refusal.js';
+import { prepareRedditComment, REDDIT_ORIGIN } from './reddit-drafts.js';
 import {
   boundedReplyTree,
   maxRepliesPerPost,
@@ -38,6 +43,17 @@ import {
 // ---------------------------------------------------------------------------
 // Reddit API types
 // ---------------------------------------------------------------------------
+
+interface RedditImageSource {
+  url?: string;
+  width?: number;
+  height?: number;
+}
+
+/** One `media_metadata` entry; `s` is the full-size picture, absent if processing failed. */
+interface RedditGalleryMedia {
+  s?: { u?: string; gif?: string; x?: number; y?: number };
+}
 
 interface RedditPost {
   name: string;
@@ -57,6 +73,13 @@ interface RedditPost {
   subreddit: string;
   crosspost_parent?: string;
   thumbnail?: string;
+  over_18?: boolean;
+  spoiler?: boolean;
+  /** The post's community, present because the listing asks for `sr_detail`. */
+  sr_detail?: { community_icon?: string; icon_img?: string } | null;
+  gallery_data?: { items?: Array<{ media_id: string }> } | null;
+  media_metadata?: Record<string, RedditGalleryMedia> | null;
+  preview?: { images?: Array<{ source?: RedditImageSource }> };
 }
 
 interface RedditComment {
@@ -131,12 +154,48 @@ function inboxUrl(item: RedditInboxItem): string {
 // Use the gateway's URI format check: WHATWG URL parsing also accepts non-URI characters.
 const isUri = addFormats.get('uri') as (value: string) => boolean;
 
-/** Metadata declares these fields `format: uri`; one bad value rejects the whole batch. */
+const ESCAPED_CHARACTERS: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>' };
+
+/**
+ * Read a URL from a listing. Reddit escapes `&`, `<` and `>` in every string
+ * unless asked for raw_json, which would also change the stored post text, so
+ * only URLs are decoded. Metadata declares these fields `format: uri`; one bad
+ * value rejects the whole batch.
+ */
 function httpUrl(value: string | undefined): string | undefined {
-  if (!value || !isUri(value) || !URL.canParse(value)) return undefined;
-  const { protocol } = new URL(value);
-  return protocol === 'http:' || protocol === 'https:' ? value : undefined;
+  const url = value?.replace(/&(?:amp|lt|gt);/g, (escaped) => ESCAPED_CHARACTERS[escaped]);
+  if (!url || !isUri(url) || !URL.canParse(url)) return undefined;
+  const { protocol } = new URL(url);
+  return protocol === 'http:' || protocol === 'https:' ? url : undefined;
 }
+
+/**
+ * The pictures of a post: its gallery in order, else its preview, else the
+ * linked picture itself. Adult and spoiler posts get none, because Reddit hides
+ * those behind a click and an attachment is shown as is.
+ */
+function postImages(post: RedditPost): Array<Record<string, unknown>> {
+  if (post.over_18 || post.spoiler) return [];
+  const gallery = (post.gallery_data?.items ?? []).map(({ media_id }): RedditImageSource => {
+    const full = post.media_metadata?.[media_id]?.s;
+    return { url: full?.u ?? full?.gif, width: full?.x, height: full?.y };
+  });
+  const single =
+    post.preview?.images?.[0]?.source ??
+    (post.domain === 'i.redd.it' ? { url: post.url } : undefined);
+  const sources = gallery.length > 0 ? gallery : single ? [single] : [];
+  return sources.flatMap(({ url: rawUrl, width, height }) => {
+    const url = httpUrl(rawUrl);
+    return url ? [{ kind: 'image', url, ...(width && { width }), ...(height && { height }) }] : [];
+  });
+}
+
+/** Declared by every feed that stores posts, so overlapping feeds agree. */
+const SUBREDDIT_ICON_SCHEMA = {
+  type: 'string',
+  format: 'uri',
+  description: "The community's icon. Reddit listings do not carry the author's photo.",
+} as const;
 
 const REDDIT_POST_READ_COLUMNS = [
   { name: 'id', type: 'string' },
@@ -175,9 +234,23 @@ export default class RedditConnector extends ConnectorRuntime {
     key: 'reddit',
     name: 'Reddit',
     description:
-      "Fetches posts and comments from Reddit subreddits or search queries, the connected user's home feed, and inbox notification references.",
-    version: '1.6.0',
+      "Fetches posts and comments from Reddit subreddits or search queries, the connected user's home feed, and inbox notification references. Prepares comments in the paired Lobu Chrome extension for the user to submit.",
+    version: '1.8.0',
     faviconDomain: 'reddit.com',
+    browser: {
+      authMethods: ['browser'],
+      origins: [REDDIT_ORIGIN],
+      accountProbe: {
+        url: `${REDDIT_ORIGIN}/`,
+        // The account id is permanent. Signed out, Reddit answers 200 without one.
+        expression: `(async () => {
+          const response = await fetch('/api/me.json', { credentials: 'include' });
+          if (!response.ok) throw new Error('Reddit account check failed (HTTP ' + response.status + ')');
+          const { data } = await response.json();
+          return data?.id ? { accountId: 't2_' + data.id, displayName: data.name } : null;
+        })()`,
+      },
+    },
     authSchema: {
       methods: [
         {
@@ -189,6 +262,10 @@ export default class RedditConnector extends ConnectorRuntime {
           loginScopes: ['identity'],
           setupInstructions:
             'Create a Reddit app at https://www.reddit.com/prefs/apps — choose "web app" as the type. Set the redirect URI to {{redirect_uri}}, then copy the client ID and secret below.',
+        },
+        {
+          type: 'browser',
+          mode: 'live',
         },
         {
           type: 'none',
@@ -255,6 +332,7 @@ export default class RedditConnector extends ConnectorRuntime {
               type: 'object',
               properties: {
                 subreddit: { type: 'string' },
+                subreddit_icon_url: SUBREDDIT_ICON_SCHEMA,
                 score: { type: 'number', description: 'Reddit score (upvotes - downvotes)' },
                 num_comments: { type: 'number' },
                 upvote_ratio: { type: 'number' },
@@ -346,6 +424,7 @@ export default class RedditConnector extends ConnectorRuntime {
               type: 'object',
               properties: {
                 subreddit: { type: 'string' },
+                subreddit_icon_url: SUBREDDIT_ICON_SCHEMA,
                 score: { type: 'number', description: 'Reddit score (upvotes - downvotes)' },
                 num_comments: { type: 'number' },
                 upvote_ratio: { type: 'number' },
@@ -398,6 +477,7 @@ export default class RedditConnector extends ConnectorRuntime {
               type: 'object',
               properties: {
                 subreddit: { type: 'string' },
+                subreddit_icon_url: SUBREDDIT_ICON_SCHEMA,
                 score: { type: 'number', description: 'Reddit score (upvotes - downvotes)' },
                 num_comments: { type: 'number' },
                 upvote_ratio: { type: 'number' },
@@ -420,6 +500,49 @@ export default class RedditConnector extends ConnectorRuntime {
                 subreddit: { type: 'string' },
                 score: { type: 'number', description: 'Reddit score (upvotes - downvotes)' },
               },
+            },
+          },
+        },
+      },
+    },
+    actions: {
+      prepare_comment: {
+        key: 'prepare_comment',
+        name: 'Prepare comment',
+        kind: 'write',
+        description:
+          "Prepare a comment on a Reddit thread, or a reply to one comment, for the user to submit. Execute with activation: { kind: 'page_visit', urls: [url] }. When the user opens that exact link, fill its empty comment box. The user clicks Comment. Never submits or overwrites text already in the box.",
+        annotations: {
+          openWorldHint: true,
+          destructiveHint: false,
+          idempotentHint: false,
+        },
+        inputSchema: {
+          type: 'object',
+          required: ['url', 'body'],
+          additionalProperties: false,
+          properties: {
+            url: {
+              type: 'string',
+              format: 'uri',
+              description:
+                'The link Reddit shows for the thread (https://www.reddit.com/r/<subreddit>/comments/<post>/<title>/) or for the comment to reply to (https://www.reddit.com/r/<subreddit>/comments/<post>/comment/<comment>/). Use the www host, the trailing slash and no query string, or the opened page will not match.',
+            },
+            body: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 10000,
+              'x-multiline': true,
+              description: 'Plain text. Line breaks are kept; Markdown is not formatted.',
+            },
+            reason: {
+              type: 'string',
+              description: 'Why this is worth answering, shown above the draft.',
+            },
+            banner: {
+              type: 'boolean',
+              default: true,
+              description: 'Show the note above the draft.',
             },
           },
         },
@@ -1096,6 +1219,11 @@ export default class RedditConnector extends ConnectorRuntime {
   // -------------------------------------------------------------------------
   // execute
   // -------------------------------------------------------------------------
+  async execute(ctx: ActionContext): Promise<ActionResult> {
+    if (ctx.actionKey === 'prepare_comment') return prepareRedditComment(ctx).catch(refusalResult);
+    return { success: false, error: `Unknown action: ${ctx.actionKey}` };
+  }
+
   // -------------------------------------------------------------------------
   // App-only OAuth
   // -------------------------------------------------------------------------
@@ -1184,17 +1312,19 @@ export default class RedditConnector extends ConnectorRuntime {
     const jsonSuffix = isOAuth ? '' : '.json';
     const afterParam = after ? `&after=${encodeURIComponent(after)}` : '';
     const limit = Math.min(Math.max(Math.trunc(params.pageSize ?? 100), 1), 100);
+    // Post listings embed each post's community, which carries its icon.
+    const postParams = `limit=${limit}&sr_detail=1${afterParam}`;
     const subredditPath = subreddit ? encodeURIComponent(subreddit) : undefined;
 
     if (contentType === 'overview') {
       if (!username) {
         throw new Error('user_activity feed requires a resolved username.');
       }
-      return `${baseUrl}/user/${encodeURIComponent(username)}/overview${jsonSuffix}?limit=${limit}&sort=new${afterParam}`;
+      return `${baseUrl}/user/${encodeURIComponent(username)}/overview${jsonSuffix}?sort=new&${postParams}`;
     }
 
     if (contentType === 'home') {
-      return `${baseUrl}/best${jsonSuffix}?limit=${limit}${afterParam}`;
+      return `${baseUrl}/best${jsonSuffix}?${postParams}`;
     }
 
     if (contentType === 'comment') {
@@ -1213,19 +1343,19 @@ export default class RedditConnector extends ConnectorRuntime {
     if (searchTerms) {
       const query = encodeURIComponent(searchTerms);
       if (subredditPath) {
-        return `${baseUrl}/r/${subredditPath}/search${jsonSuffix}?q=${query}&restrict_sr=on&sort=new&t=all&limit=${limit}${afterParam}`;
+        return `${baseUrl}/r/${subredditPath}/search${jsonSuffix}?q=${query}&restrict_sr=on&sort=new&t=all&${postParams}`;
       }
-      return `${baseUrl}/search${jsonSuffix}?q=${query}&sort=new&t=all&limit=${limit}${afterParam}`;
+      return `${baseUrl}/search${jsonSuffix}?q=${query}&sort=new&t=all&${postParams}`;
     }
 
     // Subreddit listing. `/new` is already chronological and takes no time
     // window, so a `t=` here would either be ignored or cap the lookback.
     if (subredditPath) {
-      return `${baseUrl}/r/${subredditPath}/new${jsonSuffix}?limit=${limit}${afterParam}`;
+      return `${baseUrl}/r/${subredditPath}/new${jsonSuffix}?${postParams}`;
     }
 
     // Fallback to r/all
-    return `${baseUrl}/r/all/new${jsonSuffix}?limit=${limit}${afterParam}`;
+    return `${baseUrl}/r/all/new${jsonSuffix}?${postParams}`;
   }
 
   // -------------------------------------------------------------------------
@@ -1243,6 +1373,9 @@ export default class RedditConnector extends ConnectorRuntime {
     const mediaUrl = !post.is_self ? httpUrl(post.url) : undefined;
     // `thumbnail` also carries placeholder words ("self", "image", "nsfw", ...).
     const thumbnail = httpUrl(post.thumbnail);
+    const subredditIcon =
+      httpUrl(post.sr_detail?.community_icon) ?? httpUrl(post.sr_detail?.icon_img);
+    const attachments = postImages(post);
 
     return {
       origin_id: `reddit_post_${post.name}`,
@@ -1253,8 +1386,10 @@ export default class RedditConnector extends ConnectorRuntime {
       occurred_at: new Date(post.created_utc * 1000),
       origin_type: 'post',
       score: engagementScore,
+      ...(attachments.length > 0 && { attachments }),
       metadata: {
         subreddit: post.subreddit,
+        ...(subredditIcon && { subreddit_icon_url: subredditIcon }),
         score: post.score,
         num_comments: post.num_comments,
         upvote_ratio: post.upvote_ratio,

@@ -16,7 +16,6 @@ import {
   type RuntimeConnectorDefinition,
   ConnectorRuntime,
   createHttpClient,
-  HttpStatusError,
   type EventAttributionRule,
   type EventEnvelope,
   type FeedWebhookDeclaration,
@@ -27,6 +26,7 @@ import {
   type WebhookRegistration,
   type WebhookRegistrationContext,
 } from '@lobu/connector-sdk';
+import { InputError, refusalResult } from './action-refusal.js';
 import {
   GITHUB_AUTOMATION_EVENTS,
   githubAutomationSignalDrafts,
@@ -148,7 +148,7 @@ interface RepoRef {
  */
 function encodeGitHubPathSegment(value: string, label: string): string {
   if (value === '.' || value === '..') {
-    throw new Error(`GitHub ${label} is not a valid path segment: "${value}"`);
+    throw new InputError(`GitHub ${label} is not a valid path segment: "${value}"`);
   }
   return encodeURIComponent(value);
 }
@@ -997,7 +997,7 @@ export default class GitHubConnector extends ConnectorRuntime {
       const token = resolveGithubToken(ctx.credentials?.accessToken, config);
 
       if (!token) {
-        return { success: false, error: 'GitHub action requires OAuth or GITHUB_TOKEN.' };
+        return { success: false, error: 'GitHub action requires OAuth or GITHUB_TOKEN.', error_code: 'AUTH_MISSING' };
       }
 
       switch (ctx.actionKey) {
@@ -1017,13 +1017,7 @@ export default class GitHubConnector extends ConnectorRuntime {
           return { success: false, error: `Unknown action: ${ctx.actionKey}` };
       }
     } catch (error) {
-      // An upstream HTTP failure reaches the runtime with its status, which
-      // classifies it; only this connector's own refusals become a result.
-      if (error instanceof HttpStatusError) throw error;
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return refusalResult(error);
     }
   }
 
@@ -1150,7 +1144,7 @@ export default class GitHubConnector extends ConnectorRuntime {
     const repo = asString(input.repo_name) ?? config.repo_name;
 
     if (!owner || !repo) {
-      throw new Error(
+      throw new InputError(
         'Repository is not configured. Provide repo_owner/repo_name in connection config or action input.'
       );
     }
@@ -2027,7 +2021,7 @@ export default class GitHubConnector extends ConnectorRuntime {
     input: Record<string, unknown>
   ): Promise<ActionResult> {
     const title = asString(input.title);
-    if (!title) return { success: false, error: 'title is required' };
+    if (!title) return { success: false, error: 'title is required', error_code: 'VALIDATION' };
 
     const body = asString(input.body);
     const labels = Array.isArray(input.labels)
@@ -2067,8 +2061,8 @@ export default class GitHubConnector extends ConnectorRuntime {
   ): Promise<ActionResult> {
     const issueNumber = toInt(input.issue_number, 0);
     const body = asString(input.body);
-    if (!issueNumber) return { success: false, error: 'issue_number is required' };
-    if (!body) return { success: false, error: 'body is required' };
+    if (!issueNumber) return { success: false, error: 'issue_number is required', error_code: 'VALIDATION' };
+    if (!body) return { success: false, error: 'body is required', error_code: 'VALIDATION' };
 
     const comment = await this.requestJson<{
       id: number;
@@ -2097,7 +2091,7 @@ export default class GitHubConnector extends ConnectorRuntime {
     state: 'open' | 'closed'
   ): Promise<ActionResult> {
     const issueNumber = toInt(input.issue_number, 0);
-    if (!issueNumber) return { success: false, error: 'issue_number is required' };
+    if (!issueNumber) return { success: false, error: 'issue_number is required', error_code: 'VALIDATION' };
 
     const issue = await this.requestJson<GitHubMutationResponse>({
       method: 'PATCH',
@@ -2125,9 +2119,9 @@ export default class GitHubConnector extends ConnectorRuntime {
     const title = asString(input.title);
     const head = asString(input.head);
     const base = asString(input.base);
-    if (!title) return { success: false, error: 'title is required' };
-    if (!head) return { success: false, error: 'head is required' };
-    if (!base) return { success: false, error: 'base is required' };
+    if (!title) return { success: false, error: 'title is required', error_code: 'VALIDATION' };
+    if (!head) return { success: false, error: 'head is required', error_code: 'VALIDATION' };
+    if (!base) return { success: false, error: 'base is required', error_code: 'VALIDATION' };
 
     const body = asString(input.body);
     const draft = typeof input.draft === 'boolean' ? input.draft : undefined;
@@ -2167,7 +2161,7 @@ export default class GitHubConnector extends ConnectorRuntime {
     input: Record<string, unknown>
   ): Promise<ActionResult> {
     const pullNumber = toInt(input.pull_number, 0);
-    if (!pullNumber) return { success: false, error: 'pull_number is required' };
+    if (!pullNumber) return { success: false, error: 'pull_number is required', error_code: 'VALIDATION' };
 
     const mergeMethod = asString(input.merge_method);
     const commitTitle = asString(input.commit_title);

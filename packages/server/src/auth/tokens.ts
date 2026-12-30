@@ -12,6 +12,8 @@ import type { AuthInfo, PATCreateResponse, PATListItem, StoredPAT } from './oaut
 import { AVAILABLE_SCOPES, HUMAN_MINTED_PAT_SCOPES } from './oauth/scopes';
 import { calculateExpiry, generatePAT, getPATPrefix, hashToken, parseScopes } from './oauth/utils';
 import { recordLifecycleEvent } from '../utils/insert-event';
+import { assertMayGrantWorkspaces } from './sso/access';
+import { userLiveSql } from '../workspace/deletion-state';
 
 /** The PAT columns the audit trail records. Never the token or its hash. */
 export interface AuditedAccessToken {
@@ -44,6 +46,24 @@ export function recordAccessTokenEvent(
   });
 }
 
+type CreatePatInput = [
+  userId: string,
+  organizationId: string | null,
+  name: string,
+  options?: {
+    description?: string;
+    scope?: string;
+    expiresInDays?: number;
+    /**
+     * Bind the PAT to a specific device_workers.worker_id. The
+     * worker-poll handler will reject requests whose body posts a
+     * different worker_id. Used by /api/me/devices/mint-child-token to
+     * pin sibling-device tokens to the worker_id minted for them.
+     */
+    workerId?: string;
+  },
+];
+
 /**
  * Personal Access Token Service
  */
@@ -59,23 +79,17 @@ export class PersonalAccessTokenService {
    * @param options - Optional settings
    * @returns PAT with plaintext token (shown only once)
    */
-  async create(
-    userId: string,
-    organizationId: string | null,
-    name: string,
-    options?: {
-      description?: string;
-      scope?: string;
-      expiresInDays?: number;
-      /**
-       * Bind the PAT to a specific device_workers.worker_id. The
-       * worker-poll handler will reject requests whose body posts a
-       * different worker_id. Used by /api/me/devices/mint-child-token to
-       * pin sibling-device tokens to the worker_id minted for them.
-       */
-      workerId?: string;
-    }
+  async create(...input: CreatePatInput): Promise<PATCreateResponse> {
+    return this.sql.begin((tx) =>
+      new PersonalAccessTokenService(tx).createInTransaction(...input)
+    );
+  }
+
+  /** {@link create}, for a service built on an open transaction. */
+  async createInTransaction(
+    ...[userId, organizationId, name, options]: CreatePatInput
   ): Promise<PATCreateResponse> {
+    await assertMayGrantWorkspaces(this.sql, userId, organizationId ? [organizationId] : []);
     const token = generatePAT();
     const tokenHash = hashToken(token);
     const tokenPrefix = getPATPrefix(token);
@@ -133,6 +147,7 @@ export class PersonalAccessTokenService {
       WHERE t.token_hash = ${tokenHash}
         AND t.revoked_at IS NULL
         AND (t.expires_at IS NULL OR t.expires_at > NOW())
+        AND ${this.sql.unsafe(userLiveSql('u'))}
     `;
 
     if (result.length === 0) return null;

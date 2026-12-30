@@ -17,6 +17,7 @@ import { writeEffectRank } from "../../../../authz/write-action-manifest";
 import { DEVICE_ACTION_QUEUE_BUDGET_MS, DEVICE_BACKGROUND_ACTION_QUEUE_BUDGET_MS } from "../../../../config/intervals";
 import { getDb } from "../../../../db/client";
 import { getOperationForConnection } from "../../../../operations/connector-operations";
+import { REQUEST_TITLE_METADATA_KEY } from "../../../../operations/operation-run-card";
 import { newGatewayInlineOwner } from "../../../../runs/run-lease";
 import { notifyWorkerWork } from "../../../../runs/worker-wakeup";
 import { isDelegatedBrowserAffinityConnector } from "../../../../utils/connector-execution-placement";
@@ -197,6 +198,7 @@ export async function handleConfirm(
 		`;
 		if (!released) throw new Error(`Locked check run ${run.id} could not be released.`);
 		const input = released.action_input ?? {};
+		const requestTitle = released.run_metadata?.[REQUEST_TITLE_METADATA_KEY];
 		await insertDispatchCard(tx, {
 			ctx,
 			connection: resolved.connection,
@@ -206,6 +208,8 @@ export async function handleConfirm(
 			runId: run.id,
 			policy: { ...policy, check },
 			principal,
+			// What the request was called when it was held, not this confirmation.
+			requestTitle: typeof requestTitle === "string" ? requestTitle : null,
 			failedMessage: null,
 			automationId: released.automation_id == null ? null : Number(released.automation_id),
 		});

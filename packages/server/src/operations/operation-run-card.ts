@@ -8,17 +8,29 @@ import { deepRedactSecrets, isSecretKey, REDACTED_SENTINEL, type ToolErrorCode }
 import type { ConnectorExecutionDiagnostics } from "@lobu/connector-worker/executor/interface";
 import { getDb } from "../db/client";
 import { ApprovalKind, approvalContext, highApprovalImpact, normalApprovalImpact } from "../utils/approval-context";
+import type { ReviewTarget } from "./review-target";
 import type { OperationDescriptor } from "./types";
 import { operationFailureRunMetadata, recordOperationFailure } from "../runs/operation-failure";
 import { runLeaseFence } from "../runs/run-lease";
 import { supersedeActionEvent } from "../tools/admin/approval-events";
 
+/**
+ * The heading the caller gave its own script call, on the run and on its card.
+ * It is the caller's claim about the request, never evidence of what it does.
+ */
+export const REQUEST_TITLE_METADATA_KEY = "request_title";
+
 /** The same review details apply whether Ask is decided at admission or dispatch. */
 export function connectorApprovalMetadata(
 	connectionName: string,
-	operation: Pick<OperationDescriptor, "name" | "annotations">,
+	operation: Pick<OperationDescriptor, "name" | "annotations" | "input_schema">,
 	input: Record<string, unknown>,
+	/** What the input's internal references point at; see `describeReviewTarget`. */
+	target: ReviewTarget | null,
 ) {
+	// `x-hidden` marks a field as the connector's own plumbing. It stays in the
+	// card's stored input, out of the fields a person is asked to review.
+	const properties = (operation.input_schema?.properties ?? {}) as Record<string, { "x-hidden"?: unknown } | undefined>;
 	return {
 		...approvalContext(
 			ApprovalKind.Connector,
@@ -29,11 +41,14 @@ export function connectorApprovalMetadata(
 				)
 				: normalApprovalImpact(),
 		),
+		// Reserved, so no caller can set it and no generic view lists the page's title.
+		...(target?.page ? { _lobu_review_page: target.page } : {}),
 		review_fields: [
 			{ key: "resource", value: "Connector operation" },
 			{ key: "connection", value: connectionName },
 			{ key: "operation", value: operation.name },
-			...Object.entries(input).map(([key, value]) => ({
+			...(target ? [{ key: "target", value: target.label }] : []),
+			...Object.entries(input).filter(([key]) => properties[key]?.["x-hidden"] !== true).map(([key, value]) => ({
 				key: `input_${key}`,
 				value: value != null && isSecretKey(key) ? REDACTED_SENTINEL : deepRedactSecrets(value),
 			})),

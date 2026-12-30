@@ -113,6 +113,7 @@ describe('automation CRUD', () => {
     };
     const listedAutomation = listed.automations?.find((automation) => automation.automation_id === automationId);
     expect(listedAutomation).not.toHaveProperty('schedule');
+    expect(listedAutomation?.next_run_at).toBeTruthy();
     expect(listedAutomation?.triggers).toEqual(after.automation?.triggers);
 
     await owner.automations.delete({ automation_ids: [automationId] });
@@ -120,6 +121,19 @@ describe('automation CRUD', () => {
       automations?: Array<{ automation_id: string }>;
     };
     expect(list.automations?.some((w) => w.automation_id === automationId)).toBe(false);
+
+    // An archived Automation never runs again, so no read may promise a next run.
+    const archived = (await owner.automations.get({ automation_id: automationId })) as {
+      automation?: { status: string; next_run_at: string | null };
+    };
+    expect(archived.automation).toMatchObject({ status: 'archived', next_run_at: null });
+    const archivedList = (await owner.automations.list({
+      entity_id: entityId,
+      status: 'archived',
+    })) as { automations?: Array<Record<string, unknown>> };
+    expect(
+      archivedList.automations?.find((w) => w.automation_id === automationId)
+    ).toMatchObject({ next_run_at: null });
 
     // Lifecycle rows are written after commit, fire-and-forget; each must name
     // the person who made the change, like its config row does.

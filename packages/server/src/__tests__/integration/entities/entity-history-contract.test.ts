@@ -219,7 +219,8 @@ describe('entity history contracts', () => {
     })) as { action: string; deleted_count: number; dry_run?: boolean; tree?: Record<string, number> };
     expect(preview.dry_run).toBe(true);
     expect(preview.deleted_count).toBe(0);
-    expect(preview.tree).toMatchObject({ entities: 3, events_detached: 1 });
+    // One entity.created event per record, plus the saved knowledge.
+    expect(preview.tree).toMatchObject({ entities: 3, events_detached: 4 });
 
     const afterPreview = await getTestDb()`
       SELECT COUNT(*)::int AS count
@@ -235,7 +236,7 @@ describe('entity history contracts', () => {
     })) as { action: string; deleted_count?: number; tree?: Record<string, number> };
     expect(result.action).toBe('delete');
     expect(result.deleted_count).toBe(3);
-    expect(result.tree).toMatchObject({ entities: 3, events_detached: 1 });
+    expect(result.tree).toMatchObject({ entities: 3, events_detached: 4 });
 
     const remaining = await getTestDb()`
       SELECT COUNT(*)::int AS count
@@ -355,7 +356,7 @@ describe('entity history contracts', () => {
    * any lock, so an edge audit can commit inside that window and be detached by
    * a sweep the preflight never counted — the `events_detached` undercount in
    * #2812. Freeze `events` against writes (EXCLUSIVE still permits the delete's
-   * own SELECTs, so its preflight really does read zero), park the audit on its
+   * own SELECTs, so its preflight really does read only the record's entity.created), park the audit on its
    * INSERT while it holds the org and entity locks, and let the delete queue
    * behind it.
    *
@@ -425,19 +426,19 @@ describe('entity history contracts', () => {
 
       // Both sides are now frozen, so this is exactly what the delete's
       // preflight counted. Asserting it pins the discriminator: the report
-      // below can only say 1 if it was recomputed from the sweep.
+      // below can only say 2 if it was recomputed from the sweep.
       const preflight = await sql<{ count: number }[]>`
         SELECT COUNT(*)::int AS count
         FROM events
         WHERE ${deleted.entity.id} = ANY(entity_ids)
       `;
-      expect(preflight[0].count).toBe(0);
+      expect(preflight[0].count).toBe(1);
 
       releaseEventsLock();
       await tableBlocker;
       await auditPromise;
       const result = (await deletePromise) as { tree?: Record<string, number> };
-      expect(result.tree?.events_detached).toBe(1);
+      expect(result.tree?.events_detached).toBe(2);
     } finally {
       releaseEventsLock();
       await tableBlocker.catch(() => undefined);

@@ -22,7 +22,9 @@ import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
 import type { Env } from "../../../index";
 import type { AuthContext } from "../../../tools/execute";
 import { executeTool } from "../../../tools/execute";
+import type { ToolUserError } from "../../../utils/errors";
 import { initWorkspaceProvider } from "../../../workspace";
+import { expectHeldWithItsNotification } from "../../setup/held-approval";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	createTestAgent,
@@ -515,6 +517,30 @@ describe("manage_automations — builder gate e2e", () => {
 		expect(eventRows[0]?.interaction_status).toBe("rejected");
 	});
 
+	it("the proposing agent, and no other agent, can withdraw its held change", async () => {
+		const pending = (await executeTool(
+			"manage_automations",
+			{ action: "create", slug: "withdrawn-automation", prompt: "Track.", managed_agent_id: agentId },
+			TEST_ENV,
+			agentCtx
+		)) as PendingApproval;
+		expect(pending.status).toBe("pending_approval");
+		const cancelAs = (ctx: AuthContext) =>
+			executeTool("manage_operations", { action: "cancel", run_id: pending.run_id }, TEST_ENV, ctx);
+		expect(await cancelAs({ ...agentCtx, agentId: otherAgentId })).toHaveProperty("error");
+		expect(await cancelAs(agentCtx)).toMatchObject({ action: "cancel", cancelled: true });
+		const [run] = await getTestDb()`
+			SELECT status, approval_status FROM runs WHERE id = ${pending.run_id} AND organization_id = ${orgId}
+		`;
+		expect(run).toEqual({ status: "cancelled", approval_status: "withdrawn" });
+	});
+
+	it("holds a change only together with its approval notification", async () => {
+		await expectHeldWithItsNotification(orgId, () =>
+			executeTool("manage_automations", { action: "create", slug: "noticed-automation", prompt: "Track.", managed_agent_id: agentId }, TEST_ENV, agentCtx),
+		);
+	});
+
 	it("foreign-owner create still 403s and does not queue a pending run", async () => {
 		await expect(
 			executeTool(
@@ -631,6 +657,112 @@ describe("manage_automations — builder gate e2e", () => {
 				agentCtx
 			)
 		).rejects.toThrow(/runtime config only|at least one such field/i);
+	});
+
+	it.each([
+		{ action: "update", applies: { tags: ["proposed"] }, ignored: { skills: ["approval-runbook"], outputs: { items: { event: "content" } }, reactions_guidance: "Act." }, use: "create_version" },
+		{ action: "update", applies: { tags: ["proposed"] }, ignored: { reaction_script: "export default async () => {};" }, use: "set_reaction_script" },
+		{ action: "update", applies: { tags: ["proposed"] }, ignored: { status: "archived" }, use: "delete" },
+		{ action: "create_version", applies: { prompt: "Proposed" }, ignored: { execution_config: { model: "openai/gpt-4.1" }, tags: ["proposed"], managed_agent_id: null }, use: "update" },
+		{ action: "create_version", applies: { prompt: "Proposed" }, ignored: { entity_id: 1 }, use: "create_from_version" },
+	])("refuses $action with fields it does not apply, naming $use, before anything is queued", async ({ action, applies, ignored, use }) => {
+		const slug = `ignored-${action}-${use}`.replaceAll("_", "-");
+		const created = (await executeTool("manage_automations", {
+			action: "create", slug, prompt: "Original", managed_agent_id: agentId, tags: ["original"],
+		}, TEST_ENV, ownerCtx)) as { automation_id: string };
+		const sql = getTestDb();
+		const readState = async () => {
+			const [row] = await sql`SELECT to_jsonb(tags) AS tags, version, status, reaction_script,
+				(SELECT count(*)::int FROM runs WHERE organization_id = ${orgId} AND action_key = 'manage_automations') AS queued
+				FROM automations WHERE id = ${created.automation_id}`;
+			return row;
+		};
+		const before = await readState();
+		for (const caller of [agentCtx, ownerCtx]) {
+			const error = await executeTool("manage_automations", {
+				action, automation_id: created.automation_id, ...applies, ...ignored,
+			}, TEST_ENV, caller).then(() => null, (caught: Error) => caught);
+			for (const field of [...Object.keys(ignored), use]) expect(error?.message).toContain(`'${field}'`);
+			for (const field of Object.keys(applies).filter((key) => !(key in ignored))) {
+				expect(error?.message).not.toContain(`'${field}'`);
+			}
+		}
+		expect(await readState()).toEqual(before);
+	});
+
+	it("still applies a proposal that was queued while ignored fields were accepted", async () => {
+		const created = (await executeTool("manage_automations", {
+			action: "create", slug: "queued-with-ignored-fields", prompt: "Original", managed_agent_id: agentId,
+		}, TEST_ENV, ownerCtx)) as { automation_id: string };
+		const pending = (await executeTool("manage_automations", {
+			action: "update", automation_id: created.automation_id, tags: ["proposed"],
+		}, TEST_ENV, agentCtx)) as PendingApproval;
+		const sql = getTestDb();
+		await sql`UPDATE runs SET action_input = jsonb_set(action_input, '{args,reactions_guidance}', '"Act."')
+			WHERE id = ${pending.run_id} AND organization_id = ${orgId}`;
+		await executeTool("manage_operations", { action: "approve", run_id: pending.run_id }, TEST_ENV, ownerCtx);
+		const [run] = await sql`SELECT status FROM runs WHERE id = ${pending.run_id}`;
+		expect(run.status).toBe("completed");
+		const [row] = await sql`SELECT to_jsonb(tags) AS tags FROM automations WHERE id = ${created.automation_id}`;
+		expect(row.tags).toEqual(["proposed"]);
+	});
+
+	it("refuses a draft version with fields that only a current version applies, before anything is written", async () => {
+		const created = (await executeTool("manage_automations", {
+			action: "create", slug: "draft-ignored-fields", prompt: "Original", managed_agent_id: agentId,
+		}, TEST_ENV, ownerCtx)) as { automation_id: string };
+		const sql = getTestDb();
+		const readState = async () => {
+			const [row] = await sql`SELECT
+				(SELECT count(*)::int FROM automation_versions WHERE automation_id = ${created.automation_id}) AS versions,
+				(SELECT count(*)::int FROM runs WHERE organization_id = ${orgId} AND action_key = 'manage_automations') AS queued`;
+			return row;
+		};
+		const before = await readState();
+		const triggers = [{ kind: "schedule", cron: "0 9 * * *" }];
+		for (const caller of [agentCtx, ownerCtx]) {
+			for (const ignored of [{ triggers }, { sources: [] }, { triggers, sources: [] }]) {
+				const error = await executeTool("manage_automations", {
+					action: "create_version", automation_id: created.automation_id,
+					prompt: "Draft", set_as_current: false, ...ignored,
+				}, TEST_ENV, caller).then(() => null, (caught: ToolUserError) => caught);
+				expect(error?.httpStatus).toBe(400);
+				for (const field of ["triggers", "sources"]) {
+					expect(error?.message.includes(`'${field}'`)).toBe(field in ignored);
+				}
+			}
+		}
+		expect(await readState()).toEqual(before);
+	});
+
+	it("approves a draft queued with ignored fields and audits only what it wrote", async () => {
+		const source = { name: "items", query: "SELECT id, payload_text FROM events" };
+		const created = (await executeTool("manage_automations", {
+			action: "create", slug: "queued-draft-ignored-fields", prompt: "Original", managed_agent_id: agentId,
+			sources: [source],
+		}, TEST_ENV, ownerCtx)) as { automation_id: string };
+		const pending = (await executeTool("manage_automations", {
+			action: "create_version", automation_id: created.automation_id, prompt: "Draft", set_as_current: false,
+		}, TEST_ENV, agentCtx)) as PendingApproval;
+		const sql = getTestDb();
+		// The request now refuses these fields; a proposal queued before that can still hold them.
+		await sql`UPDATE runs SET action_input = jsonb_set(action_input, '{args}', (action_input->'args') || ${sql.json({
+			sources: [], triggers: [{ kind: "schedule", cron: "0 9 * * *" }],
+		})}) WHERE id = ${pending.run_id} AND organization_id = ${orgId}`;
+		await executeTool("manage_operations", { action: "approve", run_id: pending.run_id }, TEST_ENV, ownerCtx);
+		const [run] = await sql`SELECT status FROM runs WHERE id = ${pending.run_id}`;
+		expect(run.status).toBe("completed");
+		const [row] = await sql`SELECT a.version, a.sources, a.triggers,
+			(SELECT prompt FROM automation_versions WHERE automation_id = a.id ORDER BY version DESC LIMIT 1) AS draft_prompt
+			FROM automations a WHERE id = ${created.automation_id}`;
+		expect(row).toMatchObject({ version: 1, sources: [source], triggers: [], draft_prompt: "Draft" });
+		const [change] = await sql`SELECT metadata, payload_data FROM events
+			WHERE organization_id = ${orgId} AND semantic_type = 'change'
+				AND metadata->>'resource_kind' = 'automation' AND metadata->>'resource_id' = ${created.automation_id}
+			ORDER BY id DESC LIMIT 1`;
+		expect(change.metadata.action).toBe("create_version");
+		expect(change.metadata.changed_fields).toEqual(["version", "prompt"]);
+		expect(change.payload_data.state.sources).toEqual([source]);
 	});
 
 	it("rejects set_reaction_script with no reaction_script (would silently clear)", async () => {
@@ -791,11 +923,15 @@ describe("manage_automations — builder gate e2e", () => {
 			const pending = await executeTool("manage_automations", {
 				action: scenario === "non-current version" ? "create_version" : "update",
 				automation_id: created.automation_id,
-				...(scenario === "unrelated target IDs" ? { automation_ids: [other.automation_id] } : {}),
 				...(scenario === "non-current version" ? { name: "Proposed" } : { tags: ["proposed"] }),
 			}, TEST_ENV, agentCtx) as PendingApproval;
 			expect(pending.status).toBe("pending_approval");
 			const sql = getTestDb();
+			if (scenario === "unrelated target IDs") {
+				// The request now refuses this field; a proposal queued before that can still hold it.
+				await sql`UPDATE runs SET action_input = jsonb_set(action_input, '{args,automation_ids}', ${sql.json([other.automation_id])})
+					WHERE id = ${pending.run_id}`;
+			}
 			if (scenario === "legacy proposal") {
 				await sql`UPDATE runs SET action_input = action_input - 'base' WHERE id = ${pending.run_id}`;
 			} else if (scenario === "non-current version") {

@@ -4,11 +4,13 @@ CLI for running Lobu locally and managing Lobu agents through the same REST API 
 
 ## Quick Start
 
+Lobu needs [Node.js 26](https://nodejs.org/). Check yours with `node --version`.
+
 ```bash
 npx @lobu/cli@latest init my-bot
 cd my-bot
 # edit .env to set the provider keys your agent uses
-lobu run
+npx @lobu/cli@latest run
 ```
 
 The CLI installs cloud commands and the connector compiler. On the first

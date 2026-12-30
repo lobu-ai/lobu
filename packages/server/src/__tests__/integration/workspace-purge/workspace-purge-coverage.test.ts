@@ -61,6 +61,28 @@ describe("workspace purge coverage", () => {
 		expect([...listed].filter((table) => !unreached.has(table))).toEqual([]);
 	});
 
+	// Deleting a referenced row runs one lookup on `events` per foreign key. With
+	// no index leading on that column, each lookup reads the whole table, so
+	// deleting an organization with Automations outlives the statement timeout.
+	it("indexes every foreign key on events", async () => {
+		const unindexed = await getTestDb()<{ column_name: string }[]>`
+			SELECT a.attname AS column_name
+			FROM pg_constraint c
+			JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+			WHERE c.contype = 'f' AND c.conrelid = 'public.events'::regclass
+			  AND NOT EXISTS (
+			    SELECT 1 FROM pg_index i
+			    WHERE i.indrelid = c.conrelid AND i.indisvalid AND i.indkey[0] = c.conkey[1]
+			      -- A foreign-key lookup is an equality, so it can use a partial
+			      -- index only when that index excludes nothing but nulls.
+			      AND (i.indpred IS NULL
+			           OR pg_get_expr(i.indpred, i.indrelid) = format('(%I IS NOT NULL)', a.attname))
+			  )
+			ORDER BY 1
+		`;
+		expect(unindexed.map((row) => row.column_name)).toEqual([]);
+	});
+
 	it("purge removes the organization's namespace entry", async () => {
 		// `namespace` carries no `organization_id` (it keys on `ref_id`), so
 		// the schema guard above cannot see it. The purge deletes it

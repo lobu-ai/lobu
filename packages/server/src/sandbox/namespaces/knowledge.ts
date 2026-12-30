@@ -14,7 +14,8 @@ import { getContent, type PublicGetContentArgs } from "../../tools/get_content";
 import type { ToolContext } from "../../tools/registry";
 import { saveContent } from "../../tools/save_content";
 import { type PublicSearchArgs, search } from "../../tools/search";
-import { createValidatedSdkMethod } from "../sdk-preflight";
+import { getInputFields } from "../../tools/validate-args";
+import { createValidatedSdkMethod, withSdkInput } from "../sdk-preflight";
 import type {} from "./knowledge.typecheck";
 
 /**
@@ -62,25 +63,31 @@ export function buildKnowledgeNamespace(
 	const prepareDelete = (input: KnowledgeDeleteInput) =>
 		typeof input === "number" ? { content_id: input } : (input ?? {});
 	return {
-		search(input) {
-			return search(input as never, env, ctx) as Promise<unknown>;
-		},
+		search: withSdkInput(
+			"knowledge.search",
+			() => getInputFields(search),
+			(input) => search(input as never, env, ctx) as Promise<unknown>,
+		),
 		save: createValidatedSdkMethod(
 			saveContent,
 			[env, ctx],
 			{
 				path: "knowledge.save",
+				inputFields: () => getInputFields(saveContent),
 				prepareArgs: (input) => input,
 			},
 		),
-		read(input) {
-			return getContent(input as never, env, ctx) as Promise<unknown>;
-		},
+		read: withSdkInput(
+			"knowledge.read",
+			() => getInputFields(getContent),
+			(input) => getContent(input as never, env, ctx) as Promise<unknown>,
+		),
 		delete: createValidatedSdkMethod(
 			deleteContent,
 			[env, ctx],
 			{
 				path: "knowledge.delete",
+				inputFields: () => getInputFields(deleteContent),
 				prepareArgs: prepareDelete,
 			},
 		),

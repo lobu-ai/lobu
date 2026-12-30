@@ -43,6 +43,7 @@ import {
 import type { ConnectorAuthAppInstallation } from "@lobu/connector-sdk";
 import { getDb } from "../../../db/client.js";
 import { getConfiguredPublicOrigin } from "../../../utils/public-origin.js";
+import { lockLiveOrganization, WorkspaceDeletedError } from "../../../workspace/deletion-state.js";
 import {
 	ConnectionSlugConflictError,
 	insertConnectionWithSlug,
@@ -489,6 +490,9 @@ export async function linkGithubAppInstallation(params: {
 	//    has its own lock in the store, so it stays outside this transaction.
 	const connectionLockTag = `github_app_install_connection:${params.organizationId}:${install.id}`;
 	return sql.begin(async (tx) => {
+		if (!(await lockLiveOrganization(tx, params.organizationId))) {
+			throw new WorkspaceDeletedError();
+		}
 		await tx.unsafe("SELECT pg_advisory_xact_lock(hashtext($1))", [
 			connectionLockTag,
 		]);
@@ -1899,6 +1903,15 @@ export function createAppInstallRoutes(deps: AppInstallRouterDeps): Hono {
 							: "This GitHub App installation is active in another Lobu workspace. Nothing was changed. Return to the connector setup result and choose the explicit admin-confirmed transfer action if you intend to move it here.",
 					),
 					409,
+				);
+			}
+			if (error instanceof WorkspaceDeletedError) {
+				return c.html(
+					renderOAuthErrorPage(
+						"workspace_deleted",
+						"The Lobu workspace this installation was started from has been deleted, so nothing was connected. Start again from another workspace.",
+					),
+					410,
 				);
 			}
 			throw routeFailure(c, c.html(

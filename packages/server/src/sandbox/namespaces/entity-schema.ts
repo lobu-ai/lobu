@@ -7,57 +7,82 @@
  * `source_entity_type_slug` / `target_entity_type_slug` for add_rule.
  */
 
-import type { FlatActionInput } from "@lobu/core/contracts/tools/action-input";
 import type { ManageEntitySchemaArgs } from "@lobu/core/contracts/tools/manage-entity-schema";
 import type { Env } from "../../index";
 import { manageEntitySchema } from "../../tools/admin/manage_entity_schema";
 import type { ToolContext } from "../../tools/registry";
-import { createActionCaller, idArg } from "./action-call";
+import type { ActionFields } from "../../tools/validate-args";
+import { createActionCaller, idArg, type InputOfFields } from "./action-call";
+
+const ENTITY_TYPE_FIELDS = [
+	"description",
+	"metadata_schema",
+	"icon",
+	"color",
+	"event_kinds",
+	"backing",
+	"metrics_config",
+	"rules_source",
+] as const;
+const RELATIONSHIP_TYPE_FIELDS = [
+	"description",
+	"metadata_schema",
+	"inverse_type_slug",
+	"status",
+	"purpose",
+] as const;
 
 /**
- * The contract's fields one action reads; `R` names the ones it requires.
- * `schema_type` and `action` are not inputs — each method fills them in.
+ * The fields each method reads. The contract is one flat object covering every
+ * action, so this is what types a method's input and prints its `search_sdk`
+ * signature. `schema_type` and `action` are not inputs: each method fills them in.
  */
-type Input<
-	K extends keyof ManageEntitySchemaArgs,
-	R extends K = never,
-> = FlatActionInput<ManageEntitySchemaArgs, K, R>;
-type TypeFields = "slug" | "name" | "description" | "metadata_schema";
-type EntityTypeFields =
-	| TypeFields
-	| "icon"
-	| "color"
-	| "event_kinds"
-	| "backing"
-	| "metrics_config"
-	| "rules_source";
-type RelationshipTypeFields = TypeFields | "inverse_type_slug" | "status" | "purpose";
+const FIELDS = {
+	listTypes: { required: [], optional: ["list_scope"] },
+	createType: { required: ["slug", "name"], optional: ENTITY_TYPE_FIELDS },
+	updateType: { required: ["slug"], optional: ["name", ...ENTITY_TYPE_FIELDS] },
+	deleteType: { required: ["slug"], optional: [] },
+	listRelTypes: { required: [], optional: ["list_scope", "include_deleted"] },
+	createRelType: {
+		required: ["slug", "name"],
+		optional: [...RELATIONSHIP_TYPE_FIELDS, "is_symmetric"],
+	},
+	updateRelType: {
+		required: ["slug"],
+		optional: ["name", ...RELATIONSHIP_TYPE_FIELDS],
+	},
+	deleteRelType: { required: ["slug"], optional: [] },
+	addRule: {
+		required: ["slug", "source_entity_type_slug", "target_entity_type_slug"],
+		optional: [],
+	},
+	removeRule: { required: ["rule_id"], optional: ["slug"] },
+	listRules: { required: ["slug"], optional: [] },
+} as const satisfies Record<string, ActionFields<keyof ManageEntitySchemaArgs>>;
+
+type Input<Method extends keyof typeof FIELDS> = InputOfFields<
+	ManageEntitySchemaArgs,
+	(typeof FIELDS)[Method]
+>;
 
 export interface EntitySchemaNamespace {
 	manage(input: ManageEntitySchemaArgs): Promise<unknown>;
-	listTypes(input?: Input<"list_scope">): Promise<unknown>;
+	listTypes(input?: Input<"listTypes">): Promise<unknown>;
 	getType(slug: string): Promise<unknown>;
-	createType(input: Input<EntityTypeFields, "slug" | "name">): Promise<unknown>;
-	updateType(input: Input<EntityTypeFields, "slug">): Promise<unknown>;
-	deleteType(input: Input<"slug", "slug">): Promise<unknown>;
+	createType(input: Input<"createType">): Promise<unknown>;
+	updateType(input: Input<"updateType">): Promise<unknown>;
+	deleteType(input: Input<"deleteType">): Promise<unknown>;
 	auditType(slug: string): Promise<unknown>;
 
-	listRelTypes(input?: Input<"list_scope" | "include_deleted">): Promise<unknown>;
+	listRelTypes(input?: Input<"listRelTypes">): Promise<unknown>;
 	getRelType(slug: string): Promise<unknown>;
-	createRelType(
-		input: Input<RelationshipTypeFields | "is_symmetric", "slug" | "name">,
-	): Promise<unknown>;
-	updateRelType(input: Input<RelationshipTypeFields, "slug">): Promise<unknown>;
-	deleteRelType(input: Input<"slug", "slug">): Promise<unknown>;
+	createRelType(input: Input<"createRelType">): Promise<unknown>;
+	updateRelType(input: Input<"updateRelType">): Promise<unknown>;
+	deleteRelType(input: Input<"deleteRelType">): Promise<unknown>;
 
-	addRule(
-		input: Input<
-			"slug" | "source_entity_type_slug" | "target_entity_type_slug",
-			"slug" | "source_entity_type_slug" | "target_entity_type_slug"
-		>,
-	): Promise<unknown>;
-	removeRule(input: Input<"slug" | "rule_id", "rule_id">): Promise<unknown>;
-	listRules(input: Input<"slug", "slug">): Promise<unknown>;
+	addRule(input: Input<"addRule">): Promise<unknown>;
+	removeRule(input: Input<"removeRule">): Promise<unknown>;
+	listRules(input: Input<"listRules">): Promise<unknown>;
 }
 
 export function buildEntitySchemaNamespace(
@@ -77,6 +102,7 @@ export function buildEntitySchemaNamespace(
 	) =>
 		method(actionName, {
 			publicMethod,
+			fields: (FIELDS as Record<string, ActionFields>)[publicMethod],
 			mapArgs: (...args) => ({
 				...mapArgs(...args),
 				schema_type: "entity_type",
@@ -89,6 +115,7 @@ export function buildEntitySchemaNamespace(
 	) =>
 		method(actionName, {
 			publicMethod,
+			fields: (FIELDS as Record<string, ActionFields>)[publicMethod],
 			mapArgs: (...args) => ({
 				...mapArgs(...args),
 				schema_type: "relationship_type",

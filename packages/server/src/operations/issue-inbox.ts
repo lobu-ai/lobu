@@ -63,8 +63,18 @@ export interface OperationFailureOutcome {
 	pageUnrecognized?: boolean;
 }
 
+/** Run a refused operation again: what stopped it comes first, then a key that is not bound to the refusal. */
+function notStartedStep(outcome: OperationFailureOutcome): string {
+	const unblock = outcome.recoveryInstruction
+		?? (outcome.fix ? operationFixInstruction(outcome.fix)
+			: outcome.errorCode === "UPSTREAM_UNAVAILABLE" || outcome.errorCode === "PRECONDITION_FAILED"
+				? "Resolve what the error describes first."
+				: null);
+	return `This run did not start, so nothing changed. ${unblock ? `${unblock} Then run` : "Run"} it again with a new idempotency_key; the same key replays this failure.`;
+}
+
 function recoveryStep(outcome: OperationFailureOutcome): string {
-	if (outcome.notStarted) return "This run did not start, so nothing changed. Run it again with a new idempotency_key; the same key replays this failure.";
+	if (outcome.notStarted) return notStartedStep(outcome);
 	if (outcome.recoveryInstruction) return outcome.recoveryInstruction;
 	if (outcome.fix) return operationFixInstruction(outcome.fix);
 	if (outcome.dependencyReason === "browser_offline") {

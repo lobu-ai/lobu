@@ -62,14 +62,18 @@ import {
   type LinkedInInboxCheckpoint,
 } from "./linkedin-inbox.js";
 import {
+  LINKEDIN_CONNECTION_ATTRIBUTIONS,
+  syncLinkedInConnections,
+} from "./linkedin-connections.js";
+import {
   prepareActivatedDraft,
   runDraftPageProgram,
 } from "./page-activated-draft.js";
+import { InputError, refusalResult } from "./action-refusal.js";
 import { fillLinkedInComment } from "./linkedin-draft-page.js";
 import { prepareLinkedInDraft } from "./linkedin-drafts.js";
 import {
   decodeLinkedInRedirect,
-  LinkedInInputError,
   readLinkedInCompany,
   readLinkedInProfile,
   readSearchPage,
@@ -85,7 +89,9 @@ import {
   LINKEDIN_HOME_URL,
   LINKEDIN_LOGGED_OUT_WHEN,
   linkedInLoggedOutResult,
+  linkedInScratchTab,
 } from "./linkedin-browser-script.js";
+import { inScratchTab } from "./scratch-tab.js";
 
 // ── Types ──────────────────────────────────────────────────────
 
@@ -180,11 +186,8 @@ const CREATE_ENGAGER_PEOPLE_GATE = {
 } as const;
 
 /**
- * Link a live `post` to its author. The Voyager feed (company_updates) exposes
- * the actor's immutable `urn:li:fsd_profile:<id>` as `author_member_id` plus the
- * `/in/<slug>`. Both are identities; NEITHER is `primary` — they match
- * EQUAL-WEIGHT so a slug-only person and a later member-id sighting union onto
- * one entity instead of forking. Real authors, so mint on no match.
+ * Link Voyager posts to the author's immutable member ID when present.
+ * Posts without a member ID can still resolve via the profile slug.
  */
 const LINKEDIN_POST_AUTHOR_ATTRIBUTIONS: EventAttributionRule[] = [
   {
@@ -197,6 +200,7 @@ const LINKEDIN_POST_AUTHOR_ATTRIBUTIONS: EventAttributionRule[] = [
         {
           namespace: LINKEDIN_IDENTITY.MEMBER_ID,
           eventPath: "metadata.author_member_id",
+          primary: true,
         },
         {
           namespace: LINKEDIN_IDENTITY.SLUG,
@@ -220,10 +224,8 @@ const LINKEDIN_POST_AUTHOR_ATTRIBUTIONS: EventAttributionRule[] = [
 
 /**
  * Link every stored 1:1 message to the member on the other side, whoever sent
- * it, so that person's page holds both sides of the conversation. The member
- * id and slug match equal-weight, like a post author's, so a person known by
- * either one is found and a sighting with both unions them. A real contact, so
- * mint on no match.
+ * it, so that person's page holds both sides of the conversation. Key the
+ * counterparty by member ID to keep reused profile slugs from routing messages.
  */
 const LINKEDIN_DIRECT_MESSAGE_ATTRIBUTIONS: EventAttributionRule[] = [
   {
@@ -236,6 +238,7 @@ const LINKEDIN_DIRECT_MESSAGE_ATTRIBUTIONS: EventAttributionRule[] = [
         {
           namespace: LINKEDIN_IDENTITY.MEMBER_ID,
           eventPath: "metadata.counterpart_member_id",
+          primary: true,
         },
         {
           namespace: LINKEDIN_IDENTITY.SLUG,
@@ -448,9 +451,7 @@ interface HomeFeedRow {
   reaction_count_text?: string;
   reaction_count_label?: string;
   comment_count_text?: string;
-  comment_count_label?: string;
   repost_count_text?: string;
-  repost_count_label?: string;
   /** Explicit browser-runtime proof that the post's thread was fully expanded. */
   comment_coverage?: HomeFeedCommentCoverage;
   /** Durable identity of an enclosing comment when this row is a nested reply. */
@@ -464,10 +465,23 @@ interface HomeFeedCommentCoverage {
   timedOut?: boolean;
 }
 
-const HOME_FEED_COMMENT_COUNT_TEXT_SELECTOR =
-  ':scope:not([id^="replaceableComment_"]) div:has(+ hr + div button[aria-label="Open reactions menu"]):not([id^="replaceableComment_"] *) > div:last-child > div:first-child, .social-details-social-counts__comments, .social-details-social-counts__comments-count';
-const HOME_FEED_COMMENT_COUNT_LABEL_SELECTOR =
-  '.social-details-social-counts [aria-label*="comment" i], [aria-label$=" comment" i]:not([id^="replaceableComment_"] *), [aria-label$=" comments" i]:not([id^="replaceableComment_"] *)';
+/** One rendered comment or reply, on the feed, activity and post pages alike. */
+const COMMENT_ROW_SELECTOR = '[id^="replaceableComment_urn:li:comment:"]';
+
+/** An element of the post itself, never one inside a comment it contains. */
+const homeFeedPostOwn = (selector: string) =>
+  `:scope:not([id^="replaceableComment_"]) ${selector}:not([id^="replaceableComment_"] *)`;
+/** Profile photos and company logos of the row itself, not of nested comments. */
+const HOME_FEED_AVATAR_SELECTOR = [
+  "/profile-displayphoto",
+  "/profile-framedphoto",
+  "/company-logo",
+]
+  .flatMap((path) => [
+    homeFeedPostOwn(`img[src*="${path}"]`),
+    `:scope[id^="replaceableComment_"] img[src*="${path}"]:not(:scope [id^="replaceableComment_"] *)`,
+  ])
+  .join(", ");
 const HOME_FEED_POST_CONTROL_SELECTOR =
   '[role="button"]:not([id^="replaceableComment_"] *):not([componentkey^="commentsSectionContainer"] *), button:not([id^="replaceableComment_"] *):not([componentkey^="commentsSectionContainer"] *), a:not([id^="replaceableComment_"] *):not([componentkey^="commentsSectionContainer"] *)';
 const HOME_FEED_POST_IDENTITY_SELECTOR =
@@ -550,7 +564,7 @@ const HOME_FEED_SCRAPE_CONFIG = {
   scroll: { max: 8, stall: 3, waitMs: 1500, deep: true },
   loggedOutWhen: LINKEDIN_LOGGED_OUT_WHEN,
   rowSelector:
-    'div[componentkey^="expanded"][componentkey*="FeedType_MAIN_FEED_RELEVANCE"], [id^="replaceableComment_urn:li:comment:"]',
+    `div[componentkey^="expanded"][componentkey*="FeedType_MAIN_FEED_RELEVANCE"], ${COMMENT_ROW_SELECTOR}`,
   expandRows: {
     // Only actual post containers start with `expanded`; helper/component rows
     // share the FeedType suffix but must never drive another post's controls.
@@ -570,17 +584,16 @@ const HOME_FEED_SCRAPE_CONFIG = {
       group: 1,
     },
     expected: {
-      // Keep this aligned with the post-level comment count fields below. The
-      // count is not always interactive: LinkedIn also renders it as a plain
-      // counter wrapper or an aria-labelled span.
-      selector: `${HOME_FEED_COMMENT_COUNT_TEXT_SELECTOR}, ${HOME_FEED_COMMENT_COUNT_LABEL_SELECTOR}, ${HOME_FEED_POST_CONTROL_SELECTOR}`,
+      // Only a control that says "N comments" opens a thread. The count inside
+      // the Comment button is not one: clicking it starts a draft.
+      selector: HOME_FEED_POST_CONTROL_SELECTOR,
       textRegex: "^\\d[\\d,.]*(?:\\s*[kmb])?\\s+comments?",
       textRegexFlags: "i",
       regex: "(\\d[\\d,.]*(?:\\s*[kmb])?)\\s+comments?",
       regexFlags: "i",
     },
     items: {
-      selector: '[id^="replaceableComment_urn:li:comment:"]',
+      selector: COMMENT_ROW_SELECTOR,
       idAttr: "id",
     },
     open: {
@@ -694,11 +707,11 @@ const HOME_FEED_SCRAPE_CONFIG = {
       },
     },
     avatars: {
-      // Profile photos and company logos sit inside the profile anchor, and
-      // their alt repeats its accessible name, so buildHomeFeedEvents pairs a
-      // photo with the author by NAME, the same way as `links`.
-      selector:
-        'a[href*="/in/"] img[src*="/profile-displayphoto"], a[href*="/company/"] img[src*="/company-logo"]',
+      // A photo's alt repeats its owner's accessible name, so
+      // buildHomeFeedEvents pairs it with the author by NAME, the same way as
+      // `links`. Some cards render the photo outside the profile anchor, so an
+      // anchor is not required.
+      selector: HOME_FEED_AVATAR_SELECTOR,
       take: "objectAll",
       parts: {
         url: { take: "attr", attr: "src" },
@@ -730,59 +743,35 @@ const HOME_FEED_SCRAPE_CONFIG = {
       // Replies are nested beneath their parent comment on the current feed.
       // Starting the closest lookup at parentElement keeps top-level comments
       // empty while recording the enclosing durable comment id for replies.
-      closestSelector: '[id^="replaceableComment_urn:li:comment:"]',
+      closestSelector: COMMENT_ROW_SELECTOR,
       take: "attr",
       attr: "id",
     },
-    // Engagement comes only from LinkedIn's dedicated social-count controls.
-    // Keep both visible text and accessible-label variants because the current
-    // feed uses both shapes across post types and experiments.
-    //
-    // Row scoping matters here: a post row CONTAINS its visible comment rows,
-    // and `querySelector` returns the first match in DOCUMENT order across the
-    // whole comma list, not the first branch that matches. So every branch that
-    // is not already anchored to `.social-details-social-counts` (the post's own
-    // block) carries `:not([id^="replaceableComment_"] *)`, which excludes
-    // elements inside a nested comment. The reaction fields then add a leading
-    // `:scope[id^="replaceableComment_"]` branch so a comment row reads its OWN
-    // reactions: the current feed puts the count beside an "Open reactions
-    // menu" button using obfuscated classes, while permalink pages still use a
-    // comment social-bar class with an experiment suffix (`--cr`). The semantic
-    // sibling branch covers the feed and the prefix class match covers the
-    // permalink shape. Current post cards put their count block immediately
-    // before the divider and action bar; those semantic siblings avoid the
-    // obfuscated classes. Comment and repost counts stay post-only — a
-    // comment's reply count is a different quantity.
+    // Post counts are the action buttons' own text: the Reaction, Comment and
+    // Repost buttons each render their number, or a zero-width space when there
+    // is none. A post row CONTAINS its visible comment rows, so the post
+    // branches exclude anything inside a comment, and the comment branches read
+    // only a comment's OWN reactions: the feed puts that count beside an "Open
+    // reactions menu" button, permalink pages use a comment social-bar class
+    // with an experiment suffix (`--cr`). Comment and repost counts stay
+    // post-only, since a comment's reply count is a different quantity.
     reaction_count_text: {
-      selector:
-        ':scope:not([id^="replaceableComment_"]) div:has(+ hr + div button[aria-label="Open reactions menu"]):not([id^="replaceableComment_"] *) > a:first-child, :scope[id^="replaceableComment_"] div:has(> button[aria-label="Open reactions menu"]) > :first-child, :scope[id^="replaceableComment_"] [class*="comments-comment-social-bar__reactions-count"], .social-details-social-counts__reactions-count, .social-details-social-counts__reactions',
+      selector: `${homeFeedPostOwn('button[aria-label^="Reaction button state:"]')}, :scope[id^="replaceableComment_"] div:has(> button[aria-label="Open reactions menu"]) > :first-child, :scope[id^="replaceableComment_"] [class*="comments-comment-social-bar__reactions-count"]`,
       take: "text",
     },
     reaction_count_label: {
       selector:
-        ':scope[id^="replaceableComment_"] [aria-label*=" reaction on " i], :scope[id^="replaceableComment_"] [aria-label*=" reactions on " i], .social-details-social-counts [aria-label*="reaction" i], [aria-label$=" reaction" i]:not([aria-label^="Reaction button state:" i]):not([id^="replaceableComment_"] *), [aria-label$=" reactions" i]:not([aria-label^="Reaction button state:" i]):not([id^="replaceableComment_"] *)',
+        ':scope[id^="replaceableComment_"] [aria-label*=" reaction on " i], :scope[id^="replaceableComment_"] [aria-label*=" reactions on " i]',
       take: "attr",
       attr: "aria-label",
     },
     comment_count_text: {
-      selector: HOME_FEED_COMMENT_COUNT_TEXT_SELECTOR,
+      selector: homeFeedPostOwn(':is(button, a)[aria-label="Comment"]'),
       take: "text",
-    },
-    comment_count_label: {
-      selector: HOME_FEED_COMMENT_COUNT_LABEL_SELECTOR,
-      take: "attr",
-      attr: "aria-label",
     },
     repost_count_text: {
-      selector:
-        ':scope:not([id^="replaceableComment_"]) div:has(+ hr + div button[aria-label="Open reactions menu"]):not([id^="replaceableComment_"] *) > div:last-child > a:last-child, .social-details-social-counts__reposts, .social-details-social-counts__reposts-count',
+      selector: homeFeedPostOwn(':is(button, a)[aria-label="Repost"]'),
       take: "text",
-    },
-    repost_count_label: {
-      selector:
-        '.social-details-social-counts [aria-label*="repost" i], [aria-label$=" repost" i]:not([id^="replaceableComment_"] *), [aria-label$=" reposts" i]:not([id^="replaceableComment_"] *)',
-      take: "attr",
-      attr: "aria-label",
     },
   },
 } as const;
@@ -805,7 +794,7 @@ function myActivityScrapeConfig(feedType: string, maxScrolls: number) {
   return {
     ...cardConfig,
     fields,
-    rowSelector: `div[componentkey^="expanded"][componentkey*="${feedType}"], [id^="replaceableComment_urn:li:comment:"]`,
+    rowSelector: `div[componentkey^="expanded"][componentkey*="${feedType}"], ${COMMENT_ROW_SELECTOR}`,
     scroll: { ...cardConfig.scroll, max: maxScrolls },
   };
 }
@@ -991,9 +980,6 @@ const POSTED_TIME_RE = /^(?:now|\d+\s?(?:s|m|h|d|w|mo|y|yr)s?)(?:\s*•.*)?$/i;
 
 type SearchPostRow = HomeFeedRow & {
   lines?: Array<{ t?: string }>;
-  action_reactions?: string;
-  action_comments?: string;
-  action_reposts?: string;
   author_badge?: string;
   body_links?: Array<{ h?: string }>;
   mentions?: Array<{ h?: string; t?: string }>;
@@ -1086,9 +1072,9 @@ function searchPostCard(
       bodyLine === undefined
         ? undefined
         : withLineBreaks(bodyLine, row.body_html),
-    reactions: searchActionCount(row.action_reactions),
-    comments: searchActionCount(row.action_comments),
-    reposts: searchActionCount(row.action_reposts),
+    reactions: searchActionCount(row.reaction_count_text),
+    comments: searchActionCount(row.comment_count_text),
+    reposts: searchActionCount(row.repost_count_text),
     links: row.links ?? [],
     body_links: bodyLinks,
     mentions: [...mentions.values()],
@@ -1134,7 +1120,7 @@ async function searchLinkedInPosts(ctx: ActionContext): Promise<ActionResult> {
     const keywords = requireLinkedInText(input, "keywords");
     const sort = input.sort ?? "relevant";
     if (sort !== "relevant" && sort !== "recent")
-      throw new LinkedInInputError('sort must be "relevant" or "recent"');
+      throw new InputError('sort must be "relevant" or "recent"');
     const page = readSearchPage(input);
     return async (dispatcher) => {
       const params = new URLSearchParams({
@@ -1165,18 +1151,6 @@ async function searchLinkedInPosts(ctx: ActionContext): Promise<ActionResult> {
                 selector: "p",
                 take: "objectAll",
                 parts: { t: { take: "text" } },
-              },
-              action_reactions: {
-                selector: '[aria-label^="Reaction button state:"]',
-                take: "text",
-              },
-              action_comments: {
-                selector: '[aria-label="Comment"]',
-                take: "text",
-              },
-              action_reposts: {
-                selector: 'button[aria-label="Repost"]',
-                take: "text",
               },
               // "Name Verified Profile 3rd+" / "Name Premium Profile 2nd".
               author_badge: {
@@ -1436,8 +1410,9 @@ function nameKey(name: string): string {
 function linkDisplayName(link: HomeFeedLink): string {
   const raw = link.name || "";
   // "View <Name>'s profile" / "View <Name>'s graphic" (person avatars) and
-  // "View company: <Name>" (company avatars).
-  const person = raw.match(/^View\s+(.+?)['’]s\s+(?:profile|graphic)/i);
+  // "View company: <Name>" (company avatars). A name ending in "s" takes a bare
+  // apostrophe: "View Ada Rivers’ profile".
+  const person = raw.match(/^View\s+(.+?)['’]s?\s+(?:profile|graphic)/i);
   if (person) return cleanHomeFeedDisplayName(person[1]);
   const company = raw.match(/^View company:\s+(.+)$/i);
   if (company) return cleanHomeFeedDisplayName(company[1]);
@@ -1689,30 +1664,14 @@ function maxHomeFeedCounter(
   return max > 0 ? max : undefined;
 }
 
-function homeFeedReactionCount(row: HomeFeedRow): number | undefined {
-  for (const value of [row.reaction_count_text, row.reaction_count_label]) {
-    const others = value?.match(
-      /\band\s+(\d[\d,.]*(?:\s*[kmb])?)\s+others?\s+reacted\b/i
-    );
-    if (others) return parseLinkedInCompactCount(others[1]) + 1;
-  }
-
-  const explicitTotal = maxHomeFeedCounter(row.reaction_count_text);
-  if (explicitTotal !== undefined) return explicitTotal;
-
-  const label = row.reaction_count_label;
-  if (!label) return undefined;
-  return maxHomeFeedCounter(label);
-}
-
 export function parseHomeFeedEngagement(row: HomeFeedRow): HomeFeedEngagement {
   return {
-    reactions: homeFeedReactionCount(row),
-    comments: maxHomeFeedCounter(
-      row.comment_count_text,
-      row.comment_count_label
-    ),
-    reposts: maxHomeFeedCounter(row.repost_count_text, row.repost_count_label),
+    // A comment's label also names its author, so read it only without a text.
+    reactions:
+      maxHomeFeedCounter(row.reaction_count_text) ??
+      maxHomeFeedCounter(row.reaction_count_label),
+    comments: maxHomeFeedCounter(row.comment_count_text),
+    reposts: maxHomeFeedCounter(row.repost_count_text),
   };
 }
 
@@ -2352,18 +2311,6 @@ async function stageLinkedInComment(
   tabId: number,
   body: string
 ): Promise<Record<string, unknown> | undefined> {
-  // Give the post chrome a beat to hydrate the social-action bar.
-  try {
-    await dispatcher.dispatch("wait_for_selector", {
-      tab_id: tabId,
-      selector:
-        'button, [role="button"], .feed-shared-social-action-bar, .comments-comment-box',
-      timeout_ms: 8000,
-      ...chromeOriginsInput(),
-    });
-  } catch {
-    // Non-fatal — the DOM fill below still checks the composer.
-  }
   let stage: Record<string, unknown> | undefined;
   try {
     stage = await runDraftPageProgram(dispatcher, tabId, {
@@ -2513,45 +2460,26 @@ export function commentBodiesMatch(
   return { ok: false };
 }
 
-/**
- * JS expression: scrape visible comments on a LinkedIn post/permalink page.
- * Best-effort DOM selectors — LinkedIn class names churn.
- */
-export function buildScrapeCommentsExpression(): string {
+/** JS expression: read the comments rendered on a LinkedIn post page. */
+function buildScrapeCommentsExpression(): string {
   return `(() => {
-  const roots = [
-    ...document.querySelectorAll('article.comments-comment-item'),
-    ...document.querySelectorAll('.comments-comment-item'),
-    ...document.querySelectorAll('.comments-comment-entity'),
-    ...document.querySelectorAll('[class*="comments-comment-item"]'),
-  ];
-  const seen = new Set();
-  const out = [];
-  for (const root of roots) {
-    if (!(root instanceof HTMLElement)) continue;
-    if (seen.has(root)) continue;
-    seen.add(root);
-    const textEl =
-      root.querySelector('.update-components-text') ||
-      root.querySelector('.comments-comment-item__main-content') ||
-      root.querySelector('[class*="comment-item__main"]') ||
-      root.querySelector('.feed-shared-inline-show-more-text') ||
-      root.querySelector('[data-test-id="main-feed-activity-card"] span[dir="ltr"]') ||
-      root.querySelector('span[dir="ltr"]');
-    let text = (textEl?.innerText || textEl?.textContent || '').replace(/\\s+/g, ' ').trim();
-    // Drop "See more" / "…more" chrome.
-    text = text.replace(/\\s*…?\\s*see more\\s*$/i, '').replace(/\\s*…more\\s*$/i, '').trim();
-    if (!text || text.length < 2) continue;
-    const authorEl =
-      root.querySelector('.comments-post-meta__name-text') ||
-      root.querySelector('.comments-comment-meta__description-title') ||
-      root.querySelector('a[href*="/in/"] span[aria-hidden="true"]') ||
-      root.querySelector('a[href*="/in/"]');
-    const author = (authorEl?.textContent || '').replace(/\\s+/g, ' ').trim() || undefined;
-    out.push({ author, text: text.slice(0, 2000) });
-    if (out.length >= 80) break;
+  const rowSelector = ${JSON.stringify(COMMENT_ROW_SELECTOR)};
+  const textOf = (el) =>
+    (el?.innerText || el?.textContent || '').replace(/\\s+/g, ' ').trim();
+  const comments = [];
+  for (const row of document.querySelectorAll(rowSelector)) {
+    // A comment row contains its replies, which are rows of their own.
+    const own = (selector) =>
+      [...row.querySelectorAll(selector)].filter((el) => el.closest(rowSelector) === row);
+    const text = own('[data-testid="expandable-text-box"]').map(textOf).join(' ').trim();
+    if (!text) continue;
+    const [name] = own('a[href*="/in/"] span[aria-hidden="true"], a[href*="/company/"] span[aria-hidden="true"]');
+    // The name link also carries the relationship, as in "Ada Lovelace • 1st".
+    const author = textOf(name).split('•')[0].trim() || undefined;
+    comments.push({ author, text: text.slice(0, 3000) });
+    if (comments.length >= 80) break;
   }
-  return { ok: true, comments: out, count: out.length, url: location.href };
+  return { comments };
 })()`;
 }
 
@@ -2582,165 +2510,159 @@ export async function verifyLinkedInStagedComment(
   const authorHint = opts.author_hint?.trim().toLowerCase() || undefined;
   const focus = opts.focus !== false;
 
-  const nav = await dispatcher.dispatch<{
-    tab_id?: number;
-    current_url?: string;
-  }>("navigate", {
-    url: postUrl,
-    new_tab: true,
-    wait_for_load: true,
-    ...chromeOriginsInput(),
-  });
-  const tabId = nav.tab_id;
-  if (typeof tabId !== "number") {
-    throw new Error("verify_staged_comment: navigate did not return tab_id");
-  }
-  if (isLinkedInAuthWall(nav.current_url)) {
-    throw Object.assign(
-      new Error(
-        `Not logged into LinkedIn (landed on ${nav.current_url}). Sign in in the paired Chrome profile, then retry.`
-      ),
-      { code: "AUTH_MISSING" as const }
-    );
-  }
+  return inScratchTab(
+    dispatcher,
+    linkedInScratchTab(postUrl),
+    async (tabId, currentUrl, keepOpen) => {
+      if (isLinkedInAuthWall(currentUrl)) {
+        throw Object.assign(
+          new Error(
+            `Not logged into LinkedIn (landed on ${currentUrl}). Sign in in the paired Chrome profile, then retry.`
+          ),
+          { code: "AUTH_MISSING" as const }
+        );
+      }
 
-  try {
-    await dispatcher.dispatch("wait_for_selector", {
-      tab_id: tabId,
-      selector:
-        ".comments-comment-item, .comments-comment-entity, .feed-shared-update-v2, article",
-      timeout_ms: 8000,
-      ...chromeOriginsInput(),
-    });
-  } catch {
-    // Non-fatal — page may still expose comments.
-  }
-
-  // Best-effort: expand the comments section / load more (never Post).
-  try {
-    await dispatcher.dispatch("evaluate", {
-      tab_id: tabId,
-      expression: `(() => {
-        const labels = [/^(load|show|view) more comments/i, /^\\d+\\s+comments?$/i, /^comments$/i];
-        const clickables = [
-          ...document.querySelectorAll('button, [role="button"], a'),
-        ];
-        const control = clickables.find((el) => {
-          const n = (el.textContent || '').replace(/\\s+/g, ' ').trim();
-          return n && labels.some((re) => re.test(n));
+      try {
+        await dispatcher.dispatch("wait_for_selector", {
+          tab_id: tabId,
+          selector: '[data-testid="expandable-text-box"]',
+          timeout_ms: 8000,
+          ...chromeOriginsInput(),
         });
-        if (control) {
-          try { control.click(); } catch (_) {}
+      } catch {
+        // Non-fatal — page may still expose comments.
+      }
+
+      // Best-effort: expand the comments section / load more (never Post).
+      try {
+        await dispatcher.dispatch("evaluate", {
+          tab_id: tabId,
+          expression: `(() => {
+            const labels = [/^(load|show|view) more comments/i, /^\\d+\\s+comments?$/i, /^comments$/i];
+            const clickables = [
+              ...document.querySelectorAll('button, [role="button"], a'),
+            ];
+            const control = clickables.find((el) => {
+              const n = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+              return n && labels.some((re) => re.test(n));
+            });
+            if (control) {
+              try { control.click(); } catch (_) {}
+            }
+            return !!control;
+          })()`,
+          await_promise: false,
+          ...chromeOriginsInput(),
+        });
+      } catch {
+        // Expand is optional.
+      }
+
+      try {
+        await dispatcher.dispatch("wait_for_selector", {
+          tab_id: tabId,
+          selector: COMMENT_ROW_SELECTOR,
+          timeout_ms: 8000,
+          ...chromeOriginsInput(),
+        });
+      } catch {
+        // A post can legitimately have no comments.
+      }
+
+      if (focus) {
+        // A focused tab is in front of the user, so it stays.
+        keepOpen();
+        try {
+          await dispatcher.dispatch("focus_tab", {
+            tab_id: tabId,
+            draw_attention: true,
+            ...chromeOriginsInput(),
+          });
+        } catch {
+          // Focus is best-effort.
         }
-        return !!control;
-      })()`,
-      await_promise: false,
-      ...chromeOriginsInput(),
-    });
-  } catch {
-    // Expand is optional.
-  }
+      }
 
-  try {
-    await dispatcher.dispatch("wait_for_selector", {
-      tab_id: tabId,
-      selector: ".comments-comment-item, .comments-comment-entity",
-      timeout_ms: 3000,
-      ...chromeOriginsInput(),
-    });
-  } catch {
-    // A post can legitimately have no comments.
-  }
+      let comments: ScrapedComment[] = [];
+      try {
+        // A page throw fails the evaluate step; the catch below reports it.
+        const scrape = await dispatcher.dispatch<{
+          value?: { comments?: unknown };
+        }>("evaluate", {
+          tab_id: tabId,
+          expression: buildScrapeCommentsExpression(),
+          await_promise: true,
+          ...chromeOriginsInput(),
+        });
+        const raw = scrape.value?.comments;
+        if (Array.isArray(raw)) {
+          comments = raw.filter(
+            (c): c is ScrapedComment =>
+              !!c &&
+              typeof c === "object" &&
+              typeof c.text === "string" &&
+              c.text.trim().length > 0 &&
+              (c.author === undefined || typeof c.author === "string")
+          );
+        }
+      } catch (err) {
+        return {
+          verified: false,
+          post_url: postUrl,
+          body,
+          tab_id: tabId,
+          comments_scanned: 0,
+          reason: err instanceof Error ? err.message : String(err),
+          message: "Comment scrape failed (extension evaluate error).",
+        };
+      }
 
-  if (focus) {
-    try {
-      await dispatcher.dispatch("focus_tab", {
+      const candidates = authorHint
+        ? comments.filter((c) =>
+            (c.author ?? "").toLowerCase().includes(authorHint)
+          )
+        : comments;
+
+      for (const c of candidates) {
+        const m = commentBodiesMatch(body, c.text);
+        if (!m.ok) continue;
+        return {
+          verified: true,
+          post_url: postUrl,
+          body,
+          tab_id: tabId,
+          comments_scanned: comments.length,
+          match: {
+            author: c.author,
+            text_preview: c.text.slice(0, 160),
+            match_kind: m.kind,
+          },
+          message: `Verified: a visible comment matches the staged draft${
+            c.author ? ` (author: ${c.author})` : ""
+          }.`,
+        };
+      }
+
+      return {
+        verified: false,
+        post_url: postUrl,
+        body,
         tab_id: tabId,
-        draw_attention: true,
-        ...chromeOriginsInput(),
-      });
-    } catch {
-      // Focus is best-effort.
+        comments_scanned: comments.length,
+        reason:
+          comments.length === 0
+            ? "no_comments_visible"
+            : authorHint
+              ? "no_matching_comment_for_author"
+              : "no_matching_comment",
+        message:
+          comments.length === 0
+            ? "No comments visible on the post yet. The human may not have posted, comments may be collapsed, or the DOM selectors missed them."
+            : "Comments are visible but none matched the staged draft body. The human may have edited the text before posting.",
+      };
     }
-  }
-
-  let comments: ScrapedComment[] = [];
-  try {
-    // A page throw fails the evaluate step; the catch below reports it.
-    const scrape = await dispatcher.dispatch<{
-      value?: { comments?: unknown; count?: number };
-    }>("evaluate", {
-      tab_id: tabId,
-      expression: buildScrapeCommentsExpression(),
-      await_promise: true,
-      ...chromeOriginsInput(),
-    });
-    const raw = scrape.value?.comments;
-    if (Array.isArray(raw)) {
-      comments = raw.filter(
-        (c): c is ScrapedComment =>
-          !!c &&
-          typeof c === "object" &&
-          typeof c.text === "string" &&
-          c.text.trim().length > 0 &&
-          (c.author === undefined || typeof c.author === "string")
-      );
-    }
-  } catch (err) {
-    return {
-      verified: false,
-      post_url: postUrl,
-      body,
-      tab_id: tabId,
-      comments_scanned: 0,
-      reason: err instanceof Error ? err.message : String(err),
-      message: "Comment scrape failed (extension evaluate error).",
-    };
-  }
-
-  const candidates = authorHint
-    ? comments.filter((c) =>
-        (c.author ?? "").toLowerCase().includes(authorHint)
-      )
-    : comments;
-
-  for (const c of candidates) {
-    const m = commentBodiesMatch(body, c.text);
-    if (!m.ok) continue;
-    return {
-      verified: true,
-      post_url: postUrl,
-      body,
-      tab_id: tabId,
-      comments_scanned: comments.length,
-      match: {
-        author: c.author,
-        text_preview: c.text.slice(0, 160),
-        match_kind: m.kind,
-      },
-      message: `Verified: a visible comment matches the staged draft${
-        c.author ? ` (author: ${c.author})` : ""
-      }.`,
-    };
-  }
-
-  return {
-    verified: false,
-    post_url: postUrl,
-    body,
-    tab_id: tabId,
-    comments_scanned: comments.length,
-    reason:
-      comments.length === 0
-        ? "no_comments_visible"
-        : authorHint
-          ? "no_matching_comment_for_author"
-          : "no_matching_comment",
-    message:
-      comments.length === 0
-        ? "No comments visible on the post yet. The human may not have posted, comments may be collapsed, or the DOM selectors missed them."
-        : "Comments are visible but none matched the staged draft body. The human may have edited the text before posting.",
-  };
+  );
 }
 
 export function filterPostsSinceCheckpoint(
@@ -3101,8 +3023,8 @@ export default class LinkedInConnector extends ConnectorRuntime<
     key: "linkedin",
     name: "LinkedIn",
     description:
-      "Read LinkedIn feeds, notifications, and recent inbox messages through paired Chrome. Subscribe to source changes, store 1:1 message history on the people you talk to, answer direct messages, manage your network (connection requests, follows), and prepare message, post, or comment drafts for human submission.",
-    version: "3.29.1",
+      "Read LinkedIn feeds, notifications, and recent inbox messages through paired Chrome. Subscribe to source changes, store 1:1 message history on the people you talk to, store your connections and their headlines, answer direct messages, manage your network (connection requests, follows), and prepare message, post, or comment drafts for human submission.",
+    version: "3.30.1",
     faviconDomain: "linkedin.com",
     // Live feeds bind a signed-in Chrome account.
     browser: {
@@ -3179,6 +3101,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
           "Catch-up reached the end of what LinkedIn exposes, so earlier changes at this conversation or notification position may be missing.",
       },
       { key: "message", label: "Direct Message" },
+      { key: "connection", label: "Connection" },
       { key: "post", label: "Post" },
       { key: "comment", label: "Comment" },
       { key: "job_posting", label: "Job Posting" },
@@ -3255,6 +3178,36 @@ export default class LinkedInConnector extends ConnectorRuntime<
                 },
                 counterpart_slug: { type: "string" },
                 counterpart_name: { type: "string" },
+              },
+            },
+          },
+        },
+      },
+      connections: {
+        sync: (ctx) => syncLinkedInConnections(ctx),
+        key: "connections",
+        name: "Connections",
+        description:
+          "Store your 1st-degree connections, with their current headline and the date you connected, on each person. Leave the feed without a schedule and trigger it when you need a fresh list. Each pass reads the whole connection list without opening any profile, 100 people at a time. A changed headline, name or profile link is stored as a new version of that connection and the earlier version is kept, so comparing them shows who may have changed jobs; unchanged connections store nothing. Headlines are written by each person, so they may be out of date or name no employer. Removed connections stay stored.",
+        eventKinds: {
+          connection: {
+            description: "A 1st-degree LinkedIn connection",
+            attributions: LINKEDIN_CONNECTION_ATTRIBUTIONS,
+            metadataSchema: {
+              type: "object",
+              properties: {
+                member_id: { type: "string" },
+                slug: { type: "string" },
+                profile_url: { type: "string" },
+                headline: {
+                  type: "string",
+                  description: "The headline the person shows; empty when they show none.",
+                },
+                connected_at: {
+                  type: "string",
+                  format: "date-time",
+                  description: "When you connected.",
+                },
               },
             },
           },
@@ -4152,17 +4105,16 @@ export default class LinkedInConnector extends ConnectorRuntime<
     try {
       if (ctx.actionKey === "set_like") {
         if (typeof ctx.input.liked !== "boolean") {
-          return { success: false, error: "liked must be a boolean" };
+          throw new InputError("liked must be a boolean");
         }
         const url =
           typeof ctx.input.post_url === "string"
             ? normalizeLinkedInPostUrl(ctx.input.post_url)
             : null;
         if (!url)
-          return {
-            success: false,
-            error: "post_url must identify an exact LinkedIn post",
-          };
+          throw new InputError(
+            "post_url must identify an exact LinkedIn post"
+          );
         return {
           success: true,
           output: await setLinkedInLike(
@@ -4229,7 +4181,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
       const body =
         typeof ctx.input.body === "string" ? ctx.input.body.trim() : "";
       if (!body) {
-        return { success: false, error: "body is required" };
+        throw new InputError("body is required");
       }
       const postUrlRaw =
         (typeof ctx.input.post_url === "string" && ctx.input.post_url.trim()) ||
@@ -4237,10 +4189,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
           ctx.input.activity_id.trim()) ||
         "";
       if (!postUrlRaw) {
-        return {
-          success: false,
-          error: "post_url or activity_id is required",
-        };
+        throw new InputError("post_url or activity_id is required");
       }
 
       // Require a supported DURABLE post identifier BEFORE any browser
@@ -4252,10 +4201,9 @@ export default class LinkedInConnector extends ConnectorRuntime<
         if (isGenericLinkedInFeedUrl(postUrlRaw)) {
           return notActionableMissingPostId(postUrlRaw);
         }
-        return {
-          success: false,
-          error: `post_url or activity_id must reference a specific LinkedIn post (got ${JSON.stringify(postUrlRaw)})`,
-        };
+        throw new InputError(
+          `post_url or activity_id must reference a specific LinkedIn post (got ${JSON.stringify(postUrlRaw)})`
+        );
       }
 
       const dispatcher = requireBrowser(ctx);
@@ -4290,13 +4238,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
       });
       return { success: true, output: { ...output, status: "prepared" } };
     } catch (error) {
-      // Keep a sign-in code: operation recovery reads it, never the text.
-      const code = (error as { code?: unknown } | null)?.code;
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-        ...(code === "AUTH_MISSING" || code === "AUTH_INVALID" ? { error_code: code } : {}),
-      };
+      return refusalResult(error);
     }
   }
 

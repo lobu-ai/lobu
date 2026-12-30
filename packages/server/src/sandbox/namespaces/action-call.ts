@@ -1,7 +1,12 @@
 import { getToolResultFailure } from "@lobu/core";
+import type { FlatActionInput } from "@lobu/core/contracts/tools/action-input";
 import type { Env } from "../../index";
 import type { ToolContext } from "../../tools/registry";
-import { getArgsValidator } from "../../tools/validate-args";
+import {
+	type ActionFields,
+	getArgsValidator,
+	getInputFields,
+} from "../../tools/validate-args";
 import { ToolUserError } from "../../utils/errors";
 import { applyFieldAliases } from "../sdk-aliases";
 import { METHOD_METADATA } from "../method-metadata";
@@ -9,9 +14,21 @@ import { createValidatedSdkMethod } from "../sdk-preflight";
 
 type AdminHandler = (args: any, env: Env, ctx: ToolContext) => Promise<unknown>;
 
+/** The input type of a flat-contract method, from the fields its action reads. */
+export type InputOfFields<
+	Args extends object,
+	Fields extends ActionFields<keyof Args & string>,
+> = FlatActionInput<
+	Args,
+	(Fields["required"] | Fields["optional"])[number],
+	Fields["required"][number]
+>;
+
 interface ActionMethodOptions {
 	publicMethod?: string;
 	mapArgs?: (...args: any[]) => object | undefined;
+	/** Needed for a flat contract, whose schema cannot say which action reads a field. */
+	fields?: ActionFields;
 	checkFailure?: boolean;
 }
 
@@ -162,6 +179,13 @@ export function createActionCaller(
 			path: `${sdkNamespace}.${publicMethod}`,
 			prepareArgs: (...args) =>
 				prepareActionPayload(actionName, mapArgs(...args), publicMethod),
+			// `mapArgs` alone means positional arguments, which no schema describes.
+			...(options.mapArgs && !options.fields
+				? {}
+				: {
+						inputFields: () =>
+							getInputFields(handler, actionName, options.fields),
+					}),
 			projectArgs: (validated) => {
 				const { action: _action, ...publicArgs } = validated as Record<
 					string,

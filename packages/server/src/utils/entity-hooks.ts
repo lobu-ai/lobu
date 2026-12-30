@@ -11,6 +11,7 @@ import { ToolUserError } from './errors';
 import type { IdentityContext } from '../auth/direct-user-context';
 import {
   assertHumanMemberChange,
+  authorizeMemberRemoval,
   authorizeMemberRole,
   lockMemberRoleChanges,
   parseMemberRole,
@@ -82,6 +83,14 @@ interface EntityLifecycleHooks {
    * claim a coarser lock first (the `beforeUpdate` rule, for deletes).
    */
   lockBeforeDelete?: (ctx: EntityTransactionHookContext) => Promise<void>;
+  /**
+   * Read-only refusals of a delete, for a dry run to report. `beforeDelete`
+   * must enforce the same check itself. Throw a `ToolUserError` to refuse.
+   */
+  checkDelete?: (
+    entity: { id: number; entity_type: string; metadata: Record<string, unknown> | null },
+    ctx: EntityTransactionHookContext
+  ) => Promise<void>;
   /**
    * Runs in the delete transaction after the row rule accepted the delete, for
    * every live entity of the type a soft or tree delete removes. Throw to roll
@@ -175,6 +184,42 @@ async function linkedMemberId(
     throw new ToolUserError('Member has more than one authentication identity', 400);
   }
   return members.length === 1 ? (members[0].id as string) : null;
+}
+
+/** Every reason a `$member` delete is refused, shared by the delete and its dry run. */
+async function requireDeletableMember(
+  entity: { id: number; metadata: Record<string, unknown> | null },
+  ctx: EntityTransactionHookContext
+): Promise<{ memberId: string | null; email: string | undefined }> {
+  assertHumanMemberChange(ctx.principal);
+  const sql = ctx.sql;
+  const { emailField } = await resolveMemberSchemaFields(ctx.organizationId, sql);
+  const email = entity.metadata?.[emailField] as string | undefined;
+
+  const memberId = await linkedMemberId(sql, ctx.organizationId, entity.id);
+  if (memberId) {
+    const [member] = await sql`
+      SELECT role FROM member WHERE id = ${memberId} AND "organizationId" = ${ctx.organizationId}
+    `;
+    if (member) {
+      await authorizeMemberRemoval(sql, ctx.organizationId, ctx.userId, member.role as string);
+    }
+  } else if (email) {
+    // A record that lost its claim cannot be tied to a membership safely, but
+    // deleting it must never look like a removal while that person keeps access.
+    const [unlinked] = await sql`
+      SELECT 1 FROM member m JOIN "user" u ON u.id = m."userId"
+      WHERE m."organizationId" = ${ctx.organizationId} AND lower(u.email) = lower(${email})
+      LIMIT 1
+    `;
+    if (unlinked) {
+      throw new ToolUserError(
+        'This member record is not linked to the sign-in of the workspace member with this email, so deleting it would not remove their access. Nothing was changed.',
+        409
+      );
+    }
+  }
+  return { memberId, email };
 }
 
 /**
@@ -428,35 +473,21 @@ registerEntityHooks('$member', {
     await lockMemberRoleChanges(ctx.sql, ctx.organizationId);
   },
 
+  async checkDelete(entity, ctx) {
+    await requireDeletableMember(entity, ctx);
+  },
+
   // Deleting the record is how the web app removes a person, so it removes the
   // membership in the same transaction, as a role edit changes it. Leaving the
   // `member` row would tombstone the record while the person kept full access.
   async beforeDelete(entity, ctx) {
-    assertHumanMemberChange(ctx.principal);
+    const { memberId, email } = await requireDeletableMember(entity, ctx);
     const sql = ctx.sql;
-    const { emailField } = await resolveMemberSchemaFields(ctx.organizationId, sql);
-    const email = entity.metadata?.[emailField] as string | undefined;
-
-    const memberId = await linkedMemberId(sql, ctx.organizationId, entity.id);
     if (memberId) {
       await removeMemberInTransaction(sql, {
         organizationId: ctx.organizationId, actorId: ctx.userId,
         memberId, actorSource: ctx.actorSource ?? 'api',
       });
-    } else if (email) {
-      // A record that lost its claim cannot be tied to a membership safely, but
-      // deleting it must never look like a removal while that person keeps access.
-      const [unlinked] = await sql`
-        SELECT 1 FROM member m JOIN "user" u ON u.id = m."userId"
-        WHERE m."organizationId" = ${ctx.organizationId} AND lower(u.email) = lower(${email})
-        LIMIT 1
-      `;
-      if (unlinked) {
-        throw new ToolUserError(
-          'This member record is not linked to the sign-in of the workspace member with this email, so deleting it would not remove their access. Nothing was changed.',
-          409
-        );
-      }
     }
     if (email) await cancelPendingInvitations(sql, ctx, email);
   },

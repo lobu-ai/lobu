@@ -13,6 +13,7 @@
 
 import { resolveBaseUrl } from './base-url';
 import { convergeResponseCookieScope, sessionCookieName } from './session-cookie-scope';
+import { isExpiredSsoSession, noteSignedInPerson, ssoWorkspaceOfSession } from './sso/access';
 
 /** Both spellings coexist: a jar can outlive an http→https switch. */
 const SESSION_COOKIE_NAMES = [sessionCookieName(false), sessionCookieName(true)];
@@ -104,8 +105,31 @@ function nonSessionCookies(cookieHeader: string | null): string[] {
  *
  * A one-cookie jar takes the original call unchanged; the extra lookups happen
  * only for a jar that is already broken.
+ *
+ * A company sign-in opens one workspace only, so a caller reads it as signed
+ * out unless it passes `workspaceScoped`: a promise that every workspace it
+ * then touches is checked through `getMembershipRole` or `confinedWorkspaceOf`.
  */
 export async function resolveSession<A extends SessionReader>(
+  auth: A,
+  headers: Headers,
+  options: { workspaceScoped?: boolean } = {}
+): Promise<SessionOf<A>> {
+  const resolved = await resolveOnMerit(auth, headers);
+  if (!resolved?.user || !resolved.session) return resolved;
+  const ssoWorkspace = ssoWorkspaceOfSession(resolved.session);
+  if (ssoWorkspace && (!options.workspaceScoped || isExpiredSsoSession(resolved.session))) {
+    return null as SessionOf<A>;
+  }
+  const limitsApply = noteSignedInPerson({
+    userId: resolved.user.id,
+    sessionId: resolved.session.id,
+    ssoWorkspace,
+  });
+  return ssoWorkspace && !limitsApply ? (null as SessionOf<A>) : resolved;
+}
+
+async function resolveOnMerit<A extends SessionReader>(
   auth: A,
   headers: Headers
 ): Promise<SessionOf<A>> {

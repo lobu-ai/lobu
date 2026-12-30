@@ -17,6 +17,7 @@ import { expireStaleConnectTokens } from '../../../utils/connect-tokens';
 import { OAUTH_SCOPE_PAUSE_LAST_ERROR, syncOAuthConnectionsForAuthProfile } from '../../../utils/oauth-connection-state';
 import { generateCodeChallenge } from '../../../utils/pkce';
 import { initWorkspaceProvider } from '../../../workspace';
+import { requestWorkspaceDeletion } from '../../../workspace/deletion';
 import { listNotifications } from '../../../notifications/service';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestSession, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
@@ -415,6 +416,32 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-stale-code`, {}, {} as Env);
     expect(response.headers.get('location')).toContain('auth_result=failed');
     expect(await state(s.connection.id)).toEqual(before);
+  });
+
+  it.each(['reconnect', 'new account'] as const)('refuses a %s sign-in whose workspace is deleted before it returns', async (flow) => {
+    const s = await seed();
+    const sql = getTestDb();
+    const { connect_url } = (flow === 'reconnect'
+      ? await s.client.reauthenticate(s.connection.id)
+      : await manageAuthProfiles({ action: 'create_auth_profile', connector_key: KEY, profile_kind: 'oauth_account',
+          display_name: 'Synthetic late account', app_auth_profile_slug: s.app.slug }, {} as Env, s.ctx)) as { connect_url: string };
+    const token = new URL(connect_url).pathname.split('/').at(-3)!;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === 'https://provider.example/token') {
+        await requestWorkspaceDeletion(sql, { organizationId: s.org.id, requestedBy: s.user.id, actorSource: 'ui' });
+        return Response.json({ access_token: 'synthetic-late-token', refresh_token: 'synthetic-late-refresh', scope: [BASE, OLD].join(' ') });
+      }
+      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
+      return originalFetch(input, init);
+    }) as typeof fetch;
+    const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-late-code`, {}, {} as Env);
+    expect(response.status).toBe(302);
+    expect(response.headers.get('location')).toMatch(/(auth_result|error)=failed/);
+    expect(await sql`SELECT id FROM account WHERE "userId" = ${s.user.id} AND "providerId" = 'synthetic'`).toHaveLength(0);
+    expect(await sql`SELECT id FROM auth_profiles WHERE organization_id = ${s.org.id}
+      AND (status <> 'revoked' OR account_id IS NOT NULL OR auth_data <> '{}'::jsonb)`).toHaveLength(0);
+    expect(await sql`SELECT id FROM connections WHERE organization_id = ${s.org.id} AND status <> 'paused'`).toHaveLength(0);
   });
 
   it('rejects a different upstream identity without replacing the existing grant', async () => {
@@ -1831,6 +1858,89 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
       app_auth_profile_slug: s.otherApp.slug, requested_scopes: [EXTRA], reconnect: true }, {} as Env, s.ctx);
     expect(rejected).toHaveProperty('error', expect.stringContaining('already bound'));
     expect(await state(s.connection.id)).toEqual(before);
+  });
+
+  describe('removing a sign-in', () => {
+    const grant = async (accountId: string) => (await getTestDb()`
+      SELECT "accountId", "userId", "accessToken", "refreshToken", "idToken", "accessTokenExpiresAt" FROM account WHERE id = ${accountId}`)[0];
+    const remove = (s: Awaited<ReturnType<typeof seed>>, slug = s.profile.slug) =>
+      manageAuthProfiles({ action: 'delete_auth_profile', auth_profile_slug: slug, force: true }, {} as Env, s.ctx);
+    const storeTokens = (accountId: string, expiry = '1 hour') => getTestDb()`
+      UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "idToken" = 'synthetic-id-token',
+        "accessTokenExpiresAt" = NOW() + ${expiry}::interval WHERE id = ${accountId}`;
+    const cleared = { accessToken: null, refreshToken: null, idToken: null, accessTokenExpiresAt: null };
+
+    it('clears its tokens and still refuses a sign-in link issued before the removal', async () => {
+      const s = await seed();
+      const accountId = s.profile.account_id!;
+      await storeTokens(accountId);
+      const { connect_url } = await s.client.reauthenticate(s.connection.id) as { connect_url: string };
+      expect(await remove(s)).toHaveProperty('deleted', true);
+      // The row stays: a live connection pointing at it is what refuses the old link.
+      expect(await grant(accountId)).toMatchObject({ ...cleared, userId: s.user.id });
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-late-token', refresh_token: 'synthetic-late-refresh', scope: BASE });
+        if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-other-provider-user' });
+        return originalFetch(input, init);
+      }) as typeof fetch;
+      const token = new URL(connect_url).pathname.split('/').at(-3)!;
+      const late = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-late-code`, {}, {} as Env);
+      expect(late.headers.get('location')).toContain('failed');
+      const [connection] = await getTestDb()`SELECT account_id, auth_profile_id FROM connections WHERE id = ${s.connection.id}`;
+      expect(connection).toEqual({ account_id: accountId, auth_profile_id: null });
+      expect(await grant(accountId)).toMatchObject(cleared);
+    });
+
+    it('keeps tokens another sign-in uses until the last one is removed', async () => {
+      const s = await seed();
+      const accountId = s.profile.account_id!;
+      await storeTokens(accountId);
+      const second = await createAuthProfile({ organizationId: s.org.id, connectorKey: KEY, displayName: 'Synthetic second account',
+        profileKind: 'oauth_account', provider: 'synthetic', accountId, status: 'active', createdBy: s.user.id });
+      const before = await grant(accountId);
+      expect(await remove(s)).toHaveProperty('deleted', true);
+      expect(await grant(accountId)).toEqual(before);
+      expect(await remove(s, second.slug)).toHaveProperty('deleted', true);
+      expect(await grant(accountId)).toMatchObject(cleared);
+    });
+
+    it("never clears a person's own Lobu sign-in", async () => {
+      const s = await seed();
+      const accountId = s.profile.account_id!;
+      await storeTokens(accountId);
+      await getTestDb()`UPDATE account SET "accountId" = ${`synthetic-provider-user-${s.org.id}`} WHERE id = ${accountId}`;
+      const before = await grant(accountId);
+      expect(await remove(s)).toHaveProperty('deleted', true);
+      expect(await grant(accountId)).toEqual(before);
+    });
+
+    it('clears the token a refresh stores while the removal waits for it', async () => {
+      const s = await seed();
+      const accountId = s.profile.account_id!;
+      await storeTokens(accountId, '-1 hour');
+      let answer!: () => void;
+      const mayAnswer = new Promise<void>((resolve) => { answer = resolve; });
+      let asked!: () => void;
+      const providerAsked = new Promise<void>((resolve) => { asked = resolve; });
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url !== 'https://provider.example/token') return originalFetch(input, init);
+        asked();
+        await mayAnswer;
+        return Response.json({ access_token: 'synthetic-rotated-token', refresh_token: 'synthetic-rotated-refresh', expires_in: 3600 });
+      }) as typeof fetch;
+      const refresh = new CredentialService(getTestDb()).getConnectionTokens(s.connection.id, accountId, {
+        tokenUrl: 'https://provider.example/token', clientId: 'synthetic-selected-client', clientSecret: 'synthetic-selected-secret' });
+      await providerAsked;
+      const removal = remove(s);
+      const blocked = await waitForBlockedQueries('account', 1).then(() => true, () => false);
+      answer();
+      expect(await refresh).toMatchObject({ accessToken: 'synthetic-rotated-token' });
+      expect(await removal).toHaveProperty('deleted', true);
+      expect(await grant(accountId)).toMatchObject(cleared);
+      expect(blocked).toBe(true);
+    });
   });
 
 });

@@ -22,11 +22,11 @@ import {
 } from "./desired-state.js";
 import type { Baseline, DiffPlan, DiffRow, RemoteSnapshot } from "./diff.js";
 import {
+  effectiveAutomationAfterApply,
   effectiveEntityTypeAfterApply,
   effectiveRelationshipTypeAfterApply,
-  projectDesiredAutomation,
 } from "./diff.js";
-import { automationExecutionConfig, canonical } from "./shared.js";
+import { canonical } from "./shared.js";
 
 export function mintApplyId(): string {
   return `apl_${randomUUID()}`;
@@ -317,40 +317,12 @@ export function buildAttributionAndOwned(
   const remoteAutomationBySlug = new Map(
     remote.automations.map((w) => [w.slug, w])
   );
-  // Effective remote after apply: declared fields from config, undeclared
-  // optional fields preserved from the pre-apply remote (two-way apply only
-  // writes declared Automation fields — see `diffAutomation`). Recording the
-  // config-only shape left sources/skills/tags as undefined and made the next
-  // apply permanently block as "remote moved".
   const automations = state.automations.map((d) => {
     const r = remoteAutomationBySlug.get(d.slug);
-    // Same projection the gate compares against; only the wire key names differ
-    // (the stored attribution is remote-shaped, `projectDesiredAutomation` is not).
-    const p = projectDesiredAutomation(d, r);
     return {
       slug: d.slug,
       automation_id: r?.automation_id,
-      managed_agent_id: p.agent,
-      name: p.name,
-      description: p.description,
-      prompt: p.prompt,
-      triggers: p.triggers,
-      skills: p.skills,
-      sources: p.sources,
-      reactions_guidance: p.reactionsGuidance,
-      device_worker_id: p.deviceWorkerId,
-      min_cooldown_seconds: p.minCooldownSeconds,
-      tags: p.tags,
-      agent_kind: p.agentKind,
-      // The three-way baseline must record the effective execution_config after
-      // apply (including preserved remote keys), or a later model edit is
-      // misclassified as "remote moved" blocking drift instead of an update.
-      execution_config: automationExecutionConfig(
-        d.model,
-        r?.execution_config,
-        d.executionConfig
-      ),
-      outputs: p.outputs,
+      ...effectiveAutomationAfterApply(d, r),
     };
   });
   const owned: string[] = [];

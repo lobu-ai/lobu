@@ -20,6 +20,7 @@ import {
 	type MethodMetadata,
 } from "../sandbox/method-metadata";
 import { SDK_FIELD_ALIASES } from "../sandbox/sdk-aliases";
+import { sdkMethodSignature } from "../sandbox/sdk-signatures";
 import {
 	formatSdkRequiredTier,
 	resolveSdkAccessGuidance,
@@ -274,8 +275,9 @@ function renderDrillDown(path: string, meta: MethodMetadata): string {
 	lines.push(
 		`  access: ${formatSdkRequiredTier(meta)}${meta.cost ? ` (cost: ${meta.cost})` : ""}`
 	);
-	if (meta.signature) {
-		lines.push(`  signature: ${meta.signature}`);
+	const signature = sdkMethodSignature(path, meta);
+	if (signature) {
+		lines.push(`  signature: ${signature}`);
 	}
 	// Rendered from the SAME registry the sandbox dispatch rewrites at runtime
 	// (sdk-aliases.ts), so documented aliases can never drift from accepted ones.

@@ -31,6 +31,7 @@ import {
   type SyncContext,
   type SyncResult,
 } from '@lobu/connector-sdk';
+import { ActionRefusal, refusalResult } from './action-refusal';
 
 /** What one YouTube sync gathers before it is committed. */
 type YouTubeSyncPage = {
@@ -267,7 +268,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     name: 'YouTube',
     description:
       'Syncs liked videos, playlists, and optional keyword search; on-demand actions for public and library search.',
-    version: '1.2.1',
+    version: '1.2.2',
     faviconDomain: 'youtube.com',
     authSchema: {
       methods: [
@@ -652,8 +653,9 @@ export default class YouTubeConnector extends ConnectorRuntime {
 
   private requireOAuth(auth: YouTubeAuth, feed: string): string {
     if (!auth.accessToken) {
-      throw new Error(
-        `YouTube feed '${feed}' requires OAuth (youtube.readonly). Connect a Google account.`
+      throw new ActionRefusal(
+        `YouTube feed '${feed}' requires OAuth (youtube.readonly). Connect a Google account.`,
+        'AUTH_MISSING'
       );
     }
     return auth.accessToken;
@@ -681,13 +683,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
           return { success: false, error: `Unknown action: ${ctx.actionKey}` };
       }
     } catch (error) {
-      // An upstream HTTP failure reaches the runtime with its status, which
-      // classifies it; only this connector's own refusals become a result.
-      if (error instanceof HttpStatusError) throw error;
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return refusalResult(error);
     }
   }
 
@@ -695,7 +691,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     const accessToken = ctx.credentials?.accessToken as string | undefined;
     const apiKey = (ctx.config?.YOUTUBE_API_KEY as string) || undefined;
     if (!accessToken && !apiKey) {
-      throw new Error('YouTube requires either OAuth (Google) or a YOUTUBE_API_KEY.');
+      throw new ActionRefusal('YouTube requires either OAuth (Google) or a YOUTUBE_API_KEY.', 'AUTH_MISSING');
     }
     return { accessToken, apiKey };
   }
@@ -706,7 +702,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
   ): Promise<ActionResult> {
     const query = (input.query as string)?.trim();
     if (!query) {
-      return { success: false, error: 'query is required.' };
+      return { success: false, error: 'query is required.', error_code: 'VALIDATION' };
     }
     const maxResults = Math.min(Math.max((input.max_results as number) ?? 10, 1), 50);
     const includeTranscript = (input.include_transcript as boolean) ?? false;
@@ -720,13 +716,13 @@ export default class YouTubeConnector extends ConnectorRuntime {
   ): Promise<ActionResult> {
     const videoId = this.parseVideoId(input.video_id as string);
     if (!videoId) {
-      return { success: false, error: 'video_id is required.' };
+      return { success: false, error: 'video_id is required.', error_code: 'VALIDATION' };
     }
     const includeTranscript = (input.include_transcript as boolean) ?? true;
     const includeComments = (input.include_comments as boolean) ?? false;
     const details = await this.fetchVideoDetails(auth, [videoId]);
     if (details.length === 0) {
-      return { success: false, error: `Video '${videoId}' not found.` };
+      return { success: false, error: `Video '${videoId}' not found.`, error_code: 'NOT_FOUND' };
     }
     const video = await this.videoToSummary(details[0], auth, {
       includeTranscript,
@@ -742,7 +738,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     this.requireOAuth(auth, 'search_liked_videos');
     const query = (input.query as string)?.trim();
     if (!query) {
-      return { success: false, error: 'query is required.' };
+      return { success: false, error: 'query is required.', error_code: 'VALIDATION' };
     }
     const maxResults = Math.min(Math.max((input.max_results as number) ?? 25, 1), 100);
     const likesPlaylistId = await this.fetchLikesPlaylistId(auth);
@@ -793,7 +789,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     this.requireOAuth(auth, 'get_playlist');
     const playlistId = this.parsePlaylistId(input.playlist_id as string);
     if (!playlistId) {
-      return { success: false, error: 'playlist_id is required.' };
+      return { success: false, error: 'playlist_id is required.', error_code: 'VALIDATION' };
     }
     const query = (input.query as string)?.trim();
     const maxResults = Math.min(Math.max((input.max_results as number) ?? 50, 1), 100);

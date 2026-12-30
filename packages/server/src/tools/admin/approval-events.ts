@@ -1,4 +1,4 @@
-import { type DbClient, getDb } from "../../db/client";
+import { type DbClient, getDb, parsePgNumberArray } from "../../db/client";
 import { queueOperationOutcomeFollowup } from "../../operations/operation-outcome-followup";
 import { runOwnerFence } from "../../runs/run-lease";
 import { insertEvent } from "../../utils/insert-event";
@@ -185,9 +185,7 @@ export async function supersedeActionEvent(
 
 	const nextEvent = await insertEvent(
 		{
-			entityIds: Array.isArray(orig.entity_ids)
-				? orig.entity_ids.map(Number)
-				: [],
+			entityIds: parsePgNumberArray(orig.entity_ids),
 			organizationId,
 			originId: `run_${runId}_${status}_${Date.now()}`,
 			title,

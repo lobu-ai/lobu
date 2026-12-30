@@ -39,11 +39,12 @@ import { materializeDueAutomationRuns } from '../../../automations/automation';
 import type { DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
 import { insertEvent } from '../../../utils/insert-event';
-import { automationArrivalSettleMs } from '../../../utils/window-utils';
+import { automationArrivalSettleMs, readArrivalHorizon } from '../../../utils/window-utils';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
+  createAutomationResultRun,
   createTestAgent,
   createTestConnection,
   createTestEntity,
@@ -374,6 +375,40 @@ describe('Automation windows on the arrival axis', () => {
 
 });
 
+it('keeps the arrival horizon past an idle listener while notifications wake it', async () => {
+  const db = getTestDb();
+  const sql = db as unknown as DbClient;
+  const listener = await db.reserve();
+  try {
+    await listener`LISTEN arrival_window_probe`;
+    // Separate the listener's last statement from the lower bound, and the
+    // bound from the first sender, beyond the clock's millisecond rounding.
+    await db`SELECT pg_sleep(0.02)`;
+    const floor = await readArrivalHorizon(sql);
+    await db`SELECT pg_sleep(0.02)`;
+
+    // The listener's internal transaction is visible only during delivery.
+    // Use separate commits so the notifications cannot be folded together.
+    const send = async () => {
+      for (let i = 0; i < 500; i++) {
+        await db`SELECT pg_notify('arrival_window_probe', repeat('x', 3000))`;
+      }
+    };
+    const sample = async () => {
+      let earliest = Infinity;
+      for (let i = 0; i < 500; i++) {
+        earliest = Math.min(earliest, (await readArrivalHorizon(sql)).getTime());
+      }
+      return earliest;
+    };
+    const [, earliest] = await Promise.all([send(), sample()]);
+    expect(earliest).toBeGreaterThanOrEqual(floor.getTime());
+  } finally {
+    await listener`UNLISTEN arrival_window_probe`;
+    listener.release();
+  }
+});
+
 describe('an Automation window and a writer still open across it', () => {
   let orgId: string;
   let entityId: number;
@@ -562,9 +597,28 @@ describe("automation-mode unprocessed_ranges arrival bound", () => {
       sources: [{ name: "content", query: "@feed:default" }],
     })) as { automation_id: string };
     automationId = created.automation_id;
+
+    // Another workspace's fresh event tags this entity, and an old run links it.
+    const otherOrg = await createTestOrganization({ name: "Ranges Other Org" });
+    const foreign = await createTestEvent({
+      entity_id: entityId,
+      organization_id: otherOrg.id,
+      content: "foreign row",
+      created_at: new Date(now - DAY_MS),
+    });
+    const runId = await createAutomationResultRun({
+      automationId: Number(automationId),
+      organizationId: org.id,
+      windowStart: new Date(now - 2 * DAY_MS),
+      windowEnd: new Date(now),
+    });
+    await getTestDb()`
+      INSERT INTO automation_run_events (run_id, event_id, automation_id)
+      VALUES (${runId}, ${foreign.id}, ${Number(automationId)})
+    `;
   });
 
-  it("excludes arrivals older than the horizon and buckets by created_at", async () => {
+  it("excludes other workspaces and arrivals older than the horizon and buckets by created_at", async () => {
     const result = (await owner.knowledge.read({
       automation_id: automationId,
     })) as {
@@ -577,7 +631,7 @@ describe("automation-mode unprocessed_ranges arrival bound", () => {
     };
     const ranges = result.unprocessed_ranges ?? [];
     const total = ranges.reduce((sum, r) => sum + r.total_content, 0);
-    // Three events seeded, but only two arrived inside the horizon: the
+    // Three own events seeded, but only two arrived inside the horizon: the
     // 100-day-old arrival is excluded, while the backfill (occurred 200
     // days ago, stored 5 days ago) counts via its created_at arrival.
     // Bucketing by occurred_at would have dropped the backfill instead.

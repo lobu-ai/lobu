@@ -24,7 +24,7 @@ import {
 	validateSaveContentSemanticType,
 } from "../utils/event-kind-validation";
 import {
-	insertConnectionlessWorkspaceEvent,
+	insertWorkspaceEvent,
 	insertEntityUpdatedEventInTransaction,
 } from "../utils/insert-event";
 import { emit } from "../events/emitter";
@@ -374,9 +374,10 @@ async function appendViewAction(
 				relationship_id: structure.relationshipId, fields: { exists: structure.exists },
 			} } };
 		}
-		const inserted = await insertConnectionlessWorkspaceEvent(
+		const inserted = await insertWorkspaceEvent(
 			{
 				entityIds,
+				connectionId: subject?.connection_id ?? null,
 				organizationId: params.organizationId,
 				originId: idempotencyKey,
 				title: `${view.name}: ${params.action}`,
@@ -787,11 +788,12 @@ async function appendTemplateEventAction(
 		origin_id: string;
 		title: string | null;
 		entity_ids: Array<number | string> | null;
+		connection_id: number | null;
 		semantic_type: string;
 		payload_data: unknown;
 		metadata: unknown;
 	}>`
-    SELECT id, origin_id, title, entity_ids, semantic_type, payload_data, metadata
+    SELECT id, origin_id, title, entity_ids, connection_id, semantic_type, payload_data, metadata
     FROM events
     WHERE id = ${params.sourceEventId}
       AND organization_id = ${params.organizationId}
@@ -916,9 +918,11 @@ async function appendTemplateEventAction(
 		throw new ToolUserError(kindValidation.errors.join("\n"), 422);
 	}
 
-	const inserted = await insertConnectionlessWorkspaceEvent(
+	const inserted = await insertWorkspaceEvent(
 		{
 			entityIds,
+			// The row repeats the source's title and data, so it stays as private.
+			connectionId: sourceEvent.connection_id,
 			organizationId: params.organizationId,
 			originId: idempotencyKey,
 			title: sourceEvent.title

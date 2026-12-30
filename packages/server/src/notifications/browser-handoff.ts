@@ -1,6 +1,6 @@
 import { newDraftMetadata } from '../authz/operation-quota-admission';
 import { compileConnectionRowVisibility } from "../authz/connection-visibility";
-import { getDb, parsePgTextArray } from "../db/client";
+import { type DbClient, getDb, parsePgTextArray } from "../db/client";
 import { emit } from "../events/emitter";
 import { runClearedHold, runsWithoutHold } from "../authz/connector-policy";
 import { resolveRunConnectorPolicy } from "../authz/operation-run-policy";
@@ -8,6 +8,7 @@ import { getOperationForConnection } from "../operations/connector-operations";
 import { validateOperationInput } from "../operations/input-validation";
 import { DEFAULT_PAGE_ACTIVATION_SECONDS } from "../runs/page-activation";
 import { createConnectorOperationRun } from "../runs/queue-service";
+import { supersedeActionEvent } from "../tools/admin/approval-events";
 import { ToolUserError } from "../utils/errors";
 
 type HandoffSource = {
@@ -100,6 +101,44 @@ function isReady(source: HandoffSource): boolean {
 
 function isFailedOrCancelled(source: HandoffSource): boolean {
 	return source.status === "failed" || source.status === "timeout" || source.status === "cancelled";
+}
+
+/**
+ * Withdraw a draft its owner dismissed before opening its page. A draft that
+ * was already opened, finished, or still awaits approval is left as it is. The
+ * card, which only an approved run has, settles with the run.
+ */
+export async function withdrawUnopenedDraft(
+	tx: DbClient,
+	organizationId: string,
+	userId: string,
+	runId: number,
+): Promise<void> {
+	const message = "Dismissed before the page was opened.";
+	const withdrawn = await tx`
+		UPDATE runs
+		SET status = 'cancelled', completed_at = current_timestamp,
+			outcome = NULL, error_message = ${message}
+		WHERE id = ${runId}
+			AND organization_id = ${organizationId}
+			AND created_by_user_id = ${userId}
+			AND activation_kind = 'page_visit'
+			AND activated_at IS NULL
+			AND status = 'pending'
+			AND approval_status IN ('auto', 'approved')
+		RETURNING id
+	`;
+	if (withdrawn.length === 0) return;
+	await supersedeActionEvent(
+		runId,
+		organizationId,
+		"failed",
+		(operation) => `${operation} — dismissed`,
+		message,
+		{ run_status: "cancelled", error_message: message },
+		null,
+		tx,
+	);
 }
 
 /**
@@ -237,7 +276,7 @@ export async function recreateBrowserHandoff(
 		});
 		await tx`
 			UPDATE notification_targets
-			SET browser_run_id = ${created.runId}
+			SET browser_run_id = ${created.runId}, read_at = NULL
 			WHERE event_id = ${eventId}
 			  AND user_id = ${userId}
 		`;

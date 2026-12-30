@@ -60,8 +60,6 @@ function renderSchemaFields(schema: unknown): string {
     .join(', ');
 }
 
-export type WorkspaceInstructionAudience = 'managed-agent' | 'direct-mcp';
-
 /** Managed-agent guidance for reporting a Lobu problem. */
 export function issueReportingInstructions(
   target: IssueInbox | null = issueInbox()
@@ -76,26 +74,18 @@ export function issueReportingInstructions(
   ].join('\n');
 }
 
+/** The same text for every direct MCP client; hosts may share one copy across users. */
 export function directMcpInstructions(): string {
   return [
     'Lobu provides access to workspace records, views and connected services within the current grant and workspace policies.',
     'Authenticated requests generate activity records. Workspace writes persist and connected operations can affect external services.',
     'A pending_check requires the user’s explicit confirmation of the action and rule note before release. A pending_approval requires a separate approval decision.',
+    'On an account connection, an unqualified memory search spans the granted workspaces. Other calls default to the workspace when only one is granted, and require an explicit target when there are several. Views always require explicit workspace selection. open_view without arguments lists the authorized workspaces. A connection bound to one workspace operates only there.',
   ].join(' ');
 }
 
-export async function buildWorkspaceInstructions(
-  organizationId: string,
-  options: { audience?: WorkspaceInstructionAudience } = {}
-): Promise<string | null> {
-  // Preserve the historical managed-agent prompt by default for internal
-  // callers. Direct MCP sessions get an entirely static, directory-safe
-  // capability description. Workspace-authored schema, connector descriptions,
-  // and guidance are discoverable through explicit read tools instead of being
-  // injected into an unrelated host's prompt.
-  const managedAgent = options.audience !== 'direct-mcp';
-  if (!managedAgent) return directMcpInstructions();
-
+/** Managed agents only: workspace-authored schema and guidance must not steer an unrelated host. */
+export async function buildWorkspaceInstructions(organizationId: string): Promise<string | null> {
   const sql = getDb();
 
   try {

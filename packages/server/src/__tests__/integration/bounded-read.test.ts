@@ -58,6 +58,13 @@ describe('boundedRead', () => {
     expect(row).toEqual({ read_only: 'off', statement_timeout: '0' });
   }
 
+  it('runs the read without JIT compilation, for its own transaction only', async () => {
+    const setting = "SELECT current_setting('jit') AS jit";
+    await pool.unsafe('SET jit = on');
+    expect(await boundedQuery(sql, setting, [], { statementTimeoutMs: 5000 })).toEqual([{ jit: 'off' }]);
+    expect(await pool.unsafe(setting)).toEqual([{ jit: 'on' }]);
+  });
+
   it('cancels the running statement on Postgres when the caller aborts', async () => {
     const text = 'SELECT pg_sleep(30) AS bounded_read_abort';
     const caller = new AbortController();

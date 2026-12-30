@@ -154,6 +154,39 @@ describe('HTTP delivery using env profiles', () => {
     }
   });
 
+  it.each(['live', 'deleted'])('keeps a webhook signing secret only when the workspace is still live (%s)', async (state) => {
+    const f = await fixture();
+    const code = vi.spyOn(await import('../../utils/ensure-connector-installed'), 'resolveConnectorCodeForKey')
+      .mockResolvedValue(`module.exports.default = class {
+        sync() {}
+        execute() {}
+        async registerWebhook() {
+          await fetch('https://api.example.com/webhooks', { method: 'POST' });
+          return { externalId: 'synthetic-subscription', secret: 'synthetic-signing-secret' };
+        }
+      };`);
+    const { requestWorkspaceDeletion } = await import('../../workspace/deletion');
+    try {
+      await getTestDb()`UPDATE connections SET config = '{"webhook_enabled":true}'::jsonb WHERE id = ${f.connection.id}`;
+      transport.mockImplementationOnce(async () => {
+        // The provider answers after the owner deleted the workspace.
+        if (state === 'deleted') {
+          await requestWorkspaceDeletion(getTestDb(), { organizationId: f.org.id, requestedBy: null, actorSource: 'ui' });
+        }
+        return new Response('ok');
+      });
+      const { registerConnectorWebhook } = await import('../../connect/webhook-registration');
+      await registerConnectorWebhook({ organizationId: f.org.id, connectionId: f.connection.id });
+      expect(transport).toHaveBeenCalledTimes(1);
+      const [connection] = await getTestDb()`SELECT config FROM connections WHERE id = ${f.connection.id}`;
+      const secrets = await getTestDb()`SELECT name FROM agent_secrets WHERE organization_id = ${f.org.id} AND name LIKE 'webhook/%'`;
+      expect(secrets.length).toBe(state === 'live' ? 1 : 0);
+      expect(connection.config.webhook_external_id).toBe(state === 'live' ? 'synthetic-subscription' : undefined);
+    } finally {
+      code.mockRestore();
+    }
+  });
+
   it('refuses redirects and oversized bodies', async () => {
     const f = await fixture();
     transport.mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'https://other.example.com' } }));

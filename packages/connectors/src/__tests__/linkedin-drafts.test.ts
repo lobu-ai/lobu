@@ -55,14 +55,15 @@ function draftPage(html: string, url = threadUrl, target = url) {
             ? { conversation_url: target, body }
             : { body },
         browser,
-      } as any),
+      } as any).catch(thrown),
   };
 }
 
 const prepared = { success: true, output: { prepared: true, submitted: false } };
+/** The page's own failure leaves the action as an error, so its code travels with it. */
+const thrown = (error: Error) => ({ thrown: error.message });
 const refused = (message: string) => ({
-  success: false,
-  error: expect.stringContaining(message),
+  thrown: expect.stringContaining(message),
 });
 
 // Current LinkedIn markup: the selected list item carries no thread href; only the
@@ -204,9 +205,7 @@ describe("LinkedIn human-submitted drafts", () => {
   ])("refuses existing drafts, ambiguity and attachments", async (html) => {
     const { dom, fill, clicks } = draftPage(html);
     try {
-      expect(await fill("prepare_message", "Hello")).toMatchObject({
-        success: false,
-      });
+      expect(await fill("prepare_message", "Hello")).toMatchObject(refused(""));
       expect(clicks).toEqual([]);
     } finally {
       dom.window.close();
@@ -316,17 +315,17 @@ describe("LinkedIn human-submitted drafts", () => {
       expect(() =>
         linkedInDraftUrl("prepare_message", { conversation_url: url })
       ).toThrow();
-      const result = await prepareLinkedInDraft({
-        actionKey: "prepare_message",
-        input: { conversation_url: url, body: "Hello" },
-        browser: {
-          dispatch: () => {
-            throw new Error("must not dispatch");
+      await expect(
+        prepareLinkedInDraft({
+          actionKey: "prepare_message",
+          input: { conversation_url: url, body: "Hello" },
+          browser: {
+            dispatch: () => {
+              throw new Error("must not dispatch");
+            },
           },
-        },
-      } as any);
-      expect(result.success).toBe(false);
-      expect(result.error).not.toContain("must not dispatch");
+        } as any)
+      ).rejects.toThrow("conversation_url must be");
     }
   });
   test("production action requires page activation and verifies the draft result", async () => {
@@ -355,14 +354,15 @@ describe("LinkedIn human-submitted drafts", () => {
     { value: { prepared: false, submitted: false } },
     {},
   ])("a page result that is not a prepared, unsubmitted draft fails: %j", async (evaluation) => {
-    const result = await prepareLinkedInDraft({
-      actionKey: "prepare_post",
-      input: { body: "Hello" },
-      browser: {
-        dispatch: async (key: string) =>
-          key === "navigate" ? { tab_id: 1 } : evaluation,
-      },
-    } as any);
-    expect(result).toMatchObject(refused("Draft could not be verified"));
+    await expect(
+      prepareLinkedInDraft({
+        actionKey: "prepare_post",
+        input: { body: "Hello" },
+        browser: {
+          dispatch: async (key: string) =>
+            key === "navigate" ? { tab_id: 1 } : evaluation,
+        },
+      } as any)
+    ).rejects.toThrow("Draft could not be verified");
   });
 });

@@ -43,6 +43,8 @@ function linkedIn(
     sentPageCap?: number;
     /** Accounts without an overflow menu see the relationship control in the header itself. */
     header?: "menu" | "buttons" | "unrecognized" | "popup";
+    /** LinkedIn opens a confirmation with only its title, then loads the text and buttons. */
+    lateConfirmBody?: boolean;
   } = {}
 ) {
   const world = {
@@ -139,19 +141,22 @@ function linkedIn(
       el.onclick = () => world.foreignClicks.push(el.getAttribute("aria-label") ?? el.textContent ?? "");
   };
   const confirmDialog = (action: string, then: () => void) => {
-    const dialog = html(`<dialog open>
-<p>${action}?</p>
-<button aria-label="Dismiss">x</button>
-<button>Cancel</button>
-<button>${action}</button>
-</dialog>`);
+    const dialog = html(`<dialog open><p>${action}?</p></dialog>`);
     doc.body.append(dialog);
-    const [dismiss, cancel, ok] = dialog.querySelectorAll("button");
-    dismiss.onclick = cancel.onclick = () => dialog.remove();
-    ok.onclick = () => {
-      dialog.remove();
-      then();
+    const loadBody = () => {
+      dialog.insertAdjacentHTML(
+        "beforeend",
+        `<button aria-label="Dismiss">x</button><button>Cancel</button><button>${action}</button>`
+      );
+      const [dismiss, cancel, ok] = dialog.querySelectorAll("button");
+      dismiss.onclick = cancel.onclick = () => dialog.remove();
+      ok.onclick = () => {
+        dialog.remove();
+        then();
+      };
     };
+    if (options.lateConfirmBody) setTimeout(loadBody, 500);
+    else loadBody();
   };
 
   const connectLink = (menu: boolean) => {
@@ -410,9 +415,15 @@ ${options.emailRequired ? '<label>Email <input name="email" type="email"></label
   return { world, win, calls, ctx, run, tabsClosed, holdLock, lockWaiters: () => lockWaiters };
 }
 
-for (const header of ["menu", "buttons"] as const) {
-  test(`invites once when the ${header} Connect link points to the member profile`, async () => {
-    const li = linkedIn({}, { header, connectHref: PROFILE });
+const SITE_ROOT = "https://www.linkedin.com/";
+for (const [header, target, connectHref] of [
+  ["menu", "member profile", PROFILE],
+  ["buttons", "member profile", PROFILE],
+  ["menu", "site root", SITE_ROOT],
+  ["buttons", "site root", SITE_ROOT],
+] as const) {
+  test(`invites once when the ${header} Connect link points to the ${target}`, async () => {
+    const li = linkedIn({}, { header, connectHref });
     const input = { profile_url: PROFILE, note: "Hello Ada" };
     expect(await li.run("send_connection_request", input)).toMatchObject({
       success: true,
@@ -439,6 +450,10 @@ test("refuses disabled, foreign and ambiguous profile links", async () => {
     { connectHref: PROFILE.replace("www.linkedin.com", "other.example") },
     { connectHref: PROFILE + "details/" },
     { connectHref: PROFILE + "?other=member" },
+    { connectHref: SITE_ROOT + "?other=member" },
+    { connectHref: SITE_ROOT + "#unrelated" },
+    { connectHref: SITE_ROOT + "feed/" },
+    { connectHref: "https://other.example/" },
   ]) {
     const li = linkedIn({}, options);
     expect(await li.run("send_connection_request", { profile_url: PROFILE })).toMatchObject({
@@ -497,6 +512,7 @@ test(
     const refused = await li.run("send_connection_request", { profile_url: PROFILE });
     expect(refused).toMatchObject({
       success: false,
+      error_code: "ACTION_FAILED",
       output: { code: "email_required" },
     });
     expect(li.world.invitationsSent).toBe(0);
@@ -599,7 +615,7 @@ test(
 test(
   "withdraws a pending request and removes a connection after confirming",
   async () => {
-    const pending = linkedIn({ relation: "pending" });
+    const pending = linkedIn({ relation: "pending" }, { lateConfirmBody: true });
     const withdrawn = await pending.run("withdraw_connection_request", { profile_url: PROFILE });
     expect(withdrawn).toMatchObject({
       success: true,
@@ -642,7 +658,7 @@ test(
     // Removing needs the overflow menu; without one the connector says so.
     const connected = linkedIn({ relation: "connected" }, { header: "buttons" });
     const removed = await connected.run("remove_connection", { profile_url: PROFILE });
-    expect(removed.success).toBe(false);
+    expect(removed).toMatchObject({ success: false, output: { code: "page_unrecognized" } });
     expect(removed.error).toContain("no Remove connection option");
     expect(li.world.foreignClicks).toEqual([]);
     expect(li.tabsClosed()).toBe(true);
@@ -657,6 +673,8 @@ test(
     const li = linkedIn({}, { header: "unrecognized" });
     const result = await li.run("send_connection_request", { profile_url: PROFILE });
     expect(result).toMatchObject({ success: false, output: { code: "page_unrecognized" } });
+    // Ours to repair, so no code may blame the caller.
+    expect(result.error_code).toBeUndefined();
     expect(result.error).toContain(
       'LinkedIn profile header was not found; the page shows "Get in touch'
     );
@@ -693,9 +711,9 @@ test(
   "fails when the page shows a change LinkedIn did not store, and still closes its tab",
   async () => {
     const li = linkedIn({}, { persist: false });
-    const result = await li.run("set_follow", { target_url: PROFILE, following: true });
-    expect(result.success).toBe(false);
-    expect(result.error).toContain("did not persist");
+    await expect(li.run("set_follow", { target_url: PROFILE, following: true })).rejects.toThrow(
+      "did not persist"
+    );
     expect(li.tabsClosed()).toBe(true);
   },
   SLOW
@@ -716,9 +734,7 @@ test(
       ["list_sent_invitations", {}],
     ] as const) {
       // The page throws, so the failed evaluate step is the action's error.
-      const result = await li.run(action, input);
-      expect(result.success).toBe(false);
-      expect(result.error).toContain("not the connected account");
+      await expect(li.run(action, input)).rejects.toThrow("not the connected account");
     }
     expect(li.world.member).toEqual({ relation: "none", following: false });
     expect(li.world.invitationsSent).toBe(0);
@@ -790,7 +806,7 @@ test("rejects invalid input before touching the browser", async () => {
     ["list_sent_invitations", { limit: 0 }, "limit must be"],
   ] as const) {
     const result = await li.run(action, input);
-    expect(result.success).toBe(false);
+    expect(result).toMatchObject({ success: false, error_code: "VALIDATION" });
     expect(result.error).toContain(error);
   }
   expect(li.calls).toEqual([]);
