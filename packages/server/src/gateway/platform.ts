@@ -70,6 +70,23 @@ export interface CoreServices {
 // Platform Adapter Interface
 // ============================================================================
 
+/** A file an agent delivered into a conversation. */
+export interface FileDelivery {
+  conversationId: string;
+  /** Turn origin from the worker token; absent for interactive turns. */
+  source?: string;
+  /** The input message this delivery answers, which clients match their events on. */
+  messageId?: string;
+  file: {
+    fileId: string;
+    name: string;
+    permalink: string;
+    size: number;
+    delivery: "platform-upload" | "artifact-url";
+    artifactId?: string;
+  };
+}
+
 /**
  * Interface that all platform adapters must implement
  * Platforms include: Slack, Discord, Teams, etc.
@@ -172,6 +189,12 @@ export interface PlatformAdapter {
     conversationId?: string;
     teamId?: string;
   }): IFileHandler | undefined;
+
+  /**
+   * Tell the conversation's client that a file was delivered. Only a platform
+   * whose upload does not itself post the file into the conversation needs it.
+   */
+  notifyFileDelivered?(delivery: FileDelivery): Promise<void>;
 
   /**
    * Get the response renderer for this platform.

@@ -98,9 +98,14 @@ async function bindChannel(opts: {
   `;
 }
 
-function searchAs(orgId: string, userId: string | null, agentId: string) {
+function searchAs(
+  orgId: string,
+  userId: string | null,
+  agentId: string,
+  query = "quarterly revenue",
+) {
   return search(
-		{ query: "quarterly revenue", include_content: true },
+		{ query, include_content: true },
     {} as Parameters<typeof search>[1],
     { organizationId: orgId, userId, agentId } as SearchCtx,
   );
@@ -189,6 +194,42 @@ describe("slack channel visibility gate (e2e via search_memory)", () => {
 		);
 		expect(channels).toContain("C01ENG");
 		expect(channels).not.toContain("C01SEC");
+  });
+
+	it("matches non-ASCII words in messages whatever their case", async () => {
+    const { org, alice, agent } = await setupWorkspace();
+    await bindChannel({
+      orgId: org.id,
+      agentId: agent.agentId,
+      channelId: "C01RU",
+      text: `Договор подписан, İhale tamamlandı, ${"Übergabe".normalize("NFD")}, ångstro\u0308m, ${"İşbirliği".toLowerCase()}`,
+    });
+    // Holds the ASCII part of `İhale` only.
+    await bindChannel({
+      orgId: org.id,
+      agentId: agent.agentId,
+      channelId: "C01HALE",
+      text: "The new hale and hearty plan",
+    });
+    await buildAccessGraph({
+      organizationId: org.id,
+      connectionId: CONN,
+      connectorKey: slackAclSource.key,
+      resourceNamespace: slackAclSource.resourceNamespace,
+      memberIdentities: slackAclSource.memberIdentities,
+      resources: slackChannelsToResources(TEAM, [
+        { channelId: "C01ENG", name: "eng", memberSlackUserIds: ["U01ALICE"] },
+        { channelId: "C01RU", name: "ru", memberSlackUserIds: ["U01ALICE"] },
+        { channelId: "C01HALE", name: "hale", memberSlackUserIds: ["U01ALICE"] },
+      ]),
+    });
+
+    for (const query of ["договор", "ПОДПИСАН", "İHALE", "übergabe", "ångstro\u0308m", "ÅNGSTRO\u0308M", "İşbirliği"]) {
+      const result = await searchAs(org.id, alice.id, agent.agentId, query);
+      expect
+        .soft((result.conversation_messages ?? []).map((m) => m.channel_id), query)
+        .toEqual(["C01RU"]);
+    }
   });
 
 	it("does not authorize a channel through a tenant-scoped resource identity", async () => {

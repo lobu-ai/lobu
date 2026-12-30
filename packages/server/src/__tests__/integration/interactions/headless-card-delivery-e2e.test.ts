@@ -25,15 +25,21 @@ import {
   initTracing,
   shutdownTracing,
 } from "@lobu/core";
+import { TURN_INPUT_RUN_HEADER } from "@lobu/core/agent-tooling";
 import type { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-node";
-import { getDb } from "../../../db/client";
+import { getDb, getDbListener } from "../../../db/client";
 import { agentTurnTokenScope } from "../../../gateway/orchestration/deployment-identity";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ApiPlatform } from "../../../gateway/api/platform";
+import { ApiResponseRenderer } from "../../../gateway/api/response-renderer";
 import { InteractionService } from "../../../gateway/interactions";
 import { UnifiedThreadResponseConsumer } from "../../../gateway/platform/unified-thread-consumer";
+import { createFileRoutes } from "../../../gateway/routes/internal/files";
 import { createInteractionRoutes } from "../../../gateway/routes/internal/interactions";
+import { SseFanout } from "../../../gateway/services/sse-fanout";
+import { SseManager } from "../../../gateway/services/sse-manager";
 import { cleanupTestDatabase } from "../../setup/test-db";
+import { insertAgentTurnRun } from "../../setup/test-fixtures";
 
 describe("F12 headless interaction-card delivery (e2e)", () => {
   const prevKey = process.env.ENCRYPTION_KEY;
@@ -55,6 +61,7 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
 
   afterAll(async () => {
     await shutdownTracing();
+    await cleanupTestDatabase();
     if (prevKey === undefined) delete process.env.ENCRYPTION_KEY;
     else process.env.ENCRYPTION_KEY = prevKey;
   });
@@ -250,5 +257,147 @@ describe("F12 headless interaction-card delivery (e2e)", () => {
       consumer.handleThreadResponse({ id: "job-2", data: sends[0]!.payload })
     ).rejects.toThrow(/not owned by this gateway instance/);
     expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  // An API client is told about an uploaded file only by this event; without it
+  // the agent says "uploaded" and the client has no file and no link.
+  it.each(["legacy", "owner", "steered"])("tells an API client about a delivered file for the %s input", async (input) => {
+    const conversationId = "agent_user_thread-3";
+    const organizationId = `test-org-file-${input}`;
+    const messageId = "message-file";
+    const sql = getDb();
+    let token: string;
+    const headers: Record<string, string> = {};
+    if (input === "legacy") {
+      token = generateWorkerToken("user", conversationId, "deploy-1", {
+        channelId: conversationId, agentId: "agent", organizationId, platform: "api", messageId,
+      });
+    } else {
+      await sql`INSERT INTO organization (id, name, slug)
+        VALUES (${organizationId}, ${organizationId}, ${organizationId})`;
+      const ownerMessageId = input === "steered" ? "message-owner" : messageId;
+      const identity = { organizationId, agentId: "agent", conversationId };
+      const runId = await insertAgentTurnRun({ ...identity, messageId: ownerMessageId });
+      token = generateWorkerToken("user", conversationId, agentTurnTokenScope(ownerMessageId), {
+        channelId: conversationId, agentId: "agent", organizationId, platform: "api", messageId: ownerMessageId, runId,
+      });
+      await sql`UPDATE runs SET action_input = action_input || ${sql.json({ credential: token })}::jsonb WHERE id = ${runId}`;
+      if (input === "steered") {
+        const follower = await insertAgentTurnRun({ ...identity, messageId });
+        await sql`UPDATE runs SET run_metadata = jsonb_build_object('consumed_by_run_id', ${runId}::bigint) WHERE id = ${follower}`;
+        headers[TURN_INPUT_RUN_HEADER] = String(follower);
+      }
+    }
+    // The upload runs on one pod while the client is connected to another.
+    const workerPod = new SseManager();
+    const clientPod = new SseManager();
+    const fanouts = [new SseFanout(workerPod), new SseFanout(clientPod)];
+    await Promise.all(fanouts.map((fanout) => fanout.start()));
+    const events: Array<{ event: string; data: any }> = [];
+    clientPod.addConnection(conversationId, {
+      writeSSE: ({ event, data }) => events.push({ event, data: JSON.parse(data) }),
+    });
+    // Queue wakeups for `complete` reach a pod over the same listener socket.
+    let announceComplete: () => void = () => undefined;
+    const completeAnnounced = new Promise<void>((resolve) => { announceComplete = resolve; });
+    const wakeup = await getDbListener().listen("test_complete_row", () => announceComplete());
+    try {
+      // Reply text still being published when the file is uploaded.
+      for (let i = 0; i < 200; i++) void workerPod.broadcast("another-conversation", "output", { i });
+      const apiPlatform = new ApiPlatform();
+      await apiPlatform.initialize({
+        getInteractionService: () => new InteractionService(),
+        getQueue: () => ({ send: async () => undefined }),
+        getSseManager: () => workerPod,
+      } as never);
+      const permalink = "https://gateway.example.test/api/v1/files/artifact-1?token=signed";
+      const app = new Hono();
+      app.route("/internal/files", createFileRoutes(
+        { get: (name: string) => (name === "api" ? apiPlatform : undefined) } as never,
+        { publish: async () => ({ artifactId: "artifact-1", downloadUrl: permalink, filename: "report.csv", size: 4 }) } as never,
+        "https://gateway.example.test"
+      ));
+      const form = new FormData();
+      form.set("file", new File(["a,b\n"], "report.csv"));
+      const res = await app.request("/internal/files/upload", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, ...headers },
+        body: form,
+      });
+      expect(res.status).toBe(200);
+      // The turn finishes as soon as the upload returns. `lobu chat` closes its
+      // stream on `complete`, so the notice must already have been published.
+      await sql`SELECT pg_notify('test_complete_row', '')`;
+      await completeAnnounced;
+
+      const consumer = new UnifiedThreadResponseConsumer(
+        { start: vi.fn(), stop: vi.fn(), createQueue: vi.fn(), work: vi.fn() } as never,
+        { get: () => ({ getResponseRenderer: () => new ApiResponseRenderer(clientPod) }) } as never,
+        clientPod
+      ) as any;
+      await consumer.handleThreadResponse({
+        id: "job-3",
+        data: {
+          messageId, conversationId, channelId: conversationId, userId: "user",
+          platform: "api", teamId: "api", timestamp: Date.now(),
+          processedMessageIds: [messageId], finalText: "Uploaded report.csv.",
+        },
+      });
+      expect(events.map(({ event }) => event)).toEqual(["file-uploaded", "complete"]);
+      // `lobu chat` drops an event whose messageId is not the message it sent.
+      expect(events[0]!.data).toMatchObject({
+        messageId, platform: "api", fileId: "artifact-1", name: "report.csv", permalink, size: 4,
+      });
+    } finally {
+      await wakeup.unlisten();
+      await Promise.all(fanouts.map((fanout) => fanout.stop()));
+    }
+  });
+
+  // The notice cannot leave the pod: Postgres refuses one this large, or the
+  // pod never managed to LISTEN and so has no fan-out at all.
+  it.each(["too-large", "no-fanout"].flatMap((cause) => [
+    { cause, client: "elsewhere", delivered: false },
+    { cause, client: "here", delivered: true },
+    { cause, client: "headless", delivered: true },
+  ]))("reports delivered=$delivered on $cause when the client is $client", async ({ cause, client, delivered }) => {
+    const conversationId = `agent_user_unpublished-${cause}-${client}`;
+    const workerPod = new SseManager();
+    const fanout = new SseFanout(workerPod);
+    if (cause === "too-large") await fanout.start();
+    const events: string[] = [];
+    if (client === "here") {
+      workerPod.addConnection(conversationId, { writeSSE: ({ event }) => events.push(event) });
+    }
+    try {
+      const apiPlatform = new ApiPlatform();
+      await apiPlatform.initialize({
+        getInteractionService: () => new InteractionService(),
+        getQueue: () => ({ send: async () => undefined }),
+        getSseManager: () => workerPod,
+      } as never);
+      const app = new Hono();
+      app.route("/internal/files", createFileRoutes(
+        { get: () => apiPlatform } as never,
+        { publish: async () => ({ artifactId: "artifact-1", downloadUrl: "https://gateway.example.test/f", filename: cause === "too-large" ? "x".repeat(8000) : "report.csv", size: 4 }) } as never,
+        "https://gateway.example.test"
+      ));
+      const form = new FormData();
+      form.set("file", new File(["a,b\n"], "report.csv"));
+      const res = await app.request("/internal/files/upload", {
+        method: "POST",
+        headers: { authorization: `Bearer ${generateWorkerToken("user", conversationId, "deploy-1", {
+          channelId: conversationId, agentId: "agent", organizationId: "org", platform: "api", messageId: "message-file",
+          ...(client === "headless" ? { source: "automation-run" } : {}),
+        })}` },
+        body: form,
+      });
+      const body = await res.json().catch(() => ({})) as any;
+      const reported = res.ok && body.success === true;
+      expect(reported).toBe(delivered);
+      expect(events).toEqual(client === "here" ? ["file-uploaded"] : []);
+    } finally {
+      await fanout.stop();
+    }
   });
 });

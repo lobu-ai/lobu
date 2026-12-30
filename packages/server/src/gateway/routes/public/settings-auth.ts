@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { decrypt, encrypt } from "@lobu/core";
 import type { Context } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
+import { noteSignedInPerson } from "../../../auth/sso/access.js";
 import type { RevokedTokenStore } from "../../auth/revoked-token-store.js";
 import { getRevokedTokenStore } from "../../auth/revoked-token-store.js";
 import type { SettingsTokenPayload } from "../../auth/settings/token-service.js";
@@ -59,6 +60,19 @@ function decodeSettingsPayload(
   }
 }
 
+async function admitSettingsSession(
+  session: SettingsSession
+): Promise<SettingsSession | null> {
+  if (session.jti && (await getStore().isRevoked(session.jti))) return null;
+  const ssoWorkspace = session.ssoWorkspace ?? null;
+  const limitsApply = noteSignedInPerson({
+    userId: session.userId,
+    sessionId: null,
+    ssoWorkspace,
+  });
+  return ssoWorkspace && !limitsApply ? null : session;
+}
+
 function isSecureRequest(c: Context): boolean {
   const forwardedProto = c.req.header("x-forwarded-proto");
   if (forwardedProto) {
@@ -85,8 +99,7 @@ export async function verifySettingsSession(
   const session = decodeSettingsPayload(token);
   if (!session) return null;
 
-  if (session.jti && (await getStore().isRevoked(session.jti))) return null;
-  return session;
+  return admitSettingsSession(session);
 }
 
 /**
@@ -100,8 +113,7 @@ export async function verifySettingsToken(
   const session = decodeSettingsPayload(token);
   if (!session) return null;
 
-  if (session.jti && (await getStore().isRevoked(session.jti))) return null;
-  return session;
+  return admitSettingsSession(session);
 }
 
 /**

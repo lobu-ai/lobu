@@ -103,7 +103,6 @@ interface PublicPageModel {
   structuredData: Array<Record<string, unknown>>;
   bodyHtml: string;
   bootstrap: PublicPageBootstrap;
-  cacheControl: string;
 }
 
 interface SitemapEntry {
@@ -111,7 +110,6 @@ interface SitemapEntry {
   lastmod: string | null;
 }
 
-const PUBLIC_HTML_CACHE_CONTROL = 'public, max-age=300, stale-while-revalidate=86400';
 const PUBLIC_XML_CACHE_CONTROL = 'public, max-age=1800, stale-while-revalidate=86400';
 const PUBLIC_LIST_LIMIT = 50;
 // Owner-level app sections (and removed legacy pages) the SPA owns: new entity
@@ -813,7 +811,6 @@ function buildWorkspaceModel(
       kind: 'workspace',
       resolvedPath,
     },
-    cacheControl: PUBLIC_HTML_CACHE_CONTROL,
   };
 }
 
@@ -911,7 +908,6 @@ function buildEntityTypeModel(params: {
       entityType: params.entityType,
       entityList: params.entityList,
     },
-    cacheControl: PUBLIC_HTML_CACHE_CONTROL,
   };
 }
 
@@ -1044,7 +1040,6 @@ function buildEntityModel(
       kind: 'entity',
       resolvedPath,
     },
-    cacheControl: PUBLIC_HTML_CACHE_CONTROL,
   };
 }
 
@@ -1130,7 +1125,6 @@ function buildWorkspaceViewModel(params: {
       kind: 'workspace',
       ownerResolvedPath: params.ownerResolvedPath,
     },
-    cacheControl: PUBLIC_HTML_CACHE_CONTROL,
   };
 }
 
@@ -1173,7 +1167,6 @@ function buildNotFoundModel(
       ownerSlug: organization.slug,
       kind: 'workspace',
     },
-    cacheControl: 'public, max-age=60, stale-while-revalidate=300',
   };
 }
 

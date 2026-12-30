@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { hasRequiredMcpScope } from "../auth/tool-access";
 import { mcpAuth } from "../auth/middleware";
+import { confinedWorkspaceOf } from "../auth/sso/access";
 import { getDb, pgTextArray } from "../db/client";
 import { unreadNotificationFilter } from "../notifications/service";
 import type { Env } from "../index";
@@ -78,6 +79,10 @@ routes.get("/", mcpAuth, async (c) => {
 	if (organizationId !== null && organizationId.length > 128) {
 		return c.json({ error: "Invalid organization ID" }, 400);
 	}
+	const confinedTo = await confinedWorkspaceOf(userId);
+	if (confinedTo && organizationId !== confinedTo) {
+		return c.json({ error: "Company sign-in opens only its own workspace" }, 403);
+	}
 	const activityKind = c.req.query("activity_kind")?.trim() || null;
 	if (
 		activityKind !== null &&
@@ -87,7 +92,7 @@ routes.get("/", mcpAuth, async (c) => {
 		return c.json({ error: "Invalid activity kind" }, 400);
 	}
 	const sql = getDb();
-	const unread = unreadNotificationFilter(sql, userId);
+	const unread = unreadNotificationFilter(sql, userId, { organizationId: null });
 	// A workspace lists only activity attributed to it at write time, ordered
 	// by its own last call there. Unfiltered (account) reads list every row
 	// with a null organizationId, which clients route to the account reader.
@@ -179,6 +184,18 @@ routes.get("/", mcpAuth, async (c) => {
 			failedCount: Number(row.failed_count),
 			tools: stringArray(row.tools),
 			unreadNotificationCount: Number(row.unread_notification_count),
+			// These describe the whole conversation, which may have continued in
+			// the person's other workspaces or their account.
+			...(confinedTo && {
+				isLive: null,
+				title: null,
+				lastAction: "",
+				firstCallAt: null,
+				callCount: null,
+				failedCount: null,
+				tools: [],
+				unreadNotificationCount: null,
+			}),
 		})),
 	});
 });

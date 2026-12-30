@@ -397,7 +397,10 @@ async function compileRefToQuery(
     case 'connection': {
       const id = await resolveConnectionId(sql, organizationId, ref.value);
       return {
-        query: buildAutomationEventSelect(`connection_id = ${id}`),
+        // What the connection collected. An Automation output made from it carries
+        // the connection for access only; reading that back would let two
+        // Automations on one connection feed each other.
+        query: buildAutomationEventSelect(`connection_id = ${id} AND automation_id IS NULL`),
         kind: 'event',
         controlledEventProjection: true,
       };

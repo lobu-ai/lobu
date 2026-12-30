@@ -7,6 +7,7 @@ import { parsePositiveIntegerId, ToolUserError } from '../utils/errors';
 import { insertEvent, type InsertEventParams } from '../utils/insert-event';
 import logger from '../utils/logger';
 import { sanitizeAuditArgs } from './audit-args';
+import { isFailedOperationStatus } from './result-failure';
 import { AUDIT_SEMANTIC_TYPE } from './constants';
 import { getTool, type ToolContext } from './registry';
 import { resolveTurnInitiatingInput } from './turn-write-idempotency';
@@ -338,9 +339,7 @@ function buildPayload(params: ToolInvocationAuditParams): Record<string, unknown
   const reportedFailure =
     result.error != null ||
     result.success === false ||
-    result.status === 'failed' ||
-    result.status === 'error' ||
-    result.status === 'timeout';
+    isFailedOperationStatus(result);
   const auditError = params.toolName === 'query_sdk' ? errorWithRedactedMessage : errorNameOnly;
   const softError = reportedFailure ? auditError(result.error, 'ToolError') ?? { name: 'ToolError' } : null;
   const thrownError = errorNameOnly(params.error, 'Error');

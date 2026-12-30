@@ -32,6 +32,7 @@ import { getFreePort } from '../setup/free-port';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as db from '../../db/client';
 import { ApiKeyProviderModule } from '../../gateway/auth/api-key-provider-module';
+import { __resetModelsDevCacheForTests } from '../../gateway/auth/models-dev';
 import { ApiPlatform } from '../../gateway/api/platform';
 import type { AuthProfilesManager } from '../../gateway/auth/settings/auth-profiles-manager';
 import { ChatGPTOAuthModule } from '../../gateway/auth/chatgpt/chatgpt-oauth-module';
@@ -2125,6 +2126,54 @@ describe('agent turn producer', () => {
     expect(run.action_input.turn.compaction.context_window).toBe(128000);
     expect(run.action_input.turn.provider.max_tokens).toBeUndefined();
     expect(run.action_input.turn.provider.reasoning).toBeUndefined();
+  });
+
+  it.each([
+    { model: 'synthetic-new-model', fromProvider: undefined, expected: 65536 },
+    { model: 'synthetic-new-model', fromProvider: 1000, expected: 1000 },
+    { model: 'synthetic-invalid-limit', fromProvider: undefined, expected: undefined },
+    { model: 'synthetic-unlisted', fromProvider: undefined, expected: undefined },
+  ])('caps $model at $expected output tokens when its provider says $fromProvider', async ({ model, fromProvider, expected }) => {
+    const org = await createTestOrganization();
+    __resetModelsDevCacheForTests();
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ 'synthetic-provider': { models: {
+      'synthetic-new-model': { limit: { context: 1048576, output: 65536 } },
+      'synthetic-invalid-limit': { limit: { output: '65536' } },
+    } } })));
+    try {
+      const module = Object.assign(tokenEchoingModule(), {
+        modelsDevId: 'synthetic-provider', getModelMetadata: async () => ({ maxTokens: fromProvider }),
+      });
+      const message = messageFor(org.id);
+      message.agentOptions = { model: `claude/${model}` };
+      await enqueueMessage(message, { agentSettings: settingsStore, catalog: catalogFor(module), gatewayUrl: GATEWAY_URL });
+      const [run] = await agentTurnRuns();
+      expect(run.action_input.turn.provider.max_tokens).toBe(expected);
+    } finally {
+      vi.unstubAllGlobals();
+      __resetModelsDevCacheForTests();
+    }
+  });
+
+  it('admits turns without refetching while the public model catalog is down', async () => {
+    const org = await createTestOrganization();
+    __resetModelsDevCacheForTests();
+    let requests = 0;
+    vi.stubGlobal('fetch', async () => { requests += 1; throw new Error('Synthetic outage'); });
+    try {
+      const module = Object.assign(tokenEchoingModule(), { modelsDevId: 'synthetic-provider' });
+      for (const model of ['synthetic-new-model', 'synthetic-other-model']) {
+        const message = messageFor(org.id);
+        message.agentOptions = { model: `claude/${model}` };
+        await enqueueMessage(message, { agentSettings: settingsStore, catalog: catalogFor(module), gatewayUrl: GATEWAY_URL });
+      }
+      const runs = await agentTurnRuns();
+      expect(runs.map((run) => run.action_input.turn.provider.max_tokens)).toEqual([undefined, undefined]);
+      expect(requests).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+      __resetModelsDevCacheForTests();
+    }
   });
 
   it('never asks the provider about a model the registry already carries', async () => {

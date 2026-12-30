@@ -31,7 +31,7 @@ import { recordAutomationRunFailure } from '../automations/scheduled-failure-pol
 import { buildAutomationRunWorkerAccess } from '../gateway/services/run-worker-access';
 import { readSnapshotJsonl } from '../gateway/services/transcript-snapshot';
 import { resolvePublicOrigin } from '../utils/public-origin';
-import { buildResourcePermalink } from '../utils/url-builder';
+import { buildRequesterUrl } from '../utils/url-builder';
 import { getDb, parsePgTextArray, pgTextArray } from '../db/client';
 import { renewBusyDeviceClaimHorizons } from '../runs/device-claim-horizon';
 import {
@@ -2174,7 +2174,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
     feed_context: sourceFeedContext,
     source_attribution: sourceAttribution,
     source_url: sourceAttribution
-      ? buildResourcePermalink(row.organization_slug, { kind: 'run', runId: row.run_id }, resolvePublicOrigin(c.req.url))
+      ? buildRequesterUrl(row.organization_slug, sourceAttribution, row.run_id, resolvePublicOrigin(c.req.url))
       : undefined,
     auth_profile_id: deliverConnectionAuth ? (row.run_auth_profile_id ?? undefined) : undefined,
     previous_credentials: previousCredentials,

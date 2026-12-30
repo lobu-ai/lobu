@@ -82,14 +82,19 @@ export function compileConnectionFkVisibility(
   tableAlias: string
 ): { sql: string; params: Array<string | null> } {
   return {
-    sql: `AND (${tableAlias}.connection_id IS NULL OR ${tableAlias}.connection_id IN (
-      SELECT vc.id FROM public.connections vc
-      WHERE vc.organization_id = $${baseParamIndex}::text
-        AND vc.deleted_at IS NULL
-        AND ${connectionVisibilityPredicate('vc', `$${baseParamIndex + 1}::text`)}
-    ))`,
+    sql: connectionFkVisibilitySql(tableAlias, `$${baseParamIndex}::text`, `$${baseParamIndex + 1}::text`),
     params: [scope.organizationId, scope.principal],
   };
+}
+
+/** Trusted SQL expressions, including the row's organization in a cross-workspace inbox. */
+export function connectionFkVisibilitySql(tableAlias: string, orgParam: string, userParam: string): string {
+  return `AND (${tableAlias}.connection_id IS NULL OR ${tableAlias}.connection_id IN (
+      SELECT vc.id FROM public.connections vc
+      WHERE vc.organization_id = ${orgParam}
+        AND vc.deleted_at IS NULL
+        AND ${connectionVisibilityPredicate('vc', userParam)}
+    ))`;
 }
 
 /**
@@ -151,7 +156,7 @@ export function workspaceHistoryVisibilitySql(
 /**
  * Access rules for one event a stored copy was made from: its connection, its
  * restricted resources and the caller's record read blocks. The alias needs
- * `connection_id`, `entity_ids` and `interaction_type`. `AND ...` SQL text with
+ * `connection_id`, `entity_ids`, `interaction_type` and `metadata`. `AND ...` SQL text with
  * server-derived values escaped.
  */
 export function compileSourceEventVisibility(
@@ -207,12 +212,12 @@ export function compileRunConnectionVisibility(
     ))
     AND (${runAlias}.run_type IS DISTINCT FROM 'automation' OR NOT EXISTS (
       SELECT 1 FROM (
-        SELECT src.connection_id, src.entity_ids, src.interaction_type
+        SELECT src.connection_id, src.entity_ids, src.interaction_type, src.metadata
         FROM public.automation_run_events link
         JOIN public.events src ON src.id = link.event_id
         WHERE link.run_id = ${runAlias}.id AND src.organization_id = ${runAlias}.organization_id
         UNION ALL
-        SELECT dest.connection_id, dest.entity_ids, dest.interaction_type
+        SELECT dest.connection_id, dest.entity_ids, dest.interaction_type, dest.metadata
         FROM public.events dest
         WHERE dest.run_id = ${runAlias}.id AND dest.organization_id = ${runAlias}.organization_id
           -- Bookkeeping about the run, not content it produced.

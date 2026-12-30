@@ -55,6 +55,7 @@ import {
   recordEmbeddingOutboxRetriesAtThreshold,
 } from './embedding-outbox-retry';
 import type { ReservedSql } from 'postgres';
+import { sqlLiteral } from '../authz/connection-visibility';
 import { intervals } from '../config/intervals';
 import {
   announceFeedAutoPause,
@@ -150,39 +151,41 @@ const FEED_READ_ORPHAN_MESSAGE =
 export async function sweepAbandonedDeviceFeedReadRuns(
   sql: Pick<DbClient, 'unsafe'>
 ): Promise<number> {
+  // Keep the protocol keys literal in the filter so a generic plan can
+  // prove the predicate of idx_runs_transient_reads. The grace period and update values stay bound.
   const result = await sql.unsafe(
     `UPDATE runs
-     SET ${sourceReadScrubAssignmentsSql('$5')},
+     SET ${sourceReadScrubAssignmentsSql('$4')},
          status = CASE WHEN status IN ${FEED_READ_IN_FLIGHT_STATUSES}
                     THEN 'timeout' ELSE status END,
          outcome = CASE WHEN status IN ${FEED_READ_IN_FLIGHT_STATUSES}
-                     THEN $2 ELSE outcome END,
+                     THEN $1 ELSE outcome END,
          completed_at = CASE WHEN status IN ${FEED_READ_IN_FLIGHT_STATUSES}
                           THEN current_timestamp ELSE completed_at END,
-         error_message = CASE WHEN run_metadata->>$5 = 'true' THEN NULL
+         error_message = CASE WHEN run_metadata->>$4 = 'true' THEN NULL
                            WHEN status IN ${FEED_READ_IN_FLIGHT_STATUSES}
-                           THEN $3 ELSE error_message END
+                           THEN $2 ELSE error_message END
      WHERE run_type = 'action'
-       AND (action_key = $1 OR run_metadata->>$5 = 'true')
+       AND (action_key = ${sqlLiteral(DEVICE_FEED_READ_ACTION_KEY)}
+         OR run_metadata->>${sqlLiteral(SOURCE_FEED_READ_METADATA_KEY)} = 'true')
        -- Already-clean rows must not match, or every tick would rewrite them.
        AND (
          action_output IS NOT NULL
          OR (action_input IS NOT NULL AND action_input - 'feed_key' <> '{"scrubbed":true}'::jsonb)
-         OR (run_metadata->>$5 = 'true' AND action_input <> '{"scrubbed":true}'::jsonb)
-         OR (run_metadata->>$5 = 'true'
+         OR (run_metadata->>$4 = 'true' AND action_input <> '{"scrubbed":true}'::jsonb)
+         OR (run_metadata->>$4 = 'true'
            AND (error_message IS NOT NULL OR status IN ${FEED_READ_IN_FLIGHT_STATUSES}))
        )
        AND (
          (status NOT IN ${FEED_READ_IN_FLIGHT_STATUSES}
           AND COALESCE(completed_at, created_at)
-              <= current_timestamp - ($4::int * interval '1 second'))
+              <= current_timestamp - ($3::int * interval '1 second'))
          OR (status = ${FEED_READ_EXPIRABLE_STATUS}
              AND expires_at IS NOT NULL
              AND expires_at <= current_timestamp)
-         OR (run_metadata->>$5 = 'true' AND expires_at <= current_timestamp)
+         OR (run_metadata->>$4 = 'true' AND expires_at <= current_timestamp)
        )`,
     [
-      DEVICE_FEED_READ_ACTION_KEY,
       classifyRunOutcome({ status: 'timeout' }),
       FEED_READ_ORPHAN_MESSAGE,
       DEVICE_FEED_READ_SCRUB_GRACE_SECONDS,

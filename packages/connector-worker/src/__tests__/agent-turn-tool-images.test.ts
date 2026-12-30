@@ -53,6 +53,37 @@ test('an MCP tool receives the arguments the model wrote, nulls included', async
   expect(received).toEqual({ ...written, limit: 5 });
 });
 
+// Gemini's OpenAI-compatible API signs a tool call and rejects the next request
+// (400, "Function call is missing a thought_signature") unless it comes back.
+test('a signed tool call is sent back with its signature and saved with it', async () => {
+  const signature = { google: { thought_signature: 'synthetic-signature' } };
+  const modelRequests: Array<{ messages: Array<{ tool_calls?: unknown[]; reasoning_details?: unknown }> }> = [];
+  globalThis.fetch = (async (url, init) => {
+    if (String(url).includes('/mcp/')) return Response.json({ content: [{ type: 'text', text: 'Seen.' }] });
+    modelRequests.push(JSON.parse(String(init?.body)));
+    const call = (index: number, extra: object) => ({ index, id: `call-${index}`, type: 'function', function: { name: 'observe', arguments: '{}' }, ...extra });
+    // Only the first of several parallel calls is signed.
+    const choice = modelRequests.length === 1
+      ? { index: 0, delta: { role: 'assistant', tool_calls: [call(0, { extra_content: signature }), call(1, {})] }, finish_reason: 'tool_calls' }
+      : { index: 0, delta: { role: 'assistant', content: 'Done.' }, finish_reason: 'stop' };
+    return new Response(`data: ${JSON.stringify({ id: 'synthetic', object: 'chat.completion.chunk', created: 1, model: 'synthetic', choices: [choice] })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+  }) as typeof fetch;
+  const result = await runAgentTurn({
+    provider: { api: 'openai-completions', provider: 'gemini', modelId: 'synthetic', baseUrl: 'https://provider.example.test/v1', apiKey: 'synthetic-key', input: ['text'] },
+    systemPrompt: 'Observe twice.', userMessage: 'Look.', sessionJsonl: '',
+    tools: { gatewayUrl: 'https://gateway.example.test', definitions: [{ mcpId: 'synthetic', name: 'observe', description: 'Observe', inputSchema: { type: 'object', properties: {} } }] },
+  }, () => {});
+  expect(modelRequests).toHaveLength(2);
+  const assistant = modelRequests[1]?.messages.find((message) => message.tool_calls);
+  expect(assistant?.tool_calls).toEqual([
+    { id: 'call-0', type: 'function', function: { name: 'observe', arguments: '{}' }, extra_content: signature },
+    { id: 'call-1', type: 'function', function: { name: 'observe', arguments: '{}' } },
+  ]);
+  expect(assistant).not.toHaveProperty('reasoning_details');
+  // The next turn replays the call from this session.
+  expect(result.sessionJsonl).toContain('synthetic-signature');
+});
+
 // Uses the real session and provider serializer; only the network is synthetic.
 // The canned model response proves transport, NOT visual understanding.
 test.each(['image', 'resource', 'text-only-model', 'failed-tool', 'failed-content', 'empty'])('%s delivers pixels or an explicit failure to the next provider request', async (kind) => {

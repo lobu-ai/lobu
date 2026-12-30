@@ -563,8 +563,8 @@ describe("auth_profiles credential storage", () => {
     `;
 		expect(secretRowsBefore.length).toBeGreaterThan(0);
 
-		const deleted = await deleteAuthProfile(orgId, profile.slug);
-		expect(deleted?.id).toBe(profile.id);
+		const deleted = await workspace.owner.auth_profiles.delete(profile.slug);
+		expect(deleted).toHaveProperty("deleted", true);
 
 		const profileGone = await sql`
       SELECT 1 FROM auth_profiles WHERE id = ${profile.id}

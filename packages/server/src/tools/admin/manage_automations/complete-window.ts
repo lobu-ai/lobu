@@ -26,6 +26,7 @@ import logger from '../../../utils/logger';
 import { promoteAutomationEntityOutput } from '../../../utils/promote-keyed-entities';
 import type { DeferredMutation } from '../../../authz/entity-mutation-gate';
 import { insertEvent } from '../../../utils/insert-event';
+import { inheritEventAccess, loadRunSourceAccess } from '../../../authz/event-inheritance';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { validateStableKeyComponents } from '../../../utils/stable-keys';
 import { deriveAutomationExtractionSchema } from '../../../utils/automation-extraction-schema';
@@ -675,6 +676,10 @@ export async function handleCompleteWindow(
     // The content this window_token actually granted. Promotion (8.5) validates
     // agent-supplied content references against it.
     const validContentIds = new Set(batchContentIds);
+    // All declared event rows and the change set quote the same window.
+    const sourceAccess = Object.keys(outputs ?? {}).length
+      ? await loadRunSourceAccess(tx, automationOrgId, [...validContentIds], requiredSources.map(source => source.feed_id))
+      : undefined;
 
     // ============================================
     // STEP 8.5: Persist declared entity and event outputs atomically with the run.
@@ -730,6 +735,7 @@ export async function handleCompleteWindow(
           runId,
           boundEntityIds,
           validContentIds,
+          sourceAccess,
           occurredAt: producedAt,
           createdBy: automationCreatedBy,
         });
@@ -770,13 +776,18 @@ export async function handleCompleteWindow(
       const updatedCount = entityChanges.filter((c) => c.kind === 'updated').length;
       const deniedCount = entityChanges.filter((c) => c.kind === 'denied').length;
       const deniedSuffix = deniedCount > 0 ? ` + ${deniedCount} denied` : '';
+      // The digest quotes this event. Protect its stored copy as well. A denial
+      // can carry no entity (a refused CREATE never got an id), so the timeline
+      // links only the rows that exist.
+      const access = await inheritEventAccess(
+        tx, automationOrgId, entityChanges.map((c) => c.entityId).filter((id) => id > 0),
+        undefined, undefined, sourceAccess,
+      );
       // The run row is locked and this insert commits with its completion, so no
       // earlier attempt can have written this run's change set.
       const changeSet = await insertEvent(
         {
-          // A denial can carry no entity (a refused CREATE never got an
-          // id), so the timeline links only the rows that exist.
-          entityIds: entityChanges.map((c) => c.entityId).filter((id) => id > 0),
+          ...access,
           organizationId: automationOrgId,
           originId: `run_${runId}_changeset`,
           title: `Automation applied ${createdCount} new + ${updatedCount} updated${deniedSuffix}`,
@@ -788,6 +799,7 @@ export async function handleCompleteWindow(
           automationId: Number(automationId),
           automationVersionId: resolvedVersionId,
           metadata: {
+            ...access.metadata,
             _lobu_idempotency_key: automationChangeSetIdempotencyKey(Number(automationId), runId),
             kind: 'automation_change_set',
             automation_id: Number(automationId),

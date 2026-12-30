@@ -59,7 +59,7 @@ import {
  * and the Mac capture path peaks at ~1.9MB, within 5% of the old cap. Anything
  * legitimately larger than 8MB belongs in a multipart upload, not inline base64.
  */
-const MAX_INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+export const MAX_INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 
 interface InlineAttachment {
   kind?: string;

@@ -7,6 +7,7 @@
  * completed turn into a failure or replace a failure's execution evidence.
  */
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as tracing from "@lobu/core";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node";
 import {
@@ -313,10 +314,10 @@ describe("executeAgentTurnRun", () => {
     const turn = (job.payload as { turn: Record<string, unknown> }).turn;
     turn.message_images = [{ mime_type: "image/png", data: "aGVsbG8=" }];
     turn.message_files = [{
-      name: "report.pdf",
-      mime_type: "application/pdf",
+      name: "report.zip",
+      mime_type: "application/zip",
       size: 2048,
-      data: "JVBERg==",
+      data: "UEsDBA==",
     }];
     turn.skills = [{ name: "triage", content: "# Triage" }];
     (turn.provider as Record<string, unknown>).input = ["text", "image"];
@@ -326,14 +327,26 @@ describe("executeAgentTurnRun", () => {
     if (seen?.mode !== "agent_turn") throw new Error("expected an agent_turn job");
     expect(seen.turn.images).toEqual([{ mimeType: "image/png", data: "aGVsbG8=" }]);
     expect(seen.turn.files).toEqual([{
-      name: "report.pdf",
-      mimeType: "application/pdf",
+      name: "report.zip",
+      mimeType: "application/zip",
       size: 2048,
-      data: "JVBERg==",
+      data: "UEsDBA==",
     }]);
     expect(seen.turn.skills).toEqual([{ name: "triage", content: "# Triage" }]);
     expect(seen.turn.provider.input).toEqual(["text", "image"]);
   });
+
+  // isolated-vm loads under Node only, so this one runs there.
+  test("gives the agent the text of its PDF attachments", async () => {
+    const fixture = fileURLToPath(new URL("./fixtures/agent-pdf-isolate.fixture.ts", import.meta.url));
+    const child = Bun.spawn(["node", "--import", "tsx", "--test", fixture], {
+      env: { PATH: process.env.PATH, TSX_TSCONFIG_PATH: fileURLToPath(new URL("../../tsconfig.json", import.meta.url)) },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    expect({ exitCode, stdout: exitCode ? stdout : "" }).toEqual({ exitCode: 0, stdout: "" });
+    expect(stdout).toContain("pass 4");
+  }, 30_000);
 
   /**
    * The media tools and the memory hooks cross the same wire the gateway tools

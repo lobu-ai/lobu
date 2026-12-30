@@ -20,7 +20,7 @@ import { resolveGrantedWorkspaceTarget } from "../../../auth/oauth/workspace-gra
 import { PersonalAccessTokenService } from "../../../auth/tokens";
 import { parsePgTextArray, pgTextArray } from "../../../db/client";
 import { app, type Env } from "../../../index";
-import { resolveDefaultOrgId } from "../../../lobu/gateway";
+import { resolveDefaultOrgId } from "../../../workspace/multi-tenant";
 import { createPostgresAgentConnectionStore } from "../../../lobu/stores/postgres-stores";
 import { buildPublicPageModel, buildSitemapEntries } from "../../../public-pages";
 import { buildEntitiesNamespace } from "../../../sandbox/namespaces/entities";

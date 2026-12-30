@@ -42,6 +42,7 @@ import { type ConnectTokenRow, resolveConnectToken } from '../utils/connect-toke
 import { lockLiveOrganization } from '../workspace/deletion-state';
 import { isManagedAuthLenderSlug } from '../workspace/managed-auth-discovery';
 import logger from '../utils/logger';
+import { getWorkspaceRole } from '../utils/organization-access';
 import { connectionAccountStamp, lockOAuthAccountBinding, OAUTH_MISSING_PERMISSIONS_ERROR_PREFIX, syncOAuthConnectionsForAuthProfile } from '../utils/oauth-connection-state';
 import {
   isPersonalCredentialKind,
@@ -121,7 +122,7 @@ function wantsHtml(c: Context<ConnectTokenEnv, string>): boolean {
 async function sessionUserId(c: Context<ConnectTokenEnv, string>): Promise<string | null> {
   try {
     const auth = await createAuth(c.env);
-    const session = await resolveSession(auth, c.req.raw.headers);
+    const session = await resolveSession(auth, c.req.raw.headers, { workspaceScoped: true });
     return session?.user?.id ?? null;
   } catch {
     return null;
@@ -163,12 +164,8 @@ async function unusableConnectLink(
 
   const userId = await sessionUserId(c);
   if (row && userId) {
-    const member = await sql`
-      SELECT 1 FROM "member"
-      WHERE "userId" = ${userId} AND "organizationId" = ${row.organization_id}
-      LIMIT 1
-    `;
-    const ownerSlug = member.length > 0 ? await getOrganizationSlug(row.organization_id) : null;
+    const role = await getWorkspaceRole(sql, row.organization_id, userId);
+    const ownerSlug = role ? await getOrganizationSlug(row.organization_id) : null;
     if (ownerSlug) {
       const baseUrl = getPublicWebUrl(c.req.url) ?? '';
       return c.redirect(

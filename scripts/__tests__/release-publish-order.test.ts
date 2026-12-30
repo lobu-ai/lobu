@@ -618,10 +618,104 @@ if [ -n "$filter" ]; then jq -r "$filter" <<<"$body"; else echo "$body"; fi
     const action = steps("release-please.yml", "release-please-write").find(
       (step) => step.uses?.includes("release-please-action")
     ) as Step & { if?: string };
-    expect(action.if).toBe("github.event_name != 'schedule'");
+    expect(action.if).toContain("github.event_name != 'schedule'");
     expect(job("release-please.yml", "release-please-write").if).toBe(
       "needs.attest.outputs.ready == 'true'"
     );
+  });
+
+  describe("a release PR already built on main's tip is left alone", () => {
+    const tip = "1".repeat(40);
+    const older = "2".repeat(40);
+    const head = "3".repeat(40);
+    const jobId = "release-please-write";
+    const stepName = "Check whether the release PR is already on main's tip";
+
+    const check = (
+      pulls: { head: { sha: string }; labels: { name: string }[] }[],
+      parents: string[]
+    ) => {
+      const temp = mkdtempSync(join(tmpdir(), "release-refresh-"));
+      try {
+        writeFileSync(join(temp, "pulls.json"), JSON.stringify(pulls));
+        writeFileSync(
+          join(temp, "commit.json"),
+          JSON.stringify({ parents: parents.map((value) => ({ sha: value })) })
+        );
+        writeFileSync(
+          join(temp, "gh"),
+          `#!/bin/bash
+set -euo pipefail
+[ "$1" = api ] && [ "$3" = --jq ] || { echo "unexpected gh call: $*" >&2; exit 1; }
+case "$2" in
+  repos/${repo}/git/ref/heads/main) body='{"object":{"sha":"${tip}"}}' ;;
+  "repos/${repo}/pulls?state=open&base=main&head=example:release-please--branches--main") body=$(cat "$FIXTURE/pulls.json") ;;
+  repos/${repo}/git/commits/${head}) body=$(cat "$FIXTURE/commit.json") ;;
+  *) echo "Unexpected API request: $2" >&2; exit 1 ;;
+esac
+jq -r "$4" <<<"$body"
+`,
+          { mode: 0o755 }
+        );
+        const output = join(temp, "output");
+        writeFileSync(output, "");
+        const step = steps("release-please.yml", jobId).find(
+          (candidate) => candidate.name === stepName
+        );
+        const result = spawnSync("bash", ["-c", step?.run ?? "exit 99"], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            PATH: `${temp}:${process.env.PATH}`,
+            FIXTURE: temp,
+            GITHUB_OUTPUT: output,
+            REPOSITORY: repo,
+          },
+          timeout: 20_000,
+        });
+        expect(result.status, result.stderr).toBe(0);
+        return readFileSync(output, "utf8").trim();
+      } finally {
+        rmSync(temp, { recursive: true, force: true });
+      }
+    };
+    const pending = [
+      { head: { sha: head }, labels: [{ name: "autorelease: pending" }] },
+    ];
+
+    it("skips the refresh when the release commit sits on the tip", () => {
+      expect(check(pending, [tip])).toBe("current=true");
+    });
+
+    it.each([
+      ["main has moved on", pending, [older]],
+      ["someone pushed on top of the release commit", pending, [older, tip]],
+      ["no release PR is open", [], [tip]],
+      [
+        "the open PR is not a pending release",
+        [{ head: { sha: head }, labels: [] }],
+        [tip],
+      ],
+    ])("refreshes when %s", (_name, pulls, parents) => {
+      expect(check(pulls, parents)).toBe("current=false");
+    });
+
+    it("gates the refresh on that answer, and a manual dispatch still forces one", () => {
+      const all = steps("release-please.yml", jobId) as (Step & {
+        if?: string;
+        id?: string;
+      })[];
+      const guard = all.findIndex((step) => step.name === stepName);
+      const action = all.findIndex((step) =>
+        step.uses?.includes("release-please-action")
+      );
+      expect(guard).toBeGreaterThan(-1);
+      expect(guard).toBeLessThan(action);
+      expect(all[guard]?.if).toBe("github.event_name == 'workflow_run'");
+      expect(all[action]?.if).toContain(
+        `steps.${all[guard]?.id}.outputs.current != 'true'`
+      );
+    });
   });
 });
 

@@ -16,7 +16,9 @@
  */
 
 import {
+  afterAll,
   afterEach,
+  beforeAll,
   beforeEach,
   describe,
   expect,
@@ -35,6 +37,10 @@ import {
 } from "../api-auth-middleware.js";
 import { setAuthProvider } from "../../routes/public/settings-auth.js";
 import type { SettingsTokenPayload } from "../../auth/settings/token-service.js";
+import {
+  ensureDbForGatewayTests,
+  stopDbForGatewayTests,
+} from "../../__tests__/helpers/db-setup.js";
 
 // ─── Encryption key setup ────────────────────────────────────────────────────
 
@@ -325,6 +331,10 @@ describe("createApiAuthMiddleware — settings session cookie", () => {
 // ─── External OAuth path ──────────────────────────────────────────────────────
 
 describe("createApiAuthMiddleware — external OAuth client", () => {
+  // An accepted token is looked up to see which workspaces its holder may open.
+  beforeAll(ensureDbForGatewayTests);
+  afterAll(stopDbForGatewayTests);
+
   test("fetchUserInfo returning sub → accepted", async () => {
     const externalAuthClient = {
       fetchUserInfo: mock(async () => ({ sub: "ext-user-1" })),

@@ -1144,10 +1144,17 @@ export type PolicyMode = "auto" | "ask" | "check" | "log" | "block";
  * is the whole input). A missing field makes every op but `exists` false.
  * `in` / `not_in` take a non-empty list, `ends_with` / `not_ends_with` a
  * non-empty string, and `exists` no value; a value is at most 4 KB of JSON.
+ * `has_word` takes a list of words and holds when the text contains one of
+ * them as a whole word, ignoring capitals.
+ *
+ * On an action that names a page element, `/$target/label`, `/$target/role`
+ * and `/$target/url` read what Lobu stored about that element. One it doesn't
+ * know makes a rule that asks or blocks apply, and a rule that allows not.
  */
 export type PolicyFieldCondition =
   | { field: string; op: "exists" }
   | { field: string; op: "in" | "not_in"; value: unknown[] }
+  | { field: string; op: "has_word"; value: string[] }
   | { field: string; op: "ends_with" | "not_ends_with"; value: string }
   | { field: string; op: "eq" | "neq" | "contains"; value: unknown };
 

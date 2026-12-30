@@ -11,6 +11,7 @@ import type { DbClient } from '../../db/client';
 import { pgTextArray, parsePgTextArray } from '../../db/client';
 import { recordLifecycleEvent } from '../../utils/insert-event';
 import { deriveAppPrincipalId } from '../app-principal';
+import { assertMayGrantWorkspaces } from '../sso/access';
 import { canonicalizeOAuthScopeGrant, DEFAULT_SCOPES } from './scopes';
 import type { OAuthClient, OAuthClientMetadata, StoredOAuthClient } from './types';
 import { generateClientId, generateClientSecret, parseScopes } from './utils';
@@ -651,6 +652,8 @@ export class OAuthClientsStore {
   }): Promise<WidenLoginResult> {
     const { clientId, userId, organizationId, level, maxWorkspaces } = params;
     return this.sql.begin(async (tx) => {
+      // Workspace before client, the order "require company sign-in" locks in.
+      await assertMayGrantWorkspaces(tx, userId, [organizationId]);
       // Same mutex as revoke, refresh, and code exchange.
       const clientLock = await tx`
         SELECT id FROM oauth_clients WHERE id = ${clientId} FOR UPDATE

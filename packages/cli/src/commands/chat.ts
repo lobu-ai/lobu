@@ -31,23 +31,35 @@ const CHAT_TARGETS: Record<
 
 const THREADS_FILE = join(LOBU_CONFIG_DIR, "threads.json");
 
+/** The server scopes a conversation by organization, so a saved thread is too. */
+function apiThreadKey(
+  context: string,
+  org: string | undefined,
+  agent: string
+): string {
+  return JSON.stringify([context, org ?? null, agent]);
+}
+
 async function getLastThread(
   context: string,
+  org: string | undefined,
   agent: string
 ): Promise<string | undefined> {
   try {
     const raw = await readFile(THREADS_FILE, "utf-8");
     const parsed = JSON.parse(raw) as Record<string, string>;
-    return parsed[`${context}|${agent}`];
+    return parsed[apiThreadKey(context, org, agent)];
   } catch {
     return undefined;
   }
 }
 
+/** Remember the thread just used; `undefined` is the agent's default conversation. */
 async function setLastThread(
   context: string,
+  org: string | undefined,
   agent: string,
-  threadId: string
+  threadId: string | undefined
 ): Promise<void> {
   let store: Record<string, string> = {};
   try {
@@ -56,7 +68,10 @@ async function setLastThread(
   } catch {
     // first-write or corrupt; reset
   }
-  store[`${context}|${agent}`] = threadId;
+  const key = apiThreadKey(context, org, agent);
+  if (store[key] === threadId) return;
+  if (threadId) store[key] = threadId;
+  else delete store[key];
   await mkdir(LOBU_CONFIG_DIR, { recursive: true });
   await writeFile(THREADS_FILE, JSON.stringify(store, null, 2), {
     mode: 0o600,
@@ -117,7 +132,7 @@ function agentApiHeaders(
  * `lobu chat <prompt>` — send a prompt to an agent and stream the response.
  *
  * With --user platform:id, routes through Telegram/Slack.
- * With --continue, resumes the last thread for (context, agent).
+ * With --continue, resumes the last API thread for (context, org, agent).
  */
 export async function chatCommand(
   cwd: string,
@@ -168,36 +183,40 @@ export async function chatCommand(
   // only (no config write). Threaded as `x-lobu-org` on every Agent API call.
   const org = await resolveChatOrg(options);
 
-  // Resolve thread: explicit --thread > --continue (last for this agent)
-  let threadId = options.thread;
-  if (!threadId && options.continue && agentId) {
-    threadId = await getLastThread(contextName, agentId);
-    if (!threadId) {
-      console.error(
-        chalk.dim(
-          `\n  No prior thread for ${agentId} in context ${contextName}; starting fresh.\n`
-        )
-      );
-    }
-  }
-
   if (platformUser) {
     await sendViaPlatform(gatewayUrl, authToken, {
       agentId,
       platform: platformUser.platform,
       userId: platformUser.userId,
       message: prompt,
-      thread: threadId,
+      thread: options.thread,
       json: options.json,
       org,
     });
   } else {
+    // Saved API threads must never be used as platform routing destinations.
+    // Resolve thread: explicit --thread > --continue for this org and agent.
+    let threadId = options.thread;
+    if (!threadId && options.continue && agentId) {
+      threadId = await getLastThread(contextName, org, agentId);
+      if (!threadId) {
+        console.error(
+          chalk.dim(
+            `\n  No saved thread for ${agentId} in context ${contextName}; using its default conversation.\n`
+          )
+        );
+      }
+    }
+
+    // `forceNew` replaces the session but not its history, which is keyed by
+    // conversation. Only an unused thread starts without earlier messages.
+    const forceNew = options.new && !threadId;
     await sendViaApi(gatewayUrl, authToken, {
       agentId,
       message: prompt,
-      thread: threadId,
+      thread: forceNew ? randomUUID() : threadId,
       dryRun: options.dryRun,
-      forceNew: options.new && !threadId,
+      forceNew,
       json: options.json,
       contextName,
       org,
@@ -305,7 +324,6 @@ interface ApiSendOptions {
 interface ApiSession {
   agentId: string;
   token: string;
-  threadId?: string;
 }
 
 async function createSession(
@@ -347,17 +365,7 @@ async function createSession(
     process.exit(1);
   }
 
-  const session = (await createRes.json()) as {
-    agentId: string;
-    token: string;
-    threadId?: string;
-    thread?: string;
-  };
-  return {
-    agentId: session.agentId,
-    token: session.token,
-    threadId: session.threadId ?? session.thread,
-  };
+  return (await createRes.json()) as ApiSession;
 }
 
 async function sendViaApi(
@@ -410,8 +418,8 @@ async function sendViaApi(
     await streaming;
   }
 
-  if (opts.contextName && session.threadId) {
-    await setLastThread(opts.contextName, session.agentId, session.threadId);
+  if (opts.contextName && opts.agentId) {
+    await setLastThread(opts.contextName, opts.org, opts.agentId, opts.thread);
   }
 }
 

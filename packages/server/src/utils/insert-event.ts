@@ -573,9 +573,10 @@ async function upsertEmbedding(
  * What a new stored version takes from the row it supersedes, for every
  * `events` column:
  * - `chain`: the predecessor's, except for restoring an absent connection
- *   on a legacy reply to the same source. Source and identity belong to the
- *   chain; identity cannot first appear on a successor because uniqueness is
- *   rooted at supersedes_event_id NULL.
+ *   on a legacy reply to the same source, and an Automation output whose
+ *   access was resolved from its run (`accessResolved`). Source and identity
+ *   belong to the chain; identity cannot first appear on a successor because
+ *   uniqueness is rooted at supersedes_event_id NULL.
  * - `lineage`: the caller's value, else the predecessor's. Omit or null cannot
  *   drop it; a later value restamps this version (new run, prompt version, or
  *   the client that wrote it). Browser containment may redact the inherited
@@ -673,8 +674,16 @@ async function loadPredecessorLineage(
   return rows[0];
 }
 
-function successorLineage(prior: EventLineage, requested: EventLineage): EventLineage {
-  if (requested.connection_id != null && canRestoreParentConnection(prior, requested.origin_parent_id)) {
+function successorLineage(
+  prior: EventLineage,
+  requested: EventLineage,
+  accessResolved: boolean
+): EventLineage {
+  if (
+    accessResolved ||
+    (requested.connection_id != null &&
+      canRestoreParentConnection(prior, requested.origin_parent_id))
+  ) {
     prior = { ...prior, connection_id: requested.connection_id };
   }
   return Object.fromEntries(
@@ -725,6 +734,12 @@ export async function insertEvent(
      * server-owned identity-scope projection keys from durable identities.
      */
     trustedIdentityScopeProjections?: boolean;
+    /**
+     * `connectionId` already accounts for the superseded row (`inheritEventAccess`
+     * with run sources): store it as given instead of the predecessor's, so a
+     * new version can move under a stricter connection.
+     */
+    accessResolved?: boolean;
     /**
      * False only for rows written as a side effect of serving a read (the
      * tool-invocation audit): a content invalidation there makes every
@@ -885,7 +900,8 @@ export async function insertEvent(
         ? requested
         : successorLineage(
             await loadPredecessorLineage(sql, supersedesEventId, params.organizationId),
-            requested
+            requested,
+            options?.accessResolved === true
           );
     if (browserConnector) {
       lineage = {

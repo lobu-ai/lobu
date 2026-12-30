@@ -12,6 +12,7 @@ import { type ToolErrorCode, toToolErrorCode } from '@lobu/core';
 import { DEVICE_ACTION_QUEUE_BUDGET_MS } from '../../config/intervals';
 import { type DbClient, getDb } from '../../db/client';
 import { sourceReadScrubAssignments } from '../../lib/device-feed-read-protocol';
+import { subscribeDeviceActionSettled } from '../../runs/device-action-wakeup';
 import { operationFailureMessage } from '../../runs/operation-failure';
 import { classifyRunOutcome } from '../../runs/run-outcome';
 import { supersedeActionEvent } from './approval-events';
@@ -100,32 +101,40 @@ export async function describeRunDevice(
 }
 
 /**
- * Sleep between polls, but wake IMMEDIATELY on abort.
+ * Sleep between polls, but wake IMMEDIATELY on abort or a completion hint.
  *
  * A plain `setTimeout` would hold an aborted wait for the rest of the poll
  * interval before the loop noticed, and the caller's run stays in flight —
  * claimable, and still holding its payload — for that whole window. Callers
  * with a short deadline (an explicit `read_feeds` source read) measure their
  * budget in a handful of poll intervals, so "up to 500ms late" is a meaningful
- * share of it.
+ * share of it. A scoped completion hint cuts the same interval short for a
+ * settled run; the timer remains the safety poll if the hint is lost.
  *
  * The listener is always removed: this runs once per poll for the life of the
  * wait, and a signal that outlives the loop would otherwise accumulate them.
  */
-async function sleepUnlessAborted(ms: number, abortSignal?: AbortSignal): Promise<void> {
-  if (!abortSignal) {
-    await new Promise((resolve) => setTimeout(resolve, ms));
-    return;
-  }
-  if (abortSignal.aborted) return;
+async function sleepUnlessAborted(
+  ms: number,
+  abortSignal?: AbortSignal,
+  woken?: () => boolean,
+  setWake?: (wake: (() => void) | undefined) => void
+): Promise<void> {
+  if (woken?.() || abortSignal?.aborted) return;
   await new Promise<void>((resolve) => {
-    const done = () => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
-      abortSignal.removeEventListener('abort', done);
+      abortSignal?.removeEventListener('abort', finish);
+      setWake?.(undefined);
       resolve();
     };
-    const timer = setTimeout(done, ms);
-    abortSignal.addEventListener('abort', done, { once: true });
+    const timer = setTimeout(finish, ms);
+    setWake?.(finish);
+    abortSignal?.addEventListener('abort', finish, { once: true });
+    if (woken?.() || abortSignal?.aborted) finish();
   });
 }
 
@@ -366,7 +375,6 @@ export async function waitForDeviceActionRunWithOptions(
 ): Promise<DeviceActionRunOutcome> {
   const sql = getDb();
   const now = options.now ?? Date.now;
-  const sleep = options.sleep ?? ((ms: number) => sleepUnlessAborted(ms, options.abortSignal));
   const waitStartedAtMs = now();
   const queueDeadline = waitStartedAtMs + options.queueMs;
   let claimedAtMs: number | null = null;
@@ -377,49 +385,75 @@ export async function waitForDeviceActionRunWithOptions(
     organizationId,
     options.postClaimMs
   );
+  let wakeRevision = 0;
+  let wakeCurrentSleep: (() => void) | undefined;
+  const wake = () => {
+    wakeRevision += 1;
+    wakeCurrentSleep?.();
+  };
+  const unsubscribe = subscribeDeviceActionSettled(runId, wake, wake);
 
-  while (true) {
-    const row = await readWaitedRun(sql, runId, organizationId);
-    if (!row) return disappearedOutcome(runId);
-    const outcome = settledOutcome(runId, row);
-    if (outcome) return outcome;
-    // Still pending or running. Check the right deadline for this phase.
-    if (row.claimed_at && claimedAtMs == null) {
-      claimedAtMs =
-        row.claimed_at instanceof Date
-          ? row.claimed_at.getTime()
-          : new Date(row.claimed_at).getTime();
-      options.onClaimed?.();
+  try {
+    while (true) {
+      const observedWakeRevision = wakeRevision;
+      const row = await readWaitedRun(sql, runId, organizationId);
+      if (!row) return disappearedOutcome(runId);
+      const outcome = settledOutcome(runId, row);
+      if (outcome) return outcome;
+      // Still pending or running. Check the right deadline for this phase.
+      if (row.claimed_at && claimedAtMs == null) {
+        claimedAtMs =
+          row.claimed_at instanceof Date
+            ? row.claimed_at.getTime()
+            : new Date(row.claimed_at).getTime();
+        options.onClaimed?.();
+      }
+      // Caller aborted (e.g. reaction timeout) — stop polling and let the
+      // timeout finalization below mark the run, so we don't leak this loop.
+      // The run is still finalized: a caller whose wait ended (run_sdk's wall
+      // clock, a reaction budget) can no longer receive a run id, so leaving the
+      // run claimable would let a cancelled operation execute unobserved. When a
+      // busy device is why nothing claimed it, the message names the blocking run.
+      if (options.abortSignal?.aborted) {
+        const phase =
+          claimedAtMs == null
+            ? 'before any device claimed the run'
+            : 'while the device was executing';
+        const waitedMs = Math.max(0, now() - waitStartedAtMs);
+        const device =
+          claimedAtMs == null ? await describeRunDevice(runId, organizationId) : null;
+        const blocker = device?.busy ? ` (${device.text})` : '';
+        callerAbortMessage = `Run ${runId}: caller cancelled the wait or reached its deadline after ${waitedMs}ms, ${phase}${blocker}.`;
+        break;
+      }
+      const currentTimeMs = now();
+      if (claimedAtMs != null) {
+        if (currentTimeMs - claimedAtMs >= postClaimMs) break;
+      } else if (currentTimeMs >= queueDeadline && !row.claim_horizon_open) {
+        // The queue budget is a floor. A device that polls while its slots are
+        // full renews the run's claim horizon (runs/device-claim-horizon.ts), up
+        // to a ceiling, so a run queued behind work the device is executing is
+        // waited for until that horizon lapses, not cut off at the budget.
+        break;
+      }
+      if (options.sleep) {
+        await options.sleep(options.pollMs);
+      } else {
+        // A hint that landed during the read is already visible in the
+        // revision captured before it; re-read instead of sleeping.
+        if (wakeRevision !== observedWakeRevision) continue;
+        await sleepUnlessAborted(
+          options.pollMs,
+          options.abortSignal,
+          () => wakeRevision !== observedWakeRevision,
+          (wake) => {
+            wakeCurrentSleep = wake;
+          }
+        );
+      }
     }
-    // Caller aborted (e.g. reaction timeout) — stop polling and let the
-    // timeout finalization below mark the run, so we don't leak this loop.
-    // The run is still finalized: a caller whose wait ended (run_sdk's wall
-    // clock, a reaction budget) can no longer receive a run id, so leaving the
-    // run claimable would let a cancelled operation execute unobserved. When a
-    // busy device is why nothing claimed it, the message names the blocking run.
-    if (options.abortSignal?.aborted) {
-      const phase =
-        claimedAtMs == null
-          ? 'before any device claimed the run'
-          : 'while the device was executing';
-      const waitedMs = Math.max(0, now() - waitStartedAtMs);
-      const device =
-        claimedAtMs == null ? await describeRunDevice(runId, organizationId) : null;
-      const blocker = device?.busy ? ` (${device.text})` : '';
-      callerAbortMessage = `Run ${runId}: caller cancelled the wait or reached its deadline after ${waitedMs}ms, ${phase}${blocker}.`;
-      break;
-    }
-    const currentTimeMs = now();
-    if (claimedAtMs != null) {
-      if (currentTimeMs - claimedAtMs >= postClaimMs) break;
-    } else if (currentTimeMs >= queueDeadline && !row.claim_horizon_open) {
-      // The queue budget is a floor. A device that polls while its slots are
-      // full renews the run's claim horizon (runs/device-claim-horizon.ts), up
-      // to a ceiling, so a run queued behind work the device is executing is
-      // waited for until that horizon lapses, not cut off at the budget.
-      break;
-    }
-    await sleep(options.pollMs);
+  } finally {
+    unsubscribe();
   }
 
   // Which phase timed out decides what the operator needs to hear. A run that

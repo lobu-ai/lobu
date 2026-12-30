@@ -260,7 +260,7 @@ export async function resolveSlackHomeUserInbox(
       slackUserId,
     );
     if (!lobuUserId) return null;
-    const unread = unreadNotificationFilter(db, lobuUserId);
+    const unread = unreadNotificationFilter(db, lobuUserId, { organizationId: null });
 
     const [itemRows, unreadRows, orgRows] = await Promise.all([
       db`

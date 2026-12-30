@@ -5,6 +5,7 @@ import {
   createSchemaCompiler,
   formatAjvError,
 } from '../utils/ajv-singleton';
+import { TARGET_FIELD } from '../authz/policy-conditions';
 import { expectedShapeHint } from './input-shape-hint';
 import type { OperationDescriptor } from './types';
 import { getErrorMessage } from '@lobu/core';
@@ -24,6 +25,8 @@ export function validateOperationInput(
   operation: OperationDescriptor,
   input: Record<string, unknown>
 ): string | null {
+  // Policy rules read this key as what Lobu looked up, so no caller may supply it.
+  if (Object.hasOwn(input, TARGET_FIELD)) return `"${TARGET_FIELD}" is set by Lobu and can't be part of the input`;
   const schema = operation.input_schema;
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return null;
 

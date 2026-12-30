@@ -31,6 +31,9 @@ export default defineConfig({
     // separate process whose env does not reliably reach the forked workers.
     env: {
       AUTOMATION_ARRIVAL_SETTLE_MS: "0",
+      // An unset URL falls back to the production setup catalog. Discovery
+      // ignores non-HTTP origins. Cloud tests supply their own local server.
+      LOBU_CLOUD_URL: "about:blank",
       // The secret test-fixtures.ts signs sessions with. Files on one worker
       // share cached auth instances, so one built from the process environment
       // must accept those sessions too.

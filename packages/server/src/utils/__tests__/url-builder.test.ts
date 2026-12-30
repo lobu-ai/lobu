@@ -4,6 +4,7 @@ import {
   buildAutomationUrl,
   buildEntityUrl,
   buildProviderConnectUrl,
+  buildRequesterUrl,
   buildResourcePermalink,
   getPublicWebUrl,
 } from '../url-builder';
@@ -137,6 +138,32 @@ describe('buildAutomationUrl', () => {
   });
 });
 
+describe('buildRequesterUrl', () => {
+  const link = (source: Parameters<typeof buildRequesterUrl>[1]) =>
+    buildRequesterUrl('acme', source, 9, 'https://app.lobu.com');
+  const client = { client_id: 'mcp client/1' };
+  const automation = { automation_id: 7 };
+
+  it('opens the page of the agent, then the MCP client, then the Automation', () => {
+    expect(link({ agent_id: 'agent/one', ...client, ...automation })).toBe(
+      'https://app.lobu.com/acme/agents/agent%2Fone'
+    );
+    expect(link({ agent_id: null, ...client, ...automation })).toBe(
+      'https://app.lobu.com/acme/agents/connected/mcp%20client%2F1'
+    );
+    expect(link({ agent_id: null, client_id: null, ...automation })).toBe(
+      'https://app.lobu.com/acme/automations/7'
+    );
+  });
+
+  it('falls back to the run when nobody is recorded, and needs a workspace', () => {
+    expect(link({ agent_id: null, client_id: null, automation_id: null })).toBe(
+      'https://app.lobu.com/acme/events?run_ids=9&peek=1&peek_run_id=9'
+    );
+    expect(buildRequesterUrl(null, client, 9, 'https://app.lobu.com')).toBeUndefined();
+  });
+});
+
 describe('buildProviderConnectUrl', () => {
   stubOrgSlug();
   // The "connect a provider" CTA target — distinct from buildAgentSettingsUrl.
@@ -222,10 +249,10 @@ describe('buildEntityUrl', () => {
 });
 
 describe('buildResourcePermalink', () => {
-  it('run kind → ?run_ids (survives the supersede chain by construction)', () => {
+  it('run kind → opens that run, on the log scoped to it (survives the supersede chain by construction)', () => {
     expect(
       buildResourcePermalink('acme', { kind: 'run', runId: 536620 }, 'https://app.lobu.com')
-    ).toBe('https://app.lobu.com/acme/events?run_ids=536620');
+    ).toBe('https://app.lobu.com/acme/events?run_ids=536620&peek=1&peek_run_id=536620');
   });
 
   it('automation run kind → Automation-filtered activity scoped to the run', () => {
@@ -257,7 +284,7 @@ describe('buildResourcePermalink', () => {
 
   it('builds a relative URL when no base is provided', () => {
     expect(buildResourcePermalink('acme', { kind: 'run', runId: 536620 })).toBe(
-      '/acme/events?run_ids=536620'
+      '/acme/events?run_ids=536620&peek=1&peek_run_id=536620'
     );
   });
 

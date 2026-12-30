@@ -33,6 +33,19 @@ describe('connection authorization notification lifecycle', () => {
     })]));
   });
 
+  it('does not associate malformed resource ids with an owner or break the inbox', async () => {
+    const s = await seed();
+    for (const resource_id of [`0${s.connection.id}`, '9'.repeat(20)]) {
+      const event = await createTestEvent({ organization_id: s.org.id, semantic_type: 'notification',
+        title: 'Unmatched request', content: 'Synthetic request',
+        metadata: { notification_type: 'connection_permission_request', resource_type: 'connection', resource_id } });
+      await getTestDb()`INSERT INTO notification_targets (event_id, user_id) VALUES (${event.id}, ${s.user.id})`;
+    }
+    const { notifications } = await listNotifications(s.options);
+    expect(notifications.map(n => n.resource_id)).toEqual([String(s.connection.id)]);
+    expect(await getUnreadCount(s.org.id, s.user.id)).toBe(1);
+  });
+
   it('prioritizes unresolved authorization before newer unread messages within the attention limit', async () => {
     const s = await seed();
     const initial = await listNotifications(s.options);
