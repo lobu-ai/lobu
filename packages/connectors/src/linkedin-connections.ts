@@ -47,9 +47,8 @@ interface ConnectionsPage {
 }
 
 /**
- * Link every connection to that person. The member id and slug match
- * equal-weight, so somebody already known by either is found, not duplicated.
- * A real contact, so mint on no match.
+ * Key connections by the immutable member ID. A profile slug can be reused
+ * and is recorded as a secondary identity when the claim is available.
  */
 export const LINKEDIN_CONNECTION_ATTRIBUTIONS: EventAttributionRule[] = [
   {
@@ -62,6 +61,7 @@ export const LINKEDIN_CONNECTION_ATTRIBUTIONS: EventAttributionRule[] = [
         {
           namespace: LINKEDIN_IDENTITY.MEMBER_ID,
           eventPath: "metadata.member_id",
+          primary: true,
         },
         { namespace: LINKEDIN_IDENTITY.SLUG, eventPath: "metadata.slug" },
       ],

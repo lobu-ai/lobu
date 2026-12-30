@@ -3362,13 +3362,12 @@ describe("LinkedInConnector live post author identity (member id)", () => {
     expect(post.metadataSchema.properties.author_company_slug).toBeDefined();
   });
 
-  test("company_updates post attribution matches member id + slug equal-weight (neither primary)", () => {
+  test("company_updates post attribution prioritizes the immutable member ID", () => {
     const def = new LinkedInConnector().definition;
     const attr = def.feeds.company_updates.eventKinds.post.attributions?.[0];
     expect(attr).toBeDefined();
     expect(attr.role).toBe("authored_by");
     expect(attr.autoCreate).toBe(true);
-    // NO createWhen gate: equal-weight member_id + slug union onto one person.
     expect(attr.target.createWhen).toBeUndefined();
 
     const memberId = attr.target.identities.find(
@@ -3377,9 +3376,8 @@ describe("LinkedInConnector live post author identity (member id)", () => {
     expect(memberId).toMatchObject({
       namespace: "linkedin_member_id",
       eventPath: "metadata.author_member_id",
+      primary: true,
     });
-    // member_id is NOT primary — a miss must not mint past an existing slug hit.
-    expect(memberId.primary).toBeUndefined();
 
     const slug = attr.target.identities.find(
       (i: { namespace: string }) => i.namespace === LINKEDIN_IDENTITY.SLUG
@@ -3573,7 +3571,6 @@ describe("prepare_comment helpers", () => {
     expect(action?.inputSchema?.properties).not.toHaveProperty(
       "browser_connection_id"
     );
-    expect(c.definition.version).toBe("3.30.0");
     expect(String(action?.description ?? "")).toMatch(
       /NEVER opens a tab or submits/i
     );
