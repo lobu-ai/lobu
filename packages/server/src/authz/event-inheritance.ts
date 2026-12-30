@@ -103,6 +103,72 @@ export async function loadRunSourceAccess(
   return combineLimits(rows.map(sourceLimit));
 }
 
+/** Server-owned `runs.run_metadata` key: what a run has read so far. */
+export const RUN_READ_SOURCES_KEY = 'read_sources';
+
+/**
+ * Remember what a running Automation was given, before it is given it. Its
+ * event links are only written at completion, but it can save earlier. One
+ * event stands for every other with the same limits, so this stays small.
+ */
+export async function recordRunReads(
+  sql: DbClient, organizationId: string, runId: number, eventIds: number[], feedIds: number[],
+): Promise<void> {
+  const events = new Map<string, number>();
+  if (eventIds.length > 0) {
+    const rows = await sql.unsafe<SourceLimit & { id: number }>(`
+      SELECT e.id, ${sourceLimitsSql()} FROM events e ${limitJoinSql}
+      WHERE e.organization_id = $1 AND e.id = ANY($2::bigint[])`, [organizationId, pgBigintArray(eventIds)]);
+    for (const row of rows) {
+      const resources = parsePgNumberArray(row.resources).sort((a, b) => a - b);
+      if (row.connection_id == null && !row.additional_connections && resources.length === 0) continue;
+      const limits = JSON.stringify([row.connection_id, row.additional_connections, resources]);
+      if (!events.has(limits)) events.set(limits, Number(row.id));
+    }
+  }
+  const read = { event_ids: [...events.values()], feed_ids: [...new Set(feedIds)] };
+  if (read.event_ids.length === 0 && read.feed_ids.length === 0) return;
+  const merged = (key: keyof typeof read) => sql`(
+    SELECT COALESCE(jsonb_agg(DISTINCT item), '[]'::jsonb) FROM jsonb_array_elements(
+      COALESCE(run_metadata #> ARRAY[${RUN_READ_SOURCES_KEY}, ${key}]::text[], '[]'::jsonb) || ${sql.json(read[key])}::jsonb
+    ) item)`;
+  await sql`
+    UPDATE runs SET run_metadata = COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object(
+      ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object('event_ids', ${merged('event_ids')}, 'feed_ids', ${merged('feed_ids')}))
+    WHERE id = ${runId} AND organization_id = ${organizationId} AND run_type = 'automation'
+      AND status IN ('claimed', 'running')
+      AND NOT COALESCE(run_metadata -> ${RUN_READ_SOURCES_KEY}::text, '{}'::jsonb) @> ${sql.json(read)}::jsonb
+  `;
+}
+
+/** The combined limits of everything the server recorded an Automation run reading or producing. */
+export async function loadAutomationRunAccess(
+  sql: DbClient, organizationId: string, run: { automationId: number; runId: number },
+) {
+  const [row] = await sql<{
+    status: string; event_ids: unknown; coverage: Array<{ feed_id: number }> | null;
+    read: { event_ids: number[]; feed_ids: number[] } | null;
+  }>`
+    SELECT r.status, ARRAY(
+      SELECT event_id FROM automation_run_events WHERE run_id = r.id
+      UNION ALL
+      SELECT id FROM events WHERE run_id = r.id AND organization_id = r.organization_id
+        AND metadata ? 'automation_output'
+    ) AS event_ids, r.run_metadata->'source_coverage' AS coverage,
+      r.run_metadata -> ${RUN_READ_SOURCES_KEY}::text AS read
+    FROM runs r WHERE r.organization_id = ${organizationId}
+      AND r.id = ${run.runId} AND r.automation_id = ${run.automationId}
+      AND r.run_type = 'automation'
+  `;
+  if (!row) return null;
+  return {
+    completed: row.status === 'completed',
+    sources: await loadRunSourceAccess(sql, organizationId,
+      [...parsePgNumberArray(row.event_ids), ...(row.read?.event_ids ?? [])],
+      [...(row.coverage ?? []).map(source => source.feed_id), ...(row.read?.feed_ids ?? [])]),
+  };
+}
+
 /** Older saves retained the parent's origin without its connection. Only
  * fill that gap on a new version explicitly linked to the same origin. */
 export function canRestoreParentConnection(
@@ -115,16 +181,19 @@ export function canRestoreParentConnection(
 /**
  * The access of a new event: its named parent's, plus the version's it replaces.
  * `sources` adds what an Automation run read. Keep a named parent's connection
- * namespace and enforce the other source limits alongside it.
+ * namespace and enforce the other source limits alongside it. With
+ * `attribute` off a source connection is required of every reader but never
+ * becomes the event's own: a save is not something that connection collected.
  */
 export async function inheritEventAccess(
   sql: DbClient, organizationId: string, entityIds: number[], parent?: EventSource, predecessor?: EventSource,
-  sources = combineLimits([]),
+  sources = combineLimits([]), attribute = true,
 ) {
   const held = combineLimits([parent, predecessor].filter((event): event is EventSource => !!event));
   // Never promote a secondary requirement to the FK: an inherited chat
   // must still require its owner even when the new event has resource stamps.
-  const primary = sources.connections.values().next().value ?? sources.chats.values().next().value;
+  const primary = attribute
+    ? sources.connections.values().next().value ?? sources.chats.values().next().value : undefined;
   if (new Set([...held.owners, ...sources.owners]).size > 1 ||
     (primary == null && parent?.connection_id != null && predecessor && parent.connection_id !== predecessor.connection_id
       && !canRestoreParentConnection(predecessor, parent.origin_id))) {

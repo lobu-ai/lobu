@@ -11,7 +11,7 @@ import {
 import type { AdapterPostableMessage, CardElement } from "chat";
 import { connectionFkVisibilitySql, inlineSqlParams, sqlLiteral } from "../authz/connection-visibility";
 import { resourceVisibilitySql } from "../authz/resource-visibility";
-import { inheritEventAccess, loadRunSourceAccess } from "../authz/event-inheritance";
+import { inheritEventAccess, loadAutomationRunAccess } from "../authz/event-inheritance";
 import { type EntityReadRestrictions, eventReadPolicySql } from "../authz/entity-read-policy";
 import { loadConfiguredAutomationDeliveryTarget } from "../automations/delivery-target";
 import {
@@ -1426,21 +1426,10 @@ export async function deliverNotificationTask(
 async function runNoticeAccess(params: CreateNotificationParams, sql: DbClient) {
 	if (params.automationId == null || params.runId == null ||
 		(params.type !== "generic" && params.type !== "agent_message")) return null;
-	const [run] = await sql<{ event_ids: unknown; coverage: Array<{ feed_id: number }> | null }>`
-		SELECT ARRAY(
-			SELECT event_id FROM automation_run_events WHERE run_id = r.id
-			UNION ALL
-			SELECT id FROM events WHERE run_id = r.id AND organization_id = r.organization_id
-				AND metadata ? 'automation_output'
-		) AS event_ids, r.run_metadata->'source_coverage' AS coverage
-		FROM runs r WHERE r.organization_id = ${params.organizationId}
-			AND r.id = ${params.runId} AND r.automation_id = ${params.automationId}
-			AND r.run_type = 'automation' AND r.status = 'completed'
-	`;
-	if (!run) return null;
-	const sources = await loadRunSourceAccess(sql, params.organizationId,
-		parsePgNumberArray(run.event_ids), (run.coverage ?? []).map(source => source.feed_id));
-	return inheritEventAccess(sql, params.organizationId, params.entityIds ?? [], undefined, undefined, sources);
+	const run = await loadAutomationRunAccess(sql, params.organizationId,
+		{ automationId: params.automationId, runId: params.runId });
+	if (!run?.completed) return null;
+	return inheritEventAccess(sql, params.organizationId, params.entityIds ?? [], undefined, undefined, run.sources);
 }
 
 /**

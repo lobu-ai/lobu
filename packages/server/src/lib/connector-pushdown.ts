@@ -27,7 +27,7 @@ import {
   toToolErrorCode,
   type ToolErrorCode,
 } from '@lobu/core';
-import { compileConnectionRowVisibility } from '../authz/connection-visibility';
+import { compileConnectionRowVisibility, compileLiveSourceVisibility } from '../authz/connection-visibility';
 import { DEVICE_ACCESS_REFUSED, DEVICE_READ_NEEDS_OWNER, decideDeviceAccess } from '../authz/device-access';
 import { runsWithoutHold } from '../authz/connector-policy';
 import { resolveActingPrincipal, resolveConnectorPolicy } from '../authz/entity-policy';
@@ -163,6 +163,7 @@ export async function runConnectorQuery(p: ConnectorQueryParams): Promise<Connec
       AND deleted_at IS NULL
       AND status = 'active'
       ${visibility}
+      ${sql.unsafe(compileLiveSourceVisibility(p.scope, 'connections'))}
     LIMIT 1
   `;
   if (connRows.length === 0) {
@@ -532,7 +533,8 @@ async function readSourceFeedWithinDeadline(
 
   // Resolve the feed + connection, fenced by the SAME visibility compiler the
   // SQL seam uses.
-  const vis = compileConnectionRowVisibility(p.scope, 'c');
+  const vis = `${compileConnectionRowVisibility(p.scope, 'c')}
+       ${compileLiveSourceVisibility(p.scope, 'c', 'f')}`;
   const feedRows = (await sql.unsafe(
     `SELECT f.id, f.feed_key, f.config, f.pinned_version, f.status AS feed_status,
             c.id AS connection_id, c.connector_key,

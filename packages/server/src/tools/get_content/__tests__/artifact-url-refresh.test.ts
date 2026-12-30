@@ -1,5 +1,6 @@
 import type { ContentItem } from '@lobu/connector-sdk';
 import { describe, expect, test } from 'vitest';
+import type { ToolContext } from '../../registry';
 import { refreshEventArtifactDownloadUrls } from '../render';
 
 /** A URL shaped like one this gateway actually minted. */
@@ -23,6 +24,8 @@ function recordingStore() {
   };
 }
 
+const ctx = { organizationId: 'org-1', userId: 'user-1', isAuthenticated: true } as ToolContext;
+
 describe('refreshEventArtifactDownloadUrls', () => {
   test('re-mints each attachment URL under the event binding', () => {
     const store = recordingStore();
@@ -41,7 +44,7 @@ describe('refreshEventArtifactDownloadUrls', () => {
 
     refreshEventArtifactDownloadUrls({
       items,
-      organizationId: 'org-1',
+      ctx,
       publicGatewayUrl: 'https://gateway.example.test',
       artifactStore: store,
     });
@@ -70,7 +73,7 @@ describe('refreshEventArtifactDownloadUrls', () => {
 
     refreshEventArtifactDownloadUrls({
       items,
-      organizationId: 'org-1',
+      ctx,
       publicGatewayUrl: 'https://gateway.example.test',
       artifactStore: store,
     });
@@ -110,7 +113,7 @@ describe('refreshEventArtifactDownloadUrls', () => {
 
     refreshEventArtifactDownloadUrls({
       items,
-      organizationId: 'org-1',
+      ctx,
       publicGatewayUrl: 'https://gateway.example.test',
       artifactStore: store,
     });

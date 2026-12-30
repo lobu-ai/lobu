@@ -968,7 +968,7 @@ async function getContentImpl(
     });
     refreshEventArtifactDownloadUrls({
       items: contentItems,
-      organizationId: ctx.organizationId,
+      ctx,
       publicGatewayUrl: resolvePublicGatewayUrl(),
       artifactStore:
         getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore(),

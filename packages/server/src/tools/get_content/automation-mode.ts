@@ -53,6 +53,7 @@ import { stableJson } from '../../utils/insert-event';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { entityReadRestrictions } from '../../authz/entity-read-policy';
 import { eventReadSqlLiteral } from '../../authz/event-read-scope';
+import { recordRunReads } from '../../authz/event-inheritance';
 
 // ============================================
 // Content Query (inlined from automation-content-query)
@@ -1088,6 +1089,10 @@ export async function handleAutomationMode(
   // fence. External run-bound reads carry the run whose snapshot supplied the
   // version, window, and content set. Interactive ad-hoc reads remain unbound.
   const tokenRunId = boundRunId ?? null;
+  if (tokenRunId != null) {
+    await recordRunReads(sql, context.organizationId, tokenRunId, contentIds,
+      contentData.requiredSources.map((source) => source.feed_id));
+  }
   const signWindow = () => generateWindowToken(
     {
       automation_id: automationId,

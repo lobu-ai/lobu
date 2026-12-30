@@ -8,11 +8,23 @@
  * the same gate `save_memory` uses, and a bad id fails the completion with a
  * typed 403 instead of being dropped.
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { type DbClient, parsePgNumberArray } from '../../../db/client';
 import { AUTOMATION_CATALOG_TEMPLATES } from '../../../catalog/automation-templates';
+import { ArtifactStore } from '../../../gateway/files/artifact-store';
+import { createPublicFileRoutes } from '../../../gateway/routes/public/files';
+import type { Env } from '../../../index';
+import * as lobuGateway from '../../../lobu/gateway';
+import { readMcpAttachmentResource } from '../../../mcp-media-resources';
 import { createAutomationRun } from '../../../runs/queue-service';
+import { SCOPE_CHECK_NOT_APPLICABLE } from '../../../auth/tool-access';
+import type { AuthContext } from '../../../tools/execute';
 import type { ToolContext } from '../../../tools/registry';
+import { saveContent } from '../../../tools/save_content';
+import { withAclEdgeWrite } from '../../../utils/relationship-validation';
 import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { computePendingWindow } from '../../../utils/window-utils';
@@ -92,7 +104,7 @@ async function setup(
 async function completeRun(
   h: Harness,
   extracted: Record<string, unknown>,
-  options: { client?: TestApiClient; beforeComplete?: () => Promise<void> } = {}
+  options: { client?: TestApiClient; beforeComplete?: (runId: number) => Promise<void> } = {}
 ) {
   const client = options.client ?? h.api;
   await h.sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '10 minutes' WHERE id = ${h.automationId}`;
@@ -114,7 +126,7 @@ async function completeRun(
     automation_id: h.automationId,
     run_id: queued.runId,
   })) as { window_token: string };
-  await options.beforeComplete?.();
+  await options.beforeComplete?.(Number(queued.runId));
   await client.automations.completeWindow({
     automation_id: String(h.automationId),
     window_token: knowledge.window_token,
@@ -510,6 +522,98 @@ describe('Automation event output entity_ids', () => {
       await grant(member.id, groups[1].id);
       expect(await canRead(workspace.member, id)).toBe(true);
     });
+
+    it.each(['while it runs', 'from its reaction'] as const)(
+      'gives a report a run saves %s, and its attachment, the limits of both groups it read',
+      async (when) => {
+        const artifactsDir = mkdtempSync(join(tmpdir(), 'lobu-envelope-'));
+        const store = new ArtifactStore(artifactsDir);
+        const core = vi.spyOn(lobuGateway, 'getLobuCoreServices').mockReturnValue({ getArtifactStore: () => store });
+        try {
+          const h = await setup({ risks: { event: 'observation' } });
+          const { workspace } = h;
+          const { owner, admin, member } = workspace.users;
+          const group = (name: string) => createTestEntity({
+            name, entity_type: '$resource', organization_id: workspace.org.id, created_by: owner.id,
+          });
+          const [finance, hr] = [await group('Finance'), await group('HR')];
+          const grant = (userId: string, resourceId: number) =>
+            grantTestResource({ organizationId: workspace.org.id, userId, resourceId });
+          // The owner and the member hold both groups, the admin Finance only.
+          for (const { id } of [finance, hr]) {
+            await grant(owner.id, id);
+            await grant(member.id, id);
+            await addSource(h, 'org', [id]);
+          }
+          await grant(admin.id, finance.id);
+
+          let saved: { id: number } | undefined;
+          const save = async (runId: number) => {
+            saved = await saveContent({
+              content: 'Digest of Finance and HR', semantic_type: 'note',
+              attachments: [{ kind: 'file', filename: 'report.csv', mime_type: 'text/csv', data: Buffer.from('synthetic').toString('base64') }],
+            } as never, {} as Env, {
+              organizationId: workspace.org.id, userId: null, memberRole: null, isAuthenticated: true,
+              tokenType: 'session', scopes: [...SCOPE_CHECK_NOT_APPLICABLE], scopedToOrg: true, allowCrossOrg: false,
+              actingAutomationId: h.automationId, actingRunId: runId, automationReadPrincipalId: owner.id,
+              sourceContext: { source: 'automation-run' },
+            } as ToolContext);
+          };
+          await h.sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
+          const runId = await completeRun(h, { risks: [] }, when === 'while it runs' ? { beforeComplete: save } : {});
+          if (when === 'from its reaction') await save(Number(runId));
+          const id = Number(saved!.id);
+
+          const authFor = (userId: string, memberRole: string) => ({
+            organizationId: workspace.org.id, userId, memberRole, isAuthenticated: true, tokenType: 'oauth',
+            scopes: ['mcp:read'], scopedToOrg: true, allowCrossOrg: false, requestUrl: 'http://localhost/mcp',
+          }) as unknown as AuthContext;
+          const canOpenAttachment = (auth: AuthContext) =>
+            readMcpAttachmentResource(`lobu://event/${id}/attachment/0`, {} as Env, auth).then(
+              (resource) => Buffer.from(resource!.contents[0].blob, 'base64').toString() === 'synthetic',
+              (error) => {
+                expect(String(error)).toContain('Unknown resource');
+                return false;
+              });
+          const link = async (client: TestApiClient) => {
+            const read = await client.knowledge.read({ content_ids: [id] }) as { content: { attachments?: { download_url: string }[] }[] };
+            return read.content[0]?.attachments?.[0]?.download_url;
+          };
+          const download = async (url: string) => {
+            const { pathname, search } = new URL(url);
+            return (await createPublicFileRoutes(store).request(pathname.replace(/^\/lobu/, '') + search)).status;
+          };
+
+          expect(await canRead(workspace.admin, id)).toBe(false);
+          expect(await canOpenAttachment(authFor(admin.id, 'admin'))).toBe(false);
+          expect(await canRead(workspace.member, id)).toBe(true);
+          expect(await canOpenAttachment(authFor(member.id, 'member'))).toBe(true);
+          const memberLink = (await link(workspace.member))!;
+          const ownerLink = (await link(workspace.owner))!;
+          expect(await download(memberLink)).toBe(200);
+          // The stored link names no reader, so copying it out with SQL gives nothing.
+          const [stored] = await h.sql`SELECT attachments->0->>'download_url' AS url FROM events WHERE id = ${id}`;
+          expect(await download(String(stored.url))).toBe(404);
+
+          await withAclEdgeWrite(h.sql, (tx) => tx`
+            UPDATE entity_relationships SET deleted_at = NOW()
+            WHERE organization_id = ${workspace.org.id} AND to_entity_id = ${hr.id} AND from_entity_id = (
+              SELECT entity_id FROM entity_identities WHERE organization_id = ${workspace.org.id}
+                AND namespace = 'auth_user_id' AND identifier = ${member.id} AND deleted_at IS NULL)
+          `.then(() => undefined));
+          expect(await canRead(workspace.member, id)).toBe(false);
+          expect(await canOpenAttachment(authFor(member.id, 'member'))).toBe(false);
+          // A link handed out before the revocation stops working with it.
+          expect(await download(memberLink)).toBe(404);
+          // Someone who still holds both groups keeps everything.
+          expect(await canRead(workspace.owner, id)).toBe(true);
+          expect(await download(ownerLink)).toBe(200);
+        } finally {
+          core.mockRestore();
+          rmSync(artifactsDir, { recursive: true, force: true });
+        }
+      },
+    );
 
     it('tightens a keyed output when a private source joins, and keeps it tight', async () => {
       const h = await setup(keyed);
