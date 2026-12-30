@@ -186,11 +186,8 @@ const CREATE_ENGAGER_PEOPLE_GATE = {
 } as const;
 
 /**
- * Link a live `post` to its author. The Voyager feed (company_updates) exposes
- * the actor's immutable `urn:li:fsd_profile:<id>` as `author_member_id` plus the
- * `/in/<slug>`. Both are identities; NEITHER is `primary` — they match
- * EQUAL-WEIGHT so a slug-only person and a later member-id sighting union onto
- * one entity instead of forking. Real authors, so mint on no match.
+ * Link Voyager posts to the author's immutable member ID when present.
+ * Posts without a member ID can still resolve via the profile slug.
  */
 const LINKEDIN_POST_AUTHOR_ATTRIBUTIONS: EventAttributionRule[] = [
   {
@@ -203,6 +200,7 @@ const LINKEDIN_POST_AUTHOR_ATTRIBUTIONS: EventAttributionRule[] = [
         {
           namespace: LINKEDIN_IDENTITY.MEMBER_ID,
           eventPath: "metadata.author_member_id",
+          primary: true,
         },
         {
           namespace: LINKEDIN_IDENTITY.SLUG,
@@ -226,10 +224,8 @@ const LINKEDIN_POST_AUTHOR_ATTRIBUTIONS: EventAttributionRule[] = [
 
 /**
  * Link every stored 1:1 message to the member on the other side, whoever sent
- * it, so that person's page holds both sides of the conversation. The member
- * id and slug match equal-weight, like a post author's, so a person known by
- * either one is found and a sighting with both unions them. A real contact, so
- * mint on no match.
+ * it, so that person's page holds both sides of the conversation. Key the
+ * counterparty by member ID to keep reused profile slugs from routing messages.
  */
 const LINKEDIN_DIRECT_MESSAGE_ATTRIBUTIONS: EventAttributionRule[] = [
   {
@@ -242,6 +238,7 @@ const LINKEDIN_DIRECT_MESSAGE_ATTRIBUTIONS: EventAttributionRule[] = [
         {
           namespace: LINKEDIN_IDENTITY.MEMBER_ID,
           eventPath: "metadata.counterpart_member_id",
+          primary: true,
         },
         {
           namespace: LINKEDIN_IDENTITY.SLUG,
@@ -3027,7 +3024,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
     name: "LinkedIn",
     description:
       "Read LinkedIn feeds, notifications, and recent inbox messages through paired Chrome. Subscribe to source changes, store 1:1 message history on the people you talk to, store your connections and their headlines, answer direct messages, manage your network (connection requests, follows), and prepare message, post, or comment drafts for human submission.",
-    version: "3.30.0",
+    version: "3.30.1",
     faviconDomain: "linkedin.com",
     // Live feeds bind a signed-in Chrome account.
     browser: {
