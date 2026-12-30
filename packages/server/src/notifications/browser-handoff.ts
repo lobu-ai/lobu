@@ -1,6 +1,6 @@
 import { newDraftMetadata } from '../authz/operation-quota-admission';
 import { compileConnectionRowVisibility } from "../authz/connection-visibility";
-import { type DbClient, getDb, parsePgTextArray } from "../db/client";
+import { type DbClient, getDb, parsePgNumberArray, parsePgTextArray } from "../db/client";
 import { emit } from "../events/emitter";
 import { runClearedHold, runsWithoutHold } from "../authz/connector-policy";
 import { resolveRunConnectorPolicy } from "../authz/operation-run-policy";
@@ -8,8 +8,9 @@ import { getOperationForConnection } from "../operations/connector-operations";
 import { validateOperationInput } from "../operations/input-validation";
 import { DEFAULT_PAGE_ACTIVATION_SECONDS, PAGE_ACTIVATION_REFUSED_BY_KEY } from "../runs/page-activation";
 import { createConnectorOperationRun } from "../runs/queue-service";
-import { supersedeActionEvent } from "../tools/admin/approval-events";
+import { requireApprovalCard, supersedeActionEvent } from "../tools/admin/approval-events";
 import { errorMessage, ToolUserError } from "../utils/errors";
+import { insertEvent } from "../utils/insert-event";
 import logger from "../utils/logger";
 
 type HandoffSource = {
@@ -168,7 +169,9 @@ export async function recreateBrowserHandoff(
 	if (!policy || policy.effect === "deny") {
 		throw new ToolUserError("Current policy blocks this draft operation.", 409);
 	}
-	if (!runsWithoutHold(policy.effect) && (!isReady(source) || !runClearedHold(policy.effect, source))) {
+	// An account refusal settles the attempt without revoking its cleared hold.
+	// Manual retries still require a ready run or current no-hold authority.
+	if (!runsWithoutHold(policy.effect) && ((!keepRefusals && !isReady(source)) || !runClearedHold(policy.effect, source))) {
 		throw new ToolUserError("Current policy requires approval. Request this draft again and approve it before visiting its page.", 409);
 	}
 	if (isReady(source)) {
@@ -279,6 +282,40 @@ export async function recreateBrowserHandoff(
 			idempotencyKey: `notification-browser-handoff:${eventId}:retry:${source.browser_run_id}`,
 			db: tx,
 		});
+		if (keepRefusals && source.approval_status === "approved") {
+			const [card] = await tx`
+				SELECT id, entity_ids, metadata, author_name
+				FROM current_event_records
+				WHERE run_id = ${source.browser_run_id}
+				  AND organization_id = ${organizationId}
+				  AND semantic_type = 'operation'
+				  AND interaction_type = 'approval'
+				LIMIT 1
+			`;
+			requireApprovalCard(source.browser_run_id, card ? Number(card.id) : undefined, "reoffered");
+			await tx`UPDATE runs SET approval_status = 'approved' WHERE id = ${created.runId}`;
+			const metadata: Record<string, unknown> = { ...card.metadata, status: "running", run_id: created.runId };
+			delete metadata.error_message;
+			delete metadata.action_output;
+			await insertEvent({
+				entityIds: parsePgNumberArray(card.entity_ids),
+				organizationId,
+				originId: `run_${created.runId}_reoffered`,
+				title: `${resolved.operation.name} — dispatched`,
+				content: `Operation dispatched: ${resolved.operation.name}`,
+				semanticType: "operation",
+				connectorKey: source.connector_key,
+				connectionId: source.connection_id,
+				runId: created.runId,
+				automationId: source.automation_id,
+				interactionType: "approval",
+				interactionStatus: "approved",
+				interactionInputSchema: resolved.operation.input_schema ?? null,
+				interactionInput: source.action_input,
+				metadata,
+				authorName: card.author_name ?? null,
+			}, { sql: tx });
+		}
 		await tx`
 			UPDATE notification_targets
 			SET browser_run_id = ${created.runId}, read_at = NULL

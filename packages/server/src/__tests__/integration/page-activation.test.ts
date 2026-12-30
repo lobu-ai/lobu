@@ -371,12 +371,28 @@ describe("page-activated operation runs", () => {
 	});
 
 	it.each([
-		{ account: "ada", filled: true },
-		{ account: "someone-else", filled: false },
-		{ account: null, filled: false },
-	])("opens a draft in the owner's other browser, signed in as $account", async ({ account, filled }) => {
+		{ account: "ada", filled: true, effect: "auto", currentEffect: "auto", reoffer: true },
+		{ account: "someone-else", filled: false, effect: "auto", currentEffect: "auto", reoffer: true },
+		{ account: null, filled: false, effect: "auto", currentEffect: "auto", reoffer: true },
+		{ account: "someone-else", filled: false, effect: "approval", currentEffect: "approval", reoffer: true },
+		{ account: "someone-else", filled: false, effect: "check", currentEffect: "check", reoffer: true },
+		{ account: "someone-else", filled: false, effect: "approval", currentEffect: "deny", reoffer: false },
+		{ account: "someone-else", filled: false, effect: "check", currentEffect: "approval", reoffer: false },
+	] as const)("opens a draft in the owner's other browser, signed in as $account under $effect then $currentEffect", async ({ account, filled, effect, currentEffect, reoffer }) => {
 		const seeded = await seed();
 		const { mini, book, profileId } = await pairBothBrowsers(seeded);
+		if (effect !== "auto") {
+			const agent = await createTestAgent({ organizationId: seeded.org.id, agentId: "page-draft-agent", ownerUserId: seeded.user.id });
+			await sql`UPDATE runs SET policy_principal_kind = 'agent', policy_principal_id = ${agent.agentId},
+				approval_status = ${effect === "approval" ? "approved" : "auto"},
+				run_metadata = run_metadata || ${sql.json(effect === "check" ? { policy_check: { statement: "I checked the draft.", confirmed_at: new Date().toISOString() } } : {})}
+				WHERE id = ${seeded.run.id}`;
+			await upsertEntityApprovalPolicy(seeded.org.id, { resourceClass: "connector_action", connectorKey: "x", kind: "guardrail", effects: { execute: effect } });
+			if (effect === "approval") {
+				const card = await createTestEvent({ organization_id: seeded.org.id, title: "Prepare reply", content: "Synthetic draft", semantic_type: "operation" });
+				await sql`UPDATE events SET run_id = ${seeded.run.id}, interaction_type = 'approval', interaction_status = 'approved' WHERE id = ${card.id}`;
+			}
+		}
 		await createNotificationForUsers([seeded.user.id], {
 			organizationId: seeded.org.id, type: "agent_message", title: "Reply to Ada", body: "Why this one, and the draft.",
 			browserUrl: "https://x.com/ada/status/123", browserRunId: seeded.run.id,
@@ -412,6 +428,9 @@ describe("page-activated operation runs", () => {
 
 		const complete = () => post("/api/workers/complete-action", { body: { run_id: seeded.run.id, worker_id: "fleet-draft",
 			...(filled ? { status: "success", action_output: { prepared: true } } : { status: "failed", error_message: result.error_message }) } });
+		if (currentEffect !== effect) {
+			await upsertEntityApprovalPolicy(seeded.org.id, { resourceClass: "connector_action", connectorKey: "x", kind: "guardrail", effects: { execute: currentEffect } });
+		}
 		expect((await complete()).status).toBe(200);
 		const [run] = await sql`SELECT status, activated_at, activated_by_device_worker_id, claimed_by FROM runs WHERE id = ${seeded.run.id}`;
 		if (filled) return expect(run).toMatchObject({ status: "completed", activated_by_device_worker_id: book.id });
@@ -420,7 +439,15 @@ describe("page-activated operation runs", () => {
 		expect(run).toMatchObject({ status: "failed", activated_by_device_worker_id: book.id });
 		const [target] = await sql`SELECT browser_run_id FROM notification_targets WHERE user_id = ${seeded.user.id}`;
 		const again = Number(target.browser_run_id);
+		if (!reoffer) {
+			expect(again).toBe(seeded.run.id);
+			for (const browser of ["chrome-mini", "chrome-book"]) expect((await pollAs(browser)).page_activations).toEqual([]);
+			return;
+		}
 		expect(again).not.toBe(seeded.run.id);
+		const [replacement] = await sql`SELECT approval_status, run_metadata FROM runs WHERE id = ${again}`;
+		expect(replacement.approval_status).toBe(effect === "approval" ? "approved" : "auto");
+		if (effect === "check") expect(replacement.run_metadata.policy_check).toMatchObject({ statement: "I checked the draft." });
 		expect((await pollAs("chrome-book")).page_activations).toEqual([]);
 		expect(await (await request(app, "chrome-book", again, "https://x.com/ada/status/123")).json()).toEqual({ status: "unavailable" });
 		expect((await pollAs("chrome-mini")).page_activations).toEqual([{ ...hint, run_id: again }]);
@@ -431,6 +458,8 @@ describe("page-activated operation runs", () => {
 		expect(next.run_id).toBe(again);
 		expect((await complete()).status).toBe(200);
 		expect(await sql`SELECT status FROM runs WHERE id = ${again}`).toEqual([{ status: "running" }]);
+		expect((await post("/api/workers/complete-action", { body: { run_id: again, worker_id: "fleet-draft", status: "success", action_output: { prepared: true } } })).status).toBe(200);
+		expect(await sql`SELECT status FROM runs WHERE id = ${again}`).toEqual([{ status: "completed" }]);
 	});
 
 	it("retires lossy pending state repeat-safely and refuses recreation from its stripped target", async () => {
