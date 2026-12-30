@@ -1017,52 +1017,10 @@ export class MultiTenantProvider implements WorkspaceProvider {
 
   async resolveOwner(slug: string, type: 'organization'): Promise<ResolvedOwner | null> {
     const sql = getDb();
-    const rows = await sql`
-      SELECT
-        n.slug,
-        n.type,
-        n.ref_id,
-        o.name as org_name
-      FROM namespace n
-      JOIN organization o ON n.type = 'organization' AND n.ref_id = o.id AND ${sql.unsafe(organizationLiveSql('o'))}
-      WHERE n.slug = ${slug}
-        AND n.type = ${type}
+    const [org] = await sql<{ id: string; name: string | null; slug: string }>`
+      SELECT id, name, slug FROM organization
+      WHERE slug = ${slug} AND ${sql.unsafe(organizationLiveSql('organization'))}
     `;
-    if (rows.length === 0) {
-      // Fallback: namespace entry may be missing, query organization table directly
-      const orgRows = await sql`
-        SELECT id, name, slug FROM organization o WHERE o.slug = ${slug} AND ${sql.unsafe(organizationLiveSql('o'))} LIMIT 1
-      `;
-      if (orgRows.length > 0) {
-        const org = orgRows[0] as { id: string; name: string; slug: string };
-        // Self-heal: backfill the missing namespace entry
-        await sql`
-          INSERT INTO namespace (slug, type, ref_id)
-          VALUES (${slug}, 'organization', ${org.id})
-          ON CONFLICT (slug) DO NOTHING
-        `;
-        const result: ResolvedOwner = {
-          slug: org.slug,
-          type: 'organization',
-          id: org.id,
-          name: org.name,
-        };
-        return result;
-      }
-      return null;
-    }
-    const row = rows[0] as {
-      slug: string;
-      type: 'organization';
-      ref_id: string;
-      org_name: string | null;
-    };
-    const result: ResolvedOwner = {
-      slug: row.slug,
-      type: row.type,
-      id: row.ref_id,
-      name: row.org_name,
-    };
-    return result;
+    return org ? { slug: org.slug, type, id: org.id, name: org.name } : null;
   }
 }

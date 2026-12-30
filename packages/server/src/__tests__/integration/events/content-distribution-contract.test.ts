@@ -25,6 +25,7 @@ import {
   seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get } from '../../setup/test-helpers';
+import { REDACTED_SENTINEL } from '../../../utils/connection-config-redaction';
 
 describe('content-distribution contract', () => {
   let orgSlug: string;
@@ -208,5 +209,57 @@ describe('event counts and the read rule', () => {
     expect(response.status).toBe(200);
     const { feeds } = (await response.json()) as { feeds: Array<{ event_count: number }> };
     expect(feeds.map((feed) => feed.event_count)).toEqual([1]);
+  });
+
+  it('the public connector pages mask secrets that people typed into a config', async () => {
+    const key = 'public-secret-connector';
+    await createTestConnectorDefinition({
+      key, name: 'Public Secret', organization_id: org.id,
+      feeds_schema: {
+        default: { configSchema: { type: 'object', properties: { pin: { type: 'string', format: 'password' } } } },
+      },
+    });
+    const connection = await createTestConnection({ organization_id: org.id, connector_key: key });
+    await getTestDb()`
+      UPDATE feeds
+      SET config = ${getTestDb().json({ pin: 'declared-secret', api_key: 'named-secret', topic: 'news' })}
+      WHERE connection_id = ${connection.id}
+    `;
+    const defaults = { passcode: 'default-secret', region: 'eu' };
+    await getTestDb()`
+      UPDATE connector_definitions
+      SET default_connection_config = ${getTestDb().json(defaults)},
+          options_schema = ${getTestDb().json({ properties: { passcode: { format: 'password' } } })},
+          mcp_config = ${getTestDb().json({ upstream_url: 'https://mcp.example.com/?key=route-secret' })}
+      WHERE organization_id = ${org.id} AND key = ${key}
+    `;
+    const maskedDefaults = { passcode: REDACTED_SENTINEL, region: 'eu' };
+
+    const page = await get(`/api/${org.slug}/public/connectors/${key}`);
+    expect(page.status).toBe(200);
+    const detail = (await page.json()) as {
+      connector: Record<string, unknown>;
+      feeds: Array<{ config: Record<string, unknown> }>;
+    };
+    expect(detail.feeds.map((feed) => feed.config)).toEqual([
+      { pin: REDACTED_SENTINEL, api_key: REDACTED_SENTINEL, topic: 'news' },
+    ]);
+    expect(detail.connector).toMatchObject({ default_connection_config: maskedDefaults, mcp_config: null });
+
+    type Installed = { installed: { connectors: { items: Array<{ id: string; detail: Record<string, unknown> }> } } };
+    const listedDefaults = async (path: string, token?: string) => {
+      const response = await get(path, token ? { token } : {});
+      expect(response.status).toBe(200);
+      const { installed } = (await response.json()) as Installed;
+      return installed.connectors.items.find((item) => item.id === key)?.detail.default_connection_config;
+    };
+    expect(await listedDefaults(`/api/${org.slug}/public/connectors`)).toEqual(maskedDefaults);
+
+    // A member's connection form is prefilled from the real defaults.
+    const member = await createTestUser({ email: 'public-secret-member@test.example.com' });
+    await addUserToOrganization(member.id, org.id, 'owner');
+    const client = await createTestOAuthClient();
+    const { token: memberToken } = await createTestAccessToken(member.id, org.id, client.client_id);
+    expect(await listedDefaults(`/api/${org.slug}/installed?kinds=connectors`, memberToken)).toEqual(defaults);
   });
 });
