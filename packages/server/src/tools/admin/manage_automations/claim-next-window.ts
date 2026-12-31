@@ -1,4 +1,5 @@
 import { encodeExternalAutomationClaimOwner } from '../../../automations/external-claim-owner';
+import { releasedByOwnerPredicate } from '../../../automations/external-activity';
 import type {
   AutomationClaimNextWindowContext,
   AutomationClaimNextWindowResult,
@@ -328,6 +329,20 @@ export async function handleClaimNextWindow(
           (automation.schedule_auto_paused_at || !automation.next_run_at ||
            new Date(automation.next_run_at).getTime() > now.getTime())) {
         throw new ToolUserError('This external Automation is not due. Read its schedule and next_run_at before checking again.', 409);
+      }
+      // A queued run was asked for since, so only a new window waits.
+      if (!queued) {
+        const [cooling] = await tx`
+          SELECT 1 FROM automations a
+          WHERE a.id = ${automationId} AND ${releasedByOwnerPredicate(tx, 'a', owner)}
+        `;
+        if (cooling) {
+          throw new ToolUserError(
+            `You released Automation ${automationId}'s window. Another client can claim it now; ` +
+              'you can claim it again once the lease you released would have expired.',
+            409
+          );
+        }
       }
       if (queued) windowEnd = new Date(queued.window_end);
       // A planned bound ends the window before the horizon, so the inspection

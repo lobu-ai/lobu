@@ -1,4 +1,4 @@
-import { getDb } from '../db/client';
+import { type DbClient, getDb } from '../db/client';
 import { canWriteOrg } from '../utils/organization-access';
 import { automationArrivalSettleMs } from '../utils/window-utils';
 import type { ToolContext } from '../tools/registry';
@@ -23,6 +23,23 @@ export async function listExternalSourceSubscriptions(params: {
         WHERE trigger->>'kind' = 'event' AND trigger->>'source' IS DISTINCT FROM 'workspace'
           AND trigger->>'capture' = 'references')
     ORDER BY a.id LIMIT ${params.limit}`;
+}
+
+/**
+ * True while `owner` waits out a lease it released: the window is due again, but
+ * for other clients first. Handing it straight back would let one client burn
+ * through the failure limit in seconds. Every release counts a failure and any
+ * success resets the count, so the zero check skips the runs lookup for healthy
+ * Automations. `alias` is a trusted table alias supplied by the caller.
+ */
+export function releasedByOwnerPredicate(sql: DbClient, alias: string, owner: string) {
+  const row = sql.unsafe(alias);
+  return sql`(${row}.consecutive_scheduled_failures > 0 AND EXISTS (
+    SELECT 1 FROM runs released
+    WHERE released.automation_id = ${row}.id AND released.run_type = 'automation'
+      AND released.status = 'failed' AND released.claimed_by = ${owner}
+      AND released.expires_at > CURRENT_TIMESTAMP
+      AND released.run_metadata ? 'released_at'))`;
 }
 
 /** Read current config + active runs only. Discovery never creates a run or renews a lease. */
@@ -71,7 +88,8 @@ export async function listExternalAutomationWork(params: {
         OR (active.id IS NULL AND ${externalAutomationPredicate(sql, 'a')}
           AND a.next_window_start < CURRENT_TIMESTAMP - (${automationArrivalSettleMs()} * INTERVAL '1 millisecond')
           AND a.schedule IS NOT NULL
-          AND a.next_run_at <= CURRENT_TIMESTAMP)
+          AND a.next_run_at <= CURRENT_TIMESTAMP
+          AND NOT ${releasedByOwnerPredicate(sql, 'a', owner)})
       )
     ORDER BY CASE WHEN active.claimed_by = ${owner} THEN 0 ELSE 1 END,
              a.next_run_at ASC NULLS LAST, a.id
