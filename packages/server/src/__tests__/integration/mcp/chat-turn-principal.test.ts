@@ -18,6 +18,9 @@
  * reply-only in a private org, refused outright. The agent owner is never
  * substituted for a chat sender.
  *
+ * A web turn acts as the person who sent it, signed the same way from what the
+ * authenticated route stamped. Only a turn nobody sent acts as the agent owner.
+ *
  * Tokens are minted through the production mint, so the claim the middleware
  * reads is the claim the producer writes.
  */
@@ -25,6 +28,7 @@
 import { generateWorkerToken, mintGatewayMcpToken, verifyWorkerToken } from '@lobu/core';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { mintTurnToken } from '../../../gateway/orchestration/agent-turn-producer';
+import { providerUserIdFromClaims } from '../../../gateway/orchestration/chat-turn-actor';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -677,15 +681,15 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
   });
 
   describe('a question a signed-in member asks in web chat', () => {
-    const webMessage = (author: string) => ({
+    const webMessage = (author: string, personalReader = true) => ({
       userId: author, conversationId: `${AGENT_ID}_${author}_${org.id}_web`, messageId: `web-${author}`,
       channelId: `api_${author}`, teamId: 'api', agentId: AGENT_ID, organizationId: org.id, botId: 'lobu-api',
       platform: 'api', messageText: 'synthetic web message', agentOptions: {},
-      platformMetadata: { source: 'direct-api', webMemberUserId: author },
+      platformMetadata: { source: 'direct-api', webActorUserId: author, ...(personalReader ? { webPersonalReader: true } : {}) },
     }) as Parameters<typeof chatTurnGatewayToken>[0];
 
-    async function webTurn(author: string) {
-      const message = webMessage(author);
+    async function webTurn(author: string, personalReader = true) {
+      const message = webMessage(author, personalReader);
       const token = await chatTurnGatewayToken(message);
       const session = await openTurnSession(org.slug, token);
       expect(session.status).toBe(200);
@@ -725,12 +729,34 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
       expect(ids(await (await webTurn(owner.id)).call('search_memory', recall))).not.toContain(id);
     });
 
-    it("comes back in the agent owner's own later web chats", async () => {
-      await linkChatIdentityInGraph({ organizationId: org.id, userId: owner.id, platform: 'slack', teamId: TEAM_ID, platformUserId: 'U0OWNER' });
-      const turn = await webTurn(owner.id);
-      const id = Number((await turn.capture('Where is the Zephyr medical certificate form?')).id);
-      expect(ids(await (await webTurn(owner.id)).call('search_memory', recall))).toContain(id);
-      expect(await readAs(linkedMember.id)).not.toContain(id);
+    it('comes back in their own later web chats, but not through a token acting as them', async () => {
+      const id = Number((await (await webTurn(linkedMember.id)).capture('Where is the Zephyr medical certificate form?')).id);
+      expect(ids(await (await webTurn(linkedMember.id)).call('search_memory', recall))).toContain(id);
+      expect(ids(await (await webTurn(linkedMember.id, false)).call('search_memory', recall))).not.toContain(id);
+      expect(await readAs(owner.id)).not.toContain(id);
+    });
+
+    for (const personalReader of [true, false]) {
+      it(`uses their own access and role, never the agent owner's (${personalReader ? 'signed in' : 'token caller'})`, async () => {
+        await seedConnections();
+        const text = await listedConnections(await chatTurnGatewayToken(webMessage(linkedMember.id, personalReader)));
+        expect(text).toContain('Shared conn');
+        expect(text).toContain('Member private conn');
+        expect(text).not.toContain('Owner private conn');
+        const token = await chatTurnGatewayToken(webMessage(linkedMember.id, personalReader));
+        const session = await openTurnSession(org.slug, token);
+        const admin = await callTool(org.slug, token, session.sessionId as string, 'manage_entity_schema', {
+          action: 'create', slug: 'web_probe', name: 'Web probe',
+        });
+        expect(JSON.stringify(await admin.json())).toContain('requires admin or owner access');
+      });
+    }
+
+    it('keeps the agent owner for a turn nobody sent', async () => {
+      await seedConnections();
+      const message = webMessage(linkedMember.id);
+      const text = await listedConnections(await chatTurnGatewayToken({ ...message, platformMetadata: { source: 'internal' } }));
+      expect(text).toContain('Owner private conn');
     });
 
     it('leaves a note they ask the agent to save as workspace knowledge', async () => {
@@ -740,10 +766,23 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
       expect(await readAs(owner.id)).toContain(Number(saved.id));
     });
 
-    it('names nobody once the author has left the workspace', async () => {
+    it('is refused once they have left the workspace, never answered as the owner', async () => {
+      const before = await chatTurnGatewayToken(webMessage(linkedMember.id));
       await getTestDb()`DELETE FROM member WHERE "organizationId" = ${org.id} AND "userId" = ${linkedMember.id}`;
-      const claims = verifyWorkerToken(await mintTurnToken(webMessage(linkedMember.id), 1));
-      expect(claims?.actorUserId).toBeUndefined();
+      const after = await chatTurnGatewayToken(webMessage(linkedMember.id));
+      for (const token of [before, after]) {
+        const session = await openTurnSession(org.slug, token);
+        expect(session.status).toBe(403);
+        expect(session.body.error).toBe('insufficient_scope');
+      }
+    });
+
+    it('selects a private model account only for the person the turn acts as', async () => {
+      const own = verifyWorkerToken(await mintTurnToken(webMessage(linkedMember.id), 1));
+      expect(providerUserIdFromClaims(own!)).toBe(linkedMember.id);
+      // The conversation's user id is a routing key a caller may choose.
+      const borrowed = verifyWorkerToken(await mintTurnToken({ ...webMessage(linkedMember.id), userId: owner.id }, 1));
+      expect(providerUserIdFromClaims(borrowed!)).toBeUndefined();
     });
   });
 });

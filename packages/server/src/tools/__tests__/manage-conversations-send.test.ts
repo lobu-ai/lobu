@@ -157,6 +157,22 @@ describe("manage_conversations send", () => {
 		expect(res.conversation_id).toBe(payload.conversationId);
 	});
 
+	for (const personal of [true, false]) {
+		it(`runs the turn as the caller (${personal ? "a person" : "an agent or Automation"})`, async () => {
+			vi.resetModules();
+			mockDeps();
+			const manageConversations = await loadHandler();
+			await manageConversations(
+				{ action: "send", agent_id: "researcher", text: "hi", wait: false },
+				env,
+				{ ...memberCtx, personalMemoryPrincipal: personal ? memberCtx.userId : null },
+			);
+			const metadata = enqueued[0].platformMetadata as Record<string, unknown>;
+			expect(metadata.webActorUserId).toBe(memberCtx.userId);
+			expect(metadata.webPersonalReader).toBe(personal ? true : undefined);
+		});
+	}
+
 	it("wait:false returns queued immediately without polling", async () => {
 		vi.resetModules();
 		mockDeps({

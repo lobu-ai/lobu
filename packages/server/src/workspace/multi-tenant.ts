@@ -23,7 +23,7 @@ import {
   CHAT_SENDER_NOT_LINKED,
   chatTurnAccessOf,
   chatTurnReachesSenderWorkspaces,
-  webTurnMemberOf,
+  webTurnActorOf,
 } from '../gateway/orchestration/chat-turn-actor';
 import { resolveRestToolGetRoute } from '../http/rest-tool-routes';
 import { agentTurnIdentityFromClaims } from '../tools/turn-write-idempotency';
@@ -405,9 +405,10 @@ export class MultiTenantProvider implements WorkspaceProvider {
       // never the agent owner, whose admin identity and private connections a
       // sender would otherwise borrow. A token with no tier fails closed as
       // reply-only. `actorUserId` is the verified Lobu auth subject, carried
-      // separately from the platform-scoped `userId`: a linked member, or the
-      // actor behind an admin-tools allowlist. Only headless turns, which have
-      // no sender, keep the agent-owner attribution.
+      // separately from the platform-scoped `userId`: a linked member, the
+      // person behind a web turn, or the actor behind an admin-tools
+      // allowlist. Only headless turns, which have no sender, keep the
+      // agent-owner attribution.
       const isAdminToolsTurn = !!tokenData.adminTools?.length;
       if (isAdminToolsTurn && !tokenData.actorUserId) {
         return c.json(
@@ -419,7 +420,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
         );
       }
       const chatAccess = isAdminToolsTurn ? null : chatTurnAccessOf(tokenData);
-      const webMemberUserId = webTurnMemberOf(tokenData);
+      const webActorUserId = webTurnActorOf(tokenData);
       if (chatAccess === 'reply_only') {
         return c.json(
           { error: 'insufficient_scope', error_description: CHAT_SENDER_NOT_LINKED },
@@ -446,7 +447,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       const userless = chatAccess === 'org_shared';
       const directAuthUserId = userless
         ? null
-        : chatAccess || isAdminToolsTurn
+        : chatAccess || webActorUserId || isAdminToolsTurn
           ? (tokenData.actorUserId as string)
           : ((agentRows[0]?.owner_user_id as string | undefined) ?? tokenData.userId);
       // Re-read on every request, so a member removed after the token was
@@ -465,12 +466,17 @@ export class MultiTenantProvider implements WorkspaceProvider {
           )[0]?.role as string | undefined)
         : undefined;
       const directAuthRole = userless ? (membershipUserId && !membershipRole ? undefined : 'member') : membershipRole;
-      if (chatAccess) {
-        // A chat sender acts with their OWN role; an ordinary member is
-        // admitted and the tool layer caps them at member access.
+      if (chatAccess || webActorUserId) {
+        // A chat sender or web caller acts with their OWN role; an ordinary
+        // member is admitted and the tool layer caps them at member access.
         if (!directAuthRole) {
           return c.json(
-            { error: 'insufficient_scope', error_description: CHAT_SENDER_NOT_LINKED },
+            {
+              error: 'insufficient_scope',
+              error_description: chatAccess
+                ? CHAT_SENDER_NOT_LINKED
+                : 'The person who sent this message is not a member of this organization',
+            },
             403
           );
         }
@@ -498,7 +504,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
             connectionId: tokenData.connectionId || undefined,
             userId: tokenData.userId || undefined,
             ...(userless && tokenData.actorUserId ? { memberUserId: tokenData.actorUserId } : {}),
-            ...(webMemberUserId ? { webMemberUserId } : {}),
+            ...(webActorUserId && tokenData.personalReader ? { personalReader: true as const } : {}),
             source: tokenData.source || undefined,
             ...(chatAccess ? { chatAccess } : {}),
             ...(tokenData.runId ? { turnRunId: tokenData.runId } : {}),
