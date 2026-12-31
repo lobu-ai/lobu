@@ -1421,6 +1421,13 @@ describe("operations.execute backend lifecycle", () => {
 		const fullPageServed = await stage("new-full-page", fullPage(true), "0.9.27");
 		expect(fullPageServed).toMatchObject({ result: { status: "completed" }, handed: ["screenshot"] });
 
+		// An extension before 0.9.28 would open for_user as an agent's own tab.
+		const forUser = { action: "navigate", input: { url: "https://example.test/", for_user: true } };
+		const forUserRefused = await stage("old-for-user", forUser, "0.9.27");
+		expect(forUserRefused).toMatchObject({ result: { status: "failed", error_code: "PRECONDITION_FAILED" }, handed: [] });
+		const forUserServed = await stage("new-for-user", forUser, "0.9.28");
+		expect(forUserServed).toMatchObject({ result: { status: "completed" }, handed: ["navigate"] });
+
 		// The same extension still serves type_ref without the gated input, and
 		// an updated one serves it with it.
 		const ungated = await stage("old-ungated", typeRef({ require_empty: false, clear_first: false }), "0.9.20");

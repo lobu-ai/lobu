@@ -19,14 +19,19 @@ const PLATFORM = "chrome-extension";
 //
 // full_page arrives in 0.9.27. An older extension would answer with a picture of
 // the visible part only, and nothing in it says so.
+//
+// for_user arrives in 0.9.28. An older extension would open an agent tab, where
+// the page's waiting operation never runs and another agent may take over.
 const OFFSCREEN_SNAPSHOT_FLOOR = new Map([[PLATFORM, "0.9.21"]]);
 const REQUIRE_EMPTY_FLOOR = new Map([[PLATFORM, "0.9.24"]]);
 const FULL_PAGE_FLOOR = new Map([[PLATFORM, "0.9.27"]]);
+const FOR_USER_FLOOR = new Map([[PLATFORM, "0.9.28"]]);
 
 const GATED_INPUTS = [
 	{ action: "get_accessibility_tree", input: "include_offscreen", floor: OFFSCREEN_SNAPSHOT_FLOOR },
 	{ action: "type_ref", input: "require_empty", floor: REQUIRE_EMPTY_FLOOR },
 	{ action: "screenshot", input: "full_page", floor: FULL_PAGE_FLOOR },
+	{ action: "navigate", input: "for_user", floor: FOR_USER_FLOOR },
 ] as const;
 
 /**
