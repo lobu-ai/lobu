@@ -1,7 +1,12 @@
 import type { CollectionSelection } from "./collection-selection";
 
-/** Browser bridge routing hints, never authority. */
+/** Browser bridge routing hints, never authority. A view sends its workspace
+ *  in a tool call's `_meta` and again in `arguments._meta`, because some hosts
+ *  forward only the call's name and arguments. */
 export const VIEW_WORKSPACE_META_KEY = "lobu/view-workspace";
+/** `arguments._meta` flag on `open_view`: return the view's page under the same
+ *  key of the result's `_meta`, for a host that refuses to read its resource. */
+export const VIEW_PAGE_META_KEY = "lobu/view-page";
 export const VIEW_OPEN_RECORD_METHOD = "lobu/open-record";
 
 /** A mixed read/write tool is admitted only for these fixed read actions.

@@ -170,6 +170,10 @@ describe("ViewBridge requests", () => {
       expect(posted.params._meta).toEqual(
         workspace ? { "lobu/view-workspace": workspace } : undefined
       );
+      expect(posted.params.arguments).toEqual({
+        sql: "SELECT 1",
+        ...(workspace && { _meta: { "lobu/view-workspace": workspace } }),
+      });
       guest.dispatch({ jsonrpc: "2.0", id: posted.id, result: {} }, parent);
       await call;
     }

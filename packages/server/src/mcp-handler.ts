@@ -76,7 +76,7 @@ import {
 } from './tools/execute';
 import { resolveViewWorkspace } from './tools/open_view';
 import { resolveSoleGrant } from './tools/workspace-targets';
-import { VIEW_WORKSPACE_META_KEY } from '@lobu/core/contracts/tools/view-runtime';
+import { VIEW_PAGE_META_KEY, VIEW_WORKSPACE_META_KEY } from '@lobu/core/contracts/tools/view-runtime';
 import { getMcpResultContent } from './tools/mcp-result-content';
 import { getMcpResultMeta, mcpScopeDenial } from './tools/mcp-result-meta';
 import { MCP_APP_CAPABILITY_MAX_LENGTH } from './tools/mcp-app-capability';
@@ -156,24 +156,30 @@ function capabilityFromMeta(value: unknown, key: string): string | null {
 }
 
 /**
- * ChatGPT's legacy `window.openai.callTool` shim treats a request-level `_meta`
- * as tool arguments, so the capability arrives nested inside the arguments bag.
- * Read it from there; the caller strips it before schema validation, which
+ * The `_meta` an app nested inside its tool arguments. ChatGPT's legacy
+ * `window.openai.callTool` shim puts a request-level `_meta` there, and a view
+ * does so itself because ChatGPT and T3 Code forward only a call's name and
+ * arguments. The caller strips what it read before schema validation, which
  * rejects unknown argument keys.
  */
-function capabilityFromCompatArgs(value: unknown, key: string): string | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const compatMeta = (value as Record<string, unknown>)._meta;
-  return capabilityFromMeta(compatMeta, key);
+function metaFromCompatArgs(
+  args: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined {
+  const meta = args?._meta;
+  return typeof meta === 'object' && meta !== null && !Array.isArray(meta)
+    ? (meta as Record<string, unknown>)
+    : undefined;
 }
 
-function stripCapabilityCompatMeta(
-  value: Record<string, unknown> | undefined
+/** Drop the nested `_meta` keys we read. Any other key stays, so validation
+ *  refuses it like any unknown argument. */
+function stripCompatMeta(
+  value: Record<string, unknown> | undefined,
+  readKeys: readonly string[]
 ): Record<string, unknown> | undefined {
-  if (!value) return value;
-  const clean = { ...value };
-  delete clean._meta;
-  return clean;
+  const unread = Object.entries(metaFromCompatArgs(value) ?? {}).filter(([key]) => !readKeys.includes(key));
+  const { _meta, ...clean } = value ?? {};
+  return unread.length > 0 ? { ...clean, _meta: Object.fromEntries(unread) } : clean;
 }
 
 // Periodic cleanup of stale IN-MEMORY sessions. This must stay as a per-pod
@@ -449,6 +455,43 @@ function mcpAppResourceMeta(
   };
 }
 
+/**
+ * One view's rendered page, or null for an unknown key. The only reader behind
+ * both MCP deliveries (`resources/read` and `open_view`'s page), so they share
+ * its checks. The page carries the org's view code: a signed-in workspace
+ * member only, mirroring the shell route.
+ */
+async function readViewPage(authCtx: AuthContext, viewKey: string, viewOrganization: string | undefined) {
+  // Anonymous sessions present the "*" scope sentinel, so the scope check
+  // below would pass them — identity first.
+  if (!authCtx.isAuthenticated || !authCtx.userId) {
+    throw new Error('Authentication required to read views.');
+  }
+  if (!hasRequiredMcpScope('read', authCtx.scopes)) {
+    throw withAccessRemedy(
+      new AccessDeniedError(await workspaceScopeDenialMessage(authCtx, 'Reading views', 'read')),
+      scopeRemedy(authCtx, 'read')
+    );
+  }
+  // An account session has no workspace of its own: the frame names the one
+  // the view belongs to, as `open_view` wrote it into the resource id.
+  if (!viewOrganization && !authCtx.organizationId) {
+    throw new Error(
+      `Reading a view on an account session needs its workspace: ui://lobu/views/${viewKey}?organization=<slug>`
+    );
+  }
+  const workspace = await resolveViewWorkspace(toAccountToolContext(authCtx), viewOrganization);
+  if (!workspace.memberRole) throw new AccessDeniedError('Workspace membership is required to read views.');
+  const view = await getViewForDisplay(workspace.organizationId, viewKey);
+  if (!view) return null;
+  const html = renderViewShell(
+    view,
+    await viewWorkspaceUrl(workspace.organizationId, authCtx.requestUrl),
+    await viewRuntimeScript()
+  );
+  return { view, html };
+}
+
 function createServerForContext(
   env: Env,
   sessionAuthCtx: SessionAuthContext,
@@ -596,44 +639,15 @@ function createServerForContext(
     }
     const viewKey = viewKeyFromResourceUri(uri);
     if (viewKey) {
-      // Per-view bundles carry the org's view code: a signed-in caller only,
-      // mirroring the shell route. Anonymous sessions present the "*" scope
-      // sentinel, so the scope check below would pass them — identity first.
-      if (!authCtx.isAuthenticated || !authCtx.userId) {
-        throw new Error('Authentication required to read views.');
-      }
-      if (!hasRequiredMcpScope('read', authCtx.scopes)) {
-        throw withAccessRemedy(
-          new AccessDeniedError(await workspaceScopeDenialMessage(authCtx, 'Reading views', 'read')),
-          scopeRemedy(authCtx, 'read')
-        );
-      }
-      const viewOrganization = viewOrganizationFromResourceUri(uri);
-      // An account session has no workspace of its own: the frame names the
-      // one the view belongs to, as `open_view` wrote it into the resource id.
-      if (!viewOrganization && !authCtx.organizationId) {
-        throw new Error(
-          `Reading a view on an account session needs its workspace: ui://lobu/views/${viewKey}?organization=<slug>`
-        );
-      }
-      const workspace = await resolveViewWorkspace(
-        toAccountToolContext(authCtx), viewOrganization
-      );
-      if (!workspace.memberRole) throw new AccessDeniedError('Workspace membership is required to read views.');
-      const storedView = await getViewForDisplay(workspace.organizationId, viewKey);
-      if (storedView) {
-        const meta = viewResourceMeta(storedView);
+      const page = await readViewPage(authCtx, viewKey, viewOrganizationFromResourceUri(uri));
+      if (page) {
         return {
           contents: [
             {
               uri,
               mimeType: MCP_APP_MIME_TYPE,
-              text: renderViewShell(
-                storedView,
-                await viewWorkspaceUrl(workspace.organizationId, authCtx.requestUrl),
-                await viewRuntimeScript()
-              ),
-              _meta: mcpAppResourceMeta(authCtx, meta),
+              text: page.html,
+              _meta: mcpAppResourceMeta(authCtx, viewResourceMeta(page.view)),
             },
           ],
         };
@@ -687,18 +701,27 @@ function createServerForContext(
         scope: mcpUpgradeScope(authCtx.scopes, `mcp:${level}`),
       });
     };
+    const compatMeta = metaFromCompatArgs(args);
     const compatApprovalCapability =
       name === 'resolve_approval'
-        ? capabilityFromCompatArgs(args, APPROVAL_CAPABILITY_META_KEY)
+        ? capabilityFromMeta(compatMeta, APPROVAL_CAPABILITY_META_KEY)
         : null;
     const compatEventActionCapability =
       name === 'invoke_event_action'
-        ? capabilityFromCompatArgs(args, TEMPLATE_ACTION_CAPABILITY_META_KEY)
+        ? capabilityFromMeta(compatMeta, TEMPLATE_ACTION_CAPABILITY_META_KEY)
         : null;
-    const callArgs =
-      compatApprovalCapability || compatEventActionCapability
-        ? stripCapabilityCompatMeta(args)
-        : args;
+    // A view's workspace pin, from either place a host may deliver it.
+    const viewPins = [request.params._meta, compatMeta]
+      .filter((meta) => meta !== undefined && Object.hasOwn(meta, VIEW_WORKSPACE_META_KEY))
+      .map((meta) => meta?.[VIEW_WORKSPACE_META_KEY]);
+    const wantsViewPage = name === 'open_view' && compatMeta?.[VIEW_PAGE_META_KEY] === true;
+    // ChatGPT's shim nests the whole request `_meta` beside a capability, so
+    // that carrier is dropped whole.
+    const readMetaKeys = compatApprovalCapability || compatEventActionCapability
+      ? Object.keys(compatMeta ?? {})
+      : [VIEW_WORKSPACE_META_KEY, ...(wantsViewPage ? [VIEW_PAGE_META_KEY] : [])]
+          .filter((key) => compatMeta && Object.hasOwn(compatMeta, key));
+    const callArgs = readMetaKeys.length > 0 ? stripCompatMeta(args, readMetaKeys) : args;
     let callAuthCtx = {
       ...authCtx,
       mcpAppsSupported,
@@ -734,10 +757,12 @@ function createServerForContext(
       : undefined;
     // A view's workspace pin is resolved inside the audited dispatch, so a
     // bad pin is audited like any other refused call.
-    const viewMeta = request.params._meta;
-    const pinAuthContext = viewMeta && Object.hasOwn(viewMeta, VIEW_WORKSPACE_META_KEY)
+    const pinAuthContext = viewPins.length > 0
       ? async () => {
-          const target = viewMeta[VIEW_WORKSPACE_META_KEY];
+          const target = viewPins[0];
+          if (viewPins.some((pin) => pin !== target)) {
+            throw new ToolUserError('The call names two different view workspaces.', 400, 'VALIDATION');
+          }
           if (typeof target !== 'string' || !target.trim() || target.length > 256) {
             throw new ToolUserError('View workspace must be a workspace slug or id.', 400, 'VALIDATION');
           }
@@ -767,6 +792,12 @@ function createServerForContext(
       if (authCtx.agentId && authCtx.organizationId) {
         await touchAgentLastUsed(authCtx.organizationId, authCtx.agentId);
       }
+
+      // The workspace the call settled on, not the raw arguments: they may name
+      // it by a retired argument. Absent when the session or a pin supplied it.
+      const viewPage = wantsViewPage && typeof callArgs?.key === 'string'
+        ? await readViewPage(callAuthCtx, callArgs.key, (result as { organization?: string }).organization)
+        : null;
 
       const attachedContent = [...(getMcpResultContent(result) ?? [])];
       attachedContent.push(...await mcpImagesForResourceLinks(attachedContent, (uri, maxBytes) =>
@@ -850,6 +881,7 @@ function createServerForContext(
               // than the session default. This metadata is server-only and
               // cannot be supplied through tool arguments.
               ...attachedMeta,
+              ...(viewPage && { [VIEW_PAGE_META_KEY]: viewPage.html }),
             }
           : attachedMeta;
       if (tool?.outputSchema && result && typeof result === 'object') {
