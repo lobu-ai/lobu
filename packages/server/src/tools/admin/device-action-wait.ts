@@ -290,6 +290,7 @@ interface WaitedRun {
   error_message: string | null;
   claimed_at: Date | string | null;
   error_code: string | null;
+  offline_refusal: boolean | null;
   claim_horizon_open: boolean;
   pinned_device_offline: boolean;
 }
@@ -321,6 +322,7 @@ async function readWaitedRun(
   const rows = (await sql`
     SELECT status, approval_status, action_output, error_message, claimed_at,
       run_metadata->>'error_code' AS error_code,
+      run_metadata->'offline_refusal' AS offline_refusal,
       COALESCE(expires_at > now(), false) AS claim_horizon_open,
       ${checkPin ? sql`CASE WHEN status = 'pending' THEN ${offlinePin(sql)} ELSE false END` : sql`false`} AS pinned_device_offline
     FROM runs
@@ -361,6 +363,7 @@ function settledOutcome(runId: number, row: WaitedRun): DeviceActionRunOutcome |
       ...(row.status === 'cancelled' ? { cancelled: true } : {}),
       ...(row.status === 'cancelled' && row.approval_status === 'rejected' ? { rejected: true } : {}),
       ...(row.status === 'timeout' ? { claimed: row.claimed_at != null } : {}),
+      ...(row.status === 'timeout' && row.offline_refusal === true ? { offlineRefusal: true as const } : {}),
       ...(errorCode ? { error_code: errorCode } : {}),
     };
   }
@@ -556,6 +559,7 @@ async function finalizeTimeout(
           outcome = ${classifyRunOutcome({ status: 'timeout' })},
           completed_at = current_timestamp,
           error_message = ${timeoutMessage},
+          ${reason === 'offline' ? tx`run_metadata = COALESCE(run_metadata, '{}'::jsonb) || '{"offline_refusal":true}'::jsonb,` : tx``}
           ${sourceReadScrubAssignments(tx)}
       WHERE id = ${runId}
         AND organization_id = ${organizationId}

@@ -564,13 +564,14 @@ describe('manifest-backed device pin admission', () => {
     await shutdownTracing();
     initTracing({ serviceName: 'device-admission-test', spanProcessors: [new SimpleSpanProcessor(exporter)] });
     try {
-      const execution = executeTool('run_sdk', {
+      const submit = () => executeTool('run_sdk', {
         timeout_ms: 8_000,
         script: `export default async (_ctx, client) => client.operations.execute({
-          connection_id: ${fixture.connection.id}, operation_key: 'submit', input: {},
+          connection_id: ${fixture.connection.id}, operation_key: 'submit', input: {}, idempotency_key: 'offline-after-admission',
         });`,
       }, {} as Env, fixture.ctx as unknown as AuthContext);
 
+      const execution = submit();
       // Age the pin only once a committed job exists, so an admission refusal
       // cannot accidentally satisfy this test of the waiting path.
       let queuedId: number | undefined;
@@ -604,6 +605,18 @@ describe('manifest-backed device pin admission', () => {
       });
       expect(poll.status).toBe(200);
       expect((await poll.json()).run_id).toBeUndefined();
+
+      // The same key must preserve the original refusal even after the Mac
+      // comes back. It must neither enqueue another job nor report a defect.
+      expect(toMcpPublicSdkScriptResult(await submit())).toMatchObject({
+        success: false,
+        error: {
+          retryable: false,
+          details: { run_id: queuedId, status: 'timeout', next_action: expect.stringContaining('did not run') },
+        },
+      });
+      expect(await sql`SELECT id FROM runs WHERE connection_id = ${fixture.connection.id}`).toEqual([{ id: queuedId }]);
+      expect(exporter.getFinishedSpans().filter((span) => span.attributes['error.fingerprint'] !== undefined)).toEqual([]);
     } finally {
       await shutdownTracing();
     }

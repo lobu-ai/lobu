@@ -964,6 +964,7 @@ async function replayExistingOperationRun(
 			claim.runId,
 			claim.errorMessage ?? `Run ${claim.runId} timed out.`,
 			claim.claimedBy !== null,
+			claim.offlineRefusal,
 		);
 	}
 	if (["pending", "claimed", "running"].includes(claim.status)) {
@@ -1006,14 +1007,16 @@ function timedOutExecuteResult(
 	runId: number,
 	errorMessage: string,
 	claimed: boolean,
+	offlineRefusal = false,
 ): ManageOperationsResult {
-	return {
+	const timedOut: ManageOperationsResult = {
 		action: "execute",
 		run_id: runId,
 		status: "timeout",
 		error_message: errorMessage,
 		next_action: timedOutOperationNextAction(claimed),
 	};
+	return offlineRefusal ? withOfflineRefusal(timedOut) : timedOut;
 }
 
 // The device waiter defaults missing output to {}. Omit that sentinel so a
@@ -1809,13 +1812,13 @@ export async function dispatchAdmittedRun(p: {
     }
 		if (result.rejected) return policyBlockedResult(runId, result.error_message ?? `Run ${runId} was blocked by policy.`);
 		if (result.status === "timeout") {
-			const timedOut = timedOutExecuteResult(
+			return timedOutExecuteResult(
 				runId,
 				result.error_message ?? "Device action run timed out.",
 				// The waiter always says; an absent answer is read as possibly started.
 				result.claimed ?? true,
+				result.offlineRefusal,
 			);
-			return result.offlineRefusal ? withOfflineRefusal(timedOut) : timedOut;
 		}
 		return failedExecuteResult(
 			runId,
