@@ -10,7 +10,7 @@ import { captureEffect } from "../gateway/routes/internal/capture-mode";
 import { buildMcpBearerChallenge } from "../auth/oauth/resource-indicator";
 import { mcpUpgradeScope } from "../auth/oauth/scopes";
 import { bindGrantedWorkspace, isAdminOrOwnerRole } from "./access-control";
-import { type AccessFix, AccessFixSchema, accessFixOf, appendAccessFix, buildAccessFix } from "./access-fix";
+import { AccessFixSchema, accessFixOf, appendAccessFix, buildAccessFix } from "./access-fix";
 import type { Env } from "../index";
 import { buildClientSDK, type SDKMode } from "../sandbox/client-sdk";
 import { resolveSoleGrant } from "./workspace-targets";
@@ -395,15 +395,13 @@ export function classifySdkScriptError(error: {
   name: string;
   message: string;
   code?: unknown;
-  fix?: AccessFix;
   offlineRefusal?: true;
 }): { code: ToolErrorCode; retryable: boolean } {
   const structuredCode = toToolErrorCode(error.code);
   if (structuredCode) {
-    // A device must come back online before a fresh dispatch can succeed.
-    // The trusted refusal survives even when the caller cannot see a device link.
-    const needsWake = error.offlineRefusal === true || error.fix?.action === "wake_device";
-    return { code: structuredCode, retryable: !needsWake && isRetryable(structuredCode) };
+    // Only a confirmed refusal before execution suppresses retries. A wake
+    // link alone can also describe a retryable browser dependency outage.
+    return { code: structuredCode, retryable: !error.offlineRefusal && isRetryable(structuredCode) };
   }
 
   let code: ToolErrorCode;
