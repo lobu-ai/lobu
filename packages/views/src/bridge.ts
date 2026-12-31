@@ -389,12 +389,15 @@ export class ViewBridge {
    *  reads `structuredContent`; the boolean-only hook on the card path is
    *  what this deliberately does not copy). */
   callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+    // The arguments carry the workspace too: ChatGPT and T3 Code forward only
+    // a call's name and arguments.
+    const pin = this.workspace
+      ? { _meta: { [VIEW_WORKSPACE_META_KEY]: this.workspace } }
+      : {};
     return this.request("tools/call", {
       name,
-      arguments: args,
-      ...(this.workspace
-        ? { _meta: { [VIEW_WORKSPACE_META_KEY]: this.workspace } }
-        : {}),
+      arguments: { ...args, ...pin },
+      ...pin,
     }) as Promise<ToolResult>;
   }
 

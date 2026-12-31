@@ -15,7 +15,7 @@
 
 /** Global the shell's runtime script assigns and every view bundle reads. */
 export const VIEW_RUNTIME_GLOBAL = "__lobuViews";
-export { VIEW_WORKSPACE_META_KEY } from "./view-host";
+export { VIEW_PAGE_META_KEY, VIEW_WORKSPACE_META_KEY } from "./view-host";
 
 /** Module specifiers a view imports from the shell runtime. */
 export const VIEW_RUNTIME_MODULES: readonly string[] = [

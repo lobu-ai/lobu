@@ -33,6 +33,7 @@ import {
 import { contentHash } from '@lobu/core/contracts/tools/view-content-hash';
 import {
   VIEW_BUILD_OPTIONS,
+  VIEW_PAGE_META_KEY,
   VIEW_RUNTIME_GLOBAL,
   VIEW_RUNTIME_MODULES,
   VIEW_RUNTIME_PACKAGES,
@@ -976,7 +977,8 @@ ${nativeScript}
  * standard `ui/initialize` handshake, then renders the per-view bundle from
  * whichever delivery the host uses: the standard `sandbox-resource-ready`
  * push (Claude), a `resources/read` of `ui://lobu/views/<key>` for the key in
- * the `tool-input` arguments, or the `lobu:views-bundle` message (same-origin
+ * the `tool-input` arguments, the page `open_view` returns when that read is
+ * refused (ChatGPT), or the `lobu:views-bundle` message (same-origin
  * hosts that read the shell over REST). Before replacing its document it
  * injects the collected bootstrap state (host context, last tool input,
  * queued event notifications, request counter) as `window.__lobuViewHandoff`,
@@ -1225,6 +1227,19 @@ export function renderViewsLoaderShell(): string {
     }, 60000);
     send({ jsonrpc: "2.0", id: id, method: method, params: params });
   }
+  // ChatGPT lets an app read only the resource its tool declares, so a refused
+  // read asks open_view for the page instead.
+  function requestViewPage(key, onDone) {
+    var args = Object.assign({}, toolInput, { key: key, _meta: { ${JSON.stringify(VIEW_PAGE_META_KEY)}: true } });
+    request("tools/call", { name: "open_view", arguments: args }, function (err, result) {
+      var html = result && result._meta && result._meta[${JSON.stringify(VIEW_PAGE_META_KEY)}];
+      if (typeof html === "string" && html) onDone(null, html);
+      else {
+        var detail = result && result.isError && result.content && result.content[0] && result.content[0].text;
+        onDone(err || new Error(detail || "view page came back empty"));
+      }
+    });
+  }
   function readViewBundle(key, onDone) {
     if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(key)) {
       onDone(new Error('unknown view "' + String(key) + '"'));
@@ -1234,7 +1249,7 @@ export function renderViewsLoaderShell(): string {
     if (toolInput && typeof toolInput.workspace === 'string') uri += '?organization=' + encodeURIComponent(toolInput.workspace);
     request("resources/read", { uri: uri }, function (err, result) {
       if (err) {
-        onDone(err);
+        requestViewPage(key, onDone);
         return;
       }
       var text = result && result.contents && result.contents[0] && result.contents[0].text;

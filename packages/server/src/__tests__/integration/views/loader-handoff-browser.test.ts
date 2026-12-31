@@ -59,19 +59,25 @@ describe("loader handoff in a real browser", () => {
 		await browser?.close();
 	});
 
-	it(
-		"mounts the exact HTML-token param from a single opening input",
-		async () => {
+	// ChatGPT and T3 Code forward only a tool call's name and arguments, and
+	// ChatGPT refuses to read any resource but the one the tool declares.
+	it.each([
+		{ host: "a full MCP Apps host", argumentsOnly: false },
+		{ host: "a host that forwards only names and arguments", argumentsOnly: true },
+	])(
+		"mounts the exact HTML-token param from a single opening input in $host",
+		async ({ argumentsOnly }) => {
 			const page = await browser.newPage();
 			try {
 				await page.setContent("<html><body></body></html>");
 				const result = await page.evaluate(
-					async ({ loaderHtml, shell }) => {
+					async ({ loaderHtml, shell, argumentsOnly }) => {
 						const out = {
 							inputs: 0,
 							echoQ: null as unknown,
 							mounted: null as unknown,
 							pin: null as unknown,
+							pageRequest: null as unknown,
 						};
 						const opening = {
 							key: "probe",
@@ -122,9 +128,18 @@ describe("loader handoff in a real browser", () => {
 								if (d.method === "tools/call") {
 									const p = d.params as Record<string, unknown>;
 									const a = p.arguments as Record<string, unknown>;
+									if (p.name === "open_view") {
+										out.pageRequest = a;
+										send({
+											jsonrpc: "2.0",
+											id: d.id,
+											result: { content: [], _meta: { "lobu/view-page": shell } },
+										});
+										return;
+									}
 									if (p.name === "manage_entity" && a.action === "list") {
 										out.echoQ = a.search;
-										out.pin = p._meta;
+										out.pin = argumentsOnly ? a._meta : p._meta;
 									}
 									send({
 										jsonrpc: "2.0",
@@ -134,6 +149,14 @@ describe("loader handoff in a real browser", () => {
 									return;
 								}
 								if (d.method === "resources/read") {
+									if (argumentsOnly) {
+										send({
+											jsonrpc: "2.0",
+											id: d.id,
+											error: { code: -32603, message: "outside its widget scope" },
+										});
+										return;
+									}
 									send({
 										jsonrpc: "2.0",
 										id: d.id,
@@ -170,7 +193,7 @@ describe("loader handoff in a real browser", () => {
 							doc()?.querySelector('[data-testid="probe-state"]')?.textContent ?? null;
 						return out;
 					},
-					{ loaderHtml, shell }
+					{ loaderHtml, shell, argumentsOnly }
 				);
 				expect(result.inputs).toBe(1);
 				expect(result.mounted).toBe("<!--<script>|123");
@@ -178,6 +201,17 @@ describe("loader handoff in a real browser", () => {
 				// An account connection has no workspace of its own, so a call without
 				// this pin is refused.
 				expect(result.pin).toEqual({ "lobu/view-workspace": "acme" });
+				expect(result.pageRequest).toEqual(
+					argumentsOnly
+						? {
+								key: "probe",
+								workspace: "acme",
+								scope: { type: "deal", entity: 123 },
+								params: { q: "<!--<script>" },
+								_meta: { "lobu/view-page": true },
+							}
+						: null
+				);
 			} finally {
 				await page.close();
 			}
