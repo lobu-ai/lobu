@@ -197,9 +197,11 @@ export function extractAuthContext(c: Context<{ Bindings: Env }>): AuthContext {
     organizationId: requestPath === ACCOUNT_CONTENT_PATH ? null : c.var.organizationId,
     tokenOrganizationId,
     userId: mcpAuthInfo?.userId || c.var.session?.userId || null,
-    // Worker source context is signed; only a verified member DM carries a human reader.
+    // Worker source context is signed. A human reader is a verified member's DM,
+    // or a web turn whose author is the user the turn already acts as.
     personalMemoryPrincipal: mcpAuthInfo?.sourceContext != null
-      ? mcpAuthInfo.sourceContext.chatAccess === 'member' ? mcpAuthInfo.userId : null
+      ? mcpAuthInfo.sourceContext.chatAccess === 'member' || mcpAuthInfo.sourceContext.webMemberUserId === mcpAuthInfo.userId
+        ? mcpAuthInfo.userId : null
       : mcpAuthInfo?.scopes?.includes('device_worker:run') ? null
         : mcpAuthInfo?.userId ?? c.var.session?.userId ?? null,
     memberRole: c.var.memberRole,

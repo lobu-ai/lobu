@@ -76,6 +76,7 @@ import {
   chatTurnSender,
   isConfinedChatTurn,
   resolveChatTurnActor,
+  resolveWebTurnMember,
   providerUserIdFromClaims,
 } from "./chat-turn-actor.js";
 import { buildWorkerTokenClaims } from "./worker-token-claims.js";
@@ -558,13 +559,20 @@ export async function mintTurnToken(data: MessagePayload, runId: number, runtime
     claims,
     evidence,
   });
+  const actorUserId = actor
+    ? actor.actorUserId
+    : await resolveWebTurnMember({
+        organizationId: data.organizationId,
+        platform: claims.platform,
+        platformMetadata: data.platformMetadata,
+      });
   return generateWorkerToken(
     data.userId,
     data.conversationId,
     agentTurnTokenScope(data.messageId),
     {
       ...claims,
-      ...(actor?.actorUserId ? { actorUserId: actor.actorUserId } : {}),
+      ...(actorUserId ? { actorUserId } : {}),
       ...(actor ? { chatAccess: actor.access } : {}),
       ...chatSenderWorkspacesClaim(actor, evidence),
       messageId: data.messageId,

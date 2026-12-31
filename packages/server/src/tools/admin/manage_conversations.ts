@@ -29,6 +29,8 @@ import {
 } from "@lobu/core/contracts/tools/manage-conversations";
 import type { Static } from "@sinclair/typebox";
 import { getDb } from "../../db/client";
+import { WEB_MEMBER_KEY } from "../../gateway/orchestration/chat-turn-actor";
+import { readableDirectConversations } from "../../gateway/services/direct-conversation-access";
 import { buildApiConversationId } from "../../gateway/services/api-conversation-id";
 import {
   type ConversationListRow,
@@ -59,6 +61,25 @@ export { ManageConversationsSchema };
 const DEFAULT_WAIT_TIMEOUT_MS = 45_000;
 const MAX_WAIT_TIMEOUT_MS = 170_000;
 const POLL_INTERVAL_MS = 1_000;
+
+/**
+ * A conversation's title is its first message. An admin sees that a member's
+ * web chat or direct message exists, not what they asked.
+ */
+async function serializeRows(rows: ConversationListRow[], agentId: string, ctx: ToolContext) {
+  const userId = ctx.userId as string;
+  const readableDirect = await readableDirectConversations({
+    organizationId: ctx.organizationId,
+    agentId,
+    userId,
+    isAdmin: isAdminOrOwnerRole(ctx.memberRole),
+    conversations: rows,
+  });
+  return rows.map((r) => {
+    const hidden = r.kind === "owned" ? r.userId !== userId : r.isDirect === true && !readableDirect.has(r.conversationId);
+    return serializeRow(hidden ? { ...r, title: null } : r);
+  });
+}
 
 function serializeRow(r: ConversationListRow) {
   return {
@@ -114,7 +135,7 @@ async function handleList(
   });
   return {
     action: "list" as const,
-    conversations: conversations.map(serializeRow),
+    conversations: await serializeRows(conversations, args.agent_id, ctx),
   };
 }
 
@@ -144,7 +165,8 @@ async function handleGet(
       404,
     );
   }
-  return { action: "get" as const, conversation: serializeRow(row) };
+  const [conversation] = await serializeRows([row], args.agent_id, ctx);
+  return { action: "get" as const, conversation };
 }
 
 /** Abort-aware sleep so a wait-loop unblocks the instant the script times out. */
@@ -265,6 +287,9 @@ async function handleSend(
         // agent-threads.ts uses); the reply is read back via the durable runs
         // rows (readConversationReply), not SSE.
         source: "internal",
+        // A person sending as themselves. An agent or Automation caller has no
+        // verified human reader, so it names nobody.
+        ...(ctx.personalMemoryPrincipal === userId ? { [WEB_MEMBER_KEY]: userId } : {}),
       },
       agentOptions,
     }),

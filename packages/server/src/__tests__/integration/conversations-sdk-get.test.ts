@@ -153,6 +153,22 @@ describe("conversations list/get platform resolution", () => {
 		})).rejects.toMatchObject({ httpStatus: 401 });
 	});
 
+	it("shows an admin that a member's conversation exists, not what they asked", async () => {
+		const asked = "Can I take medical leave?";
+		await materialize("private-web", "web", { kind: "owned", userId: "synthetic-colleague", title: asked });
+		await materialize("my-web", "web", { kind: "owned", userId: ctx.userId, title: asked });
+		// A Slack sender whose workspace is unknown could be a member.
+		await materialize("slack:D1:1", "slack", { userId: "U0COLLEAGUE", isDirect: true, title: asked });
+		await materialize("telegram:900", "telegram", { userId: "900", isDirect: true, title: asked });
+		const conversations = buildConversationsNamespace(ctx, env);
+		const { conversations: listed } = await conversations.list({ agent_id: AGENT }) as { conversations: ConversationRecord[] };
+		const expected = { "private-web": null, "my-web": asked, "slack:D1:1": null, "telegram:900": asked };
+		for (const [conversation_id, title] of Object.entries(expected)) {
+			expect(listed.find((row) => row.conversation_id === conversation_id)?.title).toBe(title);
+			await expect(conversations.get({ agent_id: AGENT, conversation_id })).resolves.toMatchObject({ conversation: { title } });
+		}
+	});
+
 	it("scopes uniqueness to the requested organization and agent", async () => {
 		const otherOrg = await createTestOrganization();
 		await createTestAgent({ organizationId: otherOrg.id, agentId: AGENT });

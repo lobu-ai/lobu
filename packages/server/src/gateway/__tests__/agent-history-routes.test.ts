@@ -16,7 +16,9 @@ import { createTestAutomationSubscription } from "../../__tests__/setup/automati
 import {
 	addUserToOrganization,
 	createTestEntity,
+	createTestOrganization,
 	createTestUser,
+	linkChatIdentityInGraph,
 	insertChatConnectionRow,
 } from "../../__tests__/setup/test-fixtures.js";
 import { buildAccessGraph } from "../../authz/access-graph.js";
@@ -712,6 +714,76 @@ describe("agent history routes", () => {
 			platformAdminBody.threads.map((thread) => thread.conversationId),
 		).toContain(conversationId);
 	});
+
+	for (const sender of ["linked member", "id two users claim", "same-tenant coworker", "outside contact"] as const) {
+		test(`an owner reads an unbound Slack DM only from an outside contact (${sender})`, async () => {
+			const sql = getDb();
+			await sql`
+				INSERT INTO "user" (id, email, name, username, "emailVerified", "createdAt", "updatedAt")
+				VALUES (${USER_ID}, 'history-owner@test.example.com', 'History Owner', 'history-owner', true, NOW(), NOW())
+				ON CONFLICT (id) DO NOTHING
+			`;
+			await addUserToOrganization(USER_ID, ORG_ID, "owner");
+			const member = await createTestUser({ name: "DM member" });
+			await addUserToOrganization(member.id, ORG_ID, "member");
+			const platformUserId = "U0DMSENDER";
+			if (sender === "linked member" || sender === "id two users claim") {
+				await linkChatIdentityInGraph({
+					organizationId: ORG_ID, userId: member.id, platform: "slack", teamId: "T0DM", platformUserId,
+				});
+			}
+			if (sender === "id two users claim") {
+				// The second claimant is no member here, and still makes the sender ambiguous.
+				const otherOrg = await createTestOrganization();
+				const stranger = await createTestUser({ name: "DM stranger" });
+				await addUserToOrganization(stranger.id, otherOrg.id, "member");
+				await linkChatIdentityInGraph({
+					organizationId: otherOrg.id, userId: stranger.id, platform: "slack", teamId: "T0DM", platformUserId,
+				});
+			}
+			const conversationId = "slack:D0PRIVATE:1787292000.000100";
+			const jsonl =
+				`{"type":"session","version":3,"id":"s-dm","timestamp":"2026-07-30T10:00:00Z","cwd":"/w"}\n` +
+				`{"type":"message","id":"u-dm","parentId":null,"timestamp":"2026-07-30T10:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Can I take medical leave?"}]}}\n`;
+			const runId = await insertRun({
+				organizationId: ORG_ID, agentId: "agent-1", conversationId, runType: "agent_turn",
+				actionInput: {
+					turn: { agent_id: "agent-1", conversation_id: conversationId },
+					reply: {
+						user_id: platformUserId, team_id: "slack:T0DM",
+						platform_metadata: {
+							teamId: "T0DM", isDirect: true,
+							...(sender === "same-tenant coworker" ? { senderVouched: true } : {}),
+						},
+					},
+				},
+			});
+			await sql`
+				INSERT INTO public.agent_transcript_snapshot
+					(organization_id, agent_id, conversation_id, run_id, snapshot_jsonl, byte_size, terminal_status)
+				VALUES (${ORG_ID}, 'agent-1', ${conversationId}, ${runId}, ${jsonl}, ${Buffer.byteLength(jsonl, "utf-8")}, 'completed')
+			`;
+			await sql`
+				INSERT INTO public.conversations
+					(organization_id, agent_id, platform, conversation_id, kind, user_id, title, is_direct, last_activity_at)
+				VALUES (${ORG_ID}, 'agent-1', 'slack', ${conversationId}, 'platform', ${platformUserId}, 'Can I take medical leave?', true, now())
+			`;
+			const requestAs = (userId: string, path: string) => {
+				setAuthProvider(() => ({ userId, platform: "external", agentId: "agent-1", exp: Date.now() + 60_000 }));
+				return orgContext.run({ organizationId: ORG_ID }, () =>
+					createApp().request(`/api/v1/agents/agent-1/history/${path}`, { method: "GET", headers: { host: "localhost" } }),
+				);
+			};
+			const messages = `conversations/${encodeURIComponent(conversationId)}/messages`;
+			const outside = sender === "outside contact";
+			expect((await requestAs(USER_ID, messages)).status).toBe(outside ? 200 : 404);
+			expect((await requestAs(member.id, messages)).status).toBe(sender === "linked member" ? 200 : 404);
+			const { threads } = (await (await requestAs(USER_ID, "threads?scope=all")).json()) as {
+				threads: Array<{ conversationId: string }>;
+			};
+			expect(threads.some((thread) => thread.conversationId === conversationId)).toBe(outside);
+		});
+	}
 
 	test("reads a bound agent's platform conversation in the ambient org, not the ownership-first org", async () => {
 		const sql = getDb();

@@ -128,7 +128,9 @@ export interface WorkerTokenData {
    * claim instead and re-checks the membership on every request. Required
    * whenever {@link adminTools} is present. On an `org_shared` chat turn (a
    * linked member in a group conversation) it is attribution only: the turn
-   * acts with no user.
+   * acts with no user. On a web turn (`platform: "api"`) it names the signed-in
+   * member who wrote the message: whose private memory the question belongs
+   * to, not who the turn acts as.
    */
   actorUserId?: string;
   /**
