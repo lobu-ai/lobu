@@ -129,7 +129,11 @@ describe("page-activated operation runs", () => {
 	beforeEach(cleanupTestDatabase);
 	afterAll(cleanupTestDatabase);
 
-	it("records a private decision only on the owner's exact completed page and keeps retries idempotent", async () => {
+	it.each([
+		{ name: "plain text", reason: "Already answered", storedReason: "Already answered" },
+		{ name: "truncated emoji", reason: ("a".repeat(499) + "😀").slice(0, 500), storedReason: "a".repeat(499) + "\uFFFD" },
+		{ name: "lone low surrogate", reason: "\uDE00", storedReason: "\uFFFD" },
+	])("records a private decision only on the owner's exact completed page and keeps retries idempotent ($name)", async ({ reason, storedReason }) => {
 		const { user, org, run } = await seed();
 		await provisionMemberAndCoreIdentities(org.id, { userId: user.id, email: user.email });
 		const worker = await createTestPAT(user.id, org.id, { scope: "device_worker:run", workerId: "chrome-mini" });
@@ -139,7 +143,7 @@ describe("page-activated operation runs", () => {
 		const activated = await post("/api/workers/activate-page", { token: worker.token, body });
 		expect(await activated.json()).toMatchObject({ status: "activated" });
 		const rate = (overrides = {}, token = worker.token) => post("/api/workers/page-feedback", {
-			token, body: { ...body, decision: "reject", reason: "Already answered", ...overrides },
+			token, body: { ...body, decision: "reject", reason, ...overrides },
 		});
 		expect((await rate()).status).toBe(404);
 		await sql`UPDATE runs SET status='completed', completed_at=now(),
@@ -153,7 +157,9 @@ describe("page-activated operation runs", () => {
 		expect((await rate({ url: url + "?other" })).status).toBe(404);
 		expect((await rate({ tab_id: 18 })).status).toBe(404);
 		const results = await Promise.all([rate(), rate()]);
+		expect(results.map(r => r.status)).toEqual([200, 200]);
 		expect((await Promise.all(results.map(r => r.json()))).map(r => r.status).sort()).toEqual(["already_saved", "saved"]);
+		expect(await (await rate()).json()).toEqual({ status: "already_saved" });
 		expect((await rate({ decision: "useful" })).status).toBe(409);
 		expect((await rate({ reason: "Different" })).status).toBe(409);
 		const other = await createTestUser({ email: "second-admin@example.test" });
@@ -163,7 +169,7 @@ describe("page-activated operation runs", () => {
 		const read = async (token: string) => (await mcpToolsCall<any>("query_sql", {
 			sql: "SELECT payload_text,metadata FROM events WHERE title='Draft feedback' AND semantic_type='note' ORDER BY id DESC LIMIT 4",
 		}, { token, orgSlug: org.slug })).rows;
-		expect(await read(owner.token)).toMatchObject([{ payload_text: "Already answered", metadata: {
+		expect(await read(owner.token)).toMatchObject([{ payload_text: storedReason, metadata: {
 			decision: "reject", run_id: Number(run.id), connector_key: "x", operation_key: "prepare_reply",
 		} }]);
 		expect(await read(outsider.token)).toEqual([]);

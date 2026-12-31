@@ -6,6 +6,7 @@ import type { Context } from "hono";
 import { resolveOwnerMemoryResource } from "../authz/personal-memory";
 import { ToolUserError } from "../utils/errors";
 import { insertEvent } from "../utils/insert-event";
+import { toPgText } from "../utils/pg-text";
 import { getDb, pgTextArray } from "../db/client";
 import type { Env } from "../index";
 import { normalizePageActivationUrl, supportsExactPageActivation } from "../runs/page-activation";
@@ -122,7 +123,7 @@ export async function savePageFeedback(c: PageContext): Promise<Response> {
 		(decision !== "reject" && decision !== "useful") ||
 		(reason !== undefined && (typeof reason !== "string" || reason.length > 500 || reason.includes("\0")))
 	) return c.json({ error: "Invalid draft feedback" }, 400);
-	const note = reason?.trim() || null;
+	const note = toPgText(reason?.trim() ?? "") || null;
 	const unavailable = () => c.json({ error: "Draft unavailable" }, 404);
 	if (!orgIds.length) return unavailable();
 	const sql = getDb();
