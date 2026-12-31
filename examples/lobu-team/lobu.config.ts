@@ -23,6 +23,7 @@ import {
   FeedbackEvidence,
   feedbackText,
 } from "../../packages/server/src/notifications/feedback-data.ts";
+import type checkIssueGrouping from "./issue-grouping-check.reaction.ts";
 import type IssueTrackerReaction from "./issue-tracker.reaction.ts";
 import { productUsers } from "./product-users.ts";
 import type IssueTriageReaction from "./issue-triage.reaction.ts";
@@ -577,6 +578,21 @@ const issueTracker = defineAutomation({
   ),
 });
 
+const issueGroupingCheck = defineAutomation({
+  agent: productOps,
+  slug: "issue-grouping-check",
+  name: "Issue grouping check",
+  description:
+    "Tells admins when one issue has collected many different error messages, which usually means unrelated problems share a title. Code only; no agent turn.",
+  triggers: [every("0 8 * * 1", { skip_if_unchanged: false })],
+  tags: ["observability", "issues"],
+  // The module reads ClickHouse itself; see the issue tracker's clock source.
+  sources: { clock: context("SELECT CURRENT_TIMESTAMP AS observed_at") },
+  reaction: reactionFromFile<typeof checkIssueGrouping>(
+    "./issue-grouping-check.reaction.ts"
+  ),
+});
+
 export const taskWorkReconciler = defineAutomation({
   agent: productOps,
   slug: "task-work-reconciler",
@@ -862,7 +878,13 @@ export default defineConfig({
   ],
   // The external digest is maintained by scripts/configure-product-activity.ts.
   // Apply without prune to preserve it.
-  automations: [issueTracker, issueTriage, taskWorkReconciler, taskWorkQueue],
+  automations: [
+    issueTracker,
+    issueGroupingCheck,
+    issueTriage,
+    taskWorkReconciler,
+    taskWorkQueue,
+  ],
   views: [
     viewFromFile("./views/task-work.tsx"),
     viewFromFile("./views/action-list.tsx"),
