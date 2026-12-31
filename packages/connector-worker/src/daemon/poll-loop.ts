@@ -9,6 +9,7 @@
 import { shutdownTracing } from '@lobu/core';
 import { WORKER_POLL_MAX_WAIT_SECONDS } from '@lobu/core/contracts/worker/protocol';
 import {
+  POLL_DEADLINE_MS,
   type PollLaneCapacity,
   type PollResponse,
   WorkerHttpError,
@@ -40,6 +41,8 @@ export interface WorkerPollLoopOptions {
   beforeIdlePoll?: () => Promise<void>;
   /** Persisted device credentials treat poll-time revocation as terminal. */
   failClosedOnPollAuthError?: boolean;
+  /** A successful gateway poll, including reading the response body. */
+  onPollCompleted?: (completedAt: number) => void;
   /** Called with the new count each time a run starts or finishes. */
   onActiveJobsChange?: (activeJobs: number) => void;
 }
@@ -89,6 +92,7 @@ export class WorkerPollLoop {
   private readonly execute: (job: PollResponse) => Promise<unknown>;
   private readonly beforeIdlePoll?: () => Promise<void>;
   private readonly failClosedOnPollAuthError: boolean;
+  private readonly onPollCompleted?: WorkerPollLoopOptions['onPollCompleted'];
   private readonly onActiveJobsChange?: (activeJobs: number) => void;
   private running = false;
   private admittingJobs = true;
@@ -97,7 +101,7 @@ export class WorkerPollLoop {
   private activeAgentTurns = 0;
   private capacityVersion = 0;
   private wakePoll?: (capacityReleased?: boolean) => void;
-  private pendingPoll?: AbortController;
+  private pendingPoll?: { controller: AbortController; startedAt: number };
   private lastPollAt = -Infinity;
 
   constructor(options: WorkerPollLoopOptions) {
@@ -114,6 +118,7 @@ export class WorkerPollLoop {
     this.resourceAdmission = options.resourceAdmission;
     this.beforeIdlePoll = options.beforeIdlePoll;
     this.failClosedOnPollAuthError = options.failClosedOnPollAuthError === true;
+    this.onPollCompleted = options.onPollCompleted;
     this.onActiveJobsChange = options.onActiveJobsChange;
   }
 
@@ -170,11 +175,21 @@ export class WorkerPollLoop {
     log.info('[daemon] Stopped');
   }
 
+  /** Timers may pause during sleep. Only interrupt an overdue request, never
+   * a healthy long poll or the separate controller used by active jobs. */
+  wake(now = Date.now()): void {
+    if (!this.running) return;
+    if (this.pendingPoll && now - this.pendingPoll.startedAt >= POLL_DEADLINE_MS) {
+      this.pendingPoll.controller.abort();
+    }
+    this.wakePoll?.();
+  }
+
   stop(): void {
     log.info('[daemon] Stopping...');
     this.running = false;
     this.admittingJobs = false;
-    this.pendingPoll?.abort();
+    this.pendingPoll?.controller.abort();
     this.wakePoll?.();
   }
 
@@ -231,7 +246,7 @@ export class WorkerPollLoop {
       : budgetLanes;
     const capacityAvailable = Math.min(this.freeSlots(lanes), resourceCapacity ?? Infinity);
     const controller = new AbortController();
-    this.pendingPoll = controller;
+    this.pendingPoll = { controller, startedAt: Date.now() };
     let job: PollResponse;
     try {
       this.lastPollAt = performance.now();
@@ -252,9 +267,18 @@ export class WorkerPollLoop {
         signal: controller.signal,
         ...(lanes ? { lanes } : {}),
       });
+    } catch (error) {
+      // A wake that interrupted an overdue poll should immediately re-poll.
+      // Preserve ordinary backoff, authentication and version refusals.
+      if (this.running && controller.signal.aborted &&
+          (error === controller.signal.reason || (error instanceof Error && error.name === 'AbortError'))) {
+        return 0;
+      }
+      throw error;
     } finally {
       this.pendingPoll = undefined;
     }
+    this.onPollCompleted?.(Date.now());
     if (!job.run_id) {
       if (!this.admittingJobs) return undefined;
       const nextPoll = job.next_poll_seconds ?? 30;

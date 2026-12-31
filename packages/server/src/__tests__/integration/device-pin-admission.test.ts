@@ -9,7 +9,7 @@ import { scriptFailureTelemetry } from '../../sandbox/run-script';
 import { manageOperations } from '../../tools/admin/manage_operations';
 import { type AuthContext, executeTool } from '../../tools/execute';
 import '../../tools/registry';
-import { runSdkScript } from '../../tools/sdk_run';
+import { runSdkScript, toMcpPublicSdkScriptResult } from '../../tools/sdk_run';
 import type { DeviceWaitActivity, ToolContext } from '../../tools/registry';
 import {
   deviceManifestHash,
@@ -429,6 +429,11 @@ describe('manifest-backed device pin admission', () => {
         });`,
       }, {} as Env, fixture.ctx as unknown as AuthContext) as { success: boolean; error?: { code?: string } };
       expect(result).toMatchObject({ success: false, error: { code: 'UPSTREAM_UNAVAILABLE' } });
+      if (!occurrence) {
+        expect(toMcpPublicSdkScriptResult(result)).toMatchObject({
+          error: { retryable: false, fix: { action: 'wake_device' } },
+        });
+      }
       const occurrences = exporter.getFinishedSpans().filter((span) => span.attributes['error.fingerprint'] !== undefined);
       expect(occurrences.map((span) => span.name)).toEqual(occurrence ? [`operation ${KEY}.submit`] : []);
     } finally {
@@ -549,9 +554,9 @@ describe('manifest-backed device pin admission', () => {
     expect(deviceWaits.size).toBe(0);
   });
 
-  it('run_sdk names the device run a script deadline cut short and how to retry safely', async () => {
+  it('run_sdk finalizes an unclaimed action before the script deadline with a definitive outcome', async () => {
     const fixture = await seedFixture();
-    const result = (await runSdkScript(
+    const result = await runSdkScript(
       {
         script: `export default async (_ctx, client) => client.operations.execute({
           connection_id: ${fixture.connection.id}, operation_key: 'echo', input: {},
@@ -560,7 +565,41 @@ describe('manifest-backed device pin admission', () => {
       },
       {} as Env,
       fixture.ctx,
-    )) as { success: boolean; error?: { name: string; message: string } };
+    );
+    const [run] = await getTestDb()`
+      SELECT id, status, claimed_at FROM runs WHERE connection_id = ${fixture.connection.id}
+    `;
+    expect(result).toMatchObject({
+      success: false,
+      error: {
+        name: 'ClientSdkActionError',
+        details: { run_id: run.id, status: 'timeout', next_action: expect.stringContaining('did not run') },
+      },
+    });
+    expect(run).toMatchObject({ status: 'timeout', claimed_at: null });
+    expect((await pollDevice(fixture.device, fixture.selected)).run_id).toBeUndefined();
+  });
+
+  it('run_sdk still warns about possible effects if the device claimed the run', async () => {
+    const fixture = await seedFixture();
+    const pending = runSdkScript(
+      {
+        script: `export default async (_ctx, client) => client.operations.execute({
+          connection_id: ${fixture.connection.id}, operation_key: 'echo', input: {},
+        });`,
+        timeout_ms: 2_500,
+      },
+      {} as Env,
+      fixture.ctx,
+    );
+    let claimed: number | undefined;
+    for (let i = 0; i < 40 && !claimed; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const [queued] = await getTestDb()`SELECT id FROM runs WHERE connection_id = ${fixture.connection.id}`;
+      if (queued) claimed = (await pollDevice(fixture.device, fixture.selected)).run_id;
+    }
+    const result = (await pending) as { success: boolean; error?: { name: string; message: string } };
+    expect(claimed).toBeTruthy();
 
     const [run] = await getTestDb()<{ id: number; status: string }[]>`
       SELECT id, status FROM runs WHERE connection_id = ${fixture.connection.id}
@@ -568,7 +607,7 @@ describe('manifest-backed device pin admission', () => {
     expect(result.success).toBe(false);
     expect(result.error?.name).toBe('TimeoutError');
     expect(result.error?.message).toContain(
-      `operations.execute run ${run.id} reached the script deadline (phase: waiting for claim).`,
+      `operations.execute run ${run.id} reached the script deadline (phase: executing).`,
     );
     expect(result.error?.message).toContain('its output is discarded');
     expect(result.error?.message).toContain(

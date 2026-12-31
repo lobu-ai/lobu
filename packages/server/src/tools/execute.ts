@@ -168,6 +168,13 @@ export function isSoftErrorResult(result: unknown): boolean {
   return typeof candidate.error === 'string' && candidate.error.length > 0;
 }
 
+/** The script outcome belongs in Activity even though MCP delivered its result successfully.
+ * Only inspect the sandbox envelope. A script can return arbitrary caller-owned data. */
+function isFailedSdkScript(toolName: string, result: unknown): result is { success: false; error?: unknown } {
+  return (toolName === 'query_sdk' || toolName === 'run_sdk') &&
+    result !== null && typeof result === 'object' && 'success' in result && result.success === false;
+}
+
 /** REST route that reads the caller's own MCP audit rows without a workspace. */
 const ACCOUNT_CONTENT_PATH = '/api/me/read_knowledge';
 
@@ -458,10 +465,7 @@ export async function executeTool(
           { scope, kind: structuredCode ? classifyErrorKind(structuredCode, null) : 'user' }
         );
       } else if (
-        (toolName === 'query_sdk' || toolName === 'run_sdk') &&
-        result !== null && typeof result === 'object' &&
-        'success' in result && result.success === false &&
-        'error' in result && result.error !== null && typeof result.error === 'object'
+        isFailedSdkScript(toolName, result) && result.error !== null && typeof result.error === 'object'
       ) {
         // SDK tools report script failures as data. Record the trusted sandbox
         // classification without changing MCP isError or retrying side effects.
@@ -669,7 +673,7 @@ async function executeToolInSpan(
     // A device/connector run that ended without a result reports it as
     // `status: 'failed' | 'timeout'` with an `error_message`, not a top-level
     // `error` string, so `isSoftErrorResult` alone counts it a success.
-    const failed = isSoftErrorResult(result) || isFailedOperationStatus(result);
+    const failed = isSoftErrorResult(result) || isFailedOperationStatus(result) || isFailedSdkScript(toolName, result);
     await recordWorkspaceActivityAudit({ ctx: toolContext, toolName, failed });
     await recordMcpConversationActivity({ ctx: toolContext, toolName, failed });
     for (const [organizationId, agentId] of workspacesActedIn(toolContext)) {

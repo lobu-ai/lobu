@@ -260,6 +260,9 @@ interface DeviceActionRunOutcome {
 
 interface WaitForDeviceActionRunOptions {
   queueMs: number;
+  /** Absolute SDK pickup deadline. A busy worker can renew its queue slot,
+   * but never extend the caller's script. Does not shorten a claimed run. */
+  claimByMs?: number;
   /**
    * Default post-claim budget. An action whose declared schema bounds a
    * `timeout_ms` budget may extend it; see {@link resolvePostClaimBudgetMs}.
@@ -274,8 +277,8 @@ interface WaitForDeviceActionRunOptions {
    */
   sleep?: (ms: number) => Promise<void>;
   abortSignal?: AbortSignal;
-  /** Called once, when the wait first observes a device claim on the run. */
-  onClaimed?: () => void;
+  /** Called on claim and when an undelivered claim returns to the queue. */
+  onClaimChange?: (claimed: boolean) => void;
 }
 
 interface WaitedRun {
@@ -286,17 +289,38 @@ interface WaitedRun {
   claimed_at: Date | string | null;
   error_code: string | null;
   claim_horizon_open: boolean;
+  pinned_device_offline: boolean;
+}
+
+// A real heartbeat on another run is evidence of life even without a poll.
+// Check only a pending interactive action's explicit pin, never a connection
+// that could have been reassigned since dispatch. Reuse at finalization.
+function offlinePin(sql: DbClient) {
+  return sql`EXISTS (
+    SELECT 1 FROM device_workers dw
+    WHERE dw.id = runs.target_device_worker_id
+      AND dw.last_seen_at <= now() - ${DEVICE_ONLINE_WINDOW_SECONDS}::int * interval '1 second'
+      AND NOT EXISTS (
+        SELECT 1 FROM runs busy
+        WHERE busy.executed_by_device_worker_id = dw.id
+          AND busy.status IN ('claimed', 'running')
+          AND COALESCE(busy.last_heartbeat_at, busy.claimed_at)
+            > now() - ${DEVICE_ONLINE_WINDOW_SECONDS}::int * interval '1 second'
+      )
+  )`;
 }
 
 async function readWaitedRun(
   sql: DbClient,
   runId: number,
-  organizationId: string
+  organizationId: string,
+  checkPin = false
 ): Promise<WaitedRun | undefined> {
   const rows = (await sql`
     SELECT status, approval_status, action_output, error_message, claimed_at,
       run_metadata->>'error_code' AS error_code,
-      COALESCE(expires_at > now(), false) AS claim_horizon_open
+      COALESCE(expires_at > now(), false) AS claim_horizon_open,
+      ${checkPin ? sql`CASE WHEN status = 'pending' THEN ${offlinePin(sql)} ELSE false END` : sql`false`} AS pinned_device_offline
     FROM runs
     WHERE id = ${runId} AND organization_id = ${organizationId}
     LIMIT 1
@@ -350,14 +374,16 @@ export function waitForDeviceActionRun(
    * poll loop and any in-flight device work don't leak past the caller.
    */
   abortSignal?: AbortSignal,
-  onClaimed?: () => void
+  onClaimChange?: (claimed: boolean) => void,
+  claimByMs?: number
 ): Promise<DeviceActionRunOutcome> {
   return waitForDeviceActionRunWithOptions(runId, organizationId, {
     queueMs: DEVICE_ACTION_QUEUE_BUDGET_MS,
+    claimByMs,
     postClaimMs: POST_CLAIM_BUDGET_MS,
     pollMs: POLL_MS,
     abortSignal,
-    onClaimed,
+    onClaimChange,
   });
 }
 
@@ -377,6 +403,7 @@ export async function waitForDeviceActionRunWithOptions(
   const now = options.now ?? Date.now;
   const waitStartedAtMs = now();
   const queueDeadline = waitStartedAtMs + options.queueMs;
+  const claimBy = options.claimByMs ?? Infinity;
   let claimedAtMs: number | null = null;
   let callerAbortMessage: string | undefined;
   const postClaimMs = await resolvePostClaimBudgetMs(
@@ -396,18 +423,16 @@ export async function waitForDeviceActionRunWithOptions(
   try {
     while (true) {
       const observedWakeRevision = wakeRevision;
-      const row = await readWaitedRun(sql, runId, organizationId);
+      const row = await readWaitedRun(sql, runId, organizationId, options.claimByMs != null);
       if (!row) return disappearedOutcome(runId);
       const outcome = settledOutcome(runId, row);
       if (outcome) return outcome;
       // Still pending or running. Check the right deadline for this phase.
-      if (row.claimed_at && claimedAtMs == null) {
-        claimedAtMs =
-          row.claimed_at instanceof Date
-            ? row.claimed_at.getTime()
-            : new Date(row.claimed_at).getTime();
-        options.onClaimed?.();
-      }
+      // A disconnected poll can release an undelivered claim. Follow the
+      // durable row back to the pickup phase, and use a new claim's own clock.
+      const wasClaimed = claimedAtMs != null;
+      claimedAtMs = row.claimed_at == null ? null : new Date(row.claimed_at).getTime();
+      if (wasClaimed !== (claimedAtMs != null)) options.onClaimChange?.(claimedAtMs != null);
       // Caller aborted (e.g. reaction timeout) — stop polling and let the
       // timeout finalization below mark the run, so we don't leak this loop.
       // The run is still finalized: a caller whose wait ended (run_sdk's wall
@@ -429,6 +454,18 @@ export async function waitForDeviceActionRunWithOptions(
       const currentTimeMs = now();
       if (claimedAtMs != null) {
         if (currentTimeMs - claimedAtMs >= postClaimMs) break;
+      } else if (row.status === 'pending' && (row.pinned_device_offline || currentTimeMs >= claimBy)) {
+        // Only a pending run can lose its pickup window. If a claim or a
+        // fresh poll won the race, read again with the original budgets.
+        const device = await describeRunDevice(runId, organizationId);
+        const elapsed = Math.max(0, Math.round(now() - waitStartedAtMs));
+        const outcome = await finalizeTimeout(
+          sql, runId, organizationId,
+          `Run ${runId} was never claimed within ${elapsed}ms — ${device.text}.`,
+          currentTimeMs >= claimBy ? 'pickup' : 'offline'
+        );
+        if (outcome) return outcome;
+        continue;
       } else if (currentTimeMs >= queueDeadline && !row.claim_horizon_open) {
         // The queue budget is a floor. A device that polls while its slots are
         // full renews the run's claim horizon (runs/device-claim-horizon.ts), up
@@ -436,14 +473,17 @@ export async function waitForDeviceActionRunWithOptions(
         // waited for until that horizon lapses, not cut off at the budget.
         break;
       }
+      const delayMs = row.status === 'pending'
+        ? Math.min(options.pollMs, claimBy - currentTimeMs)
+        : options.pollMs;
       if (options.sleep) {
-        await options.sleep(options.pollMs);
+        await options.sleep(delayMs);
       } else {
         // A hint that landed during the read is already visible in the
         // revision captured before it; re-read instead of sleeping.
         if (wakeRevision !== observedWakeRevision) continue;
         await sleepUnlessAborted(
-          options.pollMs,
+          delayMs,
           options.abortSignal,
           () => wakeRevision !== observedWakeRevision,
           (wake) => {
@@ -472,16 +512,30 @@ export async function waitForDeviceActionRunWithOptions(
       ? null
       : (await describeRunDevice(runId, organizationId)).text;
   // A busy device can carry the wait past the queue budget; quote what it was.
-  const claimWaitMs = Math.max(
-    options.queueMs,
-    Math.round((now() - waitStartedAtMs) / 1000) * 1000
-  );
+  const claimWaitMs = Math.max(options.queueMs, Math.round((now() - waitStartedAtMs) / 1000) * 1000);
   const timeoutMessage =
     callerAbortMessage ??
     (deviceDiagnostic == null
       ? `Run ${runId} claimed but the device worker didn't finish within ${postClaimMs}ms.`
       : `Run ${runId} was never claimed within ${claimWaitMs}ms — ${deviceDiagnostic}.`);
 
+  return finalizeTimeout(sql, runId, organizationId, timeoutMessage, callerAbortMessage == null ? 'timeout' : 'abort');
+}
+
+function finalizeTimeout(
+  sql: DbClient, runId: number, organizationId: string, timeoutMessage: string, reason: 'timeout' | 'abort'
+): Promise<DeviceActionRunOutcome>;
+function finalizeTimeout(
+  sql: DbClient, runId: number, organizationId: string, timeoutMessage: string, reason: 'pickup' | 'offline'
+): Promise<DeviceActionRunOutcome | null>;
+async function finalizeTimeout(
+  sql: DbClient,
+  runId: number,
+  organizationId: string,
+  timeoutMessage: string,
+  reason: 'timeout' | 'abort' | 'pickup' | 'offline'
+): Promise<DeviceActionRunOutcome | null> {
+  const pendingOnly = reason === 'pickup' || reason === 'offline';
   // Atomic timeout finalization, with the operation card supersede in the SAME
   // transaction: a gateway-side timeout is the run's terminal state, and the
   // ledger must not keep showing it as dispatched. The WHERE clause matches
@@ -503,8 +557,9 @@ export async function waitForDeviceActionRunWithOptions(
           ${sourceReadScrubAssignments(tx)}
       WHERE id = ${runId}
         AND organization_id = ${organizationId}
-        AND status IN ('pending', 'running')
-        AND approval_status <> 'pending'
+        AND approval_status IS DISTINCT FROM 'pending'
+        AND ${pendingOnly ? tx`status = 'pending' AND claimed_at IS NULL` : tx`status IN ('pending', 'running')`}
+        ${reason === 'offline' ? tx`AND ${offlinePin(tx)}` : tx``}
       RETURNING id, action_key, claimed_at
     `) as Array<{ id: number; action_key: string | null; claimed_at: Date | string | null }>;
     if (rows.length === 0) return rows;
@@ -512,8 +567,8 @@ export async function waitForDeviceActionRunWithOptions(
       runId,
       organizationId,
       'failed',
-      (operation) => `${operation} — ${callerAbortMessage == null ? 'timed out' : 'caller wait ended'}`,
-      (operation) => `Operation ${callerAbortMessage == null ? 'timed out' : 'wait ended'}: ${operation} — ${timeoutMessage}`,
+      (operation) => `${operation} — ${reason === 'abort' ? 'caller wait ended' : 'timed out'}`,
+      (operation) => `Operation ${reason === 'abort' ? 'wait ended' : 'timed out'}: ${operation} — ${timeoutMessage}`,
       { error_message: timeoutMessage, run_status: 'timeout' },
       null,
       tx
@@ -522,6 +577,7 @@ export async function waitForDeviceActionRunWithOptions(
   })) as Array<{ id: number; claimed_at: Date | string | null }>;
 
   if (updated.length === 0) {
+    if (pendingOnly) return null;
     // Someone else settled the run first (the device's verdict, or another
     // finalizer). Return what the row says, read exactly as the poll loop
     // reads it.

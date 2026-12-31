@@ -16,6 +16,7 @@ import {
   supportsOpenCodeAcp,
 } from './agent-binaries.js';
 import {
+  HEARTBEAT_TIMEOUT_MS,
   MutableWorkerAdvertisementProvider,
   WorkerClient,
   WorkerHttpError,
@@ -295,6 +296,31 @@ export async function executeAdvertisedConnectorRun(
     shutdownSignal?: AbortSignal;
   }
 ): Promise<unknown> {
+  // A poll can arrive after the caller cancelled or the Mac slept. The
+  // gateway checks ownership and running status atomically on a heartbeat.
+  // Do this before either local executor can have an effect. The normal
+  // interval heartbeat would only discover a revoked lease 30s later.
+  if (job.run_type === 'action' && job.run_id) {
+    const sentAt = Date.now();
+    let authorized = false;
+    if (!dependencies.shutdownSignal?.aborted) {
+      try {
+        const reply = await client.heartbeat(job.run_id);
+        if (reply?.continue === false) return;
+        // An HTTP timeout can pause with the laptop. A stale reply cannot
+        // authorize a command after wake, even if its body eventually arrived.
+        const elapsed = Date.now() - sentAt;
+        authorized = reply?.continue === true && elapsed >= 0 && elapsed < HEARTBEAT_TIMEOUT_MS;
+      } catch (error) {
+        if (error instanceof WorkerHttpError && error.status === 409) return;
+      }
+    }
+    if (!authorized || dependencies.shutdownSignal?.aborted) {
+      await reportTerminalFailure(client, job, 'Mac action did not start because its lease could not be confirmed.', 'error_message');
+      return;
+    }
+  }
+  // Capabilities can be withdrawn while the heartbeat is in flight.
   if (!bridgeImplementsRun(job, dependencies.advertisementProvider)) {
     return rejectUnadvertisedConnector(client, job);
   }
@@ -444,6 +470,9 @@ export function createMacDeviceDaemon(
     maxConcurrentJobs: validated.maxConcurrentJobs,
     ...(nativeBridge
       ? {
+          onPollCompleted: (completedAt: number) => {
+            nativeBridge.reportPollCompleted(completedAt).catch(() => {});
+          },
           onActiveJobsChange: (activeJobs: number) => {
             nativeBridge.reportActivity(activeJobs).catch(() => {});
           },
@@ -464,6 +493,7 @@ export function createMacDeviceDaemon(
       return rejectUnsupportedRun(client, job);
     },
   });
+  if (nativeBridge) nativeBridge.onWake = () => loop.wake();
   installWorkerPollLoopSignals(
     loop,
     createMacDeviceDaemonShutdown(shutdownController, loop, nativeBridge),

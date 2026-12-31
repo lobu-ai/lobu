@@ -1781,7 +1781,8 @@ export async function dispatchAdmittedRun(p: {
 				runId,
 				ctx.organizationId,
 				ctx.abortSignal,
-				() => { ctx.deviceWaits?.set(runId, "executing"); },
+				(claimed) => { ctx.deviceWaits?.set(runId, claimed ? "executing" : "waiting for claim"); },
+				ctx.sdkInvocation?.deviceClaimByMs,
 			);
 		} finally {
 			ctx.deviceWaits?.delete(runId);

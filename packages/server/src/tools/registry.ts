@@ -174,7 +174,7 @@ export interface ToolContext {
    * heading for it, empty when it gave none; `nonce` groups the call's browser
    * operations under one owner.
    */
-  sdkInvocation?: { nonce: string; title: string };
+  sdkInvocation?: { nonce: string; title: string; deviceClaimByMs?: number };
   /** Persistent MCP session id driving this call; null off the MCP transport. */
   mcpSessionId?: string | null;
   /**

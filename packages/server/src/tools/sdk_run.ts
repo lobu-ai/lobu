@@ -10,7 +10,7 @@ import { captureEffect } from "../gateway/routes/internal/capture-mode";
 import { buildMcpBearerChallenge } from "../auth/oauth/resource-indicator";
 import { mcpUpgradeScope } from "../auth/oauth/scopes";
 import { bindGrantedWorkspace, isAdminOrOwnerRole } from "./access-control";
-import { AccessFixSchema, accessFixOf, appendAccessFix, buildAccessFix } from "./access-fix";
+import { type AccessFix, AccessFixSchema, accessFixOf, appendAccessFix, buildAccessFix } from "./access-fix";
 import type { Env } from "../index";
 import { buildClientSDK, type SDKMode } from "../sandbox/client-sdk";
 import { resolveSoleGrant } from "./workspace-targets";
@@ -395,10 +395,15 @@ export function classifySdkScriptError(error: {
   name: string;
   message: string;
   code?: unknown;
+  fix?: AccessFix;
+  offlineRefusal?: true;
 }): { code: ToolErrorCode; retryable: boolean } {
   const structuredCode = toToolErrorCode(error.code);
   if (structuredCode) {
-    return { code: structuredCode, retryable: isRetryable(structuredCode) };
+    // A device must come back online before a fresh dispatch can succeed.
+    // The trusted refusal survives even when the caller cannot see a device link.
+    const needsWake = error.offlineRefusal === true || error.fix?.action === "wake_device";
+    return { code: structuredCode, retryable: !needsWake && isRetryable(structuredCode) };
   }
 
   let code: ToolErrorCode;
@@ -483,7 +488,13 @@ async function runSandbox(
     ...ctx,
     deviceWaits,
     pendingKnowledgeSearches: mode === "read" ? new Map() : undefined,
-    sdkInvocation: { nonce: randomUUID(), title: args.title ?? "" },
+    sdkInvocation: {
+      nonce: randomUUID(),
+      title: args.title ?? "",
+      // The outer script clock already started. Leave the queue enough time
+      // to finalize an unclaimed run and return its actual outcome to the SDK.
+      deviceClaimByMs: startedAt + timeoutMs - Math.min(1000, Math.floor(timeoutMs / 10)),
+    },
   };
   const result = await runScript({
     source: args.script,
