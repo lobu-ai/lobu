@@ -34,7 +34,7 @@ Mechanical traps (build, SQL, testing, submodule, browser) live in `docs/GOTCHAS
 
 **Coordination design brake.** If a change needs a second lock, a second retry budget, or a prose argument for why it terminates, the check is in the wrong place. Re-derive where the decision belongs before adding mechanism.
 
-**Page-activated browser drafts.** Persist the draft operation and its normal Lobu notification. The generic extension badges exact pending URLs and activates the run only when the user visits one in a user-owned tab. Connector/reaction code owns the URL and page interaction, but no layer auto-submits — neither core nor connector nor extension code pushes a user-owned tab or submits the draft on the user's behalf.
+**Page-activated browser drafts.** Persist the draft operation and its normal Lobu notification. The generic extension badges exact pending URLs and activates the run only when the user visits one in a user-owned tab. Connector/reaction code owns the URL and page interaction, but no layer auto-submits — neither core nor connector nor extension code submits the draft on the user's behalf. To line pages up for the user, an agent or Automation opens them with the Chrome `navigate` operation's `for_user`: background tabs that are the user's from the start, where the draft is filled when they go to the tab.
 
 ## Evidence
 
