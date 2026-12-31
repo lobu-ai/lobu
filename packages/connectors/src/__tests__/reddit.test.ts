@@ -976,6 +976,42 @@ describe('RedditConnector runtime', () => {
 });
 
 describe('RedditConnector live source reads', () => {
+  test.each(['saved', 'upvoted'])('reads only the connected account’s %s topics', async (feedKey) => {
+    const connector = new RedditConnector();
+    const opts = { ...syncOptions, feedKey, config: { username: 'somebody_else' } };
+    const post = redditPost('example');
+    const comment = redditComment('comment', 't3_post');
+    const other = redditPost('other');
+    other.data.author = 'Owner';
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(input.toString());
+      if (url.origin !== 'https://oauth.reddit.com') return new Response(null, { status: 403 });
+      if (url.pathname === '/api/v1/me') return Response.json({ name: 'Owner' });
+      if (url.pathname !== '/user/Owner/' + feedKey) return new Response(null, { status: 403 });
+      if (url.searchParams.get('after') === 't1_comment') return listing([]);
+      return listing([post, comment, other], 't1_comment');
+    }) as typeof fetch;
+    const page = await connector.read(opts);
+    expect(page.rows).toEqual([
+      { id: 't3_example', subreddit: 'lobu', title: 'Post example' },
+      { id: 't1_comment', subreddit: 'lobu', title: null },
+    ]);
+    expect(page.nextCursor).toBe('t1_comment');
+    expect((await connector.read({ ...opts, cursor: page.nextCursor })).rows).toEqual([]);
+    globalThis.fetch = (async (input: string | URL | Request) =>
+      new URL(input.toString()).pathname === '/api/v1/me'
+        ? Response.json({ name: 'Owner' })
+        : listing([other], 't3_other')) as typeof fetch;
+    const filtered = await connector.read(opts);
+    expect(filtered.rows).toEqual([]);
+    expect(filtered.nextCursor).toBe('t3_other');
+    await expect(connector.read({ ...opts, cursor: filtered.nextCursor })).rejects.toThrow(/cursor/);
+    await expect(connector.read({ ...opts, credentials: null })).rejects.toThrow(/OAuth/);
+    await expect(connector.read({ ...opts, query: 'private' })).rejects.toThrow(/cursor/);
+    globalThis.fetch = (async () => Response.json({ name: 'Owner' })) as typeof fetch;
+    await expect(connector.read(opts)).rejects.toThrow(/listing/);
+  });
+
   const readOptions = {
     feedKey: 'posts',
     config: { subreddit: 'lobu', search_terms: 'configured query' },
