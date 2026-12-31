@@ -331,6 +331,12 @@ describe('views resources + open_view + invoke_view_action', () => {
 		expect(paged.result.structuredContent).toEqual(opened.result.structuredContent);
 		expect(JSON.stringify(paged.result.content)).not.toContain('lobu-view-hash');
 		expect(opened.result._meta).not.toHaveProperty('lobu/view-page');
+		// ChatGPT's published schema still names the workspace `organization`.
+		const retiredName = await mcpRequest('tools/call', {
+			name: 'open_view',
+			arguments: { organization: org.slug, key: 'board', scope: { type: 'company' }, _meta: { 'lobu/view-page': true } },
+		}, options);
+		expect(retiredName.result._meta['lobu/view-page']).toBe(resource.result.contents[0].text);
 		const unnamed = await mcpRequest('resources/read', { uri: 'ui://lobu/views/board' }, options);
 		expect(unnamed.error.message).toContain('needs its workspace');
 		const outside = await createTestOrganization({ name: 'Ungrantable workspace' });
@@ -380,9 +386,16 @@ describe('views resources + open_view + invoke_view_action', () => {
 		const both = (inMetaSlug: string, inArgumentsSlug: string) => mcpRequest('tools/call', { name: 'query_sql', arguments: { ...query, _meta: { 'lobu/view-workspace': inArgumentsSlug } }, _meta: { 'lobu/view-workspace': inMetaSlug } }, options);
 		expect((await both(org.slug, org.slug)).result.structuredContent.rows).toEqual([{ id: entityId }]);
 		expect((await both(org.slug, second.slug)).result.structuredContent.error).toMatchObject({ code: 'VALIDATION' });
-		// Anything else under `_meta` is still an unknown argument.
-		const stray = await mcpRequest('tools/call', { name: 'query_sql', arguments: { ...query, workspace: org.slug, _meta: { other: true } } }, options);
-		expect(stray.result.isError).toBe(true);
+		// Anything else under `_meta` is still an unknown argument,
+		// including beside a key we read, and the page flag on another tool.
+		for (const stray of [
+			{ other: true },
+			{ 'lobu/view-workspace': org.slug, other: true },
+			{ 'lobu/view-workspace': org.slug, 'lobu/view-page': true },
+		]) {
+			const refused = await mcpRequest('tools/call', { name: 'query_sql', arguments: { ...query, workspace: org.slug, _meta: stray } }, options);
+			expect(refused.result.isError).toBe(true);
+		}
 		const unscoped = await mcpRequest('tools/call', { name: 'query_sql', arguments: query }, options);
 		expect(unscoped.result.isError).toBe(true);
 		const pinned = await mcpRequest('tools/call', { name: 'query_sql', arguments: query, _meta: { 'lobu/view-workspace': second.slug } }, { token, orgSlug: org.slug });

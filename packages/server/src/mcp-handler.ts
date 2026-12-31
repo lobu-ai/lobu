@@ -159,8 +159,8 @@ function capabilityFromMeta(value: unknown, key: string): string | null {
  * The `_meta` an app nested inside its tool arguments. ChatGPT's legacy
  * `window.openai.callTool` shim puts a request-level `_meta` there, and a view
  * does so itself because ChatGPT and T3 Code forward only a call's name and
- * arguments. The caller strips it before schema validation, which rejects
- * unknown argument keys, and only when it carried a key we read.
+ * arguments. The caller strips what it read before schema validation, which
+ * rejects unknown argument keys.
  */
 function metaFromCompatArgs(
   args: Record<string, unknown> | undefined
@@ -171,13 +171,15 @@ function metaFromCompatArgs(
     : undefined;
 }
 
+/** Drop the nested `_meta` keys we read. Any other key stays, so validation
+ *  refuses it like any unknown argument. */
 function stripCompatMeta(
-  value: Record<string, unknown> | undefined
+  value: Record<string, unknown> | undefined,
+  readKeys: readonly string[]
 ): Record<string, unknown> | undefined {
-  if (!value) return value;
-  const clean = { ...value };
-  delete clean._meta;
-  return clean;
+  const unread = Object.entries(metaFromCompatArgs(value) ?? {}).filter(([key]) => !readKeys.includes(key));
+  const { _meta, ...clean } = value ?? {};
+  return unread.length > 0 ? { ...clean, _meta: Object.fromEntries(unread) } : clean;
 }
 
 // Periodic cleanup of stale IN-MEMORY sessions. This must stay as a per-pod
@@ -713,13 +715,13 @@ function createServerForContext(
       .filter((meta) => meta !== undefined && Object.hasOwn(meta, VIEW_WORKSPACE_META_KEY))
       .map((meta) => meta?.[VIEW_WORKSPACE_META_KEY]);
     const wantsViewPage = name === 'open_view' && compatMeta?.[VIEW_PAGE_META_KEY] === true;
-    const callArgs =
-      compatApprovalCapability ||
-      compatEventActionCapability ||
-      wantsViewPage ||
-      (compatMeta && Object.hasOwn(compatMeta, VIEW_WORKSPACE_META_KEY))
-        ? stripCompatMeta(args)
-        : args;
+    // ChatGPT's shim nests the whole request `_meta` beside a capability, so
+    // that carrier is dropped whole.
+    const readMetaKeys = compatApprovalCapability || compatEventActionCapability
+      ? Object.keys(compatMeta ?? {})
+      : [VIEW_WORKSPACE_META_KEY, ...(wantsViewPage ? [VIEW_PAGE_META_KEY] : [])]
+          .filter((key) => compatMeta && Object.hasOwn(compatMeta, key));
+    const callArgs = readMetaKeys.length > 0 ? stripCompatMeta(args, readMetaKeys) : args;
     let callAuthCtx = {
       ...authCtx,
       mcpAppsSupported,
@@ -791,12 +793,10 @@ function createServerForContext(
         await touchAgentLastUsed(authCtx.organizationId, authCtx.agentId);
       }
 
+      // The workspace the call settled on, not the raw arguments: they may name
+      // it by a retired argument. Absent when the session or a pin supplied it.
       const viewPage = wantsViewPage && typeof callArgs?.key === 'string'
-        ? await readViewPage(
-            callAuthCtx,
-            callArgs.key,
-            typeof callArgs.workspace === 'string' ? callArgs.workspace : undefined
-          )
+        ? await readViewPage(callAuthCtx, callArgs.key, (result as { organization?: string }).organization)
         : null;
 
       const attachedContent = [...(getMcpResultContent(result) ?? [])];

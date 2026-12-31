@@ -34,6 +34,7 @@ import { contentHash } from '@lobu/core/contracts/tools/view-content-hash';
 import {
   VIEW_BUILD_OPTIONS,
   VIEW_PAGE_META_KEY,
+  VIEW_WORKSPACE_META_KEY,
   VIEW_RUNTIME_GLOBAL,
   VIEW_RUNTIME_MODULES,
   VIEW_RUNTIME_PACKAGES,
@@ -1294,9 +1295,12 @@ export function renderViewsLoaderShell(): string {
       var args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
       // Reads card input a host already stored in a transcript, from before
       // open_view's \`organization\` became \`workspace\`. Not an accepted tool
-      // argument: open_view itself rejects \`organization\`.
-      if (typeof args.organization === "string") {
-        args = Object.assign({}, args, { workspace: typeof args.workspace === "string" ? args.workspace : args.organization });
+      // argument: open_view itself rejects \`organization\`. A view's own
+      // open_view call may name its workspace only in \`_meta\`.
+      var pin = args._meta && args._meta[${JSON.stringify(VIEW_WORKSPACE_META_KEY)}];
+      var target = [args.workspace, args.organization, pin].find(function (value) { return typeof value === "string"; });
+      if (target !== undefined) {
+        args = Object.assign({}, args, { workspace: target });
         delete args.organization;
       }
       toolInput = args;

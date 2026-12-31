@@ -62,16 +62,21 @@ describe("loader handoff in a real browser", () => {
 	// ChatGPT and T3 Code forward only a tool call's name and arguments, and
 	// ChatGPT refuses to read any resource but the one the tool declares.
 	it.each([
-		{ host: "a full MCP Apps host", argumentsOnly: false },
-		{ host: "a host that forwards only names and arguments", argumentsOnly: true },
+		{ host: "a full MCP Apps host", argumentsOnly: false, workspace: { workspace: "acme" } },
+		{ host: "a host that forwards only names and arguments", argumentsOnly: true, workspace: { workspace: "acme" } },
+		{
+			host: "a host that replays a view's own open_view call",
+			argumentsOnly: true,
+			workspace: { _meta: { "lobu/view-workspace": "acme" } },
+		},
 	])(
 		"mounts the exact HTML-token param from a single opening input in $host",
-		async ({ argumentsOnly }) => {
+		async ({ argumentsOnly, workspace }) => {
 			const page = await browser.newPage();
 			try {
 				await page.setContent("<html><body></body></html>");
 				const result = await page.evaluate(
-					async ({ loaderHtml, shell, argumentsOnly }) => {
+					async ({ loaderHtml, shell, argumentsOnly, workspace }) => {
 						const out = {
 							inputs: 0,
 							echoQ: null as unknown,
@@ -81,7 +86,7 @@ describe("loader handoff in a real browser", () => {
 						};
 						const opening = {
 							key: "probe",
-							workspace: "acme",
+							...workspace,
 							scope: { type: "deal", entity: 123 },
 							params: { q: "<!--<script>" },
 						};
@@ -193,7 +198,7 @@ describe("loader handoff in a real browser", () => {
 							doc()?.querySelector('[data-testid="probe-state"]')?.textContent ?? null;
 						return out;
 					},
-					{ loaderHtml, shell, argumentsOnly }
+					{ loaderHtml, shell, argumentsOnly, workspace }
 				);
 				expect(result.inputs).toBe(1);
 				expect(result.mounted).toBe("<!--<script>|123");
