@@ -18,6 +18,7 @@
  */
 
 import { Hono } from 'hono';
+import safariManifest from '../../connectors/safari.json';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { DEVICE_MANIFESTS_BY_PLATFORM } from '@lobu/connector-worker/daemon/device-manifests';
 import type { AuthInfo } from '../../auth/oauth/types';
@@ -327,6 +328,50 @@ describe('device home workspace chosen at pairing', () => {
     const personal = await shellConnections(personalOrgId);
     expect(personal).toHaveLength(1);
     expect(personal[0]).toMatchObject({ status: 'paused', device_worker_id: null, active_feeds: 0 });
+  });
+
+  it('claims and completes Safari reads in its moved home using the original credential', async () => {
+    const sql = getTestDb();
+    const { userId, personalOrgId } = await seedUser('Profile mover');
+    const teamOrgId = await seedTeamOrg();
+    await addMember(teamOrgId, userId, 'admin');
+    const workerId = 'moving-profile';
+    const { token } = await createWorkerBoundPat(userId, personalOrgId, workerId);
+    const pollProfile = async () => {
+      const response = await post('/api/workers/poll', {
+        token,
+        body: {
+          worker_id: workerId, platform: 'safari-extension', app_version: '1.0', label: 'Test profile',
+          capabilities: { 'browser.tabs': true }, connector_manifests: [safariManifest],
+          capacity_available: 1, agent_kinds: [], backend_capacity: {}, wait_seconds: 0,
+        },
+      });
+      expect(response.status).toBe(200);
+      return await response.json() as { run_id?: number };
+    };
+    await pollProfile();
+    const device = await deviceRow(userId, workerId);
+    await moveDevice(userId, device.id, teamOrgId);
+    await pollProfile();
+    expect((await deviceRow(userId, workerId)).organization_id).toBe(teamOrgId);
+    const [connection] = await sql`
+      SELECT id FROM connections WHERE organization_id = ${teamOrgId} AND connector_key = 'safari'
+        AND device_worker_id = ${device.id} AND status = 'active' AND deleted_at IS NULL
+    `;
+    expect(connection).toBeTruthy();
+    const client = await TestApiClient.for({ organizationId: teamOrgId, userId, memberRole: 'admin' });
+    const queued = await client.operations.execute({
+      connection_id: Number(connection.id), operation_key: 'read_page',
+      input: { url: 'https://example.com/' }, background: true,
+    }) as { run_id: number };
+    expect((await pollProfile()).run_id).toBe(queued.run_id);
+    const output = { title: 'Example', text: 'Moved profile page', truncated: false };
+    const completed = await post('/api/workers/complete-action', {
+      token, body: { worker_id: workerId, run_id: queued.run_id, status: 'success', action_output: output },
+    });
+    expect(completed.status).toBe(200);
+    const [run] = await sql`SELECT organization_id, status, action_output FROM runs WHERE id = ${queued.run_id}`;
+    expect(run).toMatchObject({ organization_id: teamOrgId, status: 'completed', action_output: output });
   });
 
   it('gives each member of a team workspace their own private device connection', async () => {

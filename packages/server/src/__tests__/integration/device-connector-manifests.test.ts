@@ -454,6 +454,30 @@ describe('device connector manifests', () => {
     expect((await tick(second)).run_id).toBeFalsy();
     expect(await tick(workerId)).toMatchObject({ run_id: queued.run_id, action_input: { url }, connector_manifest_hash: deviceManifestHash(contract) });
     const output = { title: 'Example', text: 'Test page', truncated: false };
+    const workerReports = [
+      { path: '/api/workers/heartbeat', body: {} },
+      { path: '/api/workers/stream', body: { items: [{ id: 'profile-injection', payload_text: 'Private page' }] } },
+      { path: '/api/workers/complete', body: { status: 'success' } },
+      { path: '/api/workers/complete-action', body: { status: 'success', action_output: output } },
+    ];
+    for (const { path, body } of workerReports) {
+      const spoofed = await post(path, {
+        token: tokens.get(second), body: { ...body, worker_id: workerId, run_id: queued.run_id },
+      });
+      expect(spoofed.status, path).toBe(403);
+    }
+    for (const { path, body } of workerReports.filter(({ path }) =>
+      path === '/api/workers/stream' || path === '/api/workers/complete')) {
+      const syncReport = await post(path, {
+        token: tokens.get(workerId), body: { ...body, worker_id: workerId, run_id: queued.run_id },
+      });
+      expect(syncReport.status, path).toBe(409);
+    }
+    const [untouched] = await sql`SELECT status, action_output FROM runs WHERE id = ${queued.run_id}`;
+    expect(untouched).toMatchObject({ status: 'running', action_output: null });
+    expect(await sql`
+      SELECT id FROM events WHERE run_id = ${queued.run_id} AND origin_id = 'profile-injection'
+    `).toHaveLength(0);
     const wrong = await post('/api/workers/complete-action', {
       token: tokens.get(second), body: { worker_id: second, run_id: queued.run_id, status: 'success', action_output: output },
     });

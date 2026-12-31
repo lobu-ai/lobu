@@ -1004,7 +1004,6 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
           ${profile ? tx`
             AND r.run_type = 'action' AND r.connector_key = ${profile.key}
             AND r.action_key = ${profile.action} AND r.activation_kind IS NULL
-            AND r.organization_id = ${registrationOrgId}
             AND r.connector_artifact_hash = ${profile.hash}
             AND r.target_device_worker_id = ${deviceWorkerId}::uuid
             AND con.deleted_at IS NULL AND con.connector_key = r.connector_key AND con.organization_id = r.organization_id

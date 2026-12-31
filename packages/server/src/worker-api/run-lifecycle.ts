@@ -1275,6 +1275,9 @@ export async function streamContent(c: Context<{ Bindings: Env }>) {
 		}
 
 		const run = runRows[0];
+		if (browserProfileForKey(run.connector_key)) {
+			return c.json({ error: "Browser profile runs cannot stream sync content" }, 409);
+		}
 		const entityIds = parsePgNumberArray(run.entity_ids);
 		browserRun = isBrowserConnectorKey(run.connector_key);
 		if (browserRun) {
@@ -1476,7 +1479,10 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 		// primary-key read alongside the browser/source-read flags below: this
 		// runs on every generic completion, so each extra round trip is paid by
 		// every connector run.
-		const { browser: isBrowserRun, agentTurn: isAgentTurn } = await readRunCompletionFlags(sql, req.run_id);
+		const { profile, browser: isBrowserRun, agentTurn: isAgentTurn } = await readRunCompletionFlags(sql, req.run_id);
+		if (profile) {
+			return c.json({ error: "Browser profile runs must use the complete-action endpoint" }, 409);
+		}
 		if (isAgentTurn) {
 			// An agent turn carries a transcript and a reply; finalizing it with
 			// sync semantics would drop both and mark the turn done. Refuse, leave
@@ -2764,7 +2770,7 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		const { profile, browser: isBrowserAction, sourceRead, temporaryQuery } = await readRunCompletionFlags(sql, req.run_id);
 		if (profile) {
 			const [pin] = await sql`
-				SELECT r.claimed_by, dw.user_id, r.organization_id,
+				SELECT r.claimed_by, dw.user_id,
 					(r.expires_at IS NULL OR r.expires_at > now()) AS current
 				FROM runs r
 				JOIN connections con ON con.id = r.connection_id AND con.organization_id = r.organization_id
@@ -2776,7 +2782,7 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 				  AND dw.worker_id = r.claimed_by AND con.connector_key = r.connector_key
 			`;
 			if (!pin || pin.claimed_by !== req.worker_id || c.var.workerAuthMode !== "user" ||
-				pin.user_id !== c.var.workerUserId || pin.organization_id !== c.var.organizationId ||
+				pin.user_id !== c.var.workerUserId ||
 				(c.var.mcpAuthInfo?.workerId && c.var.mcpAuthInfo.workerId !== req.worker_id)) {
 				return c.json({ error: "Forbidden" }, 403);
 			}
