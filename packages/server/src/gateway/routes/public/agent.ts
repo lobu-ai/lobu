@@ -48,6 +48,7 @@ import {
   buildAttachmentTranscriptText,
   ingestInboundAttachments,
 } from "../../connections/message-handler-bridge.js";
+import { WEB_MEMBER_KEY } from "../../orchestration/chat-turn-actor.js";
 import type { ArtifactStore } from "../../files/artifact-store.js";
 import type { QueueProducer } from "../../infrastructure/queue/queue-producer.js";
 import type { PlatformRegistry } from "../../platform.js";
@@ -1804,6 +1805,11 @@ export function createAgentApi(config: AgentApiConfig): Hono {
           traceparent: traceparent || undefined,
           dryRun: session.dryRun || false,
           intent: session.intent,
+          // Only in their own conversation: a session may carry another
+          // user's id, and that person did not write this message.
+          ...(humanMember && session.userId === humanMember.userId
+            ? { [WEB_MEMBER_KEY]: humanMember.userId }
+            : {}),
           ...(session.executionMode
             ? { executionMode: session.executionMode }
             : {}),

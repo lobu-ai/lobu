@@ -21,7 +21,7 @@ import { isReservedMetadataKey } from '@lobu/core/reserved';
 import { type Static, Type } from '@sinclair/typebox';
 import { resolveAutomationAttribution } from '../automations/automation-source';
 import { hasRequiredMcpScope } from '../auth/tool-access';
-import { resolvePersonalMemoryResource } from '../authz/personal-memory';
+import { resolveOwnerMemoryResource, resolvePersonalMemoryResource } from '../authz/personal-memory';
 import { inheritEventAccess, requireReadableEvent } from '../authz/event-inheritance';
 import { eventReadScopeFromToolContext } from '../authz/event-read-scope';
 import { resolveChannelEntityId } from '../authz/channel-entity';
@@ -198,6 +198,22 @@ function unlinkedFromMetadata(metadata: Record<string, unknown>): UnlinkedEntity
 
 export const saveContent = withValidatedArgs('save_memory', SaveContentSchema, saveContentImpl);
 
+/**
+ * The member whose web question this save is the automatic copy of, or null.
+ *
+ * The memory plugin captures each question as an `observation` whose payload
+ * names the turn's own agent and conversation. That copy is private to the
+ * person who asked. A note someone asks the agent to save carries no such
+ * payload and stays workspace knowledge.
+ */
+function capturedWebQuestionAuthor(args: SaveContentArgs, semanticType: string, ctx: ToolContext): string | null {
+  const author = ctx.sourceContext?.webMemberUserId;
+  const turn = ctx.agentTurn;
+  if (!author || !turn || semanticType !== 'observation') return null;
+  const payload = args.payload_data;
+  return payload?.agent_id === turn.agentId && payload.conversation_id === turn.conversationId ? author : null;
+}
+
 async function saveContentImpl(
   input: SaveContentArgs,
   _env: Env,
@@ -322,8 +338,12 @@ async function saveContentImpl(
   //      1) auth_user_id namespace (already linked in a prior call)
   //      2) email namespace (user has a member entity claimed by some connector); claim auth_user_id
   const finalEntityIds = [...entityIds];
-  if (ctx.userId) {
-    const authId = normalizeAuthUserId(ctx.userId);
+  // A web turn's tools act as the agent owner, so its captured question names
+  // the member who asked it instead.
+  const webQuestionAuthor = capturedWebQuestionAuthor(args, semanticType, ctx);
+  const authorUserId = webQuestionAuthor ?? ctx.userId;
+  if (authorUserId) {
+    const authId = normalizeAuthUserId(authorUserId);
     let memberRows: Array<{ id: number | string }> = [];
 
     if (authId) {
@@ -344,7 +364,7 @@ async function saveContentImpl(
     }
 
     if (memberRows.length === 0 && authId) {
-      const userRows = await sql`SELECT email FROM "user" WHERE id = ${ctx.userId} LIMIT 1`;
+      const userRows = await sql`SELECT email FROM "user" WHERE id = ${authorUserId} LIMIT 1`;
       const userEmail =
         userRows.length > 0 ? normalizeEmail(userRows[0].email as string | null) : null;
       if (userEmail) {
@@ -420,7 +440,10 @@ async function saveContentImpl(
     finalEntityIds.push(channelEntityId);
   }
 
-  if (ctx.sourceContext?.chatAccess === 'member') {
+  if (webQuestionAuthor) {
+    const personalId = await resolveOwnerMemoryResource(sql, ctx, webQuestionAuthor);
+    if (!finalEntityIds.includes(personalId)) finalEntityIds.push(personalId);
+  } else if (ctx.sourceContext?.chatAccess === 'member') {
     const personalId = await resolvePersonalMemoryResource(sql, ctx);
     if (!finalEntityIds.includes(personalId)) finalEntityIds.push(personalId);
   } else if (ctx.sourceContext?.chatAccess && channelEntityId === null) {
@@ -646,7 +669,7 @@ async function saveContentImpl(
         semanticType,
         metadata: eventMetadata,
         parentOriginId: parent?.origin_id,
-        createdBy: ctx.userId,
+        createdBy: authorUserId,
         clientId: eventClientId(ctx),
         supersedesEventId: args.supersedes_event_id ?? null,
       }, insertOptions);

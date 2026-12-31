@@ -1,4 +1,4 @@
-import { type DbClient, getDb } from "../../db/client.js";
+import { type DbClient, getDb, pgTextArray } from "../../db/client.js";
 import { chatUserIdentityFor } from "./chat-identity-sources.js";
 
 /**
@@ -142,6 +142,53 @@ export async function resolveChatSenderMember(
   `;
 	if (rows.length !== 1) return null;
 	return { userId, role: rows[0].role };
+}
+
+/**
+ * The current members of `organizationId` each chat sender could be, for a
+ * whole listing in one read. More than one means the graph is ambiguous: the
+ * sender is someone inside the organization, but nobody may act as them.
+ */
+export async function chatSenderMembers(
+	senders: readonly { platform: string; teamId: string | undefined; platformUserId: string }[],
+	organizationId: string,
+): Promise<string[][]> {
+	const keys = senders.map((sender) => {
+		const identity = chatUserIdentityFor(sender.platform);
+		const key = identity?.buildUserKey(sender.teamId, sender.platformUserId);
+		return identity && key ? { namespace: identity.namespace, key } : null;
+	});
+	const members = senders.map((): string[] => []);
+	if (!keys.some(Boolean)) return members;
+	const rows = await getDb()<{ position: number; user_id: string }>`
+    SELECT DISTINCT wanted.position::int AS position, m."userId" AS user_id
+    FROM unnest(
+      ${pgTextArray(keys.map((k) => k?.namespace ?? null))}::text[],
+      ${pgTextArray(keys.map((k) => k?.key ?? null))}::text[]
+    ) WITH ORDINALITY AS wanted(namespace, identifier, position)
+    JOIN entity_identities chat_ei
+      ON chat_ei.namespace = wanted.namespace
+     AND chat_ei.identifier = wanted.identifier
+     AND chat_ei.scope_key IS NULL
+     AND chat_ei.deleted_at IS NULL
+    JOIN entities e
+      ON e.id = chat_ei.entity_id
+     AND e.organization_id = chat_ei.organization_id
+     AND e.deleted_at IS NULL
+    JOIN entity_identities auth_ei
+      ON auth_ei.organization_id = chat_ei.organization_id
+     AND auth_ei.entity_id = chat_ei.entity_id
+     AND auth_ei.namespace = 'auth_user_id'
+     AND auth_ei.scope_key IS NULL
+     AND auth_ei.source_connector = 'auth:signup'
+     AND auth_ei.deleted_at IS NULL
+    JOIN "member" m
+      ON m."userId" = auth_ei.identifier
+     AND m."organizationId" = ${organizationId}
+    WHERE ${chatIdentityTrustedIn(getDb(), organizationId)}
+  `;
+	for (const row of rows) members[row.position - 1]?.push(row.user_id);
+	return members;
 }
 
 /**
