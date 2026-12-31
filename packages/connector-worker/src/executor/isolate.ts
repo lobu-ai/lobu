@@ -58,7 +58,7 @@ import type {
   SyncExecutor,
 } from './interface.js';
 import { redactOutput } from '@lobu/connector-sdk/redact';
-import { RingBuffer, ConnectorExecutionError, toConnectorErrorCode, type ConnectorErrorCode } from './interface.js';
+import { RingBuffer, ConnectorExecutionError, toConnectorErrorCode, toSourceErrorCode, type ConnectorErrorCode } from './interface.js';
 
 export type IsolateLogLevel = 'log' | 'info' | 'debug' | 'warn' | 'error';
 
@@ -158,6 +158,7 @@ interface GuestErrorDescription {
   stack?: string;
   httpStatus?: number;
   pgCode?: string;
+  sourceCode?: string;
   code?: ConnectorErrorCode;
   /** The code a host capability failed with, when the connector let that failure propagate. */
   hostCode?: string;
@@ -1440,6 +1441,7 @@ export class IsolateExecutor implements SyncExecutor {
         typeof description.pgCode === 'string' && /^[0-9A-Z]{5}$/.test(description.pgCode) && !description.pgCode.startsWith('E')
           ? description.pgCode
           : undefined,
+      sourceCode: toSourceErrorCode(description.sourceCode),
     });
     error.name = description.name ? redactOutput(String(description.name)) : 'ConnectorExecutionError';
     if (description.stack) error.stack = redactOutput(String(description.stack));

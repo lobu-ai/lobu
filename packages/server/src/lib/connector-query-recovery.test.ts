@@ -6,6 +6,7 @@ const resolveCode = vi.fn();
 const adapterRead = vi.fn();
 const browserGrant = vi.fn();
 let query: typeof import('./connector-pushdown').runConnectorQuery;
+let reportFailure: typeof import('./connector-pushdown').pushdownFailureError;
 let readFeed: typeof import('./connector-pushdown').readSourceFeed;
 let admission: typeof import('./source-admission').sourceAdmission;
 const result = { mode: 'query', rows: [{ probe: 1 }], columns: [] };
@@ -36,6 +37,7 @@ beforeAll(async () => {
   vi.doMock('@lobu/connector-worker/executor/runtime', () => ({ executeCompiledConnector: execute }));
   const pushdown = await import('./connector-pushdown');
   query = pushdown.runConnectorQuery;
+  reportFailure = pushdown.pushdownFailureError;
   readFeed = pushdown.readSourceFeed;
   admission = (await import('./source-admission')).sourceAdmission;
 });
@@ -97,6 +99,15 @@ describe('read-only source query recovery', () => {
       await expect(read()).rejects.toBe(error);
       expect(execute).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it('names the connector of a failed query for issue grouping, for every caller that shared it', async () => {
+    execute.mockRejectedValue(Object.assign(failure(400), { sourceCode: '307' }));
+    const errors = await Promise.all([read(), read()].map((r) => r.catch((error: unknown) => error)));
+    for (const error of errors)
+      expect(reportFailure(error, 'any-connection', 'query')).toMatchObject({
+        groupingKey: ['source-query', 'synthetic-source', 'source:307'],
+      });
   });
 
   it('recovers once inside a read shared by identical concurrent callers', async () => {
