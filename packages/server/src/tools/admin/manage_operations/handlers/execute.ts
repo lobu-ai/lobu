@@ -1809,12 +1809,13 @@ export async function dispatchAdmittedRun(p: {
     }
 		if (result.rejected) return policyBlockedResult(runId, result.error_message ?? `Run ${runId} was blocked by policy.`);
 		if (result.status === "timeout") {
-			return timedOutExecuteResult(
+			const timedOut = timedOutExecuteResult(
 				runId,
 				result.error_message ?? "Device action run timed out.",
 				// The waiter always says; an absent answer is read as possibly started.
 				result.claimed ?? true,
 			);
+			return result.offlineRefusal ? withOfflineRefusal(timedOut) : timedOut;
 		}
 		return failedExecuteResult(
 			runId,

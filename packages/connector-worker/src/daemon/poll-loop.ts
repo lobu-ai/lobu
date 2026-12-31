@@ -246,7 +246,8 @@ export class WorkerPollLoop {
       : budgetLanes;
     const capacityAvailable = Math.min(this.freeSlots(lanes), resourceCapacity ?? Infinity);
     const controller = new AbortController();
-    this.pendingPoll = { controller, startedAt: Date.now() };
+    const startedAt = Date.now();
+    this.pendingPoll = { controller, startedAt };
     let job: PollResponse;
     try {
       this.lastPollAt = performance.now();
@@ -278,8 +279,14 @@ export class WorkerPollLoop {
     } finally {
       this.pendingPoll = undefined;
     }
-    this.onPollCompleted?.(Date.now());
+    // A buffered response can beat abort on wake, or arrive before the wake
+    // notification. Preserve any claim, but require a fresh poll for health.
+    const completedAt = Date.now();
+    const elapsed = completedAt - startedAt;
+    const fresh = !controller.signal.aborted && elapsed >= 0 && elapsed < POLL_DEADLINE_MS;
+    if (fresh) this.onPollCompleted?.(completedAt);
     if (!job.run_id) {
+      if (!fresh) return 0;
       if (!this.admittingJobs) return undefined;
       const nextPoll = job.next_poll_seconds ?? 30;
       log.debug(`[daemon] No runs available, next poll in ${nextPoll}s`);

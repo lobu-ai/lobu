@@ -95,7 +95,9 @@ test('wake does not discard a claim that already won the race with abort', async
   const delivered = Promise.withResolvers<{ run_id: number; run_type: string }>();
   const pending = Promise.withResolvers<void>();
   const executed: number[] = [];
+  const acks: number[] = [];
   const loop = new WorkerPollLoop({
+    onPollCompleted: at => acks.push(at),
     client: {
       healthCheck: async () => true,
       poll: async () => { pending.resolve(); return delivered.promise; },
@@ -109,8 +111,39 @@ test('wake does not discard a claim that already won the race with abort', async
     loop.wake(Date.now() + 45_000);
     await Promise.race([running, Bun.sleep(250)]);
     expect(executed).toEqual([4]);
+    expect(acks).toEqual([]);
   } finally {
     loop.stop();
     await running;
+  }
+});
+
+test('a buffered idle response after sleep cannot confirm health or defer the next poll', async () => {
+  const originalNow = Date.now;
+  let now = originalNow();
+  let requests = 0;
+  const acks: number[] = [];
+  const loop = new WorkerPollLoop({
+    pollIntervalMs: 1,
+    client: {
+      healthCheck: async () => true,
+      poll: async () => {
+        if (++requests === 1) now += 45_000;
+        return { next_poll_seconds: 30 };
+      },
+    } as never,
+    onPollCompleted: at => { acks.push(at); loop.stop(); },
+    execute: async () => { throw new Error('no run expected'); },
+  });
+  const watchdog = setTimeout(() => loop.stop(), 700);
+  try {
+    Date.now = () => now;
+    await loop.start();
+    expect(requests).toBe(2);
+    expect(acks).toEqual([now]);
+  } finally {
+    Date.now = originalNow;
+    clearTimeout(watchdog);
+    loop.stop();
   }
 });

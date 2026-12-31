@@ -256,6 +256,8 @@ interface DeviceActionRunOutcome {
    * started and, being terminal, never will.
    */
   claimed?: boolean;
+  /** The offline pin was still silent at the atomic, pending-only timeout. */
+  offlineRefusal?: true;
 }
 
 interface WaitForDeviceActionRunOptions {
@@ -462,7 +464,7 @@ export async function waitForDeviceActionRunWithOptions(
         const outcome = await finalizeTimeout(
           sql, runId, organizationId,
           `Run ${runId} was never claimed within ${elapsed}ms — ${device.text}.`,
-          currentTimeMs >= claimBy ? 'pickup' : 'offline'
+          row.pinned_device_offline ? 'offline' : 'pickup'
         );
         if (outcome) return outcome;
         continue;
@@ -591,6 +593,7 @@ async function finalizeTimeout(
   return {
     status: 'timeout',
     error_message: timeoutMessage,
+    ...(reason === 'offline' ? { offlineRefusal: true as const } : {}),
     // Read off the finalized row, not the last poll: a device that claimed the
     // run between that poll and the write above had started it. A run this
     // write did not finalize is in a state the waiter cannot name, so it is

@@ -554,6 +554,61 @@ describe('manifest-backed device pin admission', () => {
     expect(deviceWaits.size).toBe(0);
   });
 
+  it('run_sdk does not recommend retry or report an issue when a pinned Mac goes offline after admission', async () => {
+    const native = {
+      ...manifest(), key: 'local.test_admission', required_capability: 'local_directory', runtime: { platforms: ['macos'] },
+    };
+    const fixture = await seedFixture(native, native);
+    const sql = getTestDb();
+    const exporter = new InMemorySpanExporter();
+    await shutdownTracing();
+    initTracing({ serviceName: 'device-admission-test', spanProcessors: [new SimpleSpanProcessor(exporter)] });
+    try {
+      const execution = executeTool('run_sdk', {
+        timeout_ms: 8_000,
+        script: `export default async (_ctx, client) => client.operations.execute({
+          connection_id: ${fixture.connection.id}, operation_key: 'submit', input: {},
+        });`,
+      }, {} as Env, fixture.ctx as unknown as AuthContext);
+
+      // Age the pin only once a committed job exists, so an admission refusal
+      // cannot accidentally satisfy this test of the waiting path.
+      let queuedId: number | undefined;
+      for (let attempt = 0; attempt < 200 && queuedId === undefined; attempt++) {
+        const [queued] = await sql`
+          UPDATE device_workers dw SET last_seen_at = NOW() - INTERVAL '3 minutes'
+          FROM runs r WHERE dw.id = ${fixture.device.id}::uuid AND r.target_device_worker_id = dw.id
+            AND r.connection_id = ${fixture.connection.id} AND r.status = 'pending'
+          RETURNING r.id
+        `;
+        if (queued) queuedId = queued.id;
+        else await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const result = await execution;
+      expect(queuedId).toBeDefined();
+      expect(toMcpPublicSdkScriptResult(result)).toMatchObject({
+        success: false,
+        error: {
+          retryable: false,
+          details: { run_id: queuedId, status: 'timeout', next_action: expect.stringContaining('did not run') },
+        },
+      });
+      expect(exporter.getFinishedSpans().filter((span) => span.attributes['error.fingerprint'] !== undefined)).toEqual([]);
+      const [run] = await sql`SELECT status, claimed_at FROM runs WHERE id = ${queuedId}`;
+      expect(run).toMatchObject({ status: 'timeout', claimed_at: null });
+      const poll = await post('/api/workers/poll', {
+        body: {
+          worker_id: fixture.device.workerId, platform: 'macos', capabilities: { local_directory: true },
+          connector_manifests: [native], capacity_available: 1,
+        },
+      });
+      expect(poll.status).toBe(200);
+      expect((await poll.json()).run_id).toBeUndefined();
+    } finally {
+      await shutdownTracing();
+    }
+  });
+
   it('run_sdk finalizes an unclaimed action before the script deadline with a definitive outcome', async () => {
     const fixture = await seedFixture();
     const result = await runSdkScript(
