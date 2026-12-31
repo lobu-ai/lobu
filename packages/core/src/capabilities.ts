@@ -90,6 +90,7 @@ const PLATFORM_ALLOWLIST: Record<string, readonly string[]> = {
   ],
   ios: IOS_CAPABILITIES,
   "chrome-extension": BROWSER_CAPABILITIES,
+  "safari-extension": ["browser.tabs"],
   headless: HEADLESS_CAPABILITIES,
 };
 

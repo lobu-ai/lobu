@@ -1,0 +1,34 @@
+{
+  "key": "safari",
+  "version": "1.0.0",
+  "name": "Safari",
+  "description": "Read a permitted site in one temporary tab of a paired Safari profile while Safari is open.",
+  "required_capability": "browser.tabs",
+  "runtime": { "platforms": ["safari-extension"] },
+  "auth_schema": { "methods": [{ "type": "none" }] },
+  "feeds_schema": {},
+  "actions_schema": {
+    "read_page": {
+      "key": "read_page",
+      "name": "Read page",
+      "kind": "read",
+      "description": "Read visible text from a public HTTPS address on a site enabled for this Safari profile. The tab closes after reading.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["url"],
+        "additionalProperties": false,
+        "properties": { "url": { "type": "string", "format": "uri", "pattern": "^https://", "maxLength": 2048 } }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": ["title", "text", "truncated"],
+        "additionalProperties": false,
+        "properties": {
+          "title": { "type": "string", "maxLength": 256 },
+          "text": { "type": "string", "maxLength": 16000 },
+          "truncated": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

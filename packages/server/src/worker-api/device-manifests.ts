@@ -1,3 +1,4 @@
+import { browserProfileForPlatform } from '../connectors/browser-profiles';
 import { authorizeCapabilities, isKnownPlatform } from '@lobu/core';
 import {
   sortDeviceManifestJson,
@@ -115,6 +116,8 @@ export function validateDeviceConnectorManifests(params: {
     return { manifests: [], accepted: false };
   }
 
+  const profile = browserProfileForPlatform(platform);
+  if (profile && manifests.length !== 1) return { manifests: [], accepted: false };
   const seen = new Set<string>();
   const valid: StoredDeviceManifest[] = [];
   let accepted = true;
@@ -124,7 +127,7 @@ export function validateDeviceConnectorManifests(params: {
       if (seen.has(manifest.key)) continue;
       seen.add(manifest.key);
 
-      if (!connectorKeyAllowedForPlatform(platform, manifest.key)) {
+      if (profile ? manifest.key !== profile.key : !connectorKeyAllowedForPlatform(platform, manifest.key)) {
         throw new Error(`connector key '${manifest.key}' is not allowed for platform '${platform}'`);
       }
       if (!manifest.runtime.platforms.includes(platform)) {
@@ -138,7 +141,7 @@ export function validateDeviceConnectorManifests(params: {
         throw new Error('device manifests may only declare auth_schema.methods=[{type:"none"}]');
       }
       const computedHash = deviceManifestHash(manifest);
-      if (manifest.manifest_hash && manifest.manifest_hash !== computedHash) {
+      if ((profile && profile.hash !== computedHash) || (manifest.manifest_hash && manifest.manifest_hash !== computedHash)) {
         throw new Error('manifest_hash mismatch');
       }
       manifest.manifest_hash = computedHash;

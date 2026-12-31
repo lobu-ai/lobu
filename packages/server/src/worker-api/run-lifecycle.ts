@@ -8,6 +8,7 @@
  */
 
 import { extendHeartbeatedTurnMarker, isStaleAgentTurnReport, lockAgentTurnRun, pendingAgentTurnInputs, recordAgentTurnCredentialProven } from '../runs/agent-turn-inputs';
+import { browserProfileForKey } from '../connectors/browser-profiles';
 import { isSourceFeedRead } from '../lib/device-feed-read-protocol';
 import { DEVICE_QUERY_RESULT_KEY } from '../lib/device-query-contract';
 import { readDeviceQueryResult } from '../lib/device-query-result';
@@ -170,11 +171,12 @@ async function finalizeRun(
 async function readRunCompletionFlags(
 	sql: DbClient,
 	runId: number
-): Promise<{ browser: boolean; sourceRead: boolean; temporaryQuery: boolean; agentTurn: boolean }> {
+): Promise<{ profile: ReturnType<typeof browserProfileForKey>; browser: boolean; sourceRead: boolean; temporaryQuery: boolean; agentTurn: boolean }> {
 	const rows = (await sql`
     SELECT connector_key, run_metadata, run_type = 'agent_turn' AS agent_turn FROM runs WHERE id = ${runId} LIMIT 1
   `) as unknown as Array<{ connector_key: string | null; run_metadata: Record<string, unknown> | null; agent_turn: boolean }>;
 	return {
+		profile: browserProfileForKey(rows[0]?.connector_key ?? ""),
 		browser: isBrowserConnectorKey(rows[0]?.connector_key),
 		sourceRead: isSourceFeedRead(rows[0]?.run_metadata),
 		temporaryQuery: rows[0]?.run_metadata?.[DEVICE_QUERY_RESULT_KEY] === true,
@@ -1273,6 +1275,9 @@ export async function streamContent(c: Context<{ Bindings: Env }>) {
 		}
 
 		const run = runRows[0];
+		if (browserProfileForKey(run.connector_key)) {
+			return c.json({ error: "Browser profile runs cannot stream sync content" }, 409);
+		}
 		const entityIds = parsePgNumberArray(run.entity_ids);
 		browserRun = isBrowserConnectorKey(run.connector_key);
 		if (browserRun) {
@@ -1474,7 +1479,10 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 		// primary-key read alongside the browser/source-read flags below: this
 		// runs on every generic completion, so each extra round trip is paid by
 		// every connector run.
-		const { browser: isBrowserRun, agentTurn: isAgentTurn } = await readRunCompletionFlags(sql, req.run_id);
+		const { profile, browser: isBrowserRun, agentTurn: isAgentTurn } = await readRunCompletionFlags(sql, req.run_id);
+		if (profile) {
+			return c.json({ error: "Browser profile runs must use the complete-action endpoint" }, 409);
+		}
 		if (isAgentTurn) {
 			// An agent turn carries a transcript and a reply; finalizing it with
 			// sync semantics would drop both and mark the turn done. Refuse, leave
@@ -2759,7 +2767,31 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		if (denied) return denied;
 
 		const sql = getDb();
-		const { browser: isBrowserAction, sourceRead, temporaryQuery } = await readRunCompletionFlags(sql, req.run_id);
+		const { profile, browser: isBrowserAction, sourceRead, temporaryQuery } = await readRunCompletionFlags(sql, req.run_id);
+		if (profile) {
+			const [pin] = await sql`
+				SELECT r.claimed_by, dw.user_id,
+					(r.expires_at IS NULL OR r.expires_at > now()) AS current
+				FROM runs r
+				JOIN connections con ON con.id = r.connection_id AND con.organization_id = r.organization_id
+				JOIN device_workers dw ON dw.id = con.device_worker_id AND dw.organization_id = con.organization_id
+				WHERE r.id = ${req.run_id} AND r.status = 'running' AND r.action_key = ${profile.action}
+				  AND con.deleted_at IS NULL AND con.status = 'active' AND con.visibility = 'private'
+				  AND con.created_by = dw.user_id AND dw.platform = ${profile.platform}
+				  AND dw.id = r.target_device_worker_id AND dw.id = r.executed_by_device_worker_id
+				  AND dw.worker_id = r.claimed_by AND con.connector_key = r.connector_key
+			`;
+			if (!pin || pin.claimed_by !== req.worker_id || c.var.workerAuthMode !== "user" ||
+				pin.user_id !== c.var.workerUserId ||
+				(c.var.mcpAuthInfo?.workerId && c.var.mcpAuthInfo.workerId !== req.worker_id)) {
+				return c.json({ error: "Forbidden" }, 403);
+			}
+			if (req.status !== "success" || !pin.current || !profile.validOutput(req.action_output)) {
+				req.action_output = undefined;
+				req.status = "failed";
+				req.error_message = "The browser could not complete this read.";
+			}
+		}
 		if (isBrowserAction) {
 			req.action_output = sanitizeBrowserActionOutput(req.action_output);
 			req.error_message = sanitizeBrowserText(req.error_message) ?? undefined;

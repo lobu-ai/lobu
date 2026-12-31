@@ -11,6 +11,7 @@
 
 import type { Context } from 'hono';
 import { mayOpenWorkspace } from '../auth/sso/access';
+import { browserProfileForKey } from '../connectors/browser-profiles';
 import { getDb } from '../db/client';
 import type { Env } from '../index';
 import { runInWorkerScope } from '../utils/device-claimable-orgs';
@@ -68,7 +69,8 @@ export function normalizeAgentKinds(kinds: unknown): string[] | null {
  * unrelated org's run by guessing a `(run_id, worker_id)` pair. (a) stops
  * re-touching a pending/finished run. A sign-in run carries what a person typed
  * and stores their credentials, and an org has several members, so it also has
- * to be claimed by a device this user owns under that `worker_id`.
+ * to be claimed by a device this user owns under that `worker_id`. Private
+ * browser profile runs require the same device and token binding on every route.
  *
  * Returns a Hono response on rejection, or null on pass.
  */
@@ -97,7 +99,7 @@ export async function authorizeRunForWorker(
   const orgIds = c.var.workerOrgIds ?? [];
   const sql = getDb();
   const rows = (await sql`
-    SELECT r.status, r.claimed_by, r.organization_id, r.run_type,
+    SELECT r.status, r.claimed_by, r.organization_id, r.run_type, r.connector_key,
            claimer.user_id AS claimer_user_id, claimer.worker_id AS claimer_worker_id,
            dw.user_id AS device_owner,
            wdw.user_id AS automation_device_owner
@@ -114,6 +116,7 @@ export async function authorizeRunForWorker(
     claimed_by: string | null;
     organization_id: string;
     run_type: string;
+    connector_key: string | null;
     claimer_user_id: string | null;
     claimer_worker_id: string | null;
     device_owner: string | null;
@@ -141,7 +144,10 @@ export async function authorizeRunForWorker(
   if (run.claimed_by !== expectedWorkerId) {
     return c.json({ error: 'Forbidden' }, 403);
   }
-  if (run.run_type === 'auth') {
+  if (opts?.signInOnly && run.run_type !== 'auth') {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  if (run.run_type === 'auth' || browserProfileForKey(run.connector_key ?? '')) {
     const tokenWorkerId = c.var.mcpAuthInfo?.workerId ?? expectedWorkerId;
     if (
       run.claimer_user_id !== workerUserId ||
@@ -150,8 +156,6 @@ export async function authorizeRunForWorker(
     ) {
       return c.json({ error: 'Forbidden' }, 403);
     }
-  } else if (opts?.signInOnly) {
-    return c.json({ error: 'Forbidden' }, 403);
   }
   return null;
 }
