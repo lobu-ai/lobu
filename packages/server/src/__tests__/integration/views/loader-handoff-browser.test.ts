@@ -59,6 +59,50 @@ describe("loader handoff in a real browser", () => {
 		await browser?.close();
 	});
 
+	it("shows choices in a short frame and fits the picker as results change", async () => {
+		const page = await browser.newPage();
+		try {
+			await page.setContent('<iframe width="620" height="280"></iframe>');
+			await page.evaluate((html) => {
+				const frame = document.querySelector("iframe")!;
+				window.addEventListener("message", ({ source, data }) => {
+					if (source !== frame.contentWindow) return;
+					const send = (msg: object) =>
+						frame.contentWindow!.postMessage({ jsonrpc: "2.0", ...msg }, "*");
+					if (data.method === "ui/initialize") send({ id: data.id, result: {} });
+					if (data.method === "ui/notifications/initialized") {
+						const picker = {
+							workspaces: [{ slug: "sample", name: "Sample" }],
+							organization: "sample",
+							views: Array.from({ length: 11 }, (_, i) => ({
+								key: "view-" + i, name: "Report " + i, description: "Weekly totals",
+							})),
+						};
+						send({ method: "ui/notifications/tool-result", params: { structuredContent: { picker } } });
+					}
+					if (data.method === "ui/notifications/size-changed") {
+						frame.height = String(data.params.height);
+					}
+				});
+				frame.srcdoc = html;
+			}, loaderHtml);
+			const frame = page.frameLocator("iframe");
+			const buttons = frame.getByRole("button");
+			await buttons.first().waitFor();
+			// Even a host that caps the height must show a choice before scrolling.
+			expect(await buttons.first().evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(280);
+			const height = () => page.locator("iframe").evaluate(el => el.clientHeight);
+			await expect.poll(height).toBeGreaterThan(280);
+			const fullHeight = await height();
+			await frame.getByRole("searchbox").fill("Report 10");
+			await expect.poll(height).toBeLessThan(fullHeight);
+			expect(await buttons.count()).toBe(1);
+			expect(await buttons.first().evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(await height());
+		} finally {
+			await page.close();
+		}
+	});
+
 	// ChatGPT and T3 Code forward only a tool call's name and arguments, and
 	// ChatGPT refuses to read any resource but the one the tool declares.
 	it.each([

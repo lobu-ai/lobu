@@ -998,23 +998,23 @@ export function renderViewsLoaderShell(): string {
 <meta name="lobu-views-loader" content="1">
 <title>Lobu views</title>
 <style>${BASE_CSS}
-#root{max-width:960px;margin:auto;padding:24px}
+#root{max-width:960px;margin:auto;padding:16px}
 #lobu-views-status{color:var(--muted-foreground)}
-.view-picker h1{font-size:24px;line-height:1.2;margin:0 0 8px}
-.view-picker p{color:var(--muted-foreground);max-width:65ch;margin:0 0 24px}
-.view-picker label{display:block;font-weight:600;margin:20px 0 6px}
-.view-picker input,.view-picker select{display:block;width:100%;max-width:480px;min-height:40px;padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius);font:inherit;color:var(--foreground);background:Canvas}
+.view-picker h1{font-size:20px;line-height:1.2;margin:0 0 4px}
+.view-picker p{color:var(--muted-foreground);max-width:65ch;margin:0 0 12px}
+.picker-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:8px 16px;margin-bottom:12px}
+.view-picker label{display:block;font-weight:600;margin-bottom:4px}
+.view-picker input,.view-picker select{display:block;width:100%;min-width:0;min-height:40px;padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius);font:inherit;color:var(--foreground);background:Canvas}
 .view-picker button{font:inherit;color:var(--foreground);cursor:pointer}
 .view-picker button:disabled{cursor:wait;opacity:.6}
 .view-picker :focus-visible{outline:2px solid var(--ring);outline-offset:3px}
-.view-picker ul{list-style:none;padding:0;margin:24px 0}
+.view-picker ul{list-style:none;padding:0;margin:0 0 12px}
 .view-picker li{border-bottom:1px solid var(--border)}
-.view-picker li button{display:block;text-align:left;width:100%;padding:16px 0;border:0;background:transparent}
+.view-picker li button{display:block;text-align:left;width:100%;padding:10px 0;border:0;background:transparent}
 .view-picker li button:hover strong{color:var(--color-text-info,var(--primary))}
 .view-picker li span{display:block;color:var(--muted-foreground);margin-top:4px;overflow-wrap:anywhere}
 .view-picker .picker-link{border:0;background:transparent;color:var(--color-text-info,var(--primary));padding:8px 0;text-decoration:underline;text-underline-offset:3px}
-.view-picker [role=alert]{margin:16px 0}
-@media(max-width:480px){#root{padding:16px}.view-picker h1{font-size:22px}}
+.view-picker [role=alert]:not(:empty){margin:12px 0}
 </style>
 </head>
 <body>
@@ -1036,6 +1036,17 @@ export function renderViewsLoaderShell(): string {
   var QUEUE_CAP = 50;
   var pickerState = null;
   var pickerBusy = false;
+  var pickerObserver;
+  // The mounted view reports its own size. Until then the picker owns the frame.
+  function observePicker(root) {
+    if (pickerObserver || typeof ResizeObserver === 'undefined') return;
+    pickerObserver = new ResizeObserver(function () {
+      if (settled) return;
+      send({ jsonrpc: "2.0", method: "ui/notifications/size-changed",
+        params: { width: window.innerWidth, height: Math.ceil(root.getBoundingClientRect().height) } });
+    });
+    pickerObserver.observe(root);
+  }
   function status(text) {
     var el = document.getElementById("lobu-views-status");
     if (el) el.textContent = text;
@@ -1093,8 +1104,11 @@ export function renderViewsLoaderShell(): string {
     root.className = 'view-picker';
     root.appendChild(element('h1', 'Lobu views'));
     root.appendChild(element('p', 'Open a workspace view and continue working with its saved context.'));
+    observePicker(root);
     var picker = data.picker;
-    var label = element('label', 'Workspace'); label.htmlFor = 'picker-workspace'; root.appendChild(label);
+    var fields = element('div'); fields.className = 'picker-fields'; root.appendChild(fields);
+    var workspaceField = element('div'); fields.appendChild(workspaceField);
+    var label = element('label', 'Workspace'); label.htmlFor = 'picker-workspace'; workspaceField.appendChild(label);
     var select = element('select'); select.id = 'picker-workspace';
     var placeholder = element('option', 'Choose a workspace'); placeholder.value = ''; select.appendChild(placeholder);
     picker.workspaces.forEach(function (workspace) {
@@ -1114,15 +1128,16 @@ export function renderViewsLoaderShell(): string {
         pickerError('Could not load ' + (selected ? selected.name : 'workspaces') + '. Try again or reconnect Lobu.');
       });
     });
-    root.appendChild(select);
+    workspaceField.appendChild(select);
     var error = element('div'); error.id = 'picker-error'; error.setAttribute('role', 'alert'); root.appendChild(error);
     var loading = element('div'); loading.id = 'picker-loading'; loading.setAttribute('role', 'status'); root.appendChild(loading);
     var list = element('ul');
     if (!picker.workspaces.length) {
       root.appendChild(element('p', 'No authorized workspaces are available. Reconnect Lobu and select a workspace you belong to.'));
     } else if (picker.organization) {
-      var searchLabel = element('label', 'Find a view'); searchLabel.htmlFor = 'picker-search'; root.appendChild(searchLabel);
-      var search = element('input'); search.id = 'picker-search'; search.type = 'search'; root.appendChild(search);
+      var searchField = element('div'); fields.appendChild(searchField);
+      var searchLabel = element('label', 'Find a view'); searchLabel.htmlFor = 'picker-search'; searchField.appendChild(searchLabel);
+      var search = element('input'); search.id = 'picker-search'; search.type = 'search'; searchField.appendChild(search);
       var empty = element('p'); empty.setAttribute('role', 'status');
       function filter() {
         list.replaceChildren();
@@ -1184,6 +1199,7 @@ export function renderViewsLoaderShell(): string {
   function show(html) {
     if (settled) return;
     settled = true;
+    if (pickerObserver) pickerObserver.disconnect();
     window.removeEventListener("message", onHostMessage);
     var next = new DOMParser().parseFromString(injectHandoff(html), "text/html");
     var scripts = Array.from(next.querySelectorAll("script"));
