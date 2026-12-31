@@ -20,12 +20,14 @@ import type {
  *              v
  *            revise -> review
  *
- * A change to the parent stops the subtask. No answer in 45 minutes is retried
- * twice, then it pauses.
+ * A change to the parent stops the subtask. Only a different app can miss
+ * a review or revision. If none arrives, release the slot after the same
+ * total wait as a first attempt and two retries, preserving the draft.
  */
 
 const MAX_RUNNING = 3;
 const ANSWER_DUE_MS = 45 * 60_000;
+const MAX_RETRIES = 2;
 const CLAIM_MS = 30 * 60_000;
 const BLOCKED_REASON = "Waiting for a blocker.";
 
@@ -287,6 +289,16 @@ function sameApp(a: Actor, id: string | undefined, name: string | undefined) {
   );
 }
 
+/** An app that cannot answer must not use up a retry or invalidate a checkpoint. */
+function canAnswer(cycle: Cycle, actor: Actor) {
+  if (cycle.phase === "review")
+    return !sameApp(actor, cycle.writer, cycle.writer_name);
+  return (
+    isRunning(cycle.phase) &&
+    (!cycle.reviewer || !sameApp(actor, cycle.reviewer, cycle.reviewer_name))
+  );
+}
+
 /** The state after an app's answer, or null when the answer does not count. */
 function answer(
   cycle: Cycle,
@@ -296,12 +308,12 @@ function answer(
   when: string,
   receipt?: number
 ): Cycle | null {
+  if (!canAnswer(cycle, actor)) return null;
   const evidence = receipt ? { receipt } : {};
   if (cycle.phase === "review") {
     const note = clean(body, 32, 420);
     if (
       !["pass", "revise", "decision"].includes(action) ||
-      sameApp(actor, cycle.writer, cycle.writer_name) ||
       !cycle.draft ||
       !note ||
       plain(note) === plain(cycle.draft)
@@ -332,15 +344,13 @@ function answer(
   }
   const draft = clean(body, 100, 900);
   if (
-    !isRunning(cycle.phase) ||
     !(
       action === "rewrite" ||
       (action === "write" && cycle.phase === "write")
     ) ||
     !draft ||
     plain(draft) === plain(cycle.draft) ||
-    plain(draft) === plain(cycle.goal) ||
-    (cycle.reviewer && sameApp(actor, cycle.reviewer, cycle.reviewer_name))
+    plain(draft) === plain(cycle.goal)
   )
     return null;
   return {
@@ -612,10 +622,14 @@ async function advance(
     if (!next && actor && step)
       next = answer(cycle, actor, step.action, step.text, now);
     if (!next) {
-      if (time(now) - time(meta.home_cycle_at) < ANSWER_DUE_MS)
+      // A verified response saved directly on the task takes precedence over
+      // the app running triage, even when the writer picked up this window.
+      const eligible = actor && canAnswer(cycle, actor);
+      const attempts = eligible ? 1 : 1 + MAX_RETRIES - cycle.retries;
+      if (time(now) - time(meta.home_cycle_at) < attempts * ANSWER_DUE_MS)
         return cycle.phase;
       next =
-        cycle.retries < 2
+        eligible && cycle.retries < MAX_RETRIES
           ? {
               ...cycle,
               retries: cycle.retries + 1,
@@ -625,7 +639,9 @@ async function advance(
               ...cycle,
               phase: "paused",
               resume: cycle.phase,
-              reason: "No valid response after two retries.",
+              reason: eligible
+                ? "No valid response after two retries."
+                : "No eligible app available. Resume when another app can help.",
             };
     }
   }
