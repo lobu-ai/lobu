@@ -145,23 +145,23 @@ export async function resolveChatSenderMember(
 }
 
 /**
- * The current members of `organizationId` each chat sender could be, for a
- * whole listing in one read. More than one means the graph is ambiguous: the
- * sender is someone inside the organization, but nobody may act as them.
+ * {@link resolveChatSenderMember} for a whole listing in one read. `inside`
+ * says any user this sender could be is a current member of `organizationId`;
+ * `userId` names the member, and stays null when more than one user claims the
+ * chat id, member or not.
  */
 export async function chatSenderMembers(
 	senders: readonly { platform: string; teamId: string | undefined; platformUserId: string }[],
 	organizationId: string,
-): Promise<string[][]> {
+): Promise<{ inside: boolean; userId: string | null }[]> {
 	const keys = senders.map((sender) => {
 		const identity = chatUserIdentityFor(sender.platform);
 		const key = identity?.buildUserKey(sender.teamId, sender.platformUserId);
 		return identity && key ? { namespace: identity.namespace, key } : null;
 	});
-	const members = senders.map((): string[] => []);
-	if (!keys.some(Boolean)) return members;
-	const rows = await getDb()<{ position: number; user_id: string }>`
-    SELECT DISTINCT wanted.position::int AS position, m."userId" AS user_id
+	const claims = senders.map((): { userId: string; isMember: boolean }[] => []);
+	const rows = !keys.some(Boolean) ? [] : await getDb()<{ position: number; user_id: string; is_member: boolean }>`
+    SELECT DISTINCT wanted.position::int AS position, auth_ei.identifier AS user_id, m."userId" IS NOT NULL AS is_member
     FROM unnest(
       ${pgTextArray(keys.map((k) => k?.namespace ?? null))}::text[],
       ${pgTextArray(keys.map((k) => k?.key ?? null))}::text[]
@@ -182,13 +182,16 @@ export async function chatSenderMembers(
      AND auth_ei.scope_key IS NULL
      AND auth_ei.source_connector = 'auth:signup'
      AND auth_ei.deleted_at IS NULL
-    JOIN "member" m
+    LEFT JOIN "member" m
       ON m."userId" = auth_ei.identifier
      AND m."organizationId" = ${organizationId}
     WHERE ${chatIdentityTrustedIn(getDb(), organizationId)}
   `;
-	for (const row of rows) members[row.position - 1]?.push(row.user_id);
-	return members;
+	for (const row of rows) claims[row.position - 1]?.push({ userId: row.user_id, isMember: row.is_member });
+	return claims.map((users) => ({
+		inside: users.some((user) => user.isMember),
+		userId: users.length === 1 && users[0].isMember ? users[0].userId : null,
+	}));
 }
 
 /**

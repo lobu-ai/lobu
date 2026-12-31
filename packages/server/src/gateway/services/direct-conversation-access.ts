@@ -70,13 +70,13 @@ export async function readableDirectConversations(args: {
 
 	direct.forEach((row, index) => {
 		const sender = senders[index];
-		const candidates = members[index];
+		const member = members[index];
 		const identity = chatUserIdentityFor(sender.platform);
 		// A platform whose senders can be members, with an id that cannot be
 		// looked up, leaves the question open. Treat that as inside.
 		const unknown = identity !== null && !identity.buildUserKey(sender.teamId, sender.platformUserId);
-		const inside = candidates.length > 0 || sender.vouched || unknown;
-		if (inside ? candidates.length === 1 && candidates[0] === userId : isAdmin) {
+		const inside = member.inside || sender.vouched || unknown;
+		if (inside ? member.userId === userId : isAdmin) {
 			readable.add(row.conversationId);
 		}
 	});

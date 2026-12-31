@@ -16,6 +16,7 @@ import { createTestAutomationSubscription } from "../../__tests__/setup/automati
 import {
 	addUserToOrganization,
 	createTestEntity,
+	createTestOrganization,
 	createTestUser,
 	linkChatIdentityInGraph,
 	insertChatConnectionRow,
@@ -714,7 +715,7 @@ describe("agent history routes", () => {
 		).toContain(conversationId);
 	});
 
-	for (const sender of ["linked member", "same-tenant coworker", "outside contact"] as const) {
+	for (const sender of ["linked member", "id two users claim", "same-tenant coworker", "outside contact"] as const) {
 		test(`an owner reads an unbound Slack DM only from an outside contact (${sender})`, async () => {
 			const sql = getDb();
 			await sql`
@@ -726,9 +727,18 @@ describe("agent history routes", () => {
 			const member = await createTestUser({ name: "DM member" });
 			await addUserToOrganization(member.id, ORG_ID, "member");
 			const platformUserId = "U0DMSENDER";
-			if (sender === "linked member") {
+			if (sender === "linked member" || sender === "id two users claim") {
 				await linkChatIdentityInGraph({
 					organizationId: ORG_ID, userId: member.id, platform: "slack", teamId: "T0DM", platformUserId,
+				});
+			}
+			if (sender === "id two users claim") {
+				// The second claimant is no member here, and still makes the sender ambiguous.
+				const otherOrg = await createTestOrganization();
+				const stranger = await createTestUser({ name: "DM stranger" });
+				await addUserToOrganization(stranger.id, otherOrg.id, "member");
+				await linkChatIdentityInGraph({
+					organizationId: otherOrg.id, userId: stranger.id, platform: "slack", teamId: "T0DM", platformUserId,
 				});
 			}
 			const conversationId = "slack:D0PRIVATE:1787292000.000100";
