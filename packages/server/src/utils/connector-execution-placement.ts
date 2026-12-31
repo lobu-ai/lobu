@@ -1,3 +1,4 @@
+import { browserProfileForKey } from '../connectors/browser-profiles';
 import { DEVICE_WORKER_FRESH_INTERVAL } from './device-liveness';
 
 interface SqlTag<TFragment> {
@@ -31,7 +32,7 @@ export function describeMissingBrowserExecutionPin(
   connectorKey: string,
   deviceWorkerId: string | null | undefined
 ): string | null {
-  return isChromeNamespaceConnectorKey(connectorKey) && !deviceWorkerId
+  return (isChromeNamespaceConnectorKey(connectorKey) || browserProfileForKey(connectorKey)) && !deviceWorkerId
     ? 'This browser connection is not paired to a specific device. Select a paired browser connection before running browser operations.'
     : null;
 }
@@ -80,6 +81,14 @@ export function assertChromeNamespaceInstallIsDeviceManifest(facts: {
   compiledCode?: string | null;
   sourceCode?: string | null;
 }): void {
+  const profile = browserProfileForKey(facts.connectorKey);
+  if (profile) {
+    if (facts.sourcePath !== `device-manifest://${profile.platform}/${profile.key}@${facts.connectorVersion}` ||
+        facts.compiledCode || facts.sourceCode) {
+      throw new Error(`${profile.name} is reserved for its paired browser extension.`);
+    }
+    return;
+  }
   if (!isChromeNamespaceConnectorKey(facts.connectorKey)) return;
   const carriesCode =
     (facts.compiledCode?.length ?? 0) > 0 || (facts.sourceCode?.length ?? 0) > 0;
@@ -217,7 +226,7 @@ export function hashlessManifestArtifactMayBeClaimed(
   connectorKey: string,
   runtime: { platforms?: unknown; execution?: unknown } | null | undefined
 ): boolean {
-  if (isChromeNamespaceConnectorKey(connectorKey) || runtime?.execution === 'bridge') return false;
+  if (browserProfileForKey(connectorKey) || isChromeNamespaceConnectorKey(connectorKey) || runtime?.execution === 'bridge') return false;
   return Array.isArray(runtime?.platforms) && runtime.platforms.some(
     (platform) => typeof platform === 'string' && platform !== 'headless' && platform !== 'chrome-extension'
   );

@@ -65,6 +65,7 @@ import { publishReviewPicture, takeReviewPicture } from "../../../../operations/
 import { describeReviewTarget, reviewInputSchema, reviewPictureRead } from "../../../../operations/review-target";
 import { executeHttpOperation } from "../../../../operations/execute-http-operation";
 import { prepareOperationFiles, resolveOperationFiles } from "../../../../operations/file-inputs";
+import { browserProfileForKey } from "../../../../connectors/browser-profiles";
 import { validateOperationInput } from "../../../../operations/input-validation";
 import { getMissingKnownOAuthScopes } from "../../../../operations/oauth-scope-readiness";
 import type { OperationDescriptor } from "../../../../operations/types";
@@ -1232,7 +1233,7 @@ export async function handleExecute(
 			runId,
 		});
 	};
-	const validationError = validateOperationInput(operation, input);
+	const validationError = validateOperationInput(operation, input) ?? browserProfileForKey(connection.connector_key)?.inputError(input);
 	if (validationError) {
 		return withFailureCode({
 			error: `Invalid input for operation '${operation.operation_key}': ${validationError}`,

@@ -6,6 +6,7 @@
  */
 
 import { validateRecoveryDispatch } from '../lib/browser-recovery';
+import { browserProfileForPlatform } from '../connectors/browser-profiles';
 import { sourceReadScrubAssignments } from '../lib/device-feed-read-protocol';
 import { BROWSER_ACCOUNT_PROBE_METADATA_KEY, connectionBrowserGrant } from '../connectors/browser-resource';
 import { authorizeCapabilities, isKnownPlatform, traceparentHeader } from '@lobu/core';
@@ -569,6 +570,10 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
   const registrationOrgId = effectiveTokenOrgId;
 
   let deviceWorkerId: string | null = null;
+  const profile = browserProfileForPlatform(effectivePlatform);
+  if (profile && (c.var.workerAuthMode !== 'user' || !registrationUserId || !registrationOrgId)) {
+    return c.json({ error: 'A workspace-bound device grant is required' }, 403);
+  }
   let manifestClaimAuthorizations: ManifestClaimAuthorization[] = [];
   if (registrationUserId) {
     try {
@@ -585,6 +590,10 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
       // last good inventory with {} would make reconcile archive working
       // definitions because a malformed poll looked like removal.
       const connectorManifestsAccepted = manifestValidation?.accepted === true;
+      if (profile && (!manifestValidation?.accepted || !manifestValidation.manifests.length ||
+          !incomingCaps.includes(profile.capability))) {
+        return c.json({ error: 'Missing or unsupported browser profile manifest' }, 400);
+      }
       const connectorManifestMap = connectorManifestsAccepted
         ? storedManifestMap(manifestValidation.manifests)
         : null;
@@ -992,6 +1001,19 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
           })}
         ) run_cv ON true
         WHERE r.status = 'pending'
+          ${profile ? tx`
+            AND r.run_type = 'action' AND r.connector_key = ${profile.key}
+            AND r.action_key = ${profile.action} AND r.activation_kind IS NULL
+            AND r.organization_id = ${registrationOrgId}
+            AND r.connector_artifact_hash = ${profile.hash}
+            AND r.target_device_worker_id = ${deviceWorkerId}::uuid
+            AND con.deleted_at IS NULL AND con.connector_key = r.connector_key AND con.organization_id = r.organization_id
+            AND con.status = 'active' AND con.visibility = 'private'
+            AND con.device_worker_id = ${deviceWorkerId}::uuid
+            AND con.created_by = ${effectiveWorkerUserId}
+            AND pin_dw.platform = ${profile.platform} AND pin_dw.organization_id = r.organization_id
+            AND pin_dw.user_id = con.created_by
+          ` : tx``}
           AND (r.activation_kind IS NULL OR (
             r.activated_at IS NOT NULL AND r.run_metadata->>'page_activation_identity' = 'exact'
           ))
@@ -2074,6 +2096,12 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
       await failClaimedWorkerRun({ runId: row.run_id, workerId: worker_id, errorMessage: message });
       return c.json({ ...pollMetadata, next_poll_seconds: 1, skipped_run_id: row.run_id, error: message });
     }
+  }
+  // Recheck the actual approved input, which can differ from the request.
+  const invalidProfileInput = profile?.inputError(selectedActionInput ?? {});
+  if (invalidProfileInput) {
+    await failClaimedWorkerRun({ runId: row.run_id, workerId: worker_id, errorMessage: invalidProfileInput });
+    return c.json({ ...pollMetadata, next_poll_seconds: 1, skipped_run_id: row.run_id, error: invalidProfileInput });
   }
   const isChromeAction =
     row.run_type === 'action' &&

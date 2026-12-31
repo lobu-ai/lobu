@@ -1,9 +1,10 @@
+import safariManifest from '../../connectors/safari.json';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { generateSecureToken } from '../../auth/oauth/utils';
+import { generateSecureToken, hashToken } from '../../auth/oauth/utils';
 import { upsertEntityApprovalPolicy } from '../../authz/entity-policy';
 import { parsePgTextArray } from '../../db/client';
 import { isChromeNamespaceConnectorKey } from '../../utils/connector-execution-placement';
@@ -19,6 +20,8 @@ import {
 import { withoutWaitingForAutowireLock } from '../setup/autowire-lock';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import {
+  addUserToOrganization,
+  markPersonalOrg,
   createTestConnection,
   createTestConnectorDefinition,
   createTestOrganization,
@@ -384,6 +387,112 @@ describe('device connector manifests', () => {
     delete process.env.WORKER_API_TOKEN;
   });
   afterAll(cleanupTestDatabase);
+
+  it('isolates Safari reads by paired profile, even in a personal workspace', async () => {
+    const platform = 'safari-extension';
+    const contract = safariManifest;
+    const { id: userId } = await createTestUser({ name: 'Safari owner' });
+    const { id: orgId } = await createTestOrganization({ name: 'Browser workspace' });
+    await markPersonalOrg(orgId, userId);
+    await addUserToOrganization(userId, orgId, 'owner');
+    const sql = getTestDb();
+    const workerId = 'profile-' + generateSecureToken(6);
+    const second = 'profile-' + generateSecureToken(6);
+    const tokens = new Map<string, string>();
+    for (const id of [workerId, second]) {
+      const token = `owl_pat_${generateSecureToken(24)}`;
+      tokens.set(id, token);
+      await sql`
+        INSERT INTO personal_access_tokens (token_hash, token_prefix, user_id, organization_id, name, scope, worker_id, created_at, updated_at)
+        VALUES (${hashToken(token)}, ${token.slice(0, 12)}, ${userId}, ${orgId}, 'Test profile', 'device_worker:run', ${id}, NOW(), NOW())
+      `;
+    }
+    const pollProfile = (id: string, manifests: unknown[], token = tokens.get(id)) => post('/api/workers/poll', {
+      token, body: { worker_id: id, platform, app_version: '1.0', label: id, connector_manifests: manifests,
+        capabilities: { 'browser.tabs': true, 'browser.debugger': true },
+        capacity_available: 1, agent_kinds: [], backend_capacity: {}, wait_seconds: 0 },
+    });
+    expect((await pollProfile(workerId, [contract], tokens.get(second))).status).toBe(403);
+    expect((await pollProfile(workerId, [{ ...contract, key: 'chrome' }])).status).toBe(400);
+    expect((await pollProfile(workerId, [{ ...contract, actions_schema: {} }])).status).toBe(400);
+    const tick = async (id: string) => {
+      const response = await pollProfile(id, [contract]);
+      expect(response.status).toBe(200);
+      return await response.json() as { run_id?: number; action_input?: unknown };
+    };
+    await tick(workerId);
+    await tick(second);
+    const firstId = await deviceIdFor(workerId);
+    const secondId = await deviceIdFor(second);
+    const rows = await sql`
+      SELECT c.id, c.device_worker_id, c.visibility, dw.capabilities
+      FROM connections c JOIN device_workers dw ON c.device_worker_id = dw.id
+      WHERE c.organization_id = ${orgId} AND c.connector_key = 'safari' AND c.deleted_at IS NULL
+    `;
+    expect(rows).toHaveLength(2);
+    expect(rows.map(r => r.device_worker_id).sort()).toEqual([firstId, secondId].sort());
+    for (const row of rows) {
+      expect(row.visibility).toBe('private');
+      expect(row.capabilities).toEqual(['browser.tabs']);
+    }
+    const client = await TestApiClient.for({ organizationId: orgId, userId, memberRole: 'owner' });
+    const connection_id = Number(rows.find(r => r.device_worker_id === firstId)!.id);
+    const list = () => client.operations.listAvailable({ connection_id });
+    expect(await list()).toMatchObject({ operations: [{ operation_key: 'read_page', executable: true }] });
+    const execute = (url: string) => client.operations.execute({
+      connection_id, operation_key: 'read_page', input: { url }, background: true,
+    });
+    const url = 'https://example.com/';
+    for (const blocked of [
+      'https://127.0.0.1/', 'https://files.local/', 'https://[::1]/', 'https://10.1.1.1/',
+      'http://example.com/', 'https://name@example.com/', 'https://example.com/' + 'x'.repeat(2048),
+    ]) {
+      await expect(execute(blocked)).rejects.toThrow();
+    }
+    const queued = await execute(url) as { run_id: number };
+    expect(queued).toMatchObject({ run_id: expect.any(Number) });
+    expect((await tick(second)).run_id).toBeFalsy();
+    expect(await tick(workerId)).toMatchObject({ run_id: queued.run_id, action_input: { url }, connector_manifest_hash: deviceManifestHash(contract) });
+    const output = { title: 'Example', text: 'Test page', truncated: false };
+    const wrong = await post('/api/workers/complete-action', {
+      token: tokens.get(second), body: { worker_id: second, run_id: queued.run_id, status: 'success', action_output: output },
+    });
+    expect(wrong.status).toBe(403);
+    const completed = await post('/api/workers/complete-action', {
+      token: tokens.get(workerId), body: { worker_id: workerId, run_id: queued.run_id, status: 'success', action_output: output },
+    });
+    expect(completed.status).toBe(200);
+    const [run] = await sql`SELECT status, action_output FROM runs WHERE id = ${queued.run_id}`;
+    expect(run).toMatchObject({ status: 'completed', action_output: output });
+    const changed = await execute(url) as { run_id: number };
+    await sql`UPDATE runs SET approved_input = ${sql.json({ url: 'https://192.168.1.1/' })} WHERE id = ${changed.run_id}`;
+    expect((await tick(workerId)).run_id).toBeFalsy();
+    const oversized = await execute(url) as { run_id: number };
+    expect((await tick(workerId)).run_id).toBe(oversized.run_id);
+    await post('/api/workers/complete-action', {
+      token: tokens.get(workerId), body: { worker_id: workerId, run_id: oversized.run_id, status: 'success',
+        action_output: { ...output, text: 'x'.repeat(16001) } },
+    });
+    const [failed] = await sql`SELECT status, action_output FROM runs WHERE id = ${oversized.run_id}`;
+    expect(failed).toMatchObject({ status: 'failed', action_output: null });
+    const expired = await execute(url) as { run_id: number };
+    await sql`UPDATE runs SET expires_at = NOW() - interval '1 second' WHERE id = ${expired.run_id}`;
+    expect((await tick(workerId)).run_id).toBeFalsy();
+    const blockedConnection = Number(rows.find(r => r.device_worker_id === secondId)!.id);
+    const blocked = await client.operations.execute({
+      connection_id: blockedConnection, operation_key: 'read_page', input: { url }, background: true,
+    }) as { run_id: number };
+    expect(blocked.run_id).toBeTruthy();
+    await upsertEntityApprovalPolicy(orgId, {
+      resourceClass: 'connector_action', connectionId: blockedConnection, operationCategory: 'read', effects: { execute: 'deny' },
+    });
+    expect((await tick(second)).run_id).toBeFalsy();
+    const pending = await execute(url) as { run_id: number };
+    expect(pending.run_id).toBeTruthy();
+    await sql`UPDATE connections SET device_worker_id = NULL WHERE id = ${connection_id}`;
+    expect((await tick(workerId)).run_id).toBeFalsy();
+    expect(await list()).toMatchObject({ operations: [{ executable: false }] });
+  });
 
   it('accepts a released Mac audio manifest alongside current manifests', () => {
     const current = manifest();

@@ -12,6 +12,7 @@ import { deviceQueryAction } from '../lib/device-query-contract';
 
 import { parseJsonObject } from '@lobu/core';
 import { getDb, pgTextArray } from '../db/client';
+import { browserProfileForKey } from '../connectors/browser-profiles';
 import { findExistingPersonalOrg } from '../auth/personal-org-provisioning';
 import { splitConfigByFeedScope, type FeedDefinition } from '../tools/admin/helpers/feed-helpers';
 import {
@@ -81,7 +82,7 @@ interface ManifestFeed {
  * wiring may bind an unpinned connection to its sole advertiser; later polls
  * must preserve that placement through upgrades, permission loss, and sleep.
  *
- * `teamPin` wires a TEAM workspace instead: the connection belongs to exactly
+ * `teamPin` wires a TEAM workspace or an individually paired profile: the connection belongs to exactly
  * one device (`device_worker_id = teamPin`, created private by its owner), so
  * the identity is (workspace, connector, device) and an unpinned or other
  * device's row is never adopted. Definition writes serialize per workspace and
@@ -649,10 +650,14 @@ async function ensureDeviceConnectorWired(
         // The retry lives OUTSIDE this transaction (at the wireOnce call
         // site below), because an aborted transaction cannot be continued —
         // which is the one thing the old comment got right.
+        const [device] = teamPin && browserProfileForKey(connectorKey)
+          ? await tx`SELECT label FROM device_workers WHERE id = ${teamPin}::uuid`
+          : [];
+        const displayName = device?.label ? `${metadata.name} · ${device.label}` : metadata.name;
         const slug = await ensureUniqueConnectionSlug({
           organizationId,
           connectorKey,
-          displayName: metadata.name,
+          displayName,
           db: tx,
         });
         const inserted = (await tx`
@@ -660,7 +665,7 @@ async function ensureDeviceConnectorWired(
             organization_id, connector_key, slug, display_name, status,
             auth_profile_id, app_auth_profile_id, config, created_by, visibility, device_worker_id
           ) VALUES (
-            ${organizationId}, ${connectorKey}, ${slug}, ${metadata.name}, 'active',
+            ${organizationId}, ${connectorKey}, ${slug}, ${displayName}, 'active',
             NULL, NULL, ${seedConfig ? sql.json(seedConfig) : null}, ${userId}, 'private',
             ${teamPin ?? null}::uuid
           )
@@ -1366,11 +1371,18 @@ async function reconcilePersonalFleet(
   if (byKey.size === 0) return [];
 
   const reconciliationResults = await Promise.allSettled(
-    [...byKey.values()].map((dc) => {
+    [...byKey.values()].flatMap((dc) => {
       const matchingDeviceIds =
         'source' in dc && dc.source === 'device-manifest'
           ? dc.advertiserDeviceIds
           : devicesWithCapability(dc.requiredCapability);
+      // Browser profiles have separate logins even in a personal workspace.
+      // Reuse the exact-device wiring path, including its move and deletion fences.
+      if (browserProfileForKey(dc.key) && 'source' in dc && dc.source === 'device-manifest') {
+        return matchingDeviceIds.map(id => ensureDeviceConnectorWired(
+          userId, personalOrgId, dc.key, dc.feedKeys, [id], dc, pollingDeviceId, id
+        ));
+      }
       return matchingDeviceIds.length > 0
         ? ensureDeviceConnectorWired(
             userId,
