@@ -44,7 +44,7 @@ import { accessRemedyOf } from './access-fix';
 import { markMcpScopeDenial } from './mcp-result-meta';
 import { getAccountContent } from './get_content';
 import { enforceInboundPreToolGuardrails } from './inbound-guardrails';
-import { getArgsValidator } from './validate-args';
+import { getArgsValidator, invalidArgumentsError } from './validate-args';
 import {
   getTool,
   isAuthorizationReadOnly,
@@ -387,9 +387,10 @@ function normalizeMcpWorkspaceArgs(toolName: string, args: Record<string, unknow
       continue;
     }
     if (currentValue != null && currentValue !== value) {
-      throw new ToolUserError(
-        `Invalid arguments for ${toolName}: ${retired} and ${name} conflict. Pass only ${name}.`,
-        400,
+      throw invalidArgumentsError(
+        toolName,
+        `${retired} and ${name} conflict. Pass only ${name}.`,
+        [`/${name}:retired-conflict`],
         'VALIDATION'
       );
     }

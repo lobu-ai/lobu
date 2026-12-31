@@ -153,15 +153,20 @@ describe("executeTool error spans", () => {
       spanProcessors: [new SimpleSpanProcessor(exporter)],
     });
     try {
-      for (const args of [{}, { code: "export default async () => 1" }]) {
-        await executeTool("query_sdk", args, {} as never, baseAuth).catch(
+      for (const [tool, args] of [
+        ["query_sdk", { code: "export default async () => 1" }],
+        ["query_sdk", { source: "export default async () => 2" }],
+        ["query_sdk", {}],
+        ["query_sql", {}],
+      ] as const) {
+        await executeTool(tool, args, {} as never, baseAuth).catch(
           () => undefined,
         );
       }
       const spans = exporter
         .getFinishedSpans()
-        .filter((span) => span.name === "tool query_sdk");
-      expect(spans).toHaveLength(2);
+        .filter((span) => span.name.startsWith("tool query_"));
+      expect(spans).toHaveLength(4);
       for (const span of spans) {
         expect(span.status.code).toBe(SpanStatusCode.ERROR);
         expect(span.attributes).toMatchObject({
@@ -169,9 +174,13 @@ describe("executeTool error spans", () => {
           "error.kind": "user",
         });
       }
-      expect(spans[0].attributes["error.fingerprint"]).toBe(
-        spans[1].attributes["error.fingerprint"],
+      // Whatever name the caller made up, it is one defect. A script left out
+      // with no stand-in, and another tool's missing argument, are others.
+      const [renamed, renamedAgain, missing, otherTool] = spans.map(
+        (span) => span.attributes["error.fingerprint"],
       );
+      expect(renamedAgain).toBe(renamed);
+      expect(new Set([renamed, missing, otherTool]).size).toBe(3);
       expect(JSON.stringify(spans.map((span) => span.attributes))).not.toContain(
         "export default",
       );
