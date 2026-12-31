@@ -823,12 +823,12 @@ describe('search_memory direct OAuth workspace federation', () => {
       content: 'ungranted exact row',
     });
     const unknownId = 900_000_000;
-    const unknownDecoy = await createTestEvent({
+    await createTestEvent({
       organization_id: orgA.id,
       entity_id: atlasA.id,
       content: `semantic decoy says event ${unknownId}`,
     });
-    const ungrantedDecoy = await createTestEvent({
+    await createTestEvent({
       organization_id: orgA.id,
       entity_id: atlasA.id,
       content: `semantic decoy says event ${ungrantedEvent.id}`,
@@ -848,8 +848,11 @@ describe('search_memory direct OAuth workspace federation', () => {
     expect(unknown).toEqual(ungranted);
     expect(unknown.matches).toEqual([]);
     expect(unknown.content ?? []).toEqual([]);
-    expect(JSON.stringify(unknown)).not.toContain(String(unknownDecoy.id));
-    expect(JSON.stringify(ungranted)).not.toContain(String(ungrantedDecoy.id));
+    // Match the decoys by text: a short id can also appear inside a random workspace slug.
+    for (const result of [unknown, ungranted]) {
+      expect(JSON.stringify(result)).not.toContain('semantic decoy');
+      expect(JSON.stringify(result)).not.toContain('ungranted exact row');
+    }
   });
 
   it('treats entity_id plus query as conjunctive and starts no recall for an inaccessible id', async () => {
