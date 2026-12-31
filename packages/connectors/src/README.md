@@ -570,7 +570,7 @@ For source-backed bundled connectors, the worker recompiles a `.ts` file after i
 | `linkedin` | browser/none | notifications, inbox messages, connections, home feed, company updates, jobs; Data Export requires an injected CSV reader | send direct-message replies; like; prepare message/post/comment drafts |
 | `market.quotes` | none | - | quote, history (read-only daily closes); results returned to the caller, never persisted |
 | `producthunt` | env_keys | posts & comments | - |
-| `reddit` | oauth/none | posts, comments, user activity, home feed | - |
+| `reddit` | oauth/browser/none | posts, comments, user activity, home feed, inbox, saved and upvoted topics (opt-in live reads only) | prepare comment |
 | `rss` | none | articles | - |
 | `shopify` | app_installation | orders (live read, never stored), products & inventory | - |
 | `x` | browser/oauth | tweets, own posts, likes, bookmarks, DMs, home timeline | prepare reply |

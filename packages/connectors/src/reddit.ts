@@ -83,6 +83,7 @@ interface RedditPost {
 }
 
 interface RedditComment {
+  link_title?: string;
   name: string;
   id: string;
   body: string;
@@ -234,8 +235,8 @@ export default class RedditConnector extends ConnectorRuntime {
     key: 'reddit',
     name: 'Reddit',
     description:
-      "Fetches posts and comments from Reddit subreddits or search queries, the connected user's home feed, and inbox notification references. Prepares comments in the paired Lobu Chrome extension for the user to submit.",
-    version: '1.8.0',
+      "Fetches posts and comments from Reddit subreddits or search queries, the connected user's home feed, and inbox notification references. Reads saved and upvoted topics on request. Prepares comments in the paired Lobu Chrome extension for the user to submit.",
+    version: '1.9.0',
     faviconDomain: 'reddit.com',
     browser: {
       authMethods: ['browser'],
@@ -273,6 +274,22 @@ export default class RedditConnector extends ConnectorRuntime {
       ],
     },
     feeds: {
+      saved: {
+        key: 'saved',
+        name: 'Saved topics',
+        description: 'Read topics from the connected account’s saved posts and comments on demand. Excludes the account’s own items.',
+        userManaged: true,
+        requiredScopes: ['identity', 'history'],
+        read: (ctx) => this.readTopics(ctx, 'saved'),
+      },
+      upvoted: {
+        key: 'upvoted',
+        name: 'Upvoted topics',
+        description: 'Read topics from the connected account’s upvotes on demand. Excludes the account’s own items.',
+        userManaged: true,
+        requiredScopes: ['identity', 'history'],
+        read: (ctx) => this.readTopics(ctx, 'upvoted'),
+      },
       inbox: {
         key: 'inbox',
         name: 'Inbox notifications',
@@ -580,6 +597,37 @@ export default class RedditConnector extends ConnectorRuntime {
       }
     }
     return response.data;
+  }
+
+  private async readTopics(ctx: FeedReadContext, listing: 'saved' | 'upvoted'): Promise<FeedReadResult> {
+    const token = ctx.credentials?.accessToken;
+    if (!token) throw new Error('Reddit topics require user OAuth with identity and history scopes.');
+    if (ctx.window || ctx.query || ctx.match || (ctx.offset ?? 0) > 0 || ctx.sort) {
+      throw new Error('Reddit topic reads support cursor pagination only.');
+    }
+    // Never let feed configuration select another user's history.
+    const owner = await this.connectedUsername(token);
+    const http = createHttpClient({ token, headers: { 'User-Agent': this.USER_AGENT }, errorPrefix: 'Reddit topics' });
+    const limit = Math.max(1, Math.min(100, Math.trunc(ctx.limit ?? 25)));
+    const params = new URLSearchParams({ limit: String(limit), raw_json: '1' });
+    if (ctx.cursor) params.set('after', ctx.cursor);
+    const { data } = await http.get<RedditListingResponse>(
+      `https://oauth.reddit.com/user/${encodeURIComponent(owner)}/${listing}?${params}`
+    );
+    if (!Array.isArray(data?.children) || !(data.after === null || typeof data.after === 'string')) {
+      throw new Error('Invalid Reddit topic listing.');
+    }
+    if (data.after && data.after === ctx.cursor) throw new Error('Reddit topic cursor did not advance.');
+    // Reddit automatically upvotes one's own contributions. A listing can
+    // yield no other authors on this page while still having a continuation.
+    const rows = [];
+    for (const { kind, data: item } of data.children.slice(0, limit)) {
+      if (kind !== 't1' && kind !== 't3') continue;
+      if (!item?.name || !item.subreddit || !item.author || item.author.toLowerCase() === owner.toLowerCase()) continue;
+      const title = kind === 't3' ? item.title : item.link_title;
+      rows.push({ id: item.name, subreddit: item.subreddit, title: title ?? null });
+    }
+    return { rows, nextCursor: data.after ?? undefined, hasMore: Boolean(data.after) };
   }
 
   private async readInbox(ctx: FeedReadContext): Promise<FeedReadResult> {
@@ -1278,16 +1326,19 @@ export default class RedditConnector extends ConnectorRuntime {
   private async resolveUsername(ctx: SyncContext, userAccessToken: string): Promise<string> {
     const configured = (ctx.config.username as string | undefined)?.trim();
     if (configured) return configured.replace(/^u\//, '');
+    return this.connectedUsername(userAccessToken);
+  }
 
+  private async connectedUsername(userAccessToken: string): Promise<string> {
     const http = createHttpClient({
       token: userAccessToken,
       headers: { 'User-Agent': this.USER_AGENT },
-      errorPrefix: 'Reddit username lookup (set "username" in feed config or re-authenticate)',
+      errorPrefix: 'Reddit username lookup (re-authenticate)',
     });
     const data = await http.json<{ name?: string }>('https://oauth.reddit.com/api/v1/me');
     if (!data.name) {
       throw Object.assign(
-        new Error('Reddit /api/v1/me returned no username. Set "username" in feed config or re-authenticate.'),
+        new Error('Reddit /api/v1/me returned no username. Re-authenticate.'),
         { code: 'AUTH_INVALID' as const }
       );
     }
