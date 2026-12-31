@@ -997,7 +997,18 @@ describe('RedditConnector live source reads', () => {
       { id: 't1_comment', subreddit: 'lobu', title: null },
     ]);
     expect(page.nextCursor).toBe('t1_comment');
-    expect((await connector.read({ ...opts, cursor: page.nextCursor })).rows).toEqual([]);
+    const exhausted = await connector.read({ ...opts, cursor: page.nextCursor });
+    expect(exhausted.rows).toEqual([]);
+    globalThis.fetch = (async (input: string | URL | Request) =>
+      new URL(input.toString()).pathname === '/api/v1/me'
+        ? Response.json({ name: 'Owner' })
+        : listing([post])) as typeof fetch;
+    const fullLastPage = await connector.read({ ...opts, limit: 1 });
+    expect(fullLastPage.rows).toEqual([{ id: 't3_example', subreddit: 'lobu', title: 'Post example' }]);
+    expect(fullLastPage.nextCursor).toBeUndefined();
+    expect(fullLastPage.hasMore).toBe(false);
+    expect(page.hasMore).toBe(true);
+    expect(exhausted.hasMore).toBe(false);
     globalThis.fetch = (async (input: string | URL | Request) =>
       new URL(input.toString()).pathname === '/api/v1/me'
         ? Response.json({ name: 'Owner' })
@@ -1005,6 +1016,7 @@ describe('RedditConnector live source reads', () => {
     const filtered = await connector.read(opts);
     expect(filtered.rows).toEqual([]);
     expect(filtered.nextCursor).toBe('t3_other');
+    expect(filtered.hasMore).toBe(true);
     await expect(connector.read({ ...opts, cursor: filtered.nextCursor })).rejects.toThrow(/cursor/);
     await expect(connector.read({ ...opts, credentials: null })).rejects.toThrow(/OAuth/);
     await expect(connector.read({ ...opts, query: 'private' })).rejects.toThrow(/cursor/);

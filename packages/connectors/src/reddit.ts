@@ -627,7 +627,7 @@ export default class RedditConnector extends ConnectorRuntime {
       const title = kind === 't3' ? item.title : item.link_title;
       rows.push({ id: item.name, subreddit: item.subreddit, title: title ?? null });
     }
-    return { rows, nextCursor: data.after ?? undefined };
+    return { rows, nextCursor: data.after ?? undefined, hasMore: Boolean(data.after) };
   }
 
   private async readInbox(ctx: FeedReadContext): Promise<FeedReadResult> {
