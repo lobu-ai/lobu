@@ -716,6 +716,7 @@ import { createSkillRoutes } from "./gateway/routes/public/skill";
 // plain HTTP GET — public, so a browser or a bash-only agent can fetch it.
 app.route("/api", createSkillRoutes());
 
+import { savePageFeedback } from "./worker-api/page-activation";
 import {
 	activatePageRun,
 	completeActionRun,
@@ -806,6 +807,7 @@ app.use("/api/workers/*", async (c, next) => {
 			const allowedPathsForUserWorker = new Set([
 				"/api/workers/poll",
 				"/api/workers/activate-page",
+				"/api/workers/page-feedback",
 				"/api/workers/heartbeat",
 				"/api/workers/stream",
 				"/api/workers/complete",
@@ -916,6 +918,7 @@ app.use("/api/workers/*", async (c, next) => {
 app.post("/api/workers/http-fetch", fetchWorkerHttp);
 app.post("/api/workers/poll", pollWorkerJob);
 app.post("/api/workers/activate-page", activatePageRun);
+app.post("/api/workers/page-feedback", savePageFeedback);
 app.post("/api/workers/heartbeat", heartbeat);
 app.post("/api/workers/stream", streamContent);
 app.post("/api/workers/complete", completeWorkerJob);
