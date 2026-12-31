@@ -159,8 +159,11 @@ describe("createActionCaller", () => {
 		// rejects the args must NOT leak `manage_feeds` — the caller can only
 		// recover against `client.feeds.get`.
 		const handler = async () => {
-			throw new ToolUserError(
-				"Invalid arguments for manage_feeds: unknown argument(s): limit — valid arguments for action 'read_feed' are: action, feed_id, connection_id",
+			throw Object.assign(
+				new ToolUserError(
+					"Invalid arguments for manage_feeds: unknown argument(s): limit — valid arguments for action 'read_feed' are: action, feed_id, connection_id",
+				),
+				{ groupingKey: ["tool-args", "manage_feeds", "unknown-argument"] },
 			);
 		};
 		const { method } = createTestCaller(handler as never, "feeds");
@@ -170,6 +173,8 @@ describe("createActionCaller", () => {
 		expect(thrown).toBeInstanceOf(ToolUserError);
 		expect(thrown.message).not.toMatch(/manage_feeds/);
 		expect(thrown.message).toMatch(/client\.feeds\.get/);
+		// Renamed for the caller, still the same tracked failure.
+		expect(thrown.groupingKey).toEqual(["tool-args", "manage_feeds", "unknown-argument"]);
 		expect(thrown.message).toMatch(/unknown argument\(s\): limit/);
 		expect(thrown.message).not.toMatch(/\baction\b/);
 		expect(thrown.message).not.toMatch(/connection_id/);

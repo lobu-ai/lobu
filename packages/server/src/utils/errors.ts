@@ -88,6 +88,12 @@ export class ToolUserError extends Error {
   retryAfterSeconds?: number;
   callId?: string;
   /**
+   * Telemetry identity for a throw site many unrelated failures share, read by
+   * `describeError` in place of the stack. Constants and declared names only,
+   * never a caller's value.
+   */
+  groupingKey?: readonly string[];
+  /**
    * Structured, caller-safe facts about the failure (e.g. `mismatched_fields`
    * for `PRECONDITION_FAILED`). Every wire boundary that reports `code`
    * reports these alongside it, so a client branches on data, not prose.

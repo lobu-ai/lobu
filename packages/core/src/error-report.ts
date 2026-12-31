@@ -9,6 +9,10 @@
  * message after every identifier, number and quoted value is replaced by a
  * placeholder, so one defect affecting many users or rows stays one issue.
  *
+ * A function many unrelated failures are thrown from (an argument validator, a
+ * query relay) makes their stacks identical. Such a throw site names what
+ * failed in a `groupingKey` on its error, and the key replaces the stack.
+ *
  * Raw messages can carry credentials or source data, so the report keeps only
  * the parameterized message and the stack's frame locations. Both pass through
  * the diagnostic scrubber first.
@@ -18,7 +22,12 @@ import { createHash } from "node:crypto";
 import { classifyToolError } from "./connector-query-errors";
 import { scrubDiagnosticValue } from "./utils/diagnostic-scrubber";
 
-/** Bump when grouping changes, so old and new fingerprints are never compared. */
+/**
+ * Bump when the grouping of existing errors changes, so old and new
+ * fingerprints are never compared. Adding a `groupingKey` to a throw site needs
+ * no bump: keyed text never equals frame or message text, so only that site's
+ * errors move to new fingerprints.
+ */
 export const ERROR_GROUPING_VERSION = 1;
 
 /**
@@ -206,6 +215,29 @@ function groupingFrames(frames: StackFrame[]): string[] {
     .map((frame) => frame.function as string);
 }
 
+const MAX_GROUPING_KEY_PARTS = 12;
+/** Identifiers, argument paths and rule names; no spaces, so never prose. */
+const GROUPING_KEY_PART = /^[\w.*/:-]{1,120}$/;
+
+/**
+ * The identity a throw site declared, or null to group by the stack. A key with
+ * any malformed part is ignored whole: grouping by half of it would merge the
+ * failures the missing part told apart.
+ */
+function readGroupingKey(value: unknown): string[] | null {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_GROUPING_KEY_PARTS
+  )
+    return null;
+  return value.every(
+    (part) => typeof part === "string" && GROUPING_KEY_PART.test(part)
+  )
+    ? value
+    : null;
+}
+
 const USER_TOOL_CODES = new Set([
   "AUTH_MISSING",
   "BROWSER_INTERRUPTED",
@@ -278,6 +310,12 @@ interface ErrorShape {
   httpStatus?: unknown;
   statusCode?: unknown;
   status?: unknown;
+  /**
+   * What failed, declared by a throw site that many unrelated failures share.
+   * Constants and declared names only: a caller's value would split one defect
+   * into an issue per caller and be stored in telemetry.
+   */
+  groupingKey?: unknown;
 }
 
 function readStatus(shape: ErrorShape): number | null {
@@ -330,14 +368,15 @@ export function describeError(
     typeof shape.stack === "string" ? parseStackFrames(shape.stack) : [];
   const kind = options.kind ?? classifyErrorKind(code, readStatus(shape));
 
+  const key = readGroupingKey(shape.groupingKey);
   const identity = groupingFrames(frames);
   const parts =
-    identity.length > 0
+    key || identity.length > 0
       ? [
           `v${ERROR_GROUPING_VERSION}`,
           type,
           code ?? "",
-          `frames:${identity.join(">")}`,
+          key ? `key:${key.join(">")}` : `frames:${identity.join(">")}`,
         ]
       : [
           `v${ERROR_GROUPING_VERSION}`,
