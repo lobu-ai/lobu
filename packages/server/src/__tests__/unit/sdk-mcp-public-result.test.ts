@@ -255,6 +255,15 @@ describe("SDK MCP public result", () => {
 		})).toEqual({ code: "NOT_FOUND", retryable: false });
 	});
 
+	test("suppresses retries only on confirmed offline refusals, even when the same wake hint is available", () => {
+		const upstream = { name: "ClientSdkActionError", code: "UPSTREAM_UNAVAILABLE", message: "Unavailable" };
+		expect(classifySdkScriptError(upstream).retryable).toBe(true);
+		expect(classifySdkScriptError({ ...upstream, offlineRefusal: true }).retryable).toBe(false);
+		const browserDependency = { ...upstream, fix: { action: "wake_device", who: "you", workspace: null } };
+		expect(classifySdkScriptError(browserDependency).retryable).toBe(true);
+		expect(classifySdkScriptError({ ...browserDependency, offlineRefusal: true }).retryable).toBe(false);
+	});
+
 	test("does not treat an unclassified ClientSdkActionError's synthetic 400 as validation", () => {
 		const error = new ClientSdkActionError("get", "unexpected handler failure", {
 			error: "unexpected handler failure",

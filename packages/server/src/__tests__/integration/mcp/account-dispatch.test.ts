@@ -197,6 +197,33 @@ describe('account MCP dispatch', () => {
     expect(audit).toMatchObject({ organization_id: null, created_by: auth.userId });
   });
 
+  it.each(['query_sdk', 'run_sdk'])('counts a failed %s script once in its conversation and workspace', async (tool) => {
+    const conversationId = `account-failed-${tool}`;
+    const ctx = { ...auth, mcpConversationId: conversationId };
+    const script = (body: string) => `export default async (_ctx, client) => {
+      await (await client.org('${first.slug}')).query("SELECT 1 AS ok");
+      ${body}
+    };`;
+    // A successful script may return arbitrary data, including a failure it handled.
+    const handled = await call(tool, { script: script('return { success: false };') }, ctx);
+    expect(handled).toMatchObject({ success: true, return_value: { success: false } });
+    const failed = await call(tool, { script: script('throw new Error("script stopped");') }, ctx);
+    expect(failed).toMatchObject({ success: false });
+
+    const [conversation] = await getDb()`
+      SELECT call_count::int, failed_count::int FROM mcp_client_conversations
+      WHERE user_id=${auth.userId} AND client_identity=${auth.clientId} AND conversation_id=${conversationId}
+    `;
+    expect(conversation).toMatchObject({ call_count: 2, failed_count: 1 });
+    const activity = await getDb()`
+      SELECT payload_data->>'success' AS success FROM events
+      WHERE organization_id=${first.id} AND metadata->>'mcp_conversation_id'=${conversationId}
+        AND metadata->>'event_type'='tool_invocation.workspace_activity'
+      ORDER BY id
+    `;
+    expect(activity.map(row => row.success)).toEqual(['true', 'false']);
+  });
+
   it('requires explicit SDK targets and composes two authorized workspaces', async () => {
     const missing = await call('query_sdk', { script: 'export default async (ctx, client) => client.entities.list({});' });
     expect(missing.success).toBe(false);

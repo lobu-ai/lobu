@@ -51,6 +51,7 @@ await writeFile(
 );
 let claimed = false;
 let claimedSqlite = false;
+let confirmedSqliteLease = false;
 let completeSqlite;
 const sqliteCompleted = new Promise((settle) => {
   completeSqlite = settle;
@@ -114,6 +115,9 @@ const server = createServer(async (req, res) => {
         },
       })
     );
+  } else if (req.url === "/api/workers/heartbeat" && body.run_id === 92) {
+    confirmedSqliteLease = true;
+    res.end(JSON.stringify({ continue: true }));
   } else if (req.url === "/api/workers/complete-action" && body.run_id === 92) {
     res.end(JSON.stringify({ ok: true }));
     completeSqlite(body);
@@ -192,6 +196,7 @@ try {
   assert.equal(report.exit_code, 0);
   assert.equal(report.exit_reason, "ok");
   assert.equal(report.output.trim(), "COMPILED_DEVICE_AUTOMATION_OK");
+  assert.equal(confirmedSqliteLease, true);
   assert.equal(sqliteReport.status, "success", JSON.stringify(sqliteReport));
   assert.deepEqual(sqliteReport.action_output.rows, [["fixture"]]);
   assert.deepEqual(await readFile(sqlitePath), originalSqlite);

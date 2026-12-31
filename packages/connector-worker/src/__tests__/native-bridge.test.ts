@@ -135,6 +135,35 @@ describe('native bridge handshake', () => {
     output.destroy();
   });
 
+  test('exchanges poll progress and wake hints over the diagnostic channel', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const provider = new MutableWorkerAdvertisementProvider({ capabilities: {}, manifests: [], generation: 0 });
+    const bridge = new NativeBridgeClient(input, output, provider, 'mac:test', 'daemon-build-1');
+    const decoder = new NativeBridgeFrameDecoder();
+    const diagnostic = Promise.withResolvers<Record<string, unknown>>();
+    output.on('data', (chunk: Buffer) => {
+      for (const event of decoder.append(chunk)) {
+        if (event.kind === 'diagnostic') diagnostic.resolve(event.payload);
+      }
+    });
+    let wakes = 0;
+    bridge.onWake = () => { wakes++; };
+    try {
+      input.write(helloFrame());
+      await bridge.handshake();
+      await bridge.reportPollCompleted(12345);
+      expect(await diagnostic.promise).toEqual({ poll_completed_ms: 12345 });
+      input.write(frame({ kind: 'diagnostic', payload: { wake: false } }));
+      input.write(frame({ kind: 'diagnostic', payload: { wake: true } }));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(wakes).toBe(1);
+    } finally {
+      input.destroy();
+      output.destroy();
+    }
+  });
+
   test('reports the active run count only after the handshake', async () => {
     const input = new PassThrough();
     const output = new PassThrough();

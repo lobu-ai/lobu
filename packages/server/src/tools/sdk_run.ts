@@ -395,10 +395,13 @@ export function classifySdkScriptError(error: {
   name: string;
   message: string;
   code?: unknown;
+  offlineRefusal?: true;
 }): { code: ToolErrorCode; retryable: boolean } {
   const structuredCode = toToolErrorCode(error.code);
   if (structuredCode) {
-    return { code: structuredCode, retryable: isRetryable(structuredCode) };
+    // Only a confirmed refusal before execution suppresses retries. A wake
+    // link alone can also describe a retryable browser dependency outage.
+    return { code: structuredCode, retryable: !error.offlineRefusal && isRetryable(structuredCode) };
   }
 
   let code: ToolErrorCode;
@@ -483,7 +486,13 @@ async function runSandbox(
     ...ctx,
     deviceWaits,
     pendingKnowledgeSearches: mode === "read" ? new Map() : undefined,
-    sdkInvocation: { nonce: randomUUID(), title: args.title ?? "" },
+    sdkInvocation: {
+      nonce: randomUUID(),
+      title: args.title ?? "",
+      // The outer script clock already started. Leave the queue enough time
+      // to finalize an unclaimed run and return its actual outcome to the SDK.
+      deviceClaimByMs: startedAt + timeoutMs - Math.min(1000, Math.floor(timeoutMs / 10)),
+    },
   };
   const result = await runScript({
     source: args.script,

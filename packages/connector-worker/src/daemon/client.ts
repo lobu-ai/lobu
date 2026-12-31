@@ -157,6 +157,7 @@ import { browserStepFailure, traceparentHeader } from "@lobu/core";
 import {
   defaultBackendCapacity,
   EXECUTION_BACKENDS,
+  WORKER_POLL_MAX_WAIT_SECONDS,
 } from "@lobu/core/contracts/worker/protocol";
 import type { ConnectorOperationResult } from "@lobu/core/contracts/tools/manage-operations";
 import type { AgentKind } from "@lobu/core/contracts/worker/device-automation";
@@ -296,6 +297,12 @@ export class WorkerDecodeError extends Error {
     this.name = 'WorkerDecodeError';
   }
 }
+
+export const HEARTBEAT_TIMEOUT_MS = 15_000;
+
+// Allow the gateway its full long poll plus time for connection and body
+// transfer. A single stuck request otherwise prevents every subsequent poll.
+export const POLL_DEADLINE_MS = WORKER_POLL_MAX_WAIT_SECONDS * 1000 + 15_000;
 
 /** How long a local CLI discovery sweep is reused before re-running. */
 const AGENT_KIND_DISCOVERY_TTL_MS = 60_000;
@@ -476,7 +483,11 @@ export class WorkerClient implements ExecutorClient {
         : {}),
     };
     try {
-      const response = await this.post('/api/workers/poll', body, options?.signal);
+      // Abort the transport, including the body read, before polling again.
+      // Racing the promise alone could leave a second request able to claim.
+      const deadline = AbortSignal.timeout(POLL_DEADLINE_MS);
+      const signal = options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+      const response = await this.post('/api/workers/poll', body, signal);
       const job = (await response.json()) as PollResponse & { traceparent?: string };
       const traceparent = traceparentHeader(response.headers.get('traceparent'));
       if (traceparent) job.traceparent = traceparent;
@@ -531,7 +542,7 @@ export class WorkerClient implements ExecutorClient {
         ? { turn_tool_events: turnToolEvents }
         : {}),
       ...(turnCredential ? { turn_credential: turnCredential } : {}),
-    }, AbortSignal.timeout(15_000));
+    }, AbortSignal.timeout(HEARTBEAT_TIMEOUT_MS));
   }
 
   async writeAutomationTranscript(
@@ -671,6 +682,7 @@ export class WorkerClient implements ExecutorClient {
     try {
       const response = await fetch(`${this.apiUrl}/api/health`, {
         headers: this.authHeaders(),
+        signal: AbortSignal.timeout(15_000),
       });
       return response.ok;
     } catch {

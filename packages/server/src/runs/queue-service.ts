@@ -1606,6 +1606,8 @@ export async function createConnectorOperationRun(params: {
    * not failed reads as both recorded and started.
    */
   failure: { issueRecorded: boolean; notStarted: boolean };
+  /** A keyed timeout replay must not use the device's current health. */
+  offlineRefusal?: true;
   claimedBy: string | null;
 }> {
   const sql = params.db ?? getDb();
@@ -1894,6 +1896,8 @@ export async function createConnectorOperationRun(params: {
       errorMessage: prior.error_message,
       errorCode: prior.status === 'failed' ? toToolErrorCode(prior.run_metadata?.error_code) ?? null : null,
       failure: readOperationFailureMarkers(prior.run_metadata),
+      ...(prior.status === 'timeout' && prior.run_metadata?.offline_refusal === true
+        ? { offlineRefusal: true as const } : {}),
       claimedBy: prior.claimed_by,
     };
   }

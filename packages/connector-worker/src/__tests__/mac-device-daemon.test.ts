@@ -620,7 +620,7 @@ describe('executeAdvertisedConnectorRun', () => {
       completions,
       client: {
         id: 'macos:test',
-        async heartbeat() {},
+        async heartbeat() { return { continue: true }; },
         async completeAction(input: Record<string, unknown>) {
           completions.push(input);
         },
@@ -629,6 +629,70 @@ describe('executeAdvertisedConnectorRun', () => {
   }
   const advertising = (key: string) =>
     new MutableWorkerAdvertisementProvider({ capabilities: {}, manifests: [{ key }], generation: 1 });
+
+  for (const scenario of ['revoked', 'offline', 'aborted', 'expired', 'cancelled'] as const) {
+    test(`does not launch a delayed Mac action when its lease check is ${scenario}`, async () => {
+      const { client, completions } = recordingClient();
+      const shutdown = new AbortController();
+      let calls = 0;
+      const previousNow = Date.now;
+      const checkedClient = {
+        ...client,
+        async heartbeat(id: number) {
+          expect(id).toBe(72);
+          if (scenario === 'revoked') throw new WorkerHttpError(409, '/heartbeat', 'revoked');
+          if (scenario === 'offline') throw new Error('network unavailable');
+          if (scenario === 'aborted') shutdown.abort();
+          if (scenario === 'expired') Date.now = () => previousNow() + 60_000;
+          return { continue: scenario !== 'cancelled' };
+        },
+      };
+      try {
+        await executeAdvertisedConnectorRun(
+          checkedClient as never,
+          { run_id: 72, run_type: 'action', connector_key: 'apple.computer_use', action_key: 'click' },
+          {
+            advertisementProvider: advertising('apple.computer_use'),
+            bridge: { async run() { calls++; return { action_output: {} }; } } as never,
+            shutdownSignal: shutdown.signal,
+          }
+        );
+      } finally {
+        Date.now = previousNow;
+      }
+      expect(calls).toBe(0);
+      if (scenario === 'revoked' || scenario === 'cancelled') expect(completions).toHaveLength(0);
+      else expect(completions).toEqual([expect.objectContaining({ status: 'failed' })]);
+    });
+  }
+
+  test('respects capabilities withdrawn while confirming the lease', async () => {
+    const { client, completions } = recordingClient();
+    const provider = advertising('os.shell');
+    await executeAdvertisedConnectorRun(
+      { ...client, async heartbeat() {
+        provider.update({ capabilities: {}, manifests: [], generation: 2 });
+        return { continue: true };
+      } } as never,
+      { run_id: 72, run_type: 'action', connector_key: 'os.shell', action_key: 'run', action_input: { command: 'true' } },
+      { advertisementProvider: provider, bridge: undefined }
+    );
+    expect(completions).toEqual([expect.objectContaining({
+      status: 'failed', error_message: expect.stringContaining('no native implementation'),
+    })]);
+  });
+
+  test('checks ownership before a shell command can start', async () => {
+    const { client, completions } = recordingClient();
+    let checks = 0;
+    await executeAdvertisedConnectorRun(
+      { ...client, async heartbeat() { checks++; return { continue: false }; } } as never,
+      { run_id: 72, run_type: 'action', connector_key: 'os.shell', action_key: 'run', action_input: { command: 'true' } },
+      { advertisementProvider: advertising('os.shell'), bridge: undefined }
+    );
+    expect(checks).toBe(1);
+    expect(completions).toEqual([]);
+  });
 
   test.skipIf(!existsSync('/bin/zsh'))('runs os.shell through the daemon builtin, not the bridge', async () => {
     // An empty ZDOTDIR keeps the developer's own zsh profile out of stdout.
