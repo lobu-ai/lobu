@@ -3,6 +3,7 @@ import { activateMatchingPage, replacePageActivations } from "../../../../owlett
 import { Hono } from "hono";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../../index";
+import { provisionMemberAndCoreIdentities } from "../../auth/subject-identities";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import { restDeleteNotification, restRecreateBrowserHandoff } from "../../notifications/routes";
 import {
@@ -23,9 +24,10 @@ import {
 	createTestConnectorDefinition,
 	createTestEvent,
 	createTestOrganization,
+	createTestPAT,
 	createTestUser,
 } from "../setup/test-fixtures";
-import { post } from "../setup/test-helpers";
+import { mcpToolsCall, post } from "../setup/test-helpers";
 
 const sql = getTestDb();
 
@@ -126,6 +128,69 @@ function request(
 describe("page-activated operation runs", () => {
 	beforeEach(cleanupTestDatabase);
 	afterAll(cleanupTestDatabase);
+
+	it("records a private decision only on the owner's exact completed page and keeps retries idempotent", async () => {
+		const { user, org, run } = await seed();
+		await provisionMemberAndCoreIdentities(org.id, { userId: user.id, email: user.email });
+		const worker = await createTestPAT(user.id, org.id, { scope: "device_worker:run", workerId: "chrome-mini" });
+		const owner = await createTestPAT(user.id, org.id, { scope: "mcp:read mcp:write" });
+		const url = "https://x.com/ada/status/123";
+		const body = { worker_id: "chrome-mini", run_id: Number(run.id), tab_id: 17, url };
+		const activated = await post("/api/workers/activate-page", { token: worker.token, body });
+		expect(await activated.json()).toMatchObject({ status: "activated" });
+		const rate = (overrides = {}, token = worker.token) => post("/api/workers/page-feedback", {
+			token, body: { ...body, decision: "reject", reason: "Already answered", ...overrides },
+		});
+		expect((await rate()).status).toBe(404);
+		await sql`UPDATE runs SET status='completed', completed_at=now(),
+			action_output=${sql.json({ prepared: true, submitted: false, staged_text: "draft" })}
+			WHERE id=${run.id}`;
+		expect((await rate({}, owner.token)).status).toBe(403);
+		expect((await rate({ worker_id: "chrome-book" })).status).toBe(403);
+		for (const invalid of [{ decision: undefined }, { decision: "dismiss" }, { reason: "a".repeat(501) }, { tab_id: -1 }]) {
+			expect((await rate(invalid)).status).toBe(400);
+		}
+		expect((await rate({ url: url + "?other" })).status).toBe(404);
+		expect((await rate({ tab_id: 18 })).status).toBe(404);
+		const results = await Promise.all([rate(), rate()]);
+		expect((await Promise.all(results.map(r => r.json()))).map(r => r.status).sort()).toEqual(["already_saved", "saved"]);
+		expect((await rate({ decision: "useful" })).status).toBe(409);
+		expect((await rate({ reason: "Different" })).status).toBe(409);
+		const other = await createTestUser({ email: "second-admin@example.test" });
+		await sql`INSERT INTO member (id, "organizationId", "userId", role, "createdAt")
+			VALUES ('second-admin', ${org.id}, ${other.id}, 'admin', NOW())`;
+		const outsider = await createTestPAT(other.id, org.id, { scope: "mcp:read mcp:write mcp:admin" });
+		const read = async (token: string) => (await mcpToolsCall<any>("query_sql", {
+			sql: "SELECT payload_text,metadata FROM events WHERE title='Draft feedback' AND semantic_type='note' ORDER BY id DESC LIMIT 4",
+		}, { token, orgSlug: org.slug })).rows;
+		expect(await read(owner.token)).toMatchObject([{ payload_text: "Already answered", metadata: {
+			decision: "reject", run_id: Number(run.id), connector_key: "x", operation_key: "prepare_reply",
+		} }]);
+		expect(await read(outsider.token)).toEqual([]);
+		await sql`UPDATE runs SET completed_at=now()-interval '8 days' WHERE id=${run.id}`;
+		expect((await rate()).status).toBe(404);
+	});
+
+	it("accepts useful without a reason, never for a different worker or an unverified fill", async () => {
+		const { user, org, run } = await seed();
+		await provisionMemberAndCoreIdentities(org.id, { userId: user.id, email: user.email });
+		const token = (await createTestPAT(user.id, org.id, { scope: "device_worker:run" })).token;
+		const body = { worker_id: "chrome-mini", run_id: Number(run.id), tab_id: 17, url: "https://x.com/ada/status/123" };
+		await post("/api/workers/activate-page", { token, body });
+		const rate = (worker_id = body.worker_id) => post("/api/workers/page-feedback", {
+			token, body: { ...body, worker_id, decision: "useful" },
+		});
+		for (const output of [{}, { prepared: false }, { prepared: true, submitted: true }]) {
+			await sql`UPDATE runs SET status='completed', completed_at=now(), action_output=${sql.json(output)}
+				WHERE id=${run.id}`;
+			expect((await rate()).status).toBe(404);
+		}
+		await sql`UPDATE runs SET action_output=${sql.json({ prepared: true, submitted: false })}
+			WHERE id=${run.id}`;
+		expect((await rate("chrome-book")).status).toBe(404);
+		expect(await (await rate()).json()).toEqual({ status: "saved" });
+		expect(await (await rate()).json()).toEqual({ status: "already_saved" });
+	});
 
 	it("keeps an approved Ask draft actionable after its notification is read", async () => {
 		const seeded = await seed();
