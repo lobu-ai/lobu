@@ -201,6 +201,8 @@ async function queryContentData(
 ): Promise<{
   sourcesContent: Record<string, unknown[]>;
   eventSourceNames: ReadonlySet<string>;
+  /** Authored `context: true` SQL: reference data, never the window's events. */
+  contextSourceNames: string[];
   /** The events this read admits, under the same scope its event sources use. */
   readableEvents: ReadableEventIds;
   page?: { has_more: boolean; next_cursor?: { occurred_at: string; id: number } };
@@ -559,6 +561,7 @@ async function queryContentData(
   return {
     sourcesContent: results as Record<string, unknown[]>,
     eventSourceNames,
+    contextSourceNames: normalizedSources.filter((source) => source.context).map((source) => source.name),
     readableEvents: buildScopedQuery('SELECT id FROM events', ['events'], queryContext, {
       excludeWorkspaceAudit: params.excludeWorkspaceAudit,
       entityReadRestrictions: readRestrictions,
@@ -1051,7 +1054,7 @@ export async function handleAutomationMode(
       beforeId: args.before_id,
     },
   });
-  const { eventSourceNames, totalCount, totalCountChars } = contentData;
+  const { eventSourceNames, contextSourceNames, totalCount, totalCountChars } = contentData;
   let {
     sourcesContent,
     page: contentPage,
@@ -1070,7 +1073,9 @@ export async function handleAutomationMode(
   // events rather than trusting missing or authored source columns, keeping the
   // declared projection intact. Refresh before normalization so both projections
   // carry reader-bound links and their signed bytes count toward the budget.
-  const attachmentRows = [...eventSourceNames]
+  // A context row's id need not be an event's, so a link is renewed only when the
+  // event with that id carries its file. The row stays outside the window.
+  const attachmentRows = [...eventSourceNames, ...contextSourceNames]
     .flatMap((name) => (sourcesContent[name] ?? []) as ContentItem[])
     .filter((item) => Array.isArray(item.attachments) && item.attachments.length > 0);
   const attachmentIds = [...new Set(attachmentRows.map((item) => Number(item.id)))]
@@ -1078,8 +1083,9 @@ export async function handleAutomationMode(
   const readable = contentData.readableEvents;
   const bindingParams = [...readable.params, pgBigintArray(attachmentIds), automation.organization_id];
   const bindingRows = attachmentIds.length > 0
-    ? await sql.unsafe<Pick<ContentItem, 'id' | 'origin_id' | 'connection_id' | 'feed_id'>>(
-        `SELECT e.id, e.origin_id, e.connection_id, e.feed_id
+    ? await sql.unsafe<Pick<ContentItem, 'id' | 'origin_id' | 'connection_id' | 'feed_id'> & { artifact_ids: unknown[] | null }>(
+        `SELECT e.id, e.origin_id, e.connection_id, e.feed_id,
+                jsonb_path_query_array(e.attachments, '$[*].artifact_id') AS artifact_ids
          FROM (${readable.sql}) readable JOIN public.events e ON e.id = readable.id
          WHERE readable.id = ANY($${bindingParams.length - 1}::bigint[])
            AND e.organization_id = $${bindingParams.length}`,
@@ -1090,18 +1096,20 @@ export async function handleAutomationMode(
   const artifactStore = getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore();
   for (const row of attachmentRows) {
     const binding = bindings.get(Number(row.id));
-    if (!binding) continue;
-    const item = { ...binding, attachments: row.attachments };
-    refreshEventArtifactDownloadUrls({
-      items: [item],
-      ctx: {
-        ...context, userId: visibilityUserId,
-        isAuthenticated: context.isAuthenticated ?? false, tokenType: context.tokenType ?? 'anonymous',
-      },
-      publicGatewayUrl: resolvePublicGatewayUrl(),
-      artifactStore,
+    row.attachments = row.attachments!.map((attachment) => {
+      if (!binding?.artifact_ids?.includes(attachment?.artifact_id)) return attachment;
+      const item = { ...binding, attachments: [attachment] };
+      refreshEventArtifactDownloadUrls({
+        items: [item],
+        ctx: {
+          ...context, userId: visibilityUserId,
+          isAuthenticated: context.isAuthenticated ?? false, tokenType: context.tokenType ?? 'anonymous',
+        },
+        publicGatewayUrl: resolvePublicGatewayUrl(),
+        artifactStore,
+      });
+      return item.attachments[0];
     });
-    row.attachments = item.attachments;
   }
   let allContent = normalizeEventSources(sourcesContent, eventSourceNames, indexingStatuses);
 

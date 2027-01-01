@@ -617,12 +617,13 @@ describe('Automation event output entity_ids', () => {
           expect(await download(memberLink)).toBe(200);
           const consumer = await workspace.owner.automations.create({
             slug: 'attachment-consumer', prompt: 'Read the report.',
-            sources: [{ name: 'content', query: `SELECT * FROM events WHERE id = ${id}` }],
+            sources: [
+              { name: 'content', query: `SELECT * FROM events WHERE id = ${id}` },
+              { name: 'background', context: true, query: `SELECT id, attachments FROM events WHERE id = ${id}` },
+            ],
           }) as { automation_id: string };
-          type AttachmentRead = {
-            content: Array<{ attachments: Array<{ download_url: string }> }>;
-            sources: { content: Array<{ attachments: Array<{ download_url: string }> }> };
-          };
+          type AttachmentRows = Array<{ attachments: Array<{ download_url: string }> }>;
+          type AttachmentRead = { content: AttachmentRows; sources: { content: AttachmentRows; background: AttachmentRows } };
           await arrivalsSettled();
           const preview = await workspace.member.knowledge.read({
             automation_id: Number(consumer.automation_id), since: 'today', until: 'today',
@@ -632,6 +633,7 @@ describe('Automation event output entity_ids', () => {
           const links = [preview, claimed.context as AttachmentRead].flatMap(read => [
             read.content[0].attachments[0].download_url,
             read.sources.content[0].attachments[0].download_url,
+            read.sources.background[0].attachments[0].download_url,
           ]);
           for (const url of links) expect(await download(url)).toBe(200);
           // The stored link names no reader, so copying it out with SQL gives nothing.
@@ -648,8 +650,8 @@ describe('Automation event output entity_ids', () => {
           expect(await canOpenAttachment(authFor(member.id, 'member'))).toBe(false);
           // A link handed out before the revocation stops working with it.
           expect(await download(memberLink)).toBe(404);
-          for (const url of links.slice(0, 2)) expect(await download(url)).toBe(404);
-          for (const url of links.slice(2)) expect(await download(url)).toBe(200);
+          for (const url of links.slice(0, 3)) expect(await download(url)).toBe(404);
+          for (const url of links.slice(3)) expect(await download(url)).toBe(200);
           // Someone who still holds both groups keeps everything.
           expect(await canRead(workspace.owner, id)).toBe(true);
           expect(await download(ownerLink)).toBe(200);
@@ -686,16 +688,25 @@ describe('Automation event output entity_ids', () => {
         await h.sql`UPDATE events SET attachments = ${h.sql.json([
           { artifact_id: artifact.artifactId, download_url: artifact.downloadUrl },
         ])} WHERE id = ${event.id}`;
+        const other = await createTestEvent({
+          organization_id: h.workspace.org.id, connection_id: connectionId, feed_id: Number(feed.id), content: 'Unrelated',
+        });
         await arrivalsSettled();
 
         for (const [index, projection] of ['id, occurred_at, attachments', 'id, occurred_at, origin_id, attachments'].entries()) {
           const consumer = await h.workspace.owner.automations.create({
             slug: `projected-attachment-${scope}-${index}`, prompt: 'Read the report.',
-            sources: [{ name: 'content', query: `SELECT ${projection} FROM events WHERE id = ${event.id}` }],
+            sources: [
+              { name: 'content', query: `SELECT ${projection} FROM events WHERE id = ${event.id}` },
+              { name: 'background', context: true, query: `SELECT id, attachments FROM events WHERE id = ${event.id}` },
+              // A context row's id need not be its event's, so it may name another one.
+              { name: 'mismatched', context: true, query: `SELECT ${other.id} AS id, attachments || 'null'::jsonb AS attachments FROM events WHERE id = ${event.id}` },
+            ],
           }) as { automation_id: string };
+          type AttachmentRows = Array<{ attachments: Array<{ download_url: string }> }>;
           type AttachmentRead = {
-            content: Array<{ attachments: Array<{ download_url: string }> }>;
-            sources: { content: Array<{ attachments: Array<{ download_url: string }> }> };
+            content: AttachmentRows;
+            sources: { content: AttachmentRows; background: AttachmentRows; mismatched: AttachmentRows };
           };
           const preview = await h.workspace.member.knowledge.read({
             automation_id: Number(consumer.automation_id), since: 'today', until: 'today',
@@ -705,7 +716,8 @@ describe('Automation event output entity_ids', () => {
           for (const read of [preview, claimed.context as AttachmentRead]) {
             expect(read.sources.content[0]).not.toHaveProperty('connection_id');
             expect(read.sources.content[0]).not.toHaveProperty('feed_id');
-            for (const url of [read.content[0].attachments[0].download_url, read.sources.content[0].attachments[0].download_url]) {
+            expect(read.sources.mismatched[0].attachments[0].download_url).toBe(artifact.downloadUrl);
+            for (const [{ attachments: [{ download_url: url }] }] of [read.content, read.sources.content, read.sources.background]) {
               const { pathname, search } = new URL(url);
               const response = await createPublicFileRoutes(store).request(pathname.replace(/^\/lobu/, '') + search);
               expect(response.status).toBe(200);

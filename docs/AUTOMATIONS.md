@@ -895,7 +895,8 @@ What a run or its reaction saves with `save_memory` follows the same rules. An
 external processor's save does too, while it holds the window lease and names the
 run in `automation_source`. Attachments follow their event: when a reader loses
 access to it, the download links they were given stop working. Take links from
-`knowledge.read`: the one stored in the `attachments` column does not open.
+`knowledge.read`: the one stored in the `attachments` column does not open. A
+`context: true` source gets working links when its rows select the event's `id`.
 
 The run's event sources, triggering events and live feeds count. Sources marked
 `context: true`, channel, entity and metric sources, and anything the agent looks
