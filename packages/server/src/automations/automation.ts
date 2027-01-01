@@ -146,6 +146,10 @@ interface QueueAutomationRunResult {
 /**
  * The Automation's latest run, for its health and status. The error text can
  * quote what the run read, so it is null unless the caller may open the run.
+ * A retry can fail before doing any work. Independently select the newest
+ * completed report with a definite outcome, even across a long retry streak.
+ * Check visibility after selecting it so a hidden success cannot resurrect
+ * an older visible block. Never project the whole output into the list.
  */
 export function buildLatestAutomationRunJoinSql(
 	read: Pick<EventReadScope, "scope" | "restrictions">,
@@ -166,6 +170,37 @@ export function buildLatestAutomationRunJoinSql(
         r.created_at DESC
       LIMIT 1
     ) ${runAlias} ON true
+    LEFT JOIN LATERAL (
+      SELECT CASE WHEN true
+        ${compileRunConnectionVisibility(read.scope, "report", read.restrictions)}
+      THEN CASE
+        WHEN jsonb_typeof(report.action_output->'health_error') = 'string'
+          AND btrim(report.action_output->>'health_error') <> ''
+          THEN left(report.action_output->>'health_error', 500)
+        WHEN report.action_output->>'status' = 'blocked' THEN
+          CASE WHEN jsonb_typeof(report.action_output->'reason') = 'string'
+            THEN coalesce(nullif(btrim(left(report.action_output->>'reason', 500)), ''), 'Blocked')
+            ELSE 'Blocked' END
+      END END AS reported_error
+      FROM (
+        -- Order before inspecting potentially large JSON receipts. Retry
+        -- failures never enter this stream, regardless of the history limit.
+        SELECT r.id, r.organization_id, r.connection_id, r.run_type, r.action_output
+        FROM runs r
+        WHERE r.automation_id = ${automationAlias}.id
+          AND r.run_type = 'automation' AND r.status = 'completed'
+          AND r.action_output IS NOT NULL
+        -- Keep the JSON predicate above the sort in the query plan.
+        ORDER BY r.id DESC OFFSET 0
+      ) report
+      WHERE report.action_output->>'status' IN ('blocked', 'done', 'completed', 'success')
+         OR (jsonb_typeof(report.action_output->'health_error') = 'string'
+             AND btrim(report.action_output->>'health_error') <> '')
+         OR (report.action_output->>'status' IS NULL
+             AND report.action_output->'health_error' = 'null'::jsonb)
+      ORDER BY report.id DESC
+      LIMIT 1
+    ) work_result ON true
   `.trim();
 }
 
