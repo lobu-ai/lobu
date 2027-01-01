@@ -26,7 +26,7 @@ import logger from '../../../utils/logger';
 import { promoteAutomationEntityOutput } from '../../../utils/promote-keyed-entities';
 import type { DeferredMutation } from '../../../authz/entity-mutation-gate';
 import { insertEvent } from '../../../utils/insert-event';
-import { inheritEventAccess, loadRunSourceAccess } from '../../../authz/event-inheritance';
+import { inheritEventAccess, loadRunSourceAccess, RUN_READ_SOURCES_KEY } from '../../../authz/event-inheritance';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { validateStableKeyComponents } from '../../../utils/stable-keys';
 import { deriveAutomationExtractionSchema } from '../../../utils/automation-extraction-schema';
@@ -140,6 +140,8 @@ export async function handleCompleteWindow(
   delete provenanceMetadata.preparation_task_run_id;
   delete provenanceMetadata.preparation_started_at;
   delete provenanceMetadata.client_id;
+  // What the run read decides who may read its saves; the run cannot restate it.
+  delete provenanceMetadata[RUN_READ_SOURCES_KEY];
   if (provenanceClientId) provenanceMetadata.client_id = provenanceClientId;
   // The run row is the identity; never duplicate its id inside run_metadata.
   delete provenanceMetadata.automation_run_id;

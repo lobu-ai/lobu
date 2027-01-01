@@ -463,6 +463,7 @@ async function getContentImpl(
           ? await loadClaimedAutomationWindow(sql, runIdentity.runId, args.automation_id)
           : undefined;
       return await handleAutomationMode(args, env, sql, {
+        ...ctx,
         organizationId: ctx.organizationId,
         // Interactive reads keep the caller's private-connection scope.
         // Signed Automation runs act for the durable Automation *author*, but only
@@ -968,7 +969,7 @@ async function getContentImpl(
     });
     refreshEventArtifactDownloadUrls({
       items: contentItems,
-      organizationId: ctx.organizationId,
+      ctx,
       publicGatewayUrl: resolvePublicGatewayUrl(),
       artifactStore:
         getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore(),

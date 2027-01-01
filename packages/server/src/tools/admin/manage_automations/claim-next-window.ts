@@ -532,6 +532,7 @@ export async function handleClaimNextWindow(
       env,
       sql,
       {
+        ...ctx,
         organizationId: ctx.organizationId,
         userId: ctx.userId,
         agentId: ctx.agentId,

@@ -891,10 +891,23 @@ The change set and digest notification of a completed run inherit its source
 limits. Inbox reads and queued chat delivery check current access. If a source
 becomes private before dispatch, a shared channel cannot receive the digest.
 
+What a run or its reaction saves with `save_memory` follows the same rules. An
+external processor's save does too, while it holds the window lease and names the
+run in `automation_source`. Attachments follow their event: when a reader loses
+access to it, the download links they were given stop working. Take links from
+`knowledge.read`: the one stored in the `attachments` column does not open. A
+`context: true` source gets working links when its rows select the event's `id`.
+
 The run's event sources, triggering events and live feeds count. Sources marked
 `context: true`, channel, entity and metric sources, and anything the agent looks
 up during the run do not, and neither do entity outputs. Sharing a connection
 also shares its other content, subject to the remaining resource limits.
+
+A live read through a connection is checked like a stored event, before the
+connector runs. A reader needs every restricted group the feed or connection is
+linked to. If the connection syncs its own permissions and the feed names no
+group, only the person who made the connection can read it live, because a shared
+login cannot tell readers apart.
 
 `@connection:` sources return what the connection collected, not outputs that
 Automations made from it.
