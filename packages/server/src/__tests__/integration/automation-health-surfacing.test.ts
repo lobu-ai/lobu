@@ -244,8 +244,20 @@ describe("automation health surfacing (#2033)", () => {
     await check("account suspended", true);
     await record({ status: "waiting", health_error: "" });
     await record({ status: "waiting", health_error: null });
+    // Unrelated receipts can outnumber the recent failure-rate window.
+    await sql`
+      INSERT INTO runs (organization_id, run_type, automation_id, status,
+        approval_status, action_output, completed_at)
+      SELECT ${ctx.organizationId}, 'automation', ${automationId}, 'completed',
+        'auto', '{}'::jsonb, now() FROM generate_series(1, 150)
+    `;
     await check("account suspended");
     await record({ status: "done" });
+    // A late completion of an older run must not revive the block.
+    await sql`
+      UPDATE runs SET completed_at = clock_timestamp()
+      WHERE automation_id = ${automationId} AND action_output->>'status' = 'blocked'
+    `;
     await check();
     await record({ health_error: "source unavailable" });
     await check("source unavailable");
