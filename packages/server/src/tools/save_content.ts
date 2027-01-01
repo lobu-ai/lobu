@@ -21,7 +21,7 @@ import { isReservedMetadataKey } from '@lobu/core/reserved';
 import { type Static, Type } from '@sinclair/typebox';
 import { resolveAutomationAttribution } from '../automations/automation-source';
 import { hasRequiredMcpScope } from '../auth/tool-access';
-import { resolveOwnerMemoryResource, resolvePersonalMemoryResource } from '../authz/personal-memory';
+import { resolvePersonalMemoryResource } from '../authz/personal-memory';
 import { inheritEventAccess, requireReadableEvent } from '../authz/event-inheritance';
 import { eventReadScopeFromToolContext } from '../authz/event-read-scope';
 import { resolveChannelEntityId } from '../authz/channel-entity';
@@ -436,10 +436,7 @@ async function saveContentImpl(
     finalEntityIds.push(channelEntityId);
   }
 
-  if (ctx.personalMemoryPrincipal && isCapturedWebQuestion(args, semanticType, ctx)) {
-    const personalId = await resolveOwnerMemoryResource(sql, ctx, ctx.personalMemoryPrincipal);
-    if (!finalEntityIds.includes(personalId)) finalEntityIds.push(personalId);
-  } else if (ctx.sourceContext?.chatAccess === 'member') {
+  if (ctx.sourceContext?.chatAccess === 'member' || isCapturedWebQuestion(args, semanticType, ctx)) {
     const personalId = await resolvePersonalMemoryResource(sql, ctx);
     if (!finalEntityIds.includes(personalId)) finalEntityIds.push(personalId);
   } else if (ctx.sourceContext?.chatAccess && channelEntityId === null) {

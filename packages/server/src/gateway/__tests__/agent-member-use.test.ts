@@ -243,6 +243,27 @@ describe("POST /api/v1/agents — org member using an agent they don't own", () 
     expect(verifyWorkerToken(((await opened.json()) as { token: string }).token)?.actorUserId).toBe(MEMBER_ID);
   });
 
+  for (const chatAccess of ["member", "org_shared", "public_visitor", "reply_only", undefined] as const) {
+    test(`a chat turn's credential cannot open or continue a web conversation (${chatAccess ?? "no tier"})`, async () => {
+      setAuthProvider(() => sessionFor(MEMBER_ID));
+      const { app, sessions } = makeApp(userAgentsStore, agentMetadataStore, CALLER_DEFAULT_ORG);
+      expect((await postCreate(app, { thread: "existing" }, { "x-lobu-org": AGENT_ORG })).status).toBe(201);
+      const existing = sessions.getStored();
+      if (!existing) throw new Error("Missing session");
+      setAuthProvider(null);
+      const token = generateWorkerToken("U0SENDER", "slack:C1:1", "chat-deployment", {
+        channelId: "slack:C1", agentId: AGENT_ID, organizationId: AGENT_ORG, platform: "slack", chatAccess,
+        ...(chatAccess === "member" || chatAccess === "org_shared" ? { actorUserId: MEMBER_ID } : {}),
+      });
+      const headers = { authorization: `Bearer ${token}` };
+      expect((await postCreate(app, { thread: "from-chat" }, headers)).status).toBe(403);
+      const sent = await app.request(`/api/v1/agents/${encodeURIComponent(existing.conversationId)}/messages`, {
+        method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ content: "hello" }),
+      });
+      expect(sent.status).toBe(403);
+    });
+  }
+
   type AdmissionRequest = { session: ThreadSession; headers: Record<string, string>; url: string };
   type AdmissionCase = {
     caller: string;

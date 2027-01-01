@@ -48,7 +48,7 @@ import {
   buildAttachmentTranscriptText,
   ingestInboundAttachments,
 } from "../../connections/message-handler-bridge.js";
-import { lobuUserIdOf, webTurnActorOf, webTurnMetadata } from "../../orchestration/chat-turn-actor.js";
+import { chatTurnAccessOf, lobuUserIdOf, webTurnActorOf, webTurnMetadata } from "../../orchestration/chat-turn-actor.js";
 import type { ArtifactStore } from "../../files/artifact-store.js";
 import type { QueueProducer } from "../../infrastructure/queue/queue-producer.js";
 import type { PlatformRegistry } from "../../platform.js";
@@ -753,6 +753,10 @@ export function createAgentApi(config: AgentApiConfig): Hono {
       ) {
         return deny();
       }
+      // A chat turn's credential carries its sender's tier, which a web
+      // conversation has no place for: anything it opened here would run as
+      // the agent owner.
+      if (chatTurnAccessOf(workerData) !== null) return deny();
       const workerAgentId = workerData.agentId || workerData.userId;
       return workerAgentId && workerAgentId === resolvedAgentId
         ? { kind: "ownership", organizationId: workerData.organizationId }

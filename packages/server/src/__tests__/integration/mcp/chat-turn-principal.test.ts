@@ -34,7 +34,9 @@ import {
   addUserToOrganization,
   createTestAgent,
   createTestConnection,
+  createTestConnectorDefinition,
   createTestEntity,
+  createTestEvent,
   createTestPAT,
   createTestOrganization,
   createTestUser,
@@ -43,6 +45,7 @@ import {
 } from '../../setup/test-fixtures';
 import { type ChatEvidence, chatTurnGatewayToken, DIRECT_AUTH, openTurnSession, slackChatMessage } from '../../setup/chat-turn';
 import { post, mcpToolsCall } from '../../setup/test-helpers';
+import { OPERATION_TARGET_NOT_FOUND_ERROR } from '../../../tools/admin/helpers/connection-helpers';
 import { getConfiguredEmbeddingModel } from '../../../utils/embeddings';
 import { executeAutomationScript } from '../../../automations/reaction-executor';
 import { ensureRelationshipType, upsertEdges } from '../../../utils/edge-writes';
@@ -693,12 +696,15 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
       const token = await chatTurnGatewayToken(message);
       const session = await openTurnSession(org.slug, token);
       expect(session.status).toBe(200);
+      const raw = async (name: string, args: Record<string, unknown>) =>
+        (await callTool(org.slug, token, session.sessionId as string, name, args)).json();
       const call = async (name: string, args: Record<string, unknown>) => {
-        const body = await (await callTool(org.slug, token, session.sessionId as string, name, args)).json();
+        const body = await raw(name, args);
         expect(body.result?.isError, JSON.stringify(body)).not.toBe(true);
         return body.result.structuredContent ?? JSON.parse(body.result.content[0].text);
       };
       return {
+        raw,
         call,
         // Exactly what the memory plugin sends when a turn ends.
         capture: (question: string) => call('save_memory', {
@@ -766,16 +772,130 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
       expect(await readAs(owner.id)).toContain(Number(saved.id));
     });
 
-    it('is refused once they have left the workspace, never answered as the owner', async () => {
-      const before = await chatTurnGatewayToken(webMessage(linkedMember.id));
-      await getTestDb()`DELETE FROM member WHERE "organizationId" = ${org.id} AND "userId" = ${linkedMember.id}`;
-      const after = await chatTurnGatewayToken(webMessage(linkedMember.id));
-      for (const token of [before, after]) {
-        const session = await openTurnSession(org.slug, token);
-        expect(session.status).toBe(403);
-        expect(session.body.error).toBe('insufficient_scope');
-      }
+    for (const personalReader of [true, false]) {
+      it(`is refused once they have left the workspace, never answered as the owner (${personalReader ? 'signed in' : 'token or schedule'})`, async () => {
+        const before = await chatTurnGatewayToken(webMessage(linkedMember.id, personalReader));
+        await getTestDb()`DELETE FROM member WHERE "organizationId" = ${org.id} AND "userId" = ${linkedMember.id}`;
+        const after = await chatTurnGatewayToken(webMessage(linkedMember.id, personalReader));
+        for (const token of [before, after]) {
+          const session = await openTurnSession(org.slug, token);
+          expect(session.status).toBe(403);
+          expect(session.body.error).toBe('insufficient_scope');
+        }
+      });
+    }
+
+    it('follows their current role on every call, not the role they had when they asked', async () => {
+      const admin = await createTestUser({ email: 'web-demoted-admin@example.test' });
+      await addUserToOrganization(admin.id, org.id, 'admin');
+      const token = await chatTurnGatewayToken(webMessage(admin.id));
+      const session = await openTurnSession(org.slug, token);
+      const createType = async (slug: string) => JSON.stringify(await (await callTool(
+        org.slug, token, session.sessionId as string, 'manage_entity_schema', { action: 'create', slug, name: slug },
+      )).json());
+      expect(await createType('probe_before')).not.toContain('requires admin or owner access');
+      await getTestDb()`UPDATE member SET role = 'member' WHERE "organizationId" = ${org.id} AND "userId" = ${admin.id}`;
+      expect(await createType('probe_after')).toContain('requires admin or owner access');
     });
+
+    it('works only in the workspace the question was asked in', async () => {
+      const other = await createTestOrganization({ name: 'Web Chat Other Org' });
+      await addUserToOrganization(linkedMember.id, other.id, 'owner');
+      const token = await chatTurnGatewayToken(webMessage(linkedMember.id));
+      expect((await openTurnSession(org.slug, token)).status).toBe(200);
+      const elsewhere = await openTurnSession(other.slug, token);
+      expect(elsewhere.sessionId).toBeNull();
+      expect([401, 403]).toContain(elsewhere.status);
+    });
+
+    describe('private connections', () => {
+      // Explicit vectors keep recall deterministic without an embedding service.
+      const ledgerVector = [1, ...Array(767).fill(0)];
+      let admin: Awaited<ReturnType<typeof createTestUser>>;
+      let seeded: Record<'shared' | 'member' | 'admin' | 'owner', { connectionId: number; eventId: number }>;
+
+      beforeEach(async () => {
+        admin = await createTestUser({ email: 'web-private-admin@example.test' });
+        await addUserToOrganization(admin.id, org.id, 'admin');
+        await createTestConnectorDefinition({ key: 'ledger-connector', name: 'Ledger', organization_id: org.id });
+        const seed = async (name: string, createdBy: string, visibility: 'org' | 'private') => {
+          const connection = await createTestConnection({
+            organization_id: org.id, connector_key: 'ledger-connector', display_name: `${name} conn`, visibility, created_by: createdBy,
+          });
+          const event = await createTestEvent({
+            organization_id: org.id, connection_id: connection.id, title: `Quokka ledger ${name}`, content: `Quokka ledger from the ${name} connection.`, embedding: ledgerVector,
+            metadata: { agent_id: AGENT_ID }, // an agent's recall covers its own records
+          });
+          return { connectionId: Number(connection.id), eventId: Number(event.id) };
+        };
+        seeded = {
+          shared: await seed('shared', owner.id, 'org'),
+          member: await seed('member', linkedMember.id, 'private'),
+          admin: await seed('admin', admin.id, 'private'),
+          owner: await seed('owner', owner.id, 'private'),
+        };
+      });
+
+      /** Which seeded connections one web turn reaches, through each way a tool can use one. */
+      async function reach(turn: Awaited<ReturnType<typeof webTurn>>) {
+        const names = Object.keys(seeded) as (keyof typeof seeded)[];
+        const eventIds = names.map((name) => seeded[name].eventId);
+        const byEvent = (rows: { id: number }[]) => names.filter((name) => rows.some((row) => Number(row.id) === seeded[name].eventId));
+        const sql = await turn.call('query_sql', { sql: `SELECT id FROM events WHERE id IN (${eventIds.join(',')})`, title: 'Synthetic ledger' });
+        const search = await turn.call('search_memory', {
+          query: 'Quokka ledger', query_embedding: ledgerVector, include_content: true, include_connections: false, include_public_catalogs: false, content_limit: 20,
+        });
+        const run: string[] = [];
+        for (const name of names) {
+          const result = JSON.stringify(await turn.raw('manage_operations', {
+            action: 'execute', connection_id: seeded[name].connectionId, operation_key: 'synthetic_probe', input: {},
+          }));
+          // Admitted calls stop at the made-up operation; a hidden connection is never looked up.
+          if (result.includes('synthetic_probe')) run.push(name);
+          else expect(result).toContain(OPERATION_TARGET_NOT_FOUND_ERROR);
+        }
+        return { sql: byEvent(sql.rows), search: byEvent(search.content ?? []), run };
+      }
+      const only = (...names: string[]) => ({ sql: names, search: names, run: names });
+
+      for (const personalReader of [true, false]) {
+        it(`serve only the person who made them, whatever their role (${personalReader ? 'signed in' : 'token caller'})`, async () => {
+          expect(await reach(await webTurn(linkedMember.id, personalReader))).toEqual(only('shared', 'member'));
+          expect(await reach(await webTurn(admin.id, personalReader))).toEqual(only('shared', 'admin'));
+          expect(await reach(await webTurn(owner.id, personalReader))).toEqual(only('shared', 'owner'));
+        });
+      }
+
+      it('reach colleagues as soon as they are shared, and stop as soon as they are not', async () => {
+        const turn = await webTurn(linkedMember.id);
+        const setVisibility = (visibility: string) =>
+          getTestDb()`UPDATE connections SET visibility = ${visibility} WHERE id = ${seeded.owner.connectionId}`;
+        expect(await reach(turn)).toEqual(only('shared', 'member'));
+        await setVisibility('org');
+        expect(await reach(turn)).toEqual(only('shared', 'member', 'owner'));
+        await setVisibility('private');
+        expect(await reach(turn)).toEqual(only('shared', 'member'));
+      });
+    });
+
+    for (const scenario of ['a result', 'an error'] as const) {
+      it(`keeps the record of what their tools looked up private to them (${scenario})`, async () => {
+        const privateText = 'Zephyr private web lookup';
+        const turn = await webTurn(linkedMember.id);
+        await turn.raw('query_sql', {
+          sql: scenario === 'a result' ? `SELECT id FROM events WHERE payload_text = '${privateText}'` : `SELECT "${privateText}" FROM events`,
+          title: privateText,
+        });
+        const [audit] = await getTestDb()<{ id: number }>`SELECT id FROM events WHERE organization_id = ${org.id}
+          AND origin_type = 'tool_invocation' AND payload_data->>'title' = ${privateText} ORDER BY id DESC LIMIT 1`;
+        expect(audit).toBeTruthy();
+        const query = { sql: `SELECT id, payload_data FROM events WHERE id = ${audit.id}`, title: 'Read one record' };
+        expect(JSON.stringify((await turn.call('query_sql', query)).rows)).toContain(privateText);
+        const ownerPat = await createTestPAT(owner.id, org.id, { scope: 'mcp:read mcp:write mcp:admin' });
+        expect((await mcpToolsCall<any>('query_sql', query, { token: ownerPat.token, orgSlug: org.slug })).rows).toEqual([]);
+        expect((await (await webTurn(owner.id)).call('query_sql', query)).rows).toEqual([]);
+      });
+    }
 
     it('selects a private model account only for the person the turn acts as', async () => {
       const own = verifyWorkerToken(await mintTurnToken(webMessage(linkedMember.id), 1));

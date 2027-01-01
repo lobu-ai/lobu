@@ -11,11 +11,19 @@ import { unvalidatedEntityRowInsert } from './entity-row-validation';
 
 const DENIED = 'A verified personal-memory audience is required for this save.';
 
-/** Trusted DM writer only. A revoked/retired audience is never silently recreated. */
+/** The turn is one person's own conversation with the agent, and they are its reader. */
+export function isOwnConversation(ctx: Pick<ToolContext, 'sourceContext'>): boolean {
+  return ctx.sourceContext?.chatAccess === 'member' || ctx.sourceContext?.personalReader === true;
+}
+
+/**
+ * Trusted writer for a person's own conversation: their direct message, or a web
+ * chat they wrote signed in. A revoked/retired audience is never silently recreated.
+ */
 export async function resolvePersonalMemoryResource(db: DbClient, ctx: Pick<ToolContext,
   'organizationId' | 'userId' | 'personalMemoryPrincipal' | 'sourceContext' | 'actingAutomationId'>): Promise<number> {
   const owner = ctx.personalMemoryPrincipal;
-  if (!owner || owner !== ctx.userId || ctx.sourceContext?.chatAccess !== 'member' || ctx.actingAutomationId != null) {
+  if (!owner || owner !== ctx.userId || !isOwnConversation(ctx) || ctx.actingAutomationId != null) {
     throw new ToolUserError(DENIED, 403, 'PERMISSION');
   }
   return resolveOwnerMemoryResource(db, ctx, owner);
