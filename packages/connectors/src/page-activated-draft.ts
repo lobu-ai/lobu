@@ -11,14 +11,8 @@ import {
   type ChromeActionDispatcher,
 } from "@lobu/connector-sdk";
 import { draftPageKit, draftTextMatches } from "./draft-page-kit.js";
+import { type DraftStage, verifiedStage } from "./draft-stage.js";
 import { inertScriptArgument } from "./inert-script-argument.js";
-
-/** `staged_text` is a read-back from a draft typed through the browser. */
-interface DraftStage {
-  prepared?: unknown;
-  submitted?: unknown;
-  staged_text?: unknown;
-}
 
 interface ActivatedDraft<S extends DraftStage> {
   /** The exact page-activation target, already validated by the site. */
@@ -92,28 +86,6 @@ export async function prepareActivatedDraft<S extends DraftStage>(
   // one would be a lie.
   const bannerShown = draft.banner ? await showBanner(draft.banner) : false;
   return { tabId, stage, bannerShown };
-}
-
-function verifiedStage<S extends DraftStage>(
-  draft: ActivatedDraft<S>,
-  stage: S | undefined
-): S {
-  if (!stage || stage.prepared !== true || stage.submitted !== false) {
-    throw new Error(
-      draft.notStaged?.(stage) ??
-        `Draft could not be verified: ${JSON.stringify(stage)}`
-    );
-  }
-  if (
-    typeof stage.staged_text === "string" &&
-    !draftTextMatches(draft.body, stage.staged_text)
-  ) {
-    throw new Error(
-      draft.mismatch?.(stage.staged_text) ??
-        "The draft text could not be verified; review the composer"
-    );
-  }
-  return stage;
 }
 
 /** The shared page kit as an expression, handed to every page program. */

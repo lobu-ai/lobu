@@ -25,7 +25,8 @@ import {
 } from '@lobu/connector-sdk';
 import addFormats from 'ajv-formats';
 import { refusalResult } from './action-refusal.js';
-import { prepareRedditComment, REDDIT_ORIGIN } from './reddit-drafts.js';
+import { prepareRedditComment } from './reddit-drafts.js';
+import { REDDIT_ORIGIN } from './reddit-draft-program.js';
 import {
   boundedReplyTree,
   maxRepliesPerPost,

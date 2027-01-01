@@ -69,7 +69,12 @@ import {
   runDraftPageProgram,
 } from "./page-activated-draft.js";
 import { InputError, refusalResult } from "./action-refusal.js";
-import { fillLinkedInComment } from "./linkedin-draft-page.js";
+import {
+  linkedInCommentProgram,
+  linkedInPostReference,
+  linkedInUrnNamespace,
+  normalizeLinkedInPostUrl,
+} from "./linkedin-draft-program.js";
 import { prepareLinkedInDraft } from "./linkedin-drafts.js";
 import {
   decodeLinkedInRedirect,
@@ -2076,76 +2081,6 @@ type PrepareCommentResult = {
   message: string;
 };
 
-/**
- * Canonical casing for the LinkedIn URN namespace an id came from. share and
- * ugcPost and groupPost ids live in different id spaces than activity ids, so
- * the namespace has to survive normalization; /feed/update/ resolves them all.
- */
-function linkedInUrnNamespace(
-  token: string
-): "activity" | "share" | "ugcPost" | "groupPost" {
-  const normalized = token.toLowerCase();
-  if (normalized === "shareid" || normalized === "share") return "share";
-  if (normalized === "ugcpostid" || normalized === "ugcpost") return "ugcPost";
-  if (normalized === "grouppost") return "groupPost";
-  return "activity";
-}
-
-/**
- * Normalize a post URL or activity id into a linkedin.com update URL.
- * Accepts full URLs, `urn:li:activity:…` / `urn:li:share:…` /
- * `urn:li:ugcPost:…` / `urn:li:groupPost:<group>-<post>`, bare activity digits,
- * or `/feed/update/…` paths.
- */
-export function normalizeLinkedInPostUrl(input: string): string | null {
-  const raw = input.trim();
-  if (!raw) return null;
-
-  // Bare activity id (digits only, possibly with li_post_ prefix from events).
-  const bareId = raw.replace(/^li_post_/, "");
-  if (/^\d{6,}$/.test(bareId)) {
-    return `https://www.linkedin.com/feed/update/urn:li:activity:${bareId}`;
-  }
-
-  // Post URNs or shorthand, with a compound id only for groupPost.
-  const urnMatch = raw.match(
-    /(?:urn:li:)?(?:(activity|share|ugcPost):(\d{6,})|(groupPost):(\d+-\d{6,}))/i
-  );
-  if (urnMatch && !raw.includes("://") && !raw.startsWith("/")) {
-    const ns = linkedInUrnNamespace(urnMatch[1] ?? urnMatch[3] ?? "");
-    return `https://www.linkedin.com/feed/update/urn:li:${ns}:${urnMatch[2] ?? urnMatch[4] ?? ""}`;
-  }
-
-  try {
-    const withScheme = raw.startsWith("//")
-      ? `https:${raw}`
-      : raw.startsWith("/")
-        ? `https://www.linkedin.com${raw}`
-        : raw.includes("://")
-          ? raw
-          : `https://${raw}`;
-    const u = new URL(withScheme);
-    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
-    u.protocol = "https:";
-    const host = u.hostname.toLowerCase().replace(/^www\./, "");
-    if (host !== "linkedin.com" && !host.endsWith(".linkedin.com")) {
-      return null;
-    }
-    // Prefer canonical feed/update URLs when we can extract a post id, keeping
-    // whichever URN namespace the source URL used.
-    const urnInUrl = `${u.pathname}${u.search}`.match(
-      /(?:urn(?::|%3A)li(?::|%3A))?(?:(activity|share|ugcPost)(?::|%3A|-)(\d{6,})|(groupPost)(?::|%3A|-)(\d+-\d{6,}))/i
-    );
-    if (urnInUrl) {
-      const ns = linkedInUrnNamespace(urnInUrl[1] ?? urnInUrl[3] ?? "");
-      return `https://www.linkedin.com/feed/update/urn:li:${ns}:${urnInUrl[2] ?? urnInUrl[4] ?? ""}`;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 function unresolvedHomeFeedPostRows(rows: HomeFeedRow[]): HomeFeedRow[] {
   return rows.filter((row) => {
     if (!row?.id || !row.body) return false;
@@ -2217,25 +2152,17 @@ function buildInjectHandoffBannerExpression(opts: {
 async function stageLinkedInComment(
   dispatcher: ChromeActionDispatcher,
   tabId: number,
-  body: string
+  program: ReturnType<typeof linkedInCommentProgram>
 ): Promise<Record<string, unknown> | undefined> {
-  let stage: Record<string, unknown> | undefined;
   try {
-    stage = await runDraftPageProgram(dispatcher, tabId, {
-      run: fillLinkedInComment,
-      input: { body },
-      label: "LinkedIn comment",
+    return await runDraftPageProgram(dispatcher, tabId, {
+      ...program,
       allowedOrigins: LINKEDIN_ALLOWED_ORIGINS,
     });
   } catch {
-    // Failure is reported below; never fill an editor whose contents cannot be checked.
+    // The caller reports the failure; never fill an editor whose contents cannot be checked.
+    return undefined;
   }
-  if (stage?.reason === "existing_draft") {
-    throw new Error(
-      "prepare_comment: preserving your existing draft; clear it before preparing another comment"
-    );
-  }
-  return stage;
 }
 
 /**
@@ -2271,11 +2198,9 @@ export async function prepareLinkedInComment(
   }
   const reasonPreview = truncateHandoffReason(opts.reason);
 
+  const program = linkedInCommentProgram(postUrl, body);
   const { tabId, bannerShown } = await prepareActivatedDraft(dispatcher, {
-    // LinkedIn rewrites /feed/update/<urn> to its trailing-slash form after
-    // load, and an activated tab is only drivable on its exact URL, so the
-    // caller's activation target is this same trailing-slash page URL.
-    url: `${postUrl}/`,
+    url: program.url,
     body,
     allowedOrigins: LINKEDIN_ALLOWED_ORIGINS,
     tabUnavailable: "prepare_comment: navigate did not return tab_id",
@@ -2289,11 +2214,8 @@ export async function prepareLinkedInComment(
         );
       }
     },
-    stage: (tabId) => stageLinkedInComment(dispatcher, tabId, body),
-    notStaged: (stage) =>
-      stage?.submitted === true
-        ? "prepare_comment: fill expression reported submitted=true — aborting (must never auto-post)"
-        : "prepare_comment: could not fill comment composer (the DOM draft could not be verified). Is the post still available and commentable?",
+    stage: (tabId) => stageLinkedInComment(dispatcher, tabId, program),
+    notStaged: program.notStaged,
     banner:
       opts.banner !== false
         ? buildInjectHandoffBannerExpression({ reason: reasonPreview })
@@ -4100,11 +4022,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
       if (!body) {
         throw new InputError("body is required");
       }
-      const postUrlRaw =
-        (typeof ctx.input.post_url === "string" && ctx.input.post_url.trim()) ||
-        (typeof ctx.input.activity_id === "string" &&
-          ctx.input.activity_id.trim()) ||
-        "";
+      const postUrlRaw = linkedInPostReference(ctx.input);
       if (!postUrlRaw) {
         throw new InputError("post_url or activity_id is required");
       }

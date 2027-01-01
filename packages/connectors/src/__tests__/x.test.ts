@@ -1,5 +1,7 @@
+import { normalizeXPostUrl } from "../x-draft-program";
 import { beforeAll, describe, expect, mock, test } from "bun:test";
 import { JSDOM } from "jsdom";
+import { stageInPage } from "./browser-draft-harness";
 import { connectorSdkMock } from "./connector-sdk.mock";
 import { runSync } from "./sync-harness";
 
@@ -27,7 +29,6 @@ let parseBrowserDmResponse: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let XConnector: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
-let normalizeXPostUrl: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let assertXPageOpen: any;
@@ -57,7 +58,6 @@ beforeAll(async () => {
 	finalizeLikedTweetsResult = mod.finalizeLikedTweetsResult;
 	finalizeDmSyncResult = mod.finalizeDmSyncResult;
 	XConnector = mod.default;
-	normalizeXPostUrl = mod.normalizeXPostUrl;
 	assertXPageOpen = mod.assertXPageOpen;
 	prepareXReply = mod.prepareXReply;
 	truncateHandoffReason = mod.truncateHandoffReason;
@@ -2991,6 +2991,91 @@ function postPage(
 		after: (ms: number, run: () => void) => timers.push({ at: ms, run }),
 	};
 }
+
+test("the browser bundle stops when X navigates while restoring a reply", async () => {
+	const page = postPage();
+	const { document } = page;
+	const draft = {
+		connector_key: "x", operation_key: "prepare_reply",
+		url: document.URL, reply: "Reply", input: { tweet_url: document.URL, body: "Reply" },
+	};
+	try {
+		page.after(100, () => document.defaultView!.history.replaceState({}, "", "/home"));
+		await expect(stageInPage(document, draft)).rejects.toThrow();
+		expect(page.pastes).toEqual([]);
+		document.defaultView!.history.replaceState({}, "", draft.url);
+		await stageInPage(document, draft);
+		expect(page.box().textContent).toBe("Reply");
+		expect(page.clicks).toEqual([]);
+	} finally {
+		document.defaultView!.close();
+	}
+});
+
+/** X on a phone: no box under the post, and its reply icon opens a screen of its own. */
+function phonePage(limited = false) {
+	const page = postPage(
+		`<article><a href="/other/status/1">Earlier post</a><button data-testid="reply">Reply to earlier</button></article>
+		<article><a href="/someone/status/${POST_ID}">Post</a><button data-testid="reply" ${limited ? 'aria-disabled="true"' : ""}>Open reply</button></article>`,
+	);
+	const { document } = page;
+	const window = document.defaultView!;
+	for (const button of document.querySelectorAll('[data-testid="reply"]'))
+		button.addEventListener("click", () => {
+			window.history.pushState({}, "", "/compose/post");
+			const screen = document.createElement("main");
+			screen.innerHTML = `<button data-testid="tweetButton">Reply</button><textarea data-testid="tweetTextarea_0"></textarea>`;
+			document.body.append(screen);
+		});
+	document.execCommand = (_command, _ui, text) => {
+		(document.activeElement as HTMLTextAreaElement).value += text;
+		return true;
+	};
+	const reply = "First line\n\nSecond paragraph";
+	return {
+		...page,
+		window,
+		draft: {
+			connector_key: "x", operation_key: "prepare_reply",
+			url: document.URL, reply, input: { tweet_url: document.URL, body: reply },
+		},
+	};
+}
+
+test("the browser bundle opens and fills the reply screen X shows on a phone", async () => {
+	const { document, window, draft, clicks } = phonePage();
+	try {
+		await stageInPage(document, draft);
+		expect(document.querySelector("textarea")!.value).toBe(draft.reply);
+		// Only the icon of this very post, and never the button that sends.
+		expect(clicks).toEqual(["Open reply"]);
+	} finally {
+		window.close();
+	}
+});
+
+test("the browser bundle keeps what the user had written on X's phone reply screen", async () => {
+	const { document, window, draft } = phonePage();
+	document.addEventListener("click", () => {
+		document.querySelector("textarea")!.value = "my own words";
+	});
+	try {
+		await expect(stageInPage(document, draft)).rejects.toThrow(/already contains a draft/);
+		expect(document.querySelector("textarea")!.value).toBe("my own words");
+	} finally {
+		window.close();
+	}
+});
+
+test("the browser bundle does not press a reply icon X has turned off", async () => {
+	const { document, window, draft, clicks } = phonePage(true);
+	try {
+		await expect(stageInPage(document, draft)).rejects.toThrow(/may be limited/);
+		expect(clicks).toEqual([]);
+	} finally {
+		window.close();
+	}
+});
 
 const stageReply = (
 	browser: { dispatch: (action: string, input: Record<string, unknown>) => Promise<any> },

@@ -2,8 +2,9 @@
 // stays plain JS with no outer bindings (see draft-page-kit.js).
 
 /**
- * Fill the reply box under one post when it is empty. Never clicks anything,
- * Reply included, and never presses a key.
+ * Fill the reply box of one post when it is empty. On a phone X has no box
+ * under the post, so its reply icon is pressed to open one. Never clicks the
+ * button that sends, and never presses a key.
  */
 export async function fillXReply(input, kit) {
   const { postId, body } = input;
@@ -20,16 +21,33 @@ export async function fillXReply(input, kit) {
       around = around.parentElement;
     return around;
   };
-  // One block per line; innerText would add layout breaks.
+  // Phones get a plain textarea. Elsewhere there is one block per line;
+  // innerText would add layout breaks.
   const read = (box) =>
+    box.value ??
     [...box.querySelectorAll('[data-block="true"]')]
       .map((line) => line.textContent)
       .join("\n");
   const hasThisDraft = (box) => kit.textMatches(body, read(box));
 
+  /** The icon under this very post that opens X's reply screen, if usable. */
+  const opener = () =>
+    [...document.querySelectorAll("article")]
+      .find((post) =>
+        [...post.querySelectorAll("a[href]")].some((link) =>
+          link.pathname.split("/").includes(postId)
+        )
+      )
+      ?.querySelector('[data-testid="reply"]:not([aria-disabled="true"], :disabled)');
+  const replyScreen = new URL("/compose/post", location.href);
+  let opened = false;
+
   /** The one reply box, or a refusal that leaves the page as it was. */
   function replyBox() {
-    if (!location.pathname.split("/").includes(postId))
+    if (
+      !location.pathname.split("/").includes(postId) &&
+      !(opened && location.pathname === replyScreen.pathname)
+    )
       kit.fail("The tab moved to another page; nothing was filled");
     const found = boxes();
     if (found.length > 1)
@@ -50,13 +68,23 @@ export async function fillXReply(input, kit) {
     return box;
   }
 
-  await kit.waitFor(() => boxes()[0] && composerAround(boxes()[0]), 15000, 45000);
+  const ready = () => boxes()[0] && composerAround(boxes()[0]);
+  await kit.waitFor(() => ready() || opener(), 15000, 45000);
+  // Where X does put a box under the post, it can come later than the icon.
+  if (!(await kit.waitFor(ready, 4000, 45000)) && opener()) {
+    kit.allowNavigation(replyScreen.href);
+    opened = true;
+    opener().click();
+    await kit.waitFor(ready, 10000, 45000);
+  }
+  kit.assertCurrent();
   replyBox().focus();
   // X restores an unsent draft, media included, once its box takes focus.
   await new Promise((resolve) => setTimeout(resolve, 500));
   let box = replyBox();
   if (!hasThisDraft(box)) {
-    kit.pasteDraftText(box, body);
+    if (box.value === undefined) kit.pasteDraftText(box, body);
+    else kit.insertDraftText(box, body);
     await kit.waitFor(() => boxes()[0] && hasThisDraft(boxes()[0]), 3000);
     box = boxes()[0];
     if (!box) kit.fail("The reply box closed while it was being filled");

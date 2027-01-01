@@ -1,11 +1,12 @@
 import { describe, expect, mock, test } from "bun:test";
 import { JSDOM } from "jsdom";
+import { stageInPage } from "./browser-draft-harness";
 import { connectorSdkMock } from "./connector-sdk.mock";
 import { inertScriptArgument } from "../inert-script-argument";
 
 mock.module("@lobu/connector-sdk", connectorSdkMock);
-const { linkedInDraftUrl, prepareLinkedInDraft } =
-  await import("../linkedin-drafts");
+const { linkedInDraftUrl } = await import("../linkedin-draft-program");
+const { prepareLinkedInDraft } = await import("../linkedin-drafts");
 const threadUrl = "https://www.linkedin.com/messaging/thread/synthetic-thread/";
 
 /**
@@ -88,6 +89,27 @@ describe("LinkedIn human-submitted drafts", () => {
       expect(Object.hasOwn(dom.window.input, "__proto__")).toBe(true);
       expect(dom.window.input.injected).toBeUndefined();
       expect(dom.window.injected).toBeUndefined();
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  test("the browser bundle preserves a message restored on focus", async () => {
+    const { dom, clicks } = draftPage(composer);
+    const { document } = dom.window;
+    const editor = document.querySelector("[contenteditable]")!;
+    editor.addEventListener("focus", () => { editor.textContent = "Saved"; }, { once: true });
+    const draft = {
+      connector_key: "linkedin", operation_key: "prepare_message",
+      url: threadUrl, reply: "Hello", input: { conversation_url: threadUrl, body: "Hello" },
+    };
+    try {
+      await expect(stageInPage(document, draft)).rejects.toThrow();
+      expect(editor.textContent).toBe("Saved");
+      editor.textContent = "";
+      await stageInPage(document, draft);
+      expect(editor.textContent).toBe("Hello");
+      expect(clicks).toEqual([]);
     } finally {
       dom.window.close();
     }
@@ -263,6 +285,20 @@ describe("LinkedIn human-submitted drafts", () => {
     };
     return page;
   }
+  test("the browser bundle follows the post opener into its own composer", async () => {
+    const { dom, clicks } = postPage();
+    const { document } = dom.window;
+    try {
+      await stageInPage(document, {
+        connector_key: "linkedin", operation_key: "prepare_post",
+        url: document.URL, reply: "My post", input: { body: "My post" },
+      });
+      expect(document.querySelector("dialog .ProseMirror")?.textContent).toBe("My post");
+      expect(clicks).toEqual(["Start a post"]);
+    } finally {
+      dom.window.close();
+    }
+  });
   test("post draft opens the composer dialog and fills Tiptap's paragraphs", async () => {
     const page = postPage();
     try {

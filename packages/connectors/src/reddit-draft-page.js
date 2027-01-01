@@ -28,12 +28,14 @@ export async function fillRedditComment(input, kit) {
         ?.shadowRoot?.querySelector("[contenteditable]"),
     ].find(visible);
   // Reddit's phone layout has a plain box around its editor, with the text in
-  // `value`.
+  // `value`. A Safari extension sees the page's elements but none of the
+  // properties or methods Reddit adds to them.
   const phoneBox = (editor) => editor.getRootNode().host;
   // One paragraph element per line; innerText would add layout breaks.
   const read = (editor) =>
-    phoneBox(editor)?.value ??
-    [...editor.children].map((line) => line.textContent).join("\n");
+    phoneBox(editor)
+      ? (phoneBox(editor).value ?? editor.innerText)
+      : [...editor.children].map((line) => line.textContent).join("\n");
 
   const comment = () =>
     byAttribute(document, "shreddit-comment", "thingid", commentId);
@@ -53,9 +55,14 @@ export async function fillRedditComment(input, kit) {
   // Reddit ignores the control until it finishes loading, so try again.
   for (let attempt = 0; !editor && attempt < 3 && opener(); attempt++) {
     // Reply is a button. The thread's box opens on a focus event, which Chrome
-    // withholds while the side panel has focus, so call the box's own focus().
+    // withholds while the side panel has focus, so call the box's own focus()
+    // too. A Safari extension only has the event, from the field inside.
+    kit.assertCurrent();
     if (commentId) opener().click();
-    else composer().focus();
+    else {
+      opener().shadowRoot?.querySelector("textarea,input")?.focus();
+      composer().focus();
+    }
     editor = await kit.waitFor(openEditor, 4000);
   }
   if (!editor)

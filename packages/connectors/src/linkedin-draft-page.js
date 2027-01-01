@@ -120,6 +120,7 @@ export async function fillLinkedInDraft(input, kit) {
           ? "LinkedIn shows Start a post only while its tab is in front; recreate the draft and stay on the tab until it is filled"
           : "The personal post composer entry point is unavailable"
       );
+    kit.allowNavigation(selectors.post.composeUrl);
     openers()[0].click();
     await kit.waitFor(() => editors().length === 1, 10000);
     if (editors().length === 1) editor = editors()[0];
@@ -231,6 +232,7 @@ export async function fillLinkedInComment(input, kit) {
   let composer = findComposer();
   // LinkedIn ignores the control until it finishes loading, so try again.
   for (let attempt = 0; !composer && attempt < 3; attempt++) {
+    kit.assertCurrent();
     findOpener()?.click();
     composer = await kit.waitFor(findComposer, 4000);
   }

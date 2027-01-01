@@ -20,8 +20,10 @@ export function draftTextMatches(expected, actual) {
 /**
  * Page-side helpers every site page program receives as its second argument.
  * Nothing here clicks, submits or presses Enter. `label` prefixes failures.
+ * @param {((nextUrl?: string) => void) | null} guard
  */
-export function draftPageKit(textMatches, label) {
+export function draftPageKit(textMatches, label, guard = null) {
+  const assertCurrent = () => guard?.();
   function fail(message) {
     throw new Error(`${label}: ${message}`);
   }
@@ -57,12 +59,23 @@ export function draftPageKit(textMatches, label) {
   /** Whether the composer already holds text or embedded content. */
   function holdsDraft(editor) {
     return Boolean(
-      (editor.textContent ?? "").trim() ||
+      (editor.value ?? editor.textContent ?? "").trim() ||
         editor.querySelector("img,video,audio,[contenteditable=false]")
     );
   }
+  function focusEmpty(editor) {
+    assertCurrent();
+    editor.focus();
+    assertCurrent();
+    // An in-page editor may redirect focus or restore a saved draft on focus.
+    // insertText acts on the selection, not on the element we called focus on.
+    if (guard && (editor.getRootNode().activeElement !== editor || holdsDraft(editor)))
+      fail("The composer changed while gaining focus");
+  }
   return {
     fail,
+    assertCurrent,
+    allowNavigation: (url) => guard?.(url),
     textMatches,
     holdsDraft,
     holdsThisDraft,
@@ -76,6 +89,7 @@ export function draftPageKit(textMatches, label) {
       const latest = performance.now() + backgroundMs;
       let deadline = performance.now() + ms;
       for (;;) {
+        assertCurrent();
         const found = read();
         const now = performance.now();
         if (document.hidden) deadline = Math.min(now + ms, latest);
@@ -89,7 +103,7 @@ export function draftPageKit(textMatches, label) {
     },
     /** Insert the draft as typed text. Never presses Enter, which can submit. */
     insertDraftText(editor, body) {
-      editor.focus();
+      focusEmpty(editor);
       if (!document.execCommand("insertText", false, body))
         fail("The browser could not fill the draft");
     },
@@ -100,7 +114,7 @@ export function draftPageKit(textMatches, label) {
     pasteDraftText(editor, body) {
       const clipboardData = new DataTransfer();
       clipboardData.setData("text/plain", body);
-      editor.focus();
+      focusEmpty(editor);
       editor.dispatchEvent(
         new ClipboardEvent("paste", {
           clipboardData,
