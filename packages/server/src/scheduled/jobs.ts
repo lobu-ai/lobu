@@ -939,6 +939,9 @@ export async function runWakeAgentTask(
       messageText: p.prompt,
       source: 'scheduled-job',
       model: automationModel,
+      // The wake runs a prompt its scheduler wrote, so it runs as them, never
+      // with the agent owner's access.
+      actorUserId: p.__created_by_user ?? undefined,
     }
   );
   if ('unrunnable' in sent) {

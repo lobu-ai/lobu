@@ -29,7 +29,7 @@ import {
 } from "@lobu/core/contracts/tools/manage-conversations";
 import type { Static } from "@sinclair/typebox";
 import { getDb } from "../../db/client";
-import { WEB_MEMBER_KEY } from "../../gateway/orchestration/chat-turn-actor";
+import { webTurnMetadata } from "../../gateway/orchestration/chat-turn-actor";
 import { readableDirectConversations } from "../../gateway/services/direct-conversation-access";
 import { buildApiConversationId } from "../../gateway/services/api-conversation-id";
 import {
@@ -287,9 +287,9 @@ async function handleSend(
         // agent-threads.ts uses); the reply is read back via the durable runs
         // rows (readConversationReply), not SSE.
         source: "internal",
-        // A person sending as themselves. An agent or Automation caller has no
-        // verified human reader, so it names nobody.
-        ...(ctx.personalMemoryPrincipal === userId ? { [WEB_MEMBER_KEY]: userId } : {}),
+        // The turn acts as the caller. An agent or Automation caller has no
+        // verified human reader, so it opens no personal memory.
+        ...webTurnMetadata(userId, { personalReader: ctx.personalMemoryPrincipal === userId }),
       },
       agentOptions,
     }),

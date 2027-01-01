@@ -48,7 +48,7 @@ import {
   buildAttachmentTranscriptText,
   ingestInboundAttachments,
 } from "../../connections/message-handler-bridge.js";
-import { WEB_MEMBER_KEY } from "../../orchestration/chat-turn-actor.js";
+import { chatTurnAccessOf, lobuUserIdOf, webTurnActorOf, webTurnMetadata } from "../../orchestration/chat-turn-actor.js";
 import type { ArtifactStore } from "../../files/artifact-store.js";
 import type { QueueProducer } from "../../infrastructure/queue/queue-producer.js";
 import type { PlatformRegistry } from "../../platform.js";
@@ -753,6 +753,10 @@ export function createAgentApi(config: AgentApiConfig): Hono {
       ) {
         return deny();
       }
+      // A chat turn's credential carries its sender's tier, which a web
+      // conversation has no place for: anything it opened here would run as
+      // the agent owner.
+      if (chatTurnAccessOf(workerData) !== null) return deny();
       const workerAgentId = workerData.agentId || workerData.userId;
       return workerAgentId && workerAgentId === resolvedAgentId
         ? { kind: "ownership", organizationId: workerData.organizationId }
@@ -782,7 +786,8 @@ export function createAgentApi(config: AgentApiConfig): Hono {
             resolvedAgentId,
             ownershipAccessConfig
           );
-          return authorizeOwnership(access);
+          const owned = authorizeOwnership(access);
+          return owned instanceof Response ? owned : { ...owned, callerUserId: userInfo.sub };
         }
       } catch {
         // fall through to deny
@@ -790,6 +795,17 @@ export function createAgentApi(config: AgentApiConfig): Hono {
     }
 
     return deny();
+  }
+
+  /**
+   * The Lobu user a request acts as. A session token names an agent, so the
+   * person it was issued to is signed on it; without that, anything it starts
+   * would run with the agent owner's authority.
+   */
+  async function requestActorUserId(c: Context, access: AgentAccessGrant): Promise<string | undefined> {
+    const bearer = tokenFromHeader(c);
+    const sessionToken = bearer ? verifyWorkerToken(bearer) : null;
+    return sessionToken ? webTurnActorOf(sessionToken) : lobuUserIdOf(access.callerUserId);
   }
 
   // =============================================================================
@@ -987,6 +1003,7 @@ export function createAgentApi(config: AgentApiConfig): Hono {
     // correlation AND the advertised expiry matches the worker token's real
     // verification TTL. Ordinary sessions use the same expiry-aware mint:
     // TOKEN_EXPIRATION_MS is the owner credential lifetime, not this bearer's.
+    const actorUserId = automationIntent ? undefined : await requestActorUserId(c, access);
     const mintSessionToken = (): { token: string; expiresAt: number } => {
       const automationAccess =
         automationIntent && tokenOrganizationId
@@ -1005,6 +1022,7 @@ export function createAgentApi(config: AgentApiConfig): Hono {
         organizationId: tokenOrganizationId,
         platform: "api",
         sessionKey: userId,
+        ...(actorUserId ? { actorUserId } : {}),
       });
     };
 
@@ -1805,11 +1823,14 @@ export function createAgentApi(config: AgentApiConfig): Hono {
           traceparent: traceparent || undefined,
           dryRun: session.dryRun || false,
           intent: session.intent,
-          // Only in their own conversation: a session may carry another
-          // user's id, and that person did not write this message.
-          ...(humanMember && session.userId === humanMember.userId
-            ? { [WEB_MEMBER_KEY]: humanMember.userId }
-            : {}),
+          // The turn acts as whoever sent this message. Their personal memory
+          // opens only for a signed-in person in their own conversation: a
+          // token may be serving an app's visitors, and a session may carry
+          // another user's id.
+          ...(session.intent?.kind === "automation_run" ? {} : webTurnMetadata(
+            await requestActorUserId(c, msgAccess),
+            { personalReader: humanMember != null && session.userId === humanMember.userId },
+          )),
           ...(session.executionMode
             ? { executionMode: session.executionMode }
             : {}),

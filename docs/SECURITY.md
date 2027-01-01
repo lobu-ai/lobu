@@ -44,6 +44,25 @@ The runtime bounds each turn with memory and wall-clock limits. A heartbeat lets
 - For a connector job's OAuth access token, the host supplies a temporary `lobu_secret_<uuid>` placeholder and substitutes the token into an admitted outbound request. That protection applies to the job's OAuth credential. Connection configuration, session state and previous credentials supplied to an authentication run may contain secrets the connector can read.
 - A connector can grant a remote command a short-lived provider credential. Restrict the command's environment and permissions accordingly. Device-pinned runs have separate credential handling.
 
+### Who a turn acts as, and private connections
+
+A turn's tools act as the person who sent the message, with that person's current role. The agent's owner is never substituted for them.
+
+| The message came from | Tools act as | Private connections in reach |
+| --- | --- | --- |
+| Web chat, signed in | that person | their own |
+| The API, the CLI or a token | the person the token was issued to | their own |
+| A direct message from a linked member | that member | their own |
+| A group conversation | nobody, at member level | none |
+| A scheduled wake with no chat | the person who scheduled it | their own |
+| An Automation run the agent carries out, or a turn nobody sent | the agent's owner | the agent owner's |
+
+- **A `private` connection serves only the person who created it.** That covers its operations and what search and SQL return from it. Owners and admins can list and manage it, but their own turns cannot use it or read what it collected.
+- **An agent does not lend its owner's private connections to the people who chat with it.** If colleagues need that data in chat, the connection's creator shares it with the workspace (`visibility: 'org'`). Sharing and un-sharing apply to the next tool call, including in open conversations. Sharing exposes everything the connection collects to every member, so connect an account that holds only what the team should see.
+- **An agent can use the private connections of the person chatting with it.** Its instructions come from whoever configured it, so treat an agent's configuration as trusted by everyone who uses it. Notes it is asked to save from web chat are workspace knowledge, even when they came from a private connection. In a direct message they stay personal.
+- **What someone asks in web chat, and the record of what their SDK and SQL calls looked up, is readable only by them.** Calls made with a token are recorded for the workspace, because a token does not prove who is reading.
+- **Membership and role are read on every request.** Someone who has left the workspace is refused, in chat and in wakes they scheduled.
+
 ### Device-pinned connectors
 
 A connection can be pinned to a *device worker* (`connections.device_worker_id`) so its
@@ -87,8 +106,8 @@ Implications, by design:
   also created it.
 - **One rule decides who may use a member's pinned device** (`decideDeviceAccess`,
   `authz/device-access.ts`), for operations and for live device feed reads alike. The device
-  owner, and a member acting as themselves (an app or MCP session, an Automation, or the `member`
-  tier: a linked member's own direct message), may use it. Operations still follow organization
+  owner, and a member acting as themselves (an app or MCP session, web chat, an Automation, or the
+  `member` tier: a linked member's own direct message), may use it. Operations still follow organization
   connector policy. An `org_shared` chat turn (a vouched coworker, or a member writing in a
   group conversation) asks the owner: an operation queues for approval even under an Auto policy,
   and the device owner can decide it. A live feed read, which has no queued run to approve,

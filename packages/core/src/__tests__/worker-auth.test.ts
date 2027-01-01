@@ -56,6 +56,7 @@ const ALL_CLAIMS: Required<WorkerTokenOptions> = {
   messageId: "msg-all",
   adminTools: ["manage_automations"],
   actorUserId: "user-admin",
+  personalReader: true,
   chatAccess: "member",
   chatSenderWorkspaces: true,
   runtimeProviderId: "provider-all",
@@ -390,6 +391,32 @@ describe("worker auth token", () => {
       chatSenderWorkspaces: true,
     });
     expect(verifyWorkerToken(member)?.chatSenderWorkspaces).toBe(true);
+  });
+
+  test("accepts personalReader only as true on a token that names its actor", () => {
+    const base = {
+      userId: "user-1",
+      conversationId: "conv",
+      channelId: "C1",
+      deploymentName: "deploy",
+      timestamp: Date.now(),
+    };
+    for (const partial of [
+      { personalReader: true },
+      { personalReader: false, actorUserId: "user-1" },
+      { personalReader: "yes", actorUserId: "user-1" },
+    ]) {
+      expect(
+        verifyWorkerToken(encrypt(JSON.stringify({ ...base, ...partial })))
+      ).toBeNull();
+    }
+    const own = generateWorkerToken("user-1", "conv", "deploy", {
+      channelId: "C1",
+      platform: "api",
+      actorUserId: "user-1",
+      personalReader: true,
+    });
+    expect(verifyWorkerToken(own)?.personalReader).toBe(true);
   });
 
   test("two tokens generated for the same input differ (random IV)", () => {

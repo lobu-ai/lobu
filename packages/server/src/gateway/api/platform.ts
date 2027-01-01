@@ -13,6 +13,7 @@ import { TERMINAL_DELIVERY_SEND_OPTS } from "../infrastructure/queue/index.js";
 import type { CoreServices, FileDelivery, PlatformAdapter } from "../platform.js";
 import type { ResponseRenderer } from "../platform/response-renderer.js";
 import { isHeadlessSource } from "../automation-run-session.js";
+import { lobuUserIdOf, webTurnMetadata } from "../orchestration/chat-turn-actor.js";
 import {
   buildMessagePayload,
   resolveAgentOptions,
@@ -249,6 +250,9 @@ export class ApiPlatform implements PlatformAdapter {
       agentId,
       source: "messaging-api",
       organizationId,
+      // The turn acts as the authenticated caller. The conversation is keyed
+      // by agent, not by person, so it opens nobody's personal memory.
+      ...webTurnMetadata(await lobuUserIdOf(userId)),
     };
 
     if (options.files && options.files.length > 0) {

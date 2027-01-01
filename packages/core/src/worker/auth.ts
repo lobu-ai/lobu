@@ -128,11 +128,17 @@ export interface WorkerTokenData {
    * claim instead and re-checks the membership on every request. Required
    * whenever {@link adminTools} is present. On an `org_shared` chat turn (a
    * linked member in a group conversation) it is attribution only: the turn
-   * acts with no user. On a web turn (`platform: "api"`) it names the signed-in
-   * member who wrote the message: whose private memory the question belongs
-   * to, not who the turn acts as.
+   * acts with no user. A web turn (`platform: "api"`) acts as the person it
+   * names, with their own role.
    */
   actorUserId?: string;
+  /**
+   * Set (always `true`) only on a web turn whose {@link actorUserId} wrote the
+   * message themselves, signed in and in their own conversation. Their
+   * personal memory may be read, and the question is kept private to them. A
+   * bearer credential or a schedule proves authority, not a human reader.
+   */
+  personalReader?: true;
   /**
    * The authority a CHAT turn runs with, decided server-side at mint from
    * verified state (`gateway/orchestration/chat-turn-actor.ts` in the server):
@@ -239,6 +245,8 @@ export interface WorkerTokenOptions {
   adminTools?: string[];
   /** Lobu auth user the turn acts as. See WorkerTokenData.actorUserId. */
   actorUserId?: string;
+  /** The actor reads the reply themselves. See WorkerTokenData.personalReader. */
+  personalReader?: true;
   /** Chat turn authority. See WorkerTokenData.chatAccess. */
   chatAccess?: ChatTurnAccess;
   /** Sender-workspace grant. See WorkerTokenData.chatSenderWorkspaces. */
@@ -291,6 +299,7 @@ function generateToken(
     messageId: options.messageId,
     adminTools: options.adminTools,
     actorUserId: options.actorUserId,
+    personalReader: options.personalReader,
     chatAccess: options.chatAccess,
     chatSenderWorkspaces: options.chatSenderWorkspaces,
     runtimeProviderId: options.runtimeProviderId,
@@ -543,6 +552,17 @@ function verifyToken(
     ) {
       logger.error(
         "Worker token rejected: actorUserId must be a non-empty string"
+      );
+      return null;
+    }
+    // Opens a person's private memory, so it exists only as the literal `true`
+    // on a token that names that person.
+    if (
+      data.personalReader !== undefined &&
+      (data.personalReader !== true || data.actorUserId === undefined)
+    ) {
+      logger.error(
+        "Worker token rejected: personalReader requires actorUserId"
       );
       return null;
     }

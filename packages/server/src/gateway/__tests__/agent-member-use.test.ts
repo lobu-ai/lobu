@@ -27,7 +27,7 @@ import {
   expect,
   test,
 } from "bun:test";
-import { encrypt, generateWorkerToken, initTracing, shutdownTracing } from "@lobu/core";
+import { encrypt, generateWorkerToken, initTracing, shutdownTracing, verifyWorkerToken } from "@lobu/core";
 import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
@@ -232,19 +232,53 @@ describe("POST /api/v1/agents — org member using an agent they don't own", () 
     expect(sessions.store.get(expectedKey)).toBe(stored);
   });
 
+  test("a session token names the person it was issued to, and so do the sessions it opens", async () => {
+    setAuthProvider(() => sessionFor(MEMBER_ID));
+    const { app } = makeApp(userAgentsStore, agentMetadataStore, CALLER_DEFAULT_ORG);
+    const first = (await (await postCreate(app, { thread: "first" }, { "x-lobu-org": AGENT_ORG })).json()) as { token: string };
+    expect(verifyWorkerToken(first.token)?.actorUserId).toBe(MEMBER_ID);
+    setAuthProvider(null);
+    const opened = await postCreate(app, { thread: "second" }, { authorization: `Bearer ${first.token}` });
+    expect(opened.status).toBe(201);
+    expect(verifyWorkerToken(((await opened.json()) as { token: string }).token)?.actorUserId).toBe(MEMBER_ID);
+  });
+
+  for (const chatAccess of ["member", "org_shared", "public_visitor", "reply_only", undefined] as const) {
+    test(`a chat turn's credential cannot open or continue a web conversation (${chatAccess ?? "no tier"})`, async () => {
+      setAuthProvider(() => sessionFor(MEMBER_ID));
+      const { app, sessions } = makeApp(userAgentsStore, agentMetadataStore, CALLER_DEFAULT_ORG);
+      expect((await postCreate(app, { thread: "existing" }, { "x-lobu-org": AGENT_ORG })).status).toBe(201);
+      const existing = sessions.getStored();
+      if (!existing) throw new Error("Missing session");
+      setAuthProvider(null);
+      const token = generateWorkerToken("U0SENDER", "slack:C1:1", "chat-deployment", {
+        channelId: "slack:C1", agentId: AGENT_ID, organizationId: AGENT_ORG, platform: "slack", chatAccess,
+        ...(chatAccess === "member" || chatAccess === "org_shared" ? { actorUserId: MEMBER_ID } : {}),
+      });
+      const headers = { authorization: `Bearer ${token}` };
+      expect((await postCreate(app, { thread: "from-chat" }, headers)).status).toBe(403);
+      const sent = await app.request(`/api/v1/agents/${encodeURIComponent(existing.conversationId)}/messages`, {
+        method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ content: "hello" }),
+      });
+      expect(sent.status).toBe(403);
+    });
+  }
+
   type AdmissionRequest = { session: ThreadSession; headers: Record<string, string>; url: string };
   type AdmissionCase = {
     caller: string;
     auth: (() => SettingsTokenPayload) | null;
     expectedStatus: number;
     expectedUser: string | null;
+    /** Who the turn acts as, when that differs from `expectedUser`. */
+    expectedActor?: string | null;
     setup?: (request: AdmissionRequest) => unknown;
     repeatAs?: string;
     /** The conversation belongs to the caller rather than carrying a routing-only id. */
     ownConversation?: boolean;
   };
-  const workerAuthorization = (session: ThreadSession) => `Bearer ${generateWorkerToken(AGENT_ID, session.conversationId, "initiator-deployment", {
-    channelId: "api", agentId: AGENT_ID, organizationId: AGENT_ORG, platform: "api",
+  const workerAuthorization = (session: ThreadSession, actorUserId?: string) => `Bearer ${generateWorkerToken(AGENT_ID, session.conversationId, "initiator-deployment", {
+    channelId: "api", agentId: AGENT_ID, organizationId: AGENT_ORG, platform: "api", actorUserId,
   })}`;
   const admissionCases: AdmissionCase[] = [
     { caller: "member", auth: () => sessionFor(MEMBER_ID), expectedStatus: 200, expectedUser: MEMBER_ID },
@@ -255,14 +289,16 @@ describe("POST /api/v1/agents — org member using an agent they don't own", () 
     { caller: "owner", auth: () => sessionFor(AGENT_OWNER_ID), expectedStatus: 200, expectedUser: AGENT_OWNER_ID },
     { caller: "unmapped owner", auth: () => sessionFor("legacy-provider-subject"), expectedStatus: 200, expectedUser: null,
       setup: () => orgContext.run({ organizationId: AGENT_ORG }, () => userAgentsStore.addAgent("external", "legacy-provider-subject", AGENT_ID)) },
-    { caller: "legacy OAuth session", auth: () => ({ ...sessionFor(AGENT_OWNER_ID), oauthUserId: AGENT_OWNER_ID }), expectedStatus: 200, expectedUser: null },
+    { caller: "legacy OAuth session", auth: () => ({ ...sessionFor(AGENT_OWNER_ID), oauthUserId: AGENT_OWNER_ID }), expectedStatus: 200, expectedUser: null, expectedActor: AGENT_OWNER_ID },
     { caller: "SSE ticket", auth: null, expectedStatus: 401, expectedUser: null,
       setup: (request) => { request.url += `?token=${encodeURIComponent(encrypt(JSON.stringify(sessionFor(AGENT_OWNER_ID))))}`; } },
     { caller: "bearer with cookie", auth: () => sessionFor(AGENT_OWNER_ID), expectedStatus: 403, expectedUser: null,
       setup: ({ session, headers }) => { headers.authorization = workerAuthorization(session); } },
-    { caller: "agent session", auth: () => ({ ...sessionFor(AGENT_OWNER_ID), agentId: AGENT_ID }), expectedStatus: 200, expectedUser: null },
+    { caller: "agent session", auth: () => ({ ...sessionFor(AGENT_OWNER_ID), agentId: AGENT_ID }), expectedStatus: 200, expectedUser: null, expectedActor: AGENT_OWNER_ID },
     { caller: "worker", auth: null, expectedStatus: 200, expectedUser: null,
       setup: ({ session, headers }) => { headers.authorization = workerAuthorization(session); } },
+    { caller: "session token issued to a member", auth: null, expectedStatus: 200, expectedUser: null, expectedActor: MEMBER_ID, ownConversation: true,
+      setup: ({ session, headers }) => { headers.authorization = workerAuthorization(session, MEMBER_ID); } },
     { caller: "automation", auth: () => sessionFor(AGENT_OWNER_ID), expectedStatus: 200, expectedUser: null,
       setup: ({ session }) => { session.intent = { kind: "automation_run", runId: 123, automationId: 456 }; } },
   ];
@@ -291,7 +327,7 @@ describe("POST /api/v1/agents — org member using an agent they don't own", () 
         await caller.setup?.(request);
         const send = () => app.request(request.url, {
           method: "POST", headers: request.headers,
-          body: JSON.stringify({ content: "hello", messageId: "frozen-actor", actorUserId: MEMBER_ID, webMemberUserId: MEMBER_ID }),
+          body: JSON.stringify({ content: "hello", messageId: "frozen-actor", actorUserId: MEMBER_ID, webActorUserId: MEMBER_ID, webPersonalReader: true }),
         });
         const sent = await send();
         expect(sent.status).toBe(caller.expectedStatus);
@@ -302,14 +338,18 @@ describe("POST /api/v1/agents — org member using an agent they don't own", () 
         const expectedUser = caller.expectedUser;
         const sql = getDb();
         const read = () => sql`SELECT id, initiator_kind, initiator_ref, created_by_user_id,
-            action_input->'platformMetadata'->>'webMemberUserId' AS web_member FROM runs
+            action_input->'platformMetadata'->>'webActorUserId' AS acts_as,
+            action_input->'platformMetadata'->'webPersonalReader' AS personal_reader FROM runs
           WHERE organization_id = ${AGENT_ORG} AND queue_name = 'messages' AND action_input->>'messageId' = 'frozen-actor'`;
         const [admitted] = await read();
         expect(admitted).toMatchObject(expectedUser ? {
           initiator_kind: "user", initiator_ref: { user_id: expectedUser }, created_by_user_id: expectedUser,
-          // Whose private memory the question belongs to: only the author of their own conversation.
-          web_member: caller.ownConversation ? expectedUser : null,
-        } : { initiator_kind: null, initiator_ref: null, created_by_user_id: null, web_member: null });
+        } : { initiator_kind: null, initiator_ref: null, created_by_user_id: null });
+        expect(admitted).toMatchObject({
+          acts_as: caller.expectedActor === undefined ? expectedUser : caller.expectedActor,
+          // Personal memory opens only for a signed-in person in their own conversation.
+          personal_reader: expectedUser && caller.ownConversation ? true : null,
+        });
         const repeatAs = caller.repeatAs;
         if (repeatAs) {
           // A later duplicate from another authorized person cannot retag the first admission.

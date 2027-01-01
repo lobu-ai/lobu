@@ -198,9 +198,9 @@ export function extractAuthContext(c: Context<{ Bindings: Env }>): AuthContext {
     tokenOrganizationId,
     userId: mcpAuthInfo?.userId || c.var.session?.userId || null,
     // Worker source context is signed. A human reader is a verified member's DM,
-    // or a web turn whose author is the user the turn already acts as.
+    // or a web turn its author wrote signed in, in their own conversation.
     personalMemoryPrincipal: mcpAuthInfo?.sourceContext != null
-      ? mcpAuthInfo.sourceContext.chatAccess === 'member' || mcpAuthInfo.sourceContext.webMemberUserId === mcpAuthInfo.userId
+      ? mcpAuthInfo.sourceContext.chatAccess === 'member' || mcpAuthInfo.sourceContext.personalReader
         ? mcpAuthInfo.userId : null
       : mcpAuthInfo?.scopes?.includes('device_worker:run') ? null
         : mcpAuthInfo?.userId ?? c.var.session?.userId ?? null,

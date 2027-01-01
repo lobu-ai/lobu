@@ -86,43 +86,67 @@ export const CHAT_TURN_EVIDENCE_KEYS = {
 } as const;
 
 /**
- * `platformMetadata` key naming the signed-in member who wrote a web message
- * in their own conversation. Stamped only by the server routes that
- * authenticated them, never copied from a request.
+ * `platformMetadata` keys saying who a web turn acts as. A web turn
+ * (`platform: "api"`) has no chat sender, so the server code that
+ * authenticated the caller names them here. Never copied from a request.
  */
-export const WEB_MEMBER_KEY = "webMemberUserId";
+const WEB_TURN_KEYS = {
+  actorUserId: "webActorUserId",
+  personalReader: "webPersonalReader",
+} as const;
 
 /**
- * The member behind a web turn, re-checked against current membership, or
- * undefined when the turn is not a web turn or names nobody. The mint signs
- * the answer as `actorUserId`; {@link webTurnMemberOf} reads it back.
+ * Stamp the person behind a web message. `personalReader` says they wrote it
+ * themselves, signed in and in their own conversation, so their personal
+ * memory may be used. Stamps nothing when no person is known: such a turn
+ * (an Automation run, a credential from before Lobu accounts) stays headless
+ * and keeps the agent owner's attribution.
  */
-export async function resolveWebTurnMember(args: {
-  organizationId: string | undefined;
-  platform: string | undefined;
-  platformMetadata: Record<string, unknown> | undefined;
-}): Promise<string | undefined> {
-  const userId = args.platformMetadata?.[WEB_MEMBER_KEY];
-  if (args.platform !== "api" || !args.organizationId || typeof userId !== "string" || !userId) return undefined;
-  const [member] = await getDb()<{ userId: string }>`
-    SELECT "userId" FROM "member"
-    WHERE "organizationId" = ${args.organizationId} AND "userId" = ${userId}
-    LIMIT 1
-  `;
-  return member?.userId;
+export function webTurnMetadata(
+  actorUserId: string | null | undefined,
+  options: { personalReader?: boolean } = {},
+): Record<string, unknown> {
+  if (!actorUserId) return {};
+  return {
+    [WEB_TURN_KEYS.actorUserId]: actorUserId,
+    ...(options.personalReader ? { [WEB_TURN_KEYS.personalReader]: true } : {}),
+  };
 }
 
 /**
- * The member who wrote a web turn's message, off its verified claims. This
- * says whose private memory the question belongs to. It does not change who
- * the turn's tools act as.
+ * The claims the mint signs for a web turn. Membership is not checked here:
+ * the MCP lane reads it on every request and refuses a person who has left,
+ * so a turn never falls back to the agent owner because its author is gone.
  */
-export function webTurnMemberOf(claims: {
+export function webTurnClaims(
+  platform: string | undefined,
+  platformMetadata: Record<string, unknown> | undefined,
+): { actorUserId?: string; personalReader?: true } {
+  const actorUserId = platformMetadata?.[WEB_TURN_KEYS.actorUserId];
+  if (platform !== "api" || typeof actorUserId !== "string" || !actorUserId) return {};
+  return {
+    actorUserId,
+    ...(platformMetadata?.[WEB_TURN_KEYS.personalReader] === true ? { personalReader: true as const } : {}),
+  };
+}
+
+/** The person a verified web token acts as, or undefined for a headless one. */
+export function webTurnActorOf(claims: {
   platform?: string;
   actorUserId?: string;
   adminTools?: string[];
 }): string | undefined {
   return claims.platform === "api" && !claims.adminTools?.length ? claims.actorUserId : undefined;
+}
+
+/**
+ * The Lobu user an authenticated caller id names, or undefined for a provider
+ * subject from an identity system Lobu does not own.
+ */
+export async function lobuUserIdOf(callerId: string | null | undefined): Promise<string | undefined> {
+  if (!callerId) return undefined;
+  const [user] = await getDb()<{ id: string }>`SELECT id FROM "user" WHERE id = ${callerId} LIMIT 1`;
+  return user?.id;
 }
 
 export interface ChatTurnEvidence {
@@ -253,12 +277,16 @@ export function chatTurnAccessOf(claims: {
 
 /**
  * Canonical user allowed to select a private provider profile. Chat userId is
- * a platform sender, and an org-shared actor is attribution only. The producer
- * and proxy derive the URL's user binding from the same verified claims.
+ * a platform sender, and an org-shared actor is attribution only. A web
+ * userId is a routing key the caller may choose, so it counts only when it is
+ * the person the turn acts as. The producer and proxy derive the URL's user
+ * binding from the same verified claims.
  */
 export function providerUserIdFromClaims(claims: WorkerTokenData): string | undefined {
   const access = chatTurnAccessOf(claims);
-  return access === null ? claims.userId : access === "member" ? claims.actorUserId : undefined;
+  if (access !== null) return access === "member" ? claims.actorUserId : undefined;
+  const webActor = webTurnActorOf(claims);
+  return webActor === undefined || webActor === claims.userId ? claims.userId : undefined;
 }
 
 /**

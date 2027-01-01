@@ -382,6 +382,32 @@ describe("runWakeAgentTask chat delivery dispatch", () => {
   });
 });
 
+test("a wake without a chat runs as the person who scheduled it, not the agent owner", async () => {
+  await ensureDbForGatewayTests();
+  await resetTestDatabase();
+  await seedAgentRow(AGENT, { organizationId: ORG, ownerUserId: "user-wake-agent-owner" });
+  const enqueued: MessagePayload[] = [];
+  let session: unknown;
+  await runWakeAgentTask(
+    {
+      ...fakeCoreServices(enqueued),
+      getSessionManager: () => ({
+        setSession: async (created: unknown) => {
+          session = created;
+        },
+        getSession: async () => session,
+        touchSession: async () => {},
+      }),
+      getAgentSettingsStore: () => ({ getSettings: async () => ({ models: ["z-ai/glm-5.2"] }) }),
+    } as unknown as CoreServices,
+    payload(null)
+  );
+  expect(enqueued).toHaveLength(1);
+  expect(enqueued[0].platformMetadata).toMatchObject({ source: "scheduled-job", webActorUserId: USER });
+  // Nobody is reading as it runs, so it opens no personal memory.
+  expect(enqueued[0].platformMetadata).not.toHaveProperty("webPersonalReader");
+});
+
 test("internal API-thread dispatch forwards a supplied model in agentOptions", async () => {
   const enqueued: MessagePayload[] = [];
   const deps = {

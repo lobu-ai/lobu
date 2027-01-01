@@ -21,6 +21,7 @@ import {
 } from "@lobu/core";
 import type { AgentSettingsStore } from "../auth/settings/agent-settings-store.js";
 import type { QueueProducer } from "../infrastructure/queue/queue-producer.js";
+import { webTurnMetadata } from "../orchestration/chat-turn-actor.js";
 import type { ISessionManager, ThreadSession } from "../session.js";
 import { resolveAgentOptions } from "./platform-helpers.js";
 
@@ -124,6 +125,8 @@ interface EnqueueAgentMessageArgs {
   messageId?: string;
   /** Free-form source tag for log lines / platformMetadata. */
   source?: string;
+  /** The Lobu user the turn acts as. Absent = the agent owner. */
+  actorUserId?: string;
   /**
    * Optional per-schedule model override (a `provider/model` ref). When set it
    * wins the layered fallback; when omitted the thread session's model, then
@@ -217,6 +220,7 @@ export async function enqueueAgentMessage(
         : {}),
       source: args.source || "internal",
       dryRun: session.dryRun || false,
+      ...webTurnMetadata(args.actorUserId),
     },
     agentOptions,
     networkConfig: session.networkConfig || settingsNetwork,
