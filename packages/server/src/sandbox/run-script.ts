@@ -167,6 +167,13 @@ interface SdkCallTraceEntry {
 	authorization_status?: "not_evaluated";
 }
 
+/**
+ * `ToolUserError.groupingKey` of the host call that failed the script, for
+ * telemetry only. A symbol, so copies of the error keep it and JSON drops it:
+ * neither the script nor the caller sees it.
+ */
+const GROUPING_KEY = Symbol("groupingKey");
+
 interface RunScriptResult {
 	success: boolean;
 	returnValue?: unknown;
@@ -199,6 +206,7 @@ interface RunScriptResult {
 		fix?: AccessFix;
 		/** The operation that stopped the script was refused because its device is offline, which is not an issue. Telemetry only. */
 		offlineRefusal?: true;
+		[GROUPING_KEY]?: readonly string[];
 		details?: unknown;
 		stack?: string;
 		line?: number;
@@ -342,6 +350,7 @@ type TrustedErrorClassification = {
 	code: ToolErrorCode;
 	retryable?: boolean;
 	offlineRefusal?: true;
+	[GROUPING_KEY]?: readonly string[];
 };
 
 function classifyToolUserError(error: ToolUserError): ToolErrorCode {
@@ -533,8 +542,8 @@ const CALLER_BUDGET_FAILURES = new Set<string>([
  * What a span or error log may record for a failed script. The names are
  * host-owned (a guest throw is always ScriptError), so they classify without
  * reading text. A ScriptError or ValidationError message is guest-authored or
- * echoes caller input and can carry source data, so only its name and code
- * survive. Exhausting the script's own budget is the caller's failure even
+ * echoes caller input and can carry source data, so only its name, its code and
+ * the host's grouping key survive. Exhausting the script's own budget is the caller's failure even
  * where the public code is INTERNAL.
  */
 export function scriptFailureTelemetry(error: object): {
@@ -543,14 +552,16 @@ export function scriptFailureTelemetry(error: object): {
 } {
 	const name = "name" in error ? String(error.name) : "";
 	const callerScript = name === "ScriptError" || name === "ValidationError";
+	const groupingKey = (error as { [GROUPING_KEY]?: readonly string[] })[GROUPING_KEY];
+	const reported = callerScript
+		? {
+				name,
+				code: "code" in error ? error.code : undefined,
+				message: "Sandbox script failed",
+			}
+		: error;
 	return {
-		error: callerScript
-			? {
-					name,
-					code: "code" in error ? error.code : undefined,
-					message: "Sandbox script failed",
-				}
-			: error,
+		error: groupingKey ? { ...reported, groupingKey } : reported,
 		...(CALLER_BUDGET_FAILURES.has(name) ? { kind: "user" as const } : {}),
 	};
 }
@@ -1137,6 +1148,7 @@ export async function runScript(
 		includeRetryability = true,
 		fix?: AccessFix | null,
 		offlineRefusal = false,
+		groupingKey?: readonly string[],
 	): string => {
 		const token = randomUUID();
 		trustedErrorClassifications.set(token, {
@@ -1144,6 +1156,7 @@ export async function runScript(
 			...(fix ? { fix } : {}),
 			...(includeRetryability ? { retryable: isRetryable(code) } : {}),
 			...(offlineRefusal ? { offlineRefusal: true as const } : {}),
+			...(groupingKey ? { [GROUPING_KEY]: groupingKey } : {}),
 		});
 		return token;
 	};
@@ -1388,7 +1401,7 @@ export async function runScript(
 				...(error.details === undefined
 					? {}
 					: { details: safeErrorDetails(error.details) }),
-				classificationToken: trustErrorClassification(code),
+				classificationToken: trustErrorClassification(code, true, null, false, error.groupingKey),
 			};
 		}
 		if (isToolError(error)) {
