@@ -3,6 +3,7 @@ import { trustedSessionAutomation } from '../automations/automation-source';
 import { encodeExternalAutomationClaimOwner } from '../automations/external-claim-owner';
 import type { ToolContext } from '../tools/registry';
 import { ToolUserError } from '../utils/errors';
+import type { SourceWindowPage } from '../utils/jwt';
 import { type EventReadScope, eventReadSql } from './event-read-scope';
 import { chatConnectionSql, SOURCE_CONNECTIONS } from './resource-visibility';
 
@@ -131,6 +132,16 @@ interface RunReads { event_ids: number[]; feed_ids: number[]; group_ids: number[
 const runReadsSql = (sql: DbClient) => sql`COALESCE(run_metadata -> ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object(
   'feed_ids', jsonb_path_query_array(COALESCE(run_metadata, '{}'::jsonb), '$.source_coverage[*].feed_id')))`;
 
+/** The `$resource` groups among the records a live source was linked to. */
+async function groupsAmong(sql: DbClient, organizationId: string, entityIds: number[]): Promise<number[]> {
+  if (entityIds.length === 0) return [];
+  const rows = await sql<{ id: number }>`
+    SELECT r.id FROM entities r JOIN entity_types et ON et.id = r.entity_type_id
+      AND et.organization_id = r.organization_id AND et.slug = '$resource'
+    WHERE r.organization_id = ${organizationId} AND r.id = ANY(${pgBigintArray(entityIds)}::bigint[])`;
+  return rows.map((row) => Number(row.id));
+}
+
 /** A run's metadata with more reads on its list. Nothing is ever taken off. */
 function withReads(sql: DbClient, read: RunReads) {
   const merged = (key: keyof RunReads) => sql`(
@@ -161,14 +172,7 @@ export async function recordRunReads(
     ? encodeExternalAutomationClaimOwner(caller) : null;
   if (!ownsSession && externalOwner == null) return;
   const events = new Map<string, number>();
-  const groups = new Set<number>();
-  if (live.linkedEntityIds.length > 0) {
-    const rows = await sql<{ id: number }>`
-      SELECT r.id FROM entities r JOIN entity_types et ON et.id = r.entity_type_id
-        AND et.organization_id = r.organization_id AND et.slug = '$resource'
-      WHERE r.organization_id = ${organizationId} AND r.id = ANY(${pgBigintArray(live.linkedEntityIds)}::bigint[])`;
-    for (const row of rows) groups.add(Number(row.id));
-  }
+  const groups = new Set(await groupsAmong(sql, organizationId, live.linkedEntityIds));
   if (eventIds.length > 0) {
     const rows = await sql.unsafe<SourceLimit & { id: number }>(`
       SELECT e.id, ${sourceLimitsSql()} FROM events e ${limitJoinSql}
@@ -193,11 +197,16 @@ export async function recordRunReads(
 }
 
 /**
- * Add the live feeds that a completed window's signed pages name. A person can
+ * Add what a completed window's signed pages say was read live. A person can
  * read and complete a run without claiming it, so those pages may not be listed.
  */
-export async function recordCompletedReads(tx: DbClient, runId: number, feedIds: number[]): Promise<void> {
-  const read = { event_ids: [], feed_ids: [...new Set(feedIds)], group_ids: [] };
+export async function recordCompletedReads(
+  tx: DbClient, organizationId: string, runId: number, pages: SourceWindowPage[],
+): Promise<void> {
+  const read = {
+    event_ids: [], feed_ids: [...new Set(pages.map((page) => page.feed_id))],
+    group_ids: await groupsAmong(tx, organizationId, pages.flatMap((page) => page.linked_entity_ids ?? [])),
+  };
   await tx`UPDATE runs SET run_metadata = ${withReads(tx, read)} WHERE id = ${runId}`;
 }
 

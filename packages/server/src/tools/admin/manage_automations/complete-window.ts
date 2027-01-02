@@ -682,8 +682,7 @@ export async function handleCompleteWindow(
     // The content this window_token actually granted. Promotion (8.5) validates
     // agent-supplied content references against it.
     const validContentIds = new Set(batchContentIds);
-    await recordCompletedReads(tx, runId,
-      tokenPayloads.flatMap((token) => token.source_pages ?? []).map((page) => page.feed_id));
+    await recordCompletedReads(tx, automationOrgId, runId, tokenPayloads.flatMap((token) => token.source_pages ?? []));
     // All declared event rows and the change set quote the same window. Read
     // under the run's lock, after its events and feeds were recorded above.
     const sourceAccess = Object.keys(outputs ?? {}).length

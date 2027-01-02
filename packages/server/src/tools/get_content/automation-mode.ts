@@ -504,7 +504,7 @@ async function queryContentData(
       liveReads.linkedEntityIds.push(...result.linkedEntityIds!);
       const receipt: SourceWindowPage = {
         name: source.name, feed_id: source.feedId!, revision: result.sourceRevision!,
-        axis: result.window!.axis, returned: result.rows.length,
+        axis: result.window!.axis, returned: result.rows.length, linked_entity_ids: result.linkedEntityIds,
         ...(params.sourcePage?.next_cursor ? { before_cursor: params.sourcePage.next_cursor } : {}),
         ...(result.next_cursor ? { next_cursor: result.next_cursor } : {}),
       };

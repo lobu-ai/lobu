@@ -359,10 +359,14 @@ describe('Automation window claim and recovery', () => {
       expect(carries).toEqual(first ? [true] : [false, false]);
     }, 30_000);
 
-  it.each(['its connection carries', 'its feed dropped after the read'] as const)(
+  it.each(['its connection carries', 'its feed dropped after the read', 'its feed dropped before a person finished the run'] as const)(
     'keeps the group %s on everything a run makes from a live feed',
     async (when) => {
-      const feeds = await addLiveSources();
+      // A person can read and finish a run without claiming it.
+      const unclaimed = when === 'its feed dropped before a person finished the run' ? await queuedLiveRun() : null;
+      const feeds = unclaimed
+        ? (await sql`SELECT id FROM feeds WHERE organization_id = ${orgId}`).map((feed) => Number(feed.id))
+        : await addLiveSources();
       const [{ connection_id: connectionId }] = await sql`SELECT connection_id FROM feeds WHERE id = ${feeds[0]}`;
       const colleague = await createTestUser({ email: 'live-feed-colleague@example.com' });
       await addUserToOrganization(colleague.id, orgId, 'member');
@@ -384,13 +388,20 @@ describe('Automation window claim and recovery', () => {
       await sql`INSERT INTO authz_source_acl_state (organization_id, connection_id, acl_support, freshness_state, last_synced_at)
         VALUES (${orgId}, ${String(connectionId)}, 'full', 'fresh', NOW())`;
 
-      const claimed = await claim({ limit: 10 });
+      const claimed = unclaimed
+        ? { run_id: unclaimed.runId, context: await api.knowledge.read({
+            automation_id: automationId, run_id: unclaimed.runId, limit: 10 }) as ClaimContext }
+        : await claim({ limit: 10 });
       expect(claimed.context.sources?.alpha).toHaveLength(3);
       if (!onConnection) await linkFeeds([finance.id]);
-      const note = await api.knowledge.save({ content: 'Live note', semantic_type: 'note',
-        automation_source: { automation_id: automationId, run_id: claimed.run_id } } as never) as { id: number };
+      const save = () => (unclaimed ? api.withAuth({ actingAutomationId: automationId, actingRunId: claimed.run_id }) : api)
+        .knowledge.save({ content: 'Live note', semantic_type: 'note',
+          ...(unclaimed ? {} : { automation_source: { automation_id: automationId, run_id: claimed.run_id } }),
+        } as never) as Promise<{ id: number }>;
+      const early = unclaimed ? null : await save();
       await api.automations.completeWindow({ automation_id: String(automationId), run_id: claimed.run_id,
         window_token: claimed.context.window_token, extracted_data: { signals: [{ content: 'Live output' }] } });
+      const note = early ?? await save();
       const [output] = await sql`SELECT id FROM events WHERE run_id = ${claimed.run_id} AND payload_text = 'Live output'`;
 
       const made = { note: Number(note.id), output: Number(output.id) };
