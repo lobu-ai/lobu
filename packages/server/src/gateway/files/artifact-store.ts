@@ -132,25 +132,47 @@ export function parseEventArtifactBinding(binding: string | undefined): {
   };
 }
 
-/**
- * The file an attachment names, when it is one of ours: it gives no address, or
- * a link this deployment made, even one that has expired. The token decides,
- * not the host, so a changed address is still ours and another Lobu's link to
- * its own file is not.
- */
-export function ownFileId(attachment: unknown): string | undefined {
-  const file = (attachment ?? {}) as { artifact_id?: unknown; download_url?: unknown; url?: unknown };
-  const { artifact_id: id, download_url: link } = file;
-  if (typeof id !== "string" || !ARTIFACT_ID_PATTERN.test(id)) return undefined;
-  if (link == null) return file.url == null ? id : undefined;
+interface DownloadTokenPayload {
+  artifactId?: string;
+  exp?: number;
+  reader?: EventFileReader;
+}
+
+/** What a download token says, even an expired one; undefined when this deployment did not make it. */
+function openDownloadToken(token: string): DownloadTokenPayload | undefined {
+  if (token.length === 0 || token.length > DOWNLOAD_TOKEN_MAX_CHARS) return undefined;
   try {
-    const { pathname, searchParams } = new URL(String(link));
-    if (!pathname.endsWith(`/api/v1/files/${id}`)) return undefined;
-    const token = searchParams.get("token");
-    return token === null || decrypt(token) ? id : undefined;
+    return JSON.parse(decrypt(token)) ?? undefined;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The file an attachment names, when it is one of ours: an `artifact_id` with
+ * no link, or with one this deployment made for it. The token decides, not the
+ * address: ours may have changed, and another site can use the same path.
+ * `url` is where the file came from, never a link to our copy.
+ */
+export function ownFileId(attachment: unknown): string | undefined {
+  const { artifact_id: id, download_url: link } = (attachment ?? {}) as { artifact_id?: unknown; download_url?: unknown };
+  if (typeof id !== "string" || !ARTIFACT_ID_PATTERN.test(id)) return undefined;
+  if (link == null) return id;
+  try {
+    const { pathname, searchParams } = new URL(String(link));
+    return pathname.endsWith(`/api/v1/files/${id}`) && openDownloadToken(searchParams.get("token") ?? "")?.artifactId === id
+      ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const FILE_LINK = /(\/api\/v1\/files\/([0-9a-f-]{36}))\?token=([0-9a-f:%]+)/gi;
+
+/** A text with the token taken off each link this deployment made, so it names the same file every time. */
+export function withoutFileLinkTokens(text: string): string {
+  return text.replace(FILE_LINK, (link: string, path: string, id: string, token: string) =>
+    openDownloadToken(token.replace(/%3a/gi, ":"))?.artifactId === id ? path : link);
 }
 
 /** Attachments as an event keeps them: which file it is, never a link to it. */
@@ -658,32 +680,15 @@ export class ArtifactStore {
     error?: string;
     reader?: EventFileReader;
   } {
-    if (
-      token.length === 0 ||
-      token.length > DOWNLOAD_TOKEN_MAX_CHARS ||
-      !ARTIFACT_ID_PATTERN.test(artifactId)
-    ) {
-      return { valid: false, error: "malformed" };
+    const payload = ARTIFACT_ID_PATTERN.test(artifactId) ? openDownloadToken(token) : undefined;
+    if (!payload) return { valid: false, error: "malformed" };
+    if (payload.artifactId !== artifactId) {
+      return { valid: false, error: "artifact_mismatch" };
     }
-    try {
-      const payload = JSON.parse(decrypt(token)) as {
-        artifactId?: string;
-        exp?: number;
-        reader?: EventFileReader;
-      };
-      if (payload.artifactId !== artifactId) {
-        return { valid: false, error: "artifact_mismatch" };
-      }
-      if (!payload.exp || Date.now() > payload.exp) {
-        return { valid: false, error: "expired" };
-      }
-      return {
-        valid: true,
-        ...(payload.reader ? { reader: payload.reader } : {}),
-      };
-    } catch {
-      return { valid: false, error: "malformed" };
+    if (!payload.exp || Date.now() > payload.exp) {
+      return { valid: false, error: "expired" };
     }
+    return { valid: true, ...(payload.reader ? { reader: payload.reader } : {}) };
   }
 
   buildDownloadUrl(

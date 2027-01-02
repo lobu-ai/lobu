@@ -15,6 +15,7 @@ import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { enqueueAgentTurn } from '../../../gateway/orchestration/agent-turn-producer';
 import type { AgentSettingsStore } from '../../../gateway/auth/settings/agent-settings-store';
 import type { ProviderCatalogService } from '../../../gateway/auth/provider-catalog';
+import { ArtifactStore } from '../../../gateway/files/artifact-store';
 import type { ModelProviderModule } from '../../../gateway/modules/module-system';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -367,17 +368,21 @@ describe('a repeated turn write runs once per input message', () => {
   });
 
   it('save_memory repeated with the same file stores one memory, though its link is signed afresh', async () => {
-    const save = async (file: string, token: string) => callTool(
+    const files = new ArtifactStore();
+    const [lease, plan] = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'];
+    const save = async (link: string) => callTool(
       org.slug, await turnFor(org.id, OWNER_PLATFORM_ID, 'm-file', { isDirect: true }), 'save_memory', {
         content: 'The signed lease.', semantic_type: 'note',
-        attachments: [{
-          kind: 'file', artifact_id: file,
-          download_url: `https://gateway.test.invalid/lobu/api/v1/files/${file}?token=${token}`,
-        }],
+        attachments: [{ kind: 'file', artifact_id: new URL(link).pathname.split('/').at(-1), download_url: link }],
       });
-    const first = await save('11111111-1111-4111-8111-111111111111', 'aa%3Abb%3Acc');
-    expect((await save('11111111-1111-4111-8111-111111111111', 'dd%3Aee%3Aff')).id).toBe(first.id);
-    expect((await save('22222222-2222-4222-8222-222222222222', 'aa%3Abb%3Acc')).id).not.toBe(first.id);
+    const ours = (file: string) => files.buildDownloadUrl('https://gateway.test.invalid/lobu', file);
+    const outside = (token: string) => `https://files.example.test/api/v1/files/${lease}?token=${token}`;
+    const first = await save(ours(lease));
+    expect((await save(ours(lease))).id).toBe(first.id);
+    // Another site's token can be what tells two files apart.
+    const saved = [first.id];
+    for (const link of [ours(plan), outside('abcd'), outside('1234')]) saved.push((await save(link)).id);
+    expect(new Set(saved).size).toBe(4);
   });
 
   it('notify repeated by a re-run delivers one notification; a new input message delivers another', async () => {

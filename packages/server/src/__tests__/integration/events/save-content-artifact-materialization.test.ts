@@ -172,8 +172,10 @@ describe('saveContent > inline attachment materialization', () => {
       });
       await grantTestResource({ organizationId: org.id, userId: user.id, resourceId: group.id });
       await getTestDb()`UPDATE events SET entity_ids = entity_ids || ${group.id}::bigint WHERE id = ${source.id}`;
-      const note = { idempotency_key: 'photo-note', content: 'about the photo', attachments: [file] };
+      const page = 'https://photos.example.test/album';
+      const note = { idempotency_key: 'photo-note', content: 'about the photo', attachments: [{ ...file, url: page }] };
       const copy = await save(note);
+      expect(copy.attachments[0].url).toBe(page);
       expect(copy.attachments[0].artifact_id).toBe(file.artifact_id);
       expect(await open(copy.attachments[0].download_url)).toBe(200);
       expect(await open((await read(copy.id))!)).toBe(200);
@@ -235,7 +237,7 @@ describe('saveContent > inline attachment materialization', () => {
     });
 
     it.each([
-      'https://files.example.test/api/v1/files/photo?version=7#page=2',
+      'https://files.example.test/api/v1/files/11111111-1111-4111-8111-111111111111?version=7#page=2',
       'https://other-lobu.example.test/api/v1/files/11111111-1111-4111-8111-111111111111?token=aa%3Abb%3Acc',
     ])('leaves the outside link %s as it came', async (url) => {
       const attachment = { kind: 'file', artifact_id: new URL(url).pathname.split('/').at(-1), download_url: url };

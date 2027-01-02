@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { WorkerTokenData } from '@lobu/core';
 import { getDb, type DbClient } from '../db/client';
+import { withoutFileLinkTokens } from '../gateway/files/artifact-store';
 import { pendingAgentTurnInputs, type NativeTurnRun } from '../runs/agent-turn-inputs';
 import { ToolUserError } from '../utils/errors';
 import { stableJson } from '../utils/insert-event';
@@ -42,8 +43,6 @@ export function agentTurnIdentityFromClaims(
   return { organizationId, agentId, conversationId, runId, messageId };
 }
 
-const FILE_LINK_TOKEN = /(\/api\/v1\/files\/[0-9a-f-]{36})\?token=[0-9a-f:%]+/gi;
-
 /**
  * The idempotency key for a write a turn makes: organization, agent,
  * conversation and initiating input message are read off STORED rows — the
@@ -68,9 +67,9 @@ async function turnWriteIdempotencyKey(
   if (!turn) return null;
   const { messageId } = await resolveTurnInitiatingInput(turn);
   // JSON round-trip first: an `undefined`-valued key is absent from the
-  // stored request, so it must be absent from the key too. A link to a file is
+  // stored request, so it must be absent from the key too. A link to our file is
   // signed afresh on every read, so a re-run names the same file differently.
-  const canonicalArgs = stableJson(JSON.parse(JSON.stringify(args ?? null))).replace(FILE_LINK_TOKEN, '$1');
+  const canonicalArgs = withoutFileLinkTokens(stableJson(JSON.parse(JSON.stringify(args ?? null))));
   const tuple = JSON.stringify([turn.organizationId, turn.agentId, turn.conversationId, messageId, surface, canonicalArgs]);
   return `turn-write:v1:${createHash('sha256').update(tuple).digest('hex')}`;
 }
