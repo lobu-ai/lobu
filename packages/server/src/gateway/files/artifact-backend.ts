@@ -1,0 +1,88 @@
+import baseLogger from "../../utils/logger";
+
+const logger = baseLogger.child({ module: "artifact-store" });
+
+export const ARTIFACT_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+/** Payload bytes stay apart from the reserved metadata whatever the filename is. */
+export const ARTIFACT_PAYLOAD_FILENAME = "content";
+export const ARTIFACT_METADATA_FILENAME = "metadata.json";
+export const ARTIFACT_METADATA_MAX_BYTES = 16 * 1024;
+export const ARTIFACT_EXPIRY_DIRNAME = ".expiring";
+
+/**
+ * Where artifact bytes live. Every backend keeps the same names, so moving
+ * between them is a plain copy: `<id>/content`, `<id>/metadata.json`, and for
+ * an artifact that expires `.expiring/<expiresAt>-<id>`.
+ */
+export interface ArtifactBackend {
+  /** Null when the artifact is missing or was never completely published. */
+  open(artifactId: string): Promise<{
+    metadata: Buffer;
+    /** Null when the payload is gone or larger than `maxBytes`. */
+    readContent(maxBytes: number): Promise<Buffer | null>;
+  } | null>;
+  /** All or nothing for readers; removes what it wrote when it fails. */
+  write(artifact: {
+    artifactId: string;
+    content: Buffer;
+    metadata: string;
+    expiresAt?: number;
+  }): Promise<void>;
+  /** Removing a missing artifact succeeds. */
+  remove(artifactId: string): Promise<void>;
+  listExpiryMarkers(): Promise<string[]>;
+  removeExpiryMarker(marker: string): Promise<void>;
+}
+
+export class ArtifactStorageError extends Error {
+  readonly code = "ARTIFACT_STORAGE_UNAVAILABLE";
+
+  constructor(operation: string, cause: unknown) {
+    super(
+      `Artifact storage ${operation} failed; operator intervention is required`,
+      { cause },
+    );
+    this.name = "ArtifactStorageError";
+  }
+}
+
+export function storageFailure(operation: string, cause: unknown): ArtifactStorageError {
+  if (cause instanceof ArtifactStorageError) return cause;
+  logger.error(
+    {
+      operation,
+      code:
+        cause && typeof cause === "object" && "code" in cause
+          ? String(cause.code)
+          : // S3 errors carry their code as the name, such as AccessDenied.
+            cause instanceof Error
+            ? cause.name
+            : undefined,
+    },
+    "Artifact storage operation failed",
+  );
+  return new ArtifactStorageError(operation, cause);
+}
+
+/**
+ * An expiring artifact's marker is named `<expiresAt>-<artifactId>`, so the
+ * sweep can tell which artifacts are due from a listing alone.
+ */
+export function expiryMarkerName(expiresAt: number, artifactId: string): string {
+  return `${expiresAt}-${artifactId}`;
+}
+
+export function parseExpiryMarkerName(
+  name: string,
+): { expiresAt: number; artifactId: string } | null {
+  const separator = name.indexOf("-");
+  if (separator <= 0) return null;
+  const expiresAt = Number(name.slice(0, separator));
+  const artifactId = name.slice(separator + 1);
+  if (!Number.isSafeInteger(expiresAt) || !ARTIFACT_ID_PATTERN.test(artifactId)) {
+    return null;
+  }
+  return name === expiryMarkerName(expiresAt, artifactId)
+    ? { expiresAt, artifactId }
+    : null;
+}

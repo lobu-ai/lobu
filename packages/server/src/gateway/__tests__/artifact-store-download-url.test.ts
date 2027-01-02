@@ -121,7 +121,7 @@ describe("ArtifactStore durable filesystem backend", () => {
       process.env.ENVIRONMENT = "production";
       delete process.env.LOBU_ARTIFACTS_DIR;
       expect(() => new ArtifactStore()).toThrow(
-        "Production artifact storage requires LOBU_ARTIFACTS_DIR on a durable mounted filesystem",
+        "Production artifact storage requires LOBU_ARTIFACTS_S3_BUCKET, or LOBU_ARTIFACTS_DIR on a durable mounted filesystem",
       );
     } finally {
       if (previousEnvironment === undefined) delete process.env.ENVIRONMENT;

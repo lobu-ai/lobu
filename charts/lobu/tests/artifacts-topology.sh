@@ -71,3 +71,8 @@ expect_render_failure \
 single_replica_render="$(render --set app.replicaCount=1 --set app.artifacts.enabled=false)"
 grep -q 'value: "/tmp/lobu-artifacts"' <<<"$single_replica_render"
 grep -q 'replicas: 1' <<<"$single_replica_render"
+
+# A bucket is shared by every replica, so it needs no volume at all.
+bucket_render="$(render --set app.replicaCount=2 --set app.env.LOBU_ARTIFACTS_S3_BUCKET=files)"
+grep -q 'replicas: 2' <<<"$bucket_render"
+grep -q 'name: LOBU_ARTIFACTS_S3_BUCKET' <<<"$bucket_render"
