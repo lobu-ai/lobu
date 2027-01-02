@@ -267,9 +267,10 @@ workspace after `client.org(slug)`.
    run's pinned version, never a cached copy. A `status: "completed"` receipt
    needs no further call.
 3. `automations.completeWindow({ automation_id, run_id, window_token,
-   extracted_data })` finishes every window you processed, quiet ones included
-   with empty output. A 409 means the work changed or another client claimed it:
-   refresh `listDue`.
+   extracted_data })` finishes every window you processed, quiet ones included.
+   An empty result needs a `note` saying what you checked. If you could not do
+   the work, call `automations.releaseWindow` instead. A 409 means the work
+   changed or another client claimed it: refresh `listDue`.
 
 Claiming and completing a window write to the workspace, so only callers with
 workspace write access (owners, admins, and Automation or agent tokens) see due
@@ -512,17 +513,48 @@ await client.automations.completeWindow({
 **Every window you processed must end in a `completeWindow` call, including one
 that held nothing worth acting on.** The arrival mark advances only inside the
 completion transaction, so submit whatever the extraction contract allows for an
-empty result. Completion advances over the entire assigned arrival range,
+empty result, plus a `note` of 20 to 1,000 characters saying what you checked:
+
+```ts
+await client.automations.completeWindow({
+  automation_id: "42",
+  run_id: claim.run_id,
+  window_token: claim.context.window_token,
+  extracted_data: { reports: [] },
+  note: "Read all 12 new posts; none were bug reports.",
+});
+```
+
+From an external client, a result with no content (`{}`, or only empty lists,
+text and nulls) and no `note` is refused with HTTP 400, and the claim stays yours
+to retry. Numbers and booleans count as content. The note is saved in the run's
+metadata as `completion_note`. Managed agents, devices and scripts are exempt.
+
+Completion advances over the entire assigned arrival range,
 including unread rows. A partial read is sufficient only when it fulfills the
 Automation instructions; an empty page with a continuation does not prove an empty
 window.
 
 **If you could not do the work, do not complete the window.** This covers a source
 or tool that is down, missing access, and work meant for another client. Completing
-it marks those arrivals handled, and no later run sees them. Stop instead: the
-lease expires, the run ends `timeout`, the mark stays where it was, and the same
-arrivals are due again. The expiry counts as a failure, so an Automation nobody
-can process pauses for a person to review instead of being skipped quietly.
+it marks those arrivals handled, and no later run sees them. Give it back instead:
+
+```ts
+await client.automations.releaseWindow({
+  automation_id: "42",
+  run_id: claim.run_id,
+  window_token: claim.context.window_token,
+  reason: "The issue tracker refused every read, so no report was checked.",
+});
+```
+
+The run ends `failed` with your reason, the mark stays where it was, and the same
+arrivals are due again: at once for another client, and for you once the lease
+you gave up would have expired. Work started by Run now or an event is queued again
+as a new run. Letting the lease expire also fails the run, later and without a
+reason, and only scheduled work comes back. Either counts as a failure, so an
+Automation nobody can process pauses for a person to review instead of being
+skipped quietly.
 
 To leave notes for whoever takes the window next, save them with `knowledge.save`,
 and replace them with `supersedes_event_id` as the work moves on.
@@ -901,14 +933,18 @@ reader links of their own, which last a day. A file stays with the event it was
 first saved on, also when a later memory reuses it: a link opens only while its
 reader can read that event.
 
-The run's event sources, triggering events and live feeds count. Sources marked
+The run's event sources, triggering events and live feeds count, and so does a
+later page its reaction reads with the same `automation_id` and `run_id`. A live
+feed counts with its connection's groups and its own, as they were when the run
+read it and as they are when it writes. Sources marked
 `context: true`, channel, entity and metric sources, and anything the agent looks
 up during the run do not, and neither do entity outputs. Sharing a connection
 also shares its other content, subject to the remaining resource limits.
 
 A live read through a connection is checked like a stored event, before the
 connector runs. A reader needs every restricted group the feed or connection is
-linked to. If the connection syncs its own permissions and the feed names no
+linked to, except the person who made the connection, who can always read it
+live. If the connection syncs its own permissions and the feed names no
 group, only the person who made the connection can read it live, because a shared
 login cannot tell readers apart.
 

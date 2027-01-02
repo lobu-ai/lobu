@@ -198,6 +198,7 @@ describe("An Automation's output is visible when written and still not its own i
 						metadata: { kind: "social_signal" },
 					})),
 				},
+				note: "Ranked every story in the window.",
 			},
 			ENV,
 			ctx,

@@ -542,11 +542,15 @@ export const ManageAutomationsSchema = Type.Object(
         }),
         Type.Literal("complete_window", {
           description:
-            "Submit an Automation window result and advance the Automation arrival mark. Required for every claimed window you processed, including one that held nothing actionable: the mark moves only inside this call. If you could not do the work, do not complete it: that marks it handled and it is skipped. Stop instead; the lease expires and the same content is due again. An expired claim counts as a failure, and repeated failures pause the Automation for a person to review.",
+            "Submit an Automation window result and advance the Automation arrival mark. Required for every claimed window you processed, including one that held nothing actionable: the mark moves only inside this call. An empty result from an external client needs `note` saying what you checked. If you could not do the work, do not complete it: that marks it handled and it is skipped. Call release_window instead.",
+        }),
+        Type.Literal("release_window", {
+          description:
+            "Give back a claimed external window you could not process, with the `reason`. The run is recorded as failed, nothing is marked handled, and the same content is due again: at once for another client, and for you once the lease you gave up would have expired. It counts as a failure like an expired claim, and repeated failures pause the Automation for a person to review.",
         }),
         Type.Literal("claim_next_window", {
           description:
-            "Atomically claim the Automation unclaimed arrival window and return bounded source context plus a fenced window token. The first page carries context.instructions, the prompt and skills of the run's pinned version; follow them instead of a cached copy. The window is [arrival mark, now - settle) over events.created_at, not a calendar period. Finish every window you processed with complete_window, even an empty or non-actionable one. Never complete one you could not process; let its lease expire.",
+            "Atomically claim the Automation unclaimed arrival window and return bounded source context plus a fenced window token. The first page carries context.instructions, the prompt and skills of the run's pinned version; follow them instead of a cached copy. The window is [arrival mark, now - settle) over events.created_at, not a calendar period. Finish every window you processed with complete_window, even an empty or non-actionable one. Never complete one you could not process; give it back with release_window.",
         }),
         Type.Literal("trigger", {
           description:
@@ -827,10 +831,22 @@ export const ManageAutomationsSchema = Type.Object(
         }
       )
     ),
+    note: Type.Optional(
+      Type.String({
+        description:
+          "[complete_window] What you checked, in 20-1000 characters. Required when an external client submits an empty result (no value other than empty text, lists, objects or nulls); optional otherwise. Saved with the run.",
+      })
+    ),
+    reason: Type.Optional(
+      Type.String({
+        description:
+          "[release_window] Required. Why the work could not be done, in 20-1000 characters. Shown as the run's error.",
+      })
+    ),
     window_token: Type.Optional(
       Type.String({
         description:
-          "[complete_window] Signed JWT from claim_next_window or an internal Automation knowledge read. Pass this or window_tokens.",
+          "[complete_window/release_window] Signed JWT from claim_next_window or an internal Automation knowledge read. For complete_window, pass this or window_tokens. For release_window, pass the latest one.",
       })
     ),
     window_tokens: Type.Optional(
@@ -876,7 +892,7 @@ export const ManageAutomationsSchema = Type.Object(
     run_id: Type.Optional(
       Type.Number({
         description:
-          "[complete_window/submit_feedback] Required Automation run ID. [get_feedback] Optional filter.",
+          "[complete_window/release_window/submit_feedback] Required Automation run ID. [get_feedback] Optional filter.",
       })
     ),
     corrections: Type.Optional(
@@ -1136,6 +1152,17 @@ export type AutomationClaimNextWindowResult = Static<
   typeof AutomationClaimNextWindowResultSchema
 >;
 
+/** Receipt for a window its claimant gave back undone. */
+export const AutomationReleaseWindowResultSchema = Type.Object({
+  action: Type.Literal("release_window"),
+  automation_id: Type.String(),
+  run_id: Type.Integer(),
+  status: Type.Literal("released"),
+});
+export type AutomationReleaseWindowResult = Static<
+  typeof AutomationReleaseWindowResultSchema
+>;
+
 /**
  * External Automation work due for the caller. `claimed_by_you` is a run the
  * caller already leases (continue it with run_id); `due` is a window ready for
@@ -1266,6 +1293,7 @@ export const ManageAutomationsResultSchema = Type.Union([
     content_linked: Type.Integer(),
   }),
   AutomationClaimNextWindowResultSchema,
+  AutomationReleaseWindowResultSchema,
   AutomationTriggerResultSchema,
   Type.Object({
     action: Type.Literal("delete"),

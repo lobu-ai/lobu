@@ -5,7 +5,7 @@ import { fingerprintAutomationSources } from '../../../tools/get_content/automat
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as unchangedWindow from '../../../automations/unchanged-window';
 import { clearAuthCacheForTests } from '../../../auth';
-import { closeDbSingleton, pgBigintArray, type DbClient } from '../../../db/client';
+import { closeDbSingleton, parsePgNumberArray, pgBigintArray, type DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
 import { runAutomationReactionTask } from '../../../automations/reaction-task';
 import { createAutomationRun, planBoundedExternalWindow } from '../../../runs/queue-service';
@@ -15,11 +15,13 @@ import { computePendingWindow } from '../../../utils/window-utils';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
+  addUserToOrganization,
   createTestAgent,
   createTestConnectorDefinition,
   createTestConnection,
   createTestEntity,
   createTestEvent,
+  createTestUser,
   grantTestResource,
   settledArrival,
   seedOwnerContext,
@@ -211,7 +213,7 @@ describe('Automation window claim and recovery', () => {
     expect((await verifyWindowToken(first.context.window_token, ENV)).content_ids).toHaveLength(2);
     const complete = (tokens: string[]) => api.automations.completeWindow({
       automation_id: String(automationId), run_id: first.run_id,
-      window_tokens: tokens, extracted_data: { signals: [] },
+      window_tokens: tokens, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     });
     const local = await claim({ run_id: first.run_id, limit: 2,
       before_occurred_at: first.context.page.next_cursor?.occurred_at,
@@ -244,7 +246,7 @@ describe('Automation window claim and recovery', () => {
     expect(first.context.sources_page?.['İşler 🌍'].has_more).toBe(true);
     await expect(api.automations.completeWindow({
       automation_id: String(automationId), run_id: first.run_id,
-      window_token: first.context.window_token, extracted_data: { signals: [] },
+      window_token: first.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     })).resolves.toMatchObject({ completed_now: true, content_linked: 0 });
     const [row] = await sql`SELECT a.next_window_start, r.run_metadata FROM automations a
       JOIN runs r ON r.id = ${first.run_id} WHERE a.id = ${automationId}`;
@@ -306,6 +308,115 @@ describe('Automation window claim and recovery', () => {
     expect(result.content.map(row => Number(row.id))).toContain(Number(output.id));
   }, 30_000);
 
+  it('leaves out the group of a feed that a page did not read', async () => {
+    const [alpha, beta] = await addLiveSources();
+    await sql`UPDATE connections SET visibility = 'org' WHERE id = (SELECT connection_id FROM feeds WHERE id = ${alpha})`;
+    const group = await createTestEntity({
+      name: 'Briefly linked', entity_type: '$resource', organization_id: orgId, created_by: userId,
+    });
+    await grantTestResource({ organizationId: orgId, userId, resourceId: group.id });
+    const link = (ids: number[]) => sql`UPDATE feeds SET entity_ids = ${pgBigintArray(ids)}::bigint[] WHERE id = ${beta}`;
+    const first = await claim({ limit: 2 });
+    await link([group.id]);
+    await claim({ run_id: first.run_id, limit: 2, source_name: 'alpha', source_cursor: first.context.window_token });
+    await link([]);
+    const note = await api.knowledge.save({ content: 'Note', semantic_type: 'note',
+      automation_source: { automation_id: automationId, run_id: first.run_id } } as never) as { id: number };
+    const [{ entity_ids: linked }] = await sql`SELECT entity_ids FROM events WHERE id = ${note.id}`;
+    expect(parsePgNumberArray(linked)).not.toContain(Number(group.id));
+  }, 30_000);
+
+  it.each(['never read', 'read only in part', 'read before runs kept a list'] as const)(
+    'knows a live feed was %s on everything a run makes',
+    async (reading) => {
+      const run = await queuedLiveRun();
+      const group = await createTestEntity({
+        name: 'Feed readers', entity_type: '$resource', organization_id: orgId, created_by: userId,
+      });
+      await grantTestResource({ organizationId: orgId, userId, resourceId: group.id });
+      await sql`UPDATE feeds SET entity_ids = ${pgBigintArray([group.id])}::bigint[]
+        WHERE id = (SELECT MIN(id) FROM feeds WHERE organization_id = ${orgId})`;
+      const read = (page: object, by = api) => by.knowledge.read({
+        automation_id: automationId, run_id: run.runId, limit: 2, ...page,
+      }) as Promise<ClaimContext>;
+      // A page further into the stored events skips the live feeds. Completing
+      // with only a feed's second page leaves its coverage without a start, and
+      // without a digest the page is all that says what was read.
+      const next = (name: string, from: ClaimContext) => ({ source_name: name, source_cursor: from.sources_page?.[name].next_cursor });
+      const first = reading === 'never read' ? null : await read({});
+      const page = await read(first ? next('alpha', first) : { before_occurred_at: new Date().toISOString(), before_id: 1 });
+      await api.automations.completeWindow({ automation_id: String(automationId), run_id: run.runId,
+        window_token: page.window_token, extracted_data: { signals: first ? [] : [{ content: 'Digest' }] } });
+      const reaction = api.withAuth({ actingAutomationId: automationId, actingRunId: run.runId });
+      if (first && reading === 'read before runs kept a list') {
+        await sql`UPDATE runs SET run_metadata = run_metadata - 'read_sources' WHERE id = ${run.runId}`;
+        await read(next('İşler 🌍', first), reaction);
+      }
+      const note = await reaction.knowledge.save({ content: 'Note', semantic_type: 'note' } as never) as { id: number };
+      const made = await sql`SELECT entity_ids FROM events
+        WHERE id = ${note.id} OR (run_id = ${run.runId} AND payload_text = 'Digest')`;
+      const carries = made.map((row) => parsePgNumberArray(row.entity_ids).includes(Number(group.id)));
+      expect(carries).toEqual(first ? [true] : [false, false]);
+    }, 30_000);
+
+  it.each(['its connection carries', 'its feed dropped after the read', 'its feed dropped before a person finished the run'] as const)(
+    'keeps the group %s on everything a run makes from a live feed',
+    async (when) => {
+      // A person can read and finish a run without claiming it.
+      const unclaimed = when === 'its feed dropped before a person finished the run' ? await queuedLiveRun() : null;
+      const feeds = unclaimed
+        ? (await sql`SELECT id FROM feeds WHERE organization_id = ${orgId}`).map((feed) => Number(feed.id))
+        : await addLiveSources();
+      const [{ connection_id: connectionId }] = await sql`SELECT connection_id FROM feeds WHERE id = ${feeds[0]}`;
+      const colleague = await createTestUser({ email: 'live-feed-colleague@example.com' });
+      await addUserToOrganization(colleague.id, orgId, 'member');
+      const group = (name: string) => createTestEntity({
+        name, entity_type: '$resource', organization_id: orgId, created_by: userId,
+      });
+      const [finance, hr] = [await group('Finance'), await group('HR')];
+      const grant = (reader: string, resourceId: number) =>
+        grantTestResource({ organizationId: orgId, userId: reader, resourceId });
+      await grant(userId, finance.id);
+      await grant(userId, hr.id);
+      await grant(colleague.id, finance.id);
+      const linkFeeds = (ids: number[]) => sql`UPDATE feeds SET entity_ids = ${pgBigintArray(ids)}::bigint[]
+        WHERE id = ANY(${pgBigintArray(feeds)}::bigint[])`;
+      const onConnection = when === 'its connection carries';
+      await linkFeeds(onConnection ? [finance.id] : [finance.id, hr.id]);
+      await sql`UPDATE connections SET visibility = 'org',
+        entity_ids = ${pgBigintArray(onConnection ? [hr.id] : [])}::bigint[] WHERE id = ${connectionId}`;
+      await sql`INSERT INTO authz_source_acl_state (organization_id, connection_id, acl_support, freshness_state, last_synced_at)
+        VALUES (${orgId}, ${String(connectionId)}, 'full', 'fresh', NOW())`;
+
+      const claimed = unclaimed
+        ? { run_id: unclaimed.runId, context: await api.knowledge.read({
+            automation_id: automationId, run_id: unclaimed.runId, limit: 10 }) as ClaimContext }
+        : await claim({ limit: 10 });
+      expect(claimed.context.sources?.alpha).toHaveLength(3);
+      if (!onConnection) await linkFeeds([finance.id]);
+      const save = () => (unclaimed ? api.withAuth({ actingAutomationId: automationId, actingRunId: claimed.run_id }) : api)
+        .knowledge.save({ content: 'Live note', semantic_type: 'note',
+          ...(unclaimed ? {} : { automation_source: { automation_id: automationId, run_id: claimed.run_id } }),
+        } as never) as Promise<{ id: number }>;
+      const early = unclaimed ? null : await save();
+      await api.automations.completeWindow({ automation_id: String(automationId), run_id: claimed.run_id,
+        window_token: claimed.context.window_token, extracted_data: { signals: [{ content: 'Live output' }] } });
+      const note = early ?? await save();
+      const [output] = await sql`SELECT id FROM events WHERE run_id = ${claimed.run_id} AND payload_text = 'Live output'`;
+
+      const made = { note: Number(note.id), output: Number(output.id) };
+      const readable = async (reader: TestApiClient) => {
+        const { content } = await reader.knowledge.read({ content_ids: Object.values(made) }) as { content: Array<{ id: number }> };
+        const ids = content.map((row) => Number(row.id));
+        return Object.entries(made).filter(([, id]) => ids.includes(id)).map(([name]) => name);
+      };
+      const reader = await TestApiClient.for({ organizationId: orgId, userId: colleague.id, memberRole: 'member' });
+      expect(await readable(reader)).toEqual([]);
+      expect(await readable(api)).toEqual(['note', 'output']);
+      await grant(colleague.id, hr.id);
+      expect(await readable(reader)).toEqual(['note', 'output']);
+    }, 30_000);
+
   it('rejects a legacy unbound receipt that omits a queued run live sources', async () => {
     const run = await queuedLiveRun();
     // A valid receipt from an earlier, event-only read of the same range must
@@ -313,7 +424,7 @@ describe('Automation window claim and recovery', () => {
     const token = await generateWindowToken({ automation_id: automationId, window_start: run.windowStart,
       window_end: run.windowEnd, content_count: 0, content_ids: [] }, ENV);
     await expect(api.automations.completeWindow({ automation_id: String(automationId), run_id: run.runId,
-      window_token: token, extracted_data: { signals: [] } })).rejects.toThrow(/run-bound|source/i);
+      window_token: token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' })).rejects.toThrow(/run-bound|source/i);
     const [after] = await sql`SELECT next_window_start FROM automations WHERE id = ${automationId}`;
     expect(new Date(after.next_window_start).toISOString()).toBe(run.windowStart);
   }, 30_000);
@@ -358,7 +469,7 @@ describe('Automation window claim and recovery', () => {
     expect(retry.run_id).not.toBe(first.run_id);
     expect(retry.context.window_start).toBe(first.context.window_start);
     await expect(api.automations.completeWindow({ automation_id: String(automationId), run_id: retry.run_id,
-      window_token: retry.context.window_token, extracted_data: { signals: [] } })).resolves.toMatchObject({ completed_now: true, content_linked: 0 });
+      window_token: retry.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' })).resolves.toMatchObject({ completed_now: true, content_linked: 0 });
     const fingerprint = await fingerprintAutomationSources({ sql, automationId,
       windowStart: retry.context.window_start, windowEnd: retry.context.window_end });
     expect(fingerprint).toEqual({ fingerprint: undefined, empty: false });
@@ -748,14 +859,14 @@ describe('Automation window claim and recovery', () => {
     expect(claimed.context.extraction_schema?.properties).toHaveProperty('signals');
     expect(claimed.context.extraction_schema?.properties).not.toHaveProperty('findings');
     await expect(api.automations.completeWindow({ automation_id: String(automationId), run_id: claimed.run_id,
-      template_version_id: Number(edited.current_version_id), window_token: claimed.context.window_token, extracted_data: { signals: [] }
+      template_version_id: Number(edited.current_version_id), window_token: claimed.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.'
     })).rejects.toThrow(/version pinned/);
     await expect(
       api.automations.completeWindow({
         automation_id: String(automationId),
         run_id: claimed.run_id,
         window_token: claimed.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true });
   });
@@ -784,7 +895,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: String(automationId),
         run_id: claimed.run_id,
         window_token: claimed.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true });
 
@@ -814,7 +925,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: String(automationId),
         run_id: stale.run_id,
         window_token: stale.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).rejects.toMatchObject({ httpStatus: 409 });
     const [unchanged] = await sql`SELECT status, claimed_by FROM runs WHERE id = ${current.run_id}`;
@@ -825,7 +936,7 @@ describe('Automation window claim and recovery', () => {
       automation_id: String(automationId),
       run_id: current.run_id,
       window_token: current.context.window_token,
-      extracted_data: { signals: [] },
+      extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     };
     const completed = (await api.automations.completeWindow(input)) as {
       run_id: number;
@@ -860,7 +971,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: String(automationId),
         run_id: first.run_id,
         window_token: first.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true, content_linked: 2 });
     const [afterPartialRead] = await sql`
@@ -898,7 +1009,7 @@ describe('Automation window claim and recovery', () => {
     }
     const input = {
       automation_id: String(automationId), run_id: claimed.run_id,
-      window_tokens: windowTokens, extracted_data: { signals: [] },
+      window_tokens: windowTokens, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     };
     await expect(api.automations.completeWindow(input)).resolves.toMatchObject({
       completed_now: true, content_linked: eventCount,
@@ -958,7 +1069,7 @@ describe('Automation window claim and recovery', () => {
       automation_id: String(automationId),
       run_id: claimed.run_id,
       window_token: claimed.context.window_token,
-      extracted_data: { signals: [] },
+      extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     });
   }
 
@@ -1174,7 +1285,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: String(automationId),
         run_id: first.run_id,
         window_tokens: [first.context.window_token, second.context.window_token],
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).rejects.toThrow('window_token does not own the current Automation lease.');
 
@@ -1183,7 +1294,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: String(automationId),
         run_id: first.run_id,
         window_tokens: [first.context.window_token, refreshedSecond.context.window_token],
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true, content_linked: 3 });
   });
@@ -1232,7 +1343,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: created.automation_id,
         run_id: truncated.run_id,
         window_token: truncated.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true });
 
@@ -1288,7 +1399,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: created.automation_id,
         run_id: truncated.run_id,
         window_token: truncated.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true });
   });

@@ -30,6 +30,8 @@ export interface SourceWindowPage {
   before_cursor?: string;
   next_cursor?: string;
   returned: number;
+  /** What the feed and its connection were linked to when this page was read. */
+  linked_entity_ids?: number[];
 }
 
 interface WindowTokenPayload {

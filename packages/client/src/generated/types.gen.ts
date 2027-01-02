@@ -6123,6 +6123,7 @@ export type ManageAutomationsData = {
       | "update"
       | "create_version"
       | "complete_window"
+      | "release_window"
       | "claim_next_window"
       | "trigger"
       | "delete"
@@ -6442,7 +6443,15 @@ export type ManageAutomationsData = {
       [key: string]: unknown;
     };
     /**
-     * [complete_window] Signed JWT from claim_next_window or an internal Automation knowledge read. Pass this or window_tokens.
+     * [complete_window] What you checked, in 20-1000 characters. Required when an external client submits an empty result (no value other than empty text, lists, objects or nulls); optional otherwise. Saved with the run.
+     */
+    note?: string;
+    /**
+     * [release_window] Required. Why the work could not be done, in 20-1000 characters. Shown as the run's error.
+     */
+    reason?: string;
+    /**
+     * [complete_window/release_window] Signed JWT from claim_next_window or an internal Automation knowledge read. For complete_window, pass this or window_tokens. For release_window, pass the latest one.
      */
     window_token?: string;
     /**
@@ -6470,7 +6479,7 @@ export type ManageAutomationsData = {
      */
     reaction_script?: string;
     /**
-     * [complete_window/submit_feedback] Required Automation run ID. [get_feedback] Optional filter.
+     * [complete_window/release_window/submit_feedback] Required Automation run ID. [get_feedback] Optional filter.
      */
     run_id?: number;
     /**
@@ -6649,6 +6658,12 @@ export type ManageAutomationsResponses = {
         skipped_unchanged: true;
         window_start: string;
         window_end: string;
+      }
+    | {
+        action: "release_window";
+        automation_id: string;
+        run_id: number;
+        status: "released";
       }
     | {
         action: "trigger";

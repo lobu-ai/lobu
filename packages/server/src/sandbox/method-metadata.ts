@@ -697,16 +697,25 @@ export default async (_ctx, client) => {
 	},
 	"automations.completeWindow": {
 		summary:
-			"Submit LLM-extracted data for an Automation window and advance the Automation arrival mark. Requires a signed window_token. Required for every claimed window you processed, including one that held nothing actionable: the mark moves only inside this call. If you could not do the work, do not complete it: that marks it handled and it is skipped. Stop instead; the lease expires and the same content is due again. An expired claim counts as a failure, and repeated failures pause the Automation for a person to review.",
+			"Submit LLM-extracted data for an Automation window and advance the Automation arrival mark. Requires a signed window_token. Required for every claimed window you processed, including one that held nothing actionable: the mark moves only inside this call. A result with no content (`{}`, or only empty lists, text and nulls) is refused with HTTP 400 from an external client unless `note` (20-1000 characters) says what you checked; the claim stays yours to retry. If you could not do the work, do not complete it: that marks it handled and it is skipped. Call automations.releaseWindow instead.",
 		access: "write",
 		returns:
 			"{ action: 'complete_window'; automation_id: string; run_id: number; window_start: string; window_end: string; content_linked: number }",
 		example:
-			"const claim = await client.automations.claimNextWindow({ automation_id: '42' });\nif (claim.status === 'claimed') {\n  await client.automations.completeWindow({ automation_id: '42', run_id: claim.run_id, window_token: claim.context.window_token, extracted_data: { signals: [] } });\n}",
+			"const claim = await client.automations.claimNextWindow({ automation_id: '42' });\nif (claim.status === 'claimed') {\n  await client.automations.completeWindow({ automation_id: '42', run_id: claim.run_id, window_token: claim.context.window_token, extracted_data: { signals: [] }, note: 'Read all 12 new posts; none mentioned pricing.' });\n}",
+	},
+	"automations.releaseWindow": {
+		summary:
+			"Give back a claimed external Automation window you could not process. `reason` (20-1000 characters) is recorded as the failed run's error, so the Automation shows as needing attention. Nothing is marked handled and no reaction runs. The same content is due again: at once for another client, and for you once the lease you gave up would have expired. It counts as a failure like an expired claim, and repeated failures pause the Automation for a person to review. HTTP 409 when the lease expired, belongs to another caller, or the run already finished; repeating your own release returns the same receipt.",
+		access: "write",
+		returns:
+			"{ action: 'release_window'; automation_id: string; run_id: number; status: 'released' }",
+		example:
+			"await client.automations.releaseWindow({ automation_id: '42', run_id: claim.run_id, window_token: claim.context.window_token, reason: 'The issue tracker refused every read, so no report was checked.' });",
 	},
 	"automations.claimNextWindow": {
 		summary:
-			"Atomically claim an external Automation's unclaimed arrival window and return bounded source context plus a fenced window_token. This write requires authorization to process the Automation. Only the first page includes context.instructions with the prompt and skills pinned to the run's version. A new claim requires no native agent/device assignment or an installed legacy external override; assigned native runs use trigger. Existing caller-owned external leases can still renew. The window is [arrival mark, now - settle) over events.created_at, not a calendar period. The result's status is 'claimed' (a lease with context) or 'completed' (skipped_unchanged: the due window had nothing new and was already booked as a no-op; no completeWindow needed). Finish every window you processed with completeWindow, even an empty or non-actionable one. Never complete one you could not process; let its lease expire. Continue event pages with run_id and context.page.next_cursor. Continue each live source with run_id, source_name and sources_page[name].next_cursor as source_cursor. Keep every window_token for completeWindow; code may aggregate rows before returning results to the model. Each live source reports its own window_axis.",
+			"Atomically claim an external Automation's unclaimed arrival window and return bounded source context plus a fenced window_token. This write requires authorization to process the Automation. Only the first page includes context.instructions with the prompt and skills pinned to the run's version. A new claim requires no native agent/device assignment or an installed legacy external override; assigned native runs use trigger. Existing caller-owned external leases can still renew. The window is [arrival mark, now - settle) over events.created_at, not a calendar period. The result's status is 'claimed' (a lease with context) or 'completed' (skipped_unchanged: the due window had nothing new and was already booked as a no-op; no completeWindow needed). Finish every window you processed with completeWindow, even an empty or non-actionable one. Never complete one you could not process; give it back with releaseWindow. Continue event pages with run_id and context.page.next_cursor. Continue each live source with run_id, source_name and sources_page[name].next_cursor as source_cursor. Keep every window_token for completeWindow; code may aggregate rows before returning results to the model. Each live source reports its own window_axis.",
 		access: "write",
 		returns: "AutomationClaimNextWindowResult",
 		example:

@@ -110,6 +110,8 @@ function ensureEmbeddedGatewaySecrets(): void {
 	}
 }
 
+const MODEL_PROXY_PATH = /^(?:\/lobu)?\/api\/proxy\//;
+
 /**
  * Auth bridge middleware for the embedded Lobu app.
  *
@@ -141,6 +143,12 @@ export function createLobuAuthBridge() {
 		//    here rather than masking the failure with a still-valid session
 		//    cookie. Shared with the connection-token router via `authenticatePat`.
 		const bearerValue = extractPatBearer(c.req.header("Authorization"));
+		if (bearerValue && MODEL_PROXY_PATH.test(c.req.path)) {
+			// The model proxy authenticates this token itself. It gets no user
+			// here, so no other route can be reached through this branch.
+			await next();
+			return;
+		}
 		if (bearerValue) {
 			const result = await authenticatePat(getDb(), bearerValue);
 			if (!result.ok) {

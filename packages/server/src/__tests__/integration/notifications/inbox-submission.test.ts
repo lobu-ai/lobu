@@ -552,7 +552,7 @@ describe('published notification inbox end to end', () => {
       summary: 'Synthetic user-reported failure; verification pending.', kind: 'bug', priority: 'medium' }));
     const completeAndReact = async (window: typeof claimed, ids: number[]) => {
       await f.receiverSdk.automations.completeWindow({ automation_id: String(f.triageId), run_id: window.run_id,
-        window_token: window.context.window_token, extracted_data: { reports: decide(ids) } });
+        window_token: window.context.window_token, extracted_data: { reports: decide(ids) }, note: 'Read the whole window; it held nothing to report.' });
       const [reaction] = await f.sql`SELECT id FROM runs WHERE parent_run_id = ${window.run_id} AND action_key = 'automation-reaction'`;
       expect(await reactionTasks.runAutomationReactionTask({ organizationId: f.receiver.org.id, automationId: f.triageId,
         sourceRunId: window.run_id }, TEST_ENV, Number(reaction.id))).toEqual({ status: 'success' });

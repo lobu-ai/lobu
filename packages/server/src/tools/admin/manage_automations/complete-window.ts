@@ -26,7 +26,7 @@ import logger from '../../../utils/logger';
 import { promoteAutomationEntityOutput } from '../../../utils/promote-keyed-entities';
 import type { DeferredMutation } from '../../../authz/entity-mutation-gate';
 import { insertEvent } from '../../../utils/insert-event';
-import { inheritEventAccess, loadRunSourceAccess, RUN_READ_SOURCES_KEY } from '../../../authz/event-inheritance';
+import { inheritEventAccess, loadAutomationRunAccess, recordCompletedReads, RUN_READ_SOURCES_KEY } from '../../../authz/event-inheritance';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { validateStableKeyComponents } from '../../../utils/stable-keys';
 import { deriveAutomationExtractionSchema } from '../../../utils/automation-extraction-schema';
@@ -43,7 +43,8 @@ import { getNextNumericId } from '../helpers/db-helpers';
 import type { Outputs } from '../../../types/automations';
 import type { ToolContext } from '../../registry';
 import type { ManageAutomationsArgs } from '../manage_automations';
-import { normalizeExtractedData, parseJson, requireAutomationAccess } from './shared';
+import { isExternallyExecutedRun } from './executors';
+import { normalizeExtractedData, parseJson, requireAutomationAccess, requireExplanation } from './shared';
 import { getErrorMessage } from '@lobu/core';
 import { createAjv } from '@lobu/core/ajv';
 import { classifyRunOutcome } from "../../../runs/run-outcome";
@@ -84,6 +85,14 @@ function validateEntityOutputKeys(
       }
     }
   }
+}
+
+/** No content anywhere: only empty text, lists, objects and nulls. A number or boolean is content. */
+function isEmptyResult(value: unknown): boolean {
+  if (value == null) return true;
+  if (typeof value === 'string') return value.trim() === '';
+  if (typeof value === 'object') return Object.values(value).every(isEmptyResult);
+  return false;
 }
 
 // ============================================
@@ -143,6 +152,10 @@ export async function handleCompleteWindow(
   // What the run read decides who may read its saves; the run cannot restate it.
   delete provenanceMetadata[RUN_READ_SOURCES_KEY];
   if (provenanceClientId) provenanceMetadata.client_id = provenanceClientId;
+  // `note` is the only way to set the note: an empty result is judged on it.
+  delete provenanceMetadata.completion_note;
+  const note = args.note == null ? null : requireExplanation(args.note, 'note');
+  if (note) provenanceMetadata.completion_note = note;
   // The run row is the identity; never duplicate its id inside run_metadata.
   delete provenanceMetadata.automation_run_id;
   delete provenanceMetadata.run_id;
@@ -289,15 +302,11 @@ export async function handleCompleteWindow(
     typeof approvedInputRecord.agent_id === 'string'
       ? approvedInputRecord.agent_id.trim()
       : '';
-  const assignedDeviceWorkerId =
-    typeof approvedInputRecord.device_worker_id === 'string'
-      ? approvedInputRecord.device_worker_id.trim()
-      : '';
   const externalExecutor = (approvedInputRecord.executor as { kind?: string } | undefined)?.kind === 'external';
   if (externalExecutor && ctx.agentId && assignedAgentId && assignedAgentId !== ctx.agentId) {
     throw new ToolUserError('This external Automation belongs to another agent.', 403);
   }
-  const manualOpenRun = (!assignedAgentId && !assignedDeviceWorkerId) || externalExecutor;
+  const manualOpenRun = isExternallyExecutedRun(approvedInputRecord);
 
   if (snapshotVersionId != null && runRows[0].version_id != null && snapshotVersionId !== Number(runRows[0].version_id)) {
     throw new ToolUserError('Completion must use the version pinned to the Automation run.', 409);
@@ -439,6 +448,17 @@ export async function handleCompleteWindow(
   // encoder contract before opening the completion transaction or writing the
   // run so invalid model output is an actionable 422, not a mid-write error.
   validateEntityOutputKeys(extractedData, outputs);
+
+  // An external client that did nothing and one that found nothing submit the
+  // same empty result, and completing either marks the window handled. Make the
+  // client say which it was. A replay of a completed run stays a receipt.
+  if (manualOpenRun && !note && runRows[0].status !== 'completed' && isEmptyResult(extractedData)) {
+    throw new ToolUserError(
+      'This result is empty. If you did the work and found nothing, add `note` saying what you checked. ' +
+        'If you could not do the work, call `automations.releaseWindow`.',
+      400
+    );
+  }
 
   // ============================================
   // STEP 3: Resolve the exact content IDs analyzed by the worker
@@ -682,9 +702,11 @@ export async function handleCompleteWindow(
     // The content this window_token actually granted. Promotion (8.5) validates
     // agent-supplied content references against it.
     const validContentIds = new Set(batchContentIds);
-    // All declared event rows and the change set quote the same window.
+    await recordCompletedReads(tx, automationOrgId, runId, tokenPayloads.flatMap((token) => token.source_pages ?? []));
+    // All declared event rows and the change set quote the same window. Read
+    // under the run's lock, after its events and feeds were recorded above.
     const sourceAccess = Object.keys(outputs ?? {}).length
-      ? await loadRunSourceAccess(tx, automationOrgId, [...validContentIds], requiredSources.map(source => source.feed_id))
+      ? (await loadAutomationRunAccess(tx, automationOrgId, { automationId: Number(automationId), runId }))?.sources
       : undefined;
 
     // ============================================

@@ -548,6 +548,7 @@ describe('external manual Automation execution', () => {
       run_id: secondRun.runId,
       window_token: secondRead.window_token,
       extracted_data: { findings: [] },
+      note: 'Read the whole window; it held nothing to report.',
       model: 'chatgpt/test',
     })) as { completed_now: boolean };
     expect(sameClaimRetry.completed_now).toBe(true);

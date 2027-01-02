@@ -80,7 +80,7 @@ describe('Automation window SQL event-version consistency', () => {
     expect((await querySql({ sql: SELECT }, ENV, ctx)).rows).toEqual([
       expect.objectContaining({ payload_text: 'newest evidence' }),
     ]);
-    await api.automations.completeWindow({ run_id: runId, window_tokens: [first.window_token], extracted_data: { signals: [] } });
+    await api.automations.completeWindow({ run_id: runId, window_tokens: [first.window_token], extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
     const [mark] = await sql`SELECT next_window_start FROM automations WHERE id = ${automationId}`;
     expect(new Date(mark.next_window_start as string).toISOString()).toBe(END);
   });
@@ -92,7 +92,7 @@ describe('Automation window SQL event-version consistency', () => {
     expect(first.sources.arrival_frame).toEqual([{ n: 1 }]);
     expect((await querySql({ sql: SELECT, window_token: first.window_token }, ENV, ctx)).rows)
       .toEqual([{ id: inside, payload_text: 'last in-window version' }]);
-    await api.automations.completeWindow({ run_id: runId, window_tokens: [first.window_token], extracted_data: { signals: [] } });
+    await api.automations.completeWindow({ run_id: runId, window_tokens: [first.window_token], extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
     const [run] = await sql`SELECT approved_input FROM runs WHERE id = ${runId}`;
     const next = await createAutomationRun({ organizationId: ctx.organizationId, automationId,
       agentId: (run.approved_input as {agent_id: string}).agent_id, windowStart: END,
@@ -200,7 +200,7 @@ describe('Automation window SQL event-version consistency', () => {
     await expect(querySql({ sql: SELECT, window_token: first.context.window_token }, ENV, ctx)).rejects.toThrow(/lease/);
     expect((await querySql({ sql: SELECT, window_token: second.context.window_token }, ENV, ctx)).rows.map(r => r.id)).toEqual([older, newer]);
     await api.automations.completeWindow({ run_id: first.run_id,
-      window_tokens: [first.context.window_token, second.context.window_token], extracted_data: { signals: [] } });
+      window_tokens: [first.context.window_token, second.context.window_token], extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
     const [mark] = await sql`SELECT next_window_start FROM automations WHERE id = ${automationId}`;
     expect(new Date(mark.next_window_start as string).toISOString()).toBe(first.context.window_end);
   });
