@@ -182,22 +182,17 @@ export function buildLatestAutomationRunJoinSql(
             THEN coalesce(nullif(btrim(left(report.action_output->>'reason', 500)), ''), 'Blocked')
             ELSE 'Blocked' END
       END END AS reported_error
-      FROM (
-        -- Order before inspecting potentially large JSON receipts. Retry
-        -- failures never enter this stream, regardless of the history limit.
-        SELECT r.id, r.organization_id, r.connection_id, r.run_type, r.action_output
-        FROM runs r
-        WHERE r.automation_id = ${automationAlias}.id
-          AND r.run_type = 'automation' AND r.status = 'completed'
-          AND r.action_output IS NOT NULL
-        -- Keep the JSON predicate above the sort in the query plan.
-        ORDER BY r.id DESC OFFSET 0
-      ) report
-      WHERE report.action_output->>'status' IN ('blocked', 'done', 'completed', 'success')
-         OR (jsonb_typeof(report.action_output->'health_error') = 'string'
-             AND btrim(report.action_output->>'health_error') <> '')
-         OR (report.action_output->>'status' IS NULL
-             AND report.action_output->'health_error' = 'null'::jsonb)
+      FROM runs report
+      WHERE report.automation_id = ${automationAlias}.id
+        -- Match idx_runs_automation_work_result. Run ID defines precedence,
+        -- even when an older run finishes after a newer one.
+        AND report.run_type = 'automation' AND report.status = 'completed'
+        AND report.action_output IS NOT NULL
+        AND (report.action_output->>'status' IN ('blocked', 'done', 'completed', 'success')
+          OR (jsonb_typeof(report.action_output->'health_error') = 'string'
+              AND btrim(report.action_output->>'health_error') <> '')
+          OR (report.action_output->>'status' IS NULL
+              AND report.action_output->'health_error' = 'null'::jsonb))
       ORDER BY report.id DESC
       LIMIT 1
     ) work_result ON true
