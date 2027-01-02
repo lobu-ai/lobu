@@ -195,8 +195,11 @@ post_review_status() {
 
 # REVIEW_YIELD=1 (the Codex Review workflow) never replaces a verdict that
 # another machine published on this commit; the commit lock is per machine.
-# With "start" it also leaves another machine's running review alone. A status
-# that cannot be read stops the run: nothing may be published over it.
+# With "start" it also leaves another machine's running review alone. Returns 0
+# to yield, 1 to go on, and 2 when the status cannot be read: then no verdict is
+# published, only the exit trap's error, which blocks the merge and can be rerun.
+# GitHub has no conditional status write, so a verdict landing between this read
+# and the next write is still replaced, as between any two machines.
 review_yields_to_verdict() {
   [ "${REVIEW_YIELD:-}" = 1 ] && [ "$GH_AVAILABLE" = 1 ] || return 1
   local attempt taken=""
@@ -213,9 +216,8 @@ review_yields_to_verdict() {
     fi
     sleep "$((attempt * 2))"
   done
-  echo "!! could not read '$PI_REVIEW_STATUS_CONTEXT'; publishing nothing" >&2
-  REVIEW_STATUS_FINALIZED=1
-  exit 2
+  echo "!! could not read '$PI_REVIEW_STATUS_CONTEXT'; not publishing a verdict" >&2
+  return 2
 }
 
 REVIEW_STATUS_STARTED=0
@@ -231,10 +233,12 @@ finalize_review_status() {
     REVIEW_STATUS_FINALIZED=1
     return 2
   fi
-  if review_yields_to_verdict; then
-    REVIEW_STATUS_FINALIZED=1
-    exit 0
-  fi
+  local yield_status=0
+  review_yields_to_verdict || yield_status=$?
+  case "$yield_status" in
+    0) REVIEW_STATUS_FINALIZED=1; exit 0 ;;
+    2) exit 2 ;;
+  esac
   if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ] ||
      { [ "$1" = success ] && [ -n "$(git status --porcelain)" ]; }; then
     post_review_status error "HEAD or working tree changed before final status"
@@ -532,7 +536,9 @@ while :; do
     else
       review_require_reviewer
     fi
-    if review_yields_to_verdict start; then exit 0; fi
+    yield_status=0
+    review_yields_to_verdict start || yield_status=$?
+    [ "$yield_status" = 1 ] || exit "$yield_status"
     # The pending post also proves that this login can publish the verdict.
     # Cloud agent sessions can read GitHub but may not write commit statuses.
     post_review_status pending "$REVIEWER_CLI_SELECTED review running" || {
