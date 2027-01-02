@@ -2062,3 +2062,51 @@ export function recordLifecycleEvent(params: LifecycleEventParams, sql?: DbClien
     );
   });
 }
+
+/**
+ * Record one model call made with an `inference:run` token: which token, which
+ * model, and how the provider answered. Never the request or response content.
+ * Does not activate Automations: this is a usage log, not a workspace change.
+ */
+export function recordInferenceTokenUse(params: {
+  organizationId: string;
+  userId: string;
+  tokenId: string;
+  provider: string;
+  agentId: string;
+  model: string;
+  /** Upstream HTTP status, or null when the provider could not be reached. */
+  status: number | null;
+}): void {
+  const { organizationId, userId, tokenId, provider, agentId, model, status } = params;
+  const originId = `access_token_used_${tokenId}_${crypto.randomUUID()}`;
+  retryWithBackoff(
+    () =>
+      insertConnectionlessAuditEvent(
+        {
+          entityIds: [],
+          organizationId,
+          originId,
+          title: `Access token used for ${model}`,
+          semanticType: 'change',
+          originType: 'access_token_used',
+          metadata: {
+            category: 'inference',
+            entity_type: 'access_token',
+            op: 'used',
+            entity_id: tokenId,
+            extra: { provider, agent_id: agentId, model, status },
+          },
+          createdBy: userId,
+        },
+        { subject: 'access_token', op: 'used' },
+        { skipActivation: true }
+      ),
+    AUDIT_EVENT_RETRY
+  ).catch((err) => {
+    logger.error(
+      { err, originId, organizationId, tokenId, model, status },
+      '[insert-event] inference token usage event DROPPED after retry'
+    );
+  });
+}
