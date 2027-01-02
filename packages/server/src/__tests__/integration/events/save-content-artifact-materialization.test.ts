@@ -20,6 +20,7 @@ import {
 } from '../../../gateway/files/artifact-store';
 import { createPublicFileRoutes } from '../../../gateway/routes/public/files';
 import * as lobuGateway from '../../../lobu/gateway';
+import { sanitizeBrowserPayload } from '../../../utils/browser-ingestion-sanitizer';
 import * as insertEventModule from '../../../utils/insert-event';
 import type { ToolContext } from '../../../tools/registry';
 import { getContent } from '../../../tools/get_content';
@@ -200,6 +201,16 @@ describe('saveContent > inline attachment materialization', () => {
       const retry = await save({ idempotency_key: 'expired-link', attachments: [{ ...file, download_url: expired }] });
       expect(retry.id).toBe(first.id);
       expect(await open(retry.attachments[0].download_url)).toBe(200);
+    });
+
+    it('opens a file whose stored link had its token blanked', async () => {
+      // Browser events used to keep the link, with every token in it blanked.
+      const { id, attachments } = await save({ attachments: [photo()] });
+      const blanked = sanitizeBrowserPayload(attachments);
+      expect(await open(blanked[0].download_url)).toBe(401);
+      const sql = getTestDb();
+      await sql`UPDATE events SET attachments = ${sql.json(blanked as never)} WHERE id = ${id}`;
+      expect(await open((await read(id))!)).toBe(200);
     });
 
     it('follows the newest version of the event the file was stored with', async () => {
