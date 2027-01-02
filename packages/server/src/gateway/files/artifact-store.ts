@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { decrypt, encrypt } from "@lobu/core";
 import type { EventFileReader } from "../../authz/event-files";
+import { BROWSER_REDACTED_MARKER } from "../../utils/browser-ingestion-sanitizer";
 import baseLogger from "../../utils/logger";
 
 const logger = baseLogger.child({ module: "artifact-store" });
@@ -151,7 +152,8 @@ function openDownloadToken(token: string): DownloadTokenPayload | undefined {
 /**
  * The file an attachment names, when it is one of ours: an `artifact_id` with
  * no link, or with one this deployment made for it. The token decides, not the
- * address: ours may have changed, and another site can use the same path.
+ * address: ours may have changed, and another site can use the same path. A
+ * blanked token opens nothing anywhere, so it counts as no link.
  * `url` is where the file came from, never a link to our copy.
  */
 export function ownFileId(attachment: unknown): string | undefined {
@@ -160,8 +162,9 @@ export function ownFileId(attachment: unknown): string | undefined {
   if (link == null) return id;
   try {
     const { pathname, searchParams } = new URL(String(link));
-    return pathname.endsWith(`/api/v1/files/${id}`) && openDownloadToken(searchParams.get("token") ?? "")?.artifactId === id
-      ? id : undefined;
+    const token = searchParams.get("token") ?? "";
+    return pathname.endsWith(`/api/v1/files/${id}`)
+      && (token === BROWSER_REDACTED_MARKER || openDownloadToken(token)?.artifactId === id) ? id : undefined;
   } catch {
     return undefined;
   }
