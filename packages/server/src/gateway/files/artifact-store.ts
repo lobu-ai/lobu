@@ -169,10 +169,14 @@ export function ownFileId(attachment: unknown): string | undefined {
 
 const FILE_LINK = /(\/api\/v1\/files\/([0-9a-f-]{36}))\?token=([0-9a-f]+(?:(?::|%3a)[0-9a-f]+){2})/gi;
 
-/** A text with the token blanked in each link this deployment made, so it names the same file every time. */
-export function withoutFileLinkTokens(text: string): string {
-  return text.replace(FILE_LINK, (link: string, path: string, id: string, token: string) =>
-    openDownloadToken(token.replace(/%3a/gi, ":"))?.artifactId === id ? `${path}?token=` : link);
+/**
+ * Serialized JSON with the token of each link this deployment made replaced by
+ * a line break, so it names the same file every time. JSON never holds a raw
+ * line break, so no other text can look the same.
+ */
+export function withoutFileLinkTokens(json: string): string {
+  return json.replace(FILE_LINK, (link: string, path: string, id: string, token: string) =>
+    openDownloadToken(token.replace(/%3a/gi, ":"))?.artifactId === id ? `${path}?token=\n` : link);
 }
 
 /** Attachments as an event keeps them: which file it is, never a link to it. */

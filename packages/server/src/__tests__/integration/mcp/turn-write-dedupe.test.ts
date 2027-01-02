@@ -211,7 +211,9 @@ describe('a repeated turn write runs once per input message', () => {
     expect(first.run_id).toEqual(expect.any(Number));
     expect((await send(signed())).run_id).toBe(first.run_id);
     // Without its token the link opens nothing, so that is another message.
-    expect((await send(signed().split('?')[0]!)).run_id).not.toBe(first.run_id);
+    const bare = signed().split('?')[0]!;
+    expect((await send(bare)).run_id).not.toBe(first.run_id);
+    expect((await send(`${bare}?token=`)).run_id).not.toBe(first.run_id);
   });
 
   it('different arguments in the same input message are two operations', async () => {

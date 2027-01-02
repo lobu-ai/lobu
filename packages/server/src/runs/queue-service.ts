@@ -1846,20 +1846,19 @@ export async function createConnectorOperationRun(params: {
     if (!prior) {
       throw new Error('Concurrent action idempotency winner was not readable.');
     }
-    // A retry may name the same file by a link signed afresh.
-    const sameJson = (a: unknown, b: unknown) =>
-      withoutFileLinkTokens(stableJson(a)) === withoutFileLinkTokens(stableJson(b));
     const sameRequest =
       Number(prior.connection_id) === params.connectionId &&
       prior.connector_key === params.connectorKey &&
       prior.action_key === params.operationKey &&
-      sameJson(prior.action_input ?? {}, params.operationInput) &&
+      // A retry may name the same file by a link signed afresh.
+      withoutFileLinkTokens(stableJson(prior.action_input ?? {})) === withoutFileLinkTokens(stableJson(params.operationInput)) &&
       prior.policy_principal_kind === (params.policyPrincipalKind ?? null) &&
       prior.policy_principal_id === (params.policyPrincipalId ?? null) &&
       prior.created_by_user_id === (params.createdByUserId ?? null);
     const sameActivation =
       prior.activation_kind === (params.activation?.kind ?? null) &&
-      sameJson(parsePgTextArray(prior.activation_target_urls), activationUrls);
+      stableJson(parsePgTextArray(prior.activation_target_urls)) ===
+        stableJson(activationUrls);
     const priorAutomationId = prior.automation_id == null ? null : Number(prior.automation_id);
     const priorParentRunId =
       prior.parent_run_id == null ? null : Number(prior.parent_run_id);
