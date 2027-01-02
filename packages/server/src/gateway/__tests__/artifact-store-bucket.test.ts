@@ -1,7 +1,9 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   CreateBucketCommand,
+  DeleteBucketCommand,
+  DeleteObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
@@ -27,6 +29,10 @@ function serveS3() {
         objects.set(`${bucket}/`, new Uint8Array());
         return new Response();
       }
+      if (!key && request.method === "DELETE") {
+        objects.delete(`${bucket}/`);
+        return new Response(null, { status: 204 });
+      }
       if (!objects.has(`${bucket}/`)) return missing("NoSuchBucket");
       if (!key) {
         const start = `${bucket}/${url.searchParams.get("prefix") ?? ""}`;
@@ -44,6 +50,9 @@ function serveS3() {
       }
       const name = `${bucket}/${key}`;
       if (request.method === "PUT") {
+        if (request.headers.get("if-none-match") === "*" && objects.has(name)) {
+          return new Response("<Error><Code>PreconditionFailed</Code></Error>", { status: 412 });
+        }
         objects.set(name, new Uint8Array(await request.arrayBuffer()));
         return new Response();
       }
@@ -97,7 +106,9 @@ describe("ArtifactStore in a bucket", () => {
     setEnv(`${PREFIX}SECRET_ACCESS_KEY`, "synthetic-secret");
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    for (const Key of await keys()) await client.send(new DeleteObjectCommand({ Bucket: bucket, Key }));
+    await client.send(new DeleteBucketCommand({ Bucket: bucket }));
     for (const [name, value] of previous) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
@@ -109,6 +120,18 @@ describe("ArtifactStore in a bucket", () => {
     ((await client.send(new ListObjectsV2Command({ Bucket: bucket, MaxKeys: 1000 }))).Contents ?? [])
       .map(({ Key }) => Key!)
       .sort();
+  const artifactKeys = async () => (await keys()).filter((key) => !key.startsWith(".expiring/"));
+  /** Requests whose command and key match fail, as in an outage. */
+  const outage = (...failing: string[]) => {
+    const send = S3Client.prototype.send;
+    return spyOn(S3Client.prototype, "send").mockImplementation(function (this: S3Client, command: any) {
+      const request = `${command.constructor.name} ${command.input.Key}`;
+      if (failing.some((part) => request.endsWith(part) || request.startsWith(part))) {
+        return Promise.reject(new Error("injected outage"));
+      }
+      return send.call(this, command);
+    } as never);
+  };
   const publish = (store: ArtifactStore, extra: Partial<Parameters<ArtifactStore["publish"]>[0]> = {}) =>
     store.publish({
       buffer: Buffer.from("shared bytes"),
@@ -122,7 +145,7 @@ describe("ArtifactStore in a bucket", () => {
     const binding = runArtifactBinding(314);
     const { artifactId, sha256 } = await publish(new ArtifactStore(), { binding });
     // The same names as on disk, so existing files move by copying them.
-    expect(await keys()).toEqual([`${artifactId}/content`, `${artifactId}/metadata.json`]);
+    expect(await artifactKeys()).toEqual([`${artifactId}/content`, `${artifactId}/metadata.json`]);
 
     const replica = new ArtifactStore();
     const stored = await replica.read(artifactId, { binding });
@@ -136,7 +159,42 @@ describe("ArtifactStore in a bucket", () => {
     await replica.delete(artifactId);
     await replica.delete(artifactId);
     expect(await replica.read(artifactId)).toBeNull();
-    expect(await keys()).toEqual([]);
+    expect(await artifactKeys()).toEqual([]);
+  });
+
+  test("an id that is taken keeps its file, whatever the second publish does", async () => {
+    const store = new ArtifactStore();
+    const binding = runArtifactBinding(314);
+    const { artifactId } = await publish(store, { binding });
+    const again = { artifactId, buffer: Buffer.from("other bytes"), retainMs: 1_000 };
+    await expect(publish(store, again)).rejects.toBeInstanceOf(ArtifactStorageError);
+    const failing = outage("PutObjectCommand " + artifactId);
+    await expect(publish(store, again)).rejects.toBeInstanceOf(ArtifactStorageError);
+    failing.mockRestore();
+    // The refused publishes left expiry markers that name this file.
+    await store.sweepExpired(Date.now() + 2_000);
+    expect((await store.read(artifactId, { binding }))?.bytes).toEqual(Buffer.from("shared bytes"));
+  });
+
+  test("the sweep finishes what an outage interrupted", async () => {
+    const store = new ArtifactStore();
+    const deleted = await publish(store);
+    const kept = await publish(store);
+
+    let failing = outage("/metadata.json", "DeleteObjectCommand");
+    await expect(publish(store)).rejects.toBeInstanceOf(ArtifactStorageError);
+    failing.mockRestore();
+    failing = outage(`DeleteObjectCommand ${deleted.artifactId}/content`);
+    await expect(store.delete(deleted.artifactId)).rejects.toBeInstanceOf(ArtifactStorageError);
+    failing.mockRestore();
+    expect(await store.inspect(deleted.artifactId)).toBeNull();
+    expect((await artifactKeys()).filter((key) => !key.startsWith(kept.artifactId))).toHaveLength(2);
+
+    // Nothing is touched while a publish or delete could still be running.
+    await store.sweepExpired();
+    expect(await artifactKeys()).toHaveLength(4);
+    await store.sweepExpired(Date.now() + 2 * 60 * 60 * 1000);
+    expect(await keys()).toEqual([`${kept.artifactId}/content`, `${kept.artifactId}/metadata.json`]);
   });
 
   test("refuses changed or half-stored files", async () => {
@@ -167,7 +225,8 @@ describe("ArtifactStore in a bucket", () => {
 
     const left = await keys();
     for (const { artifactId } of due) expect(left.join()).not.toContain(artifactId);
-    expect(left.filter((key) => key.startsWith(".expiring/"))).toHaveLength(1);
+    // One for the later file, one to check that the kept one is complete.
+    expect(left.filter((key) => key.startsWith(".expiring/"))).toHaveLength(2);
     expect(await store.read(later.artifactId)).not.toBeNull();
     expect(await store.read(kept.artifactId)).not.toBeNull();
   });

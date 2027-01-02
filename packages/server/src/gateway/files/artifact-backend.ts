@@ -11,8 +11,8 @@ export const ARTIFACT_EXPIRY_DIRNAME = ".expiring";
 
 /**
  * Where artifact bytes live. Every backend keeps the same names, so moving
- * between them is a plain copy: `<id>/content`, `<id>/metadata.json`, and for
- * an artifact that expires `.expiring/<expiresAt>-<id>`.
+ * between them is a plain copy: `<id>/content`, `<id>/metadata.json`, and
+ * `.expiring/<dueAt>-<id>` for an artifact the sweep has to look at.
  */
 export interface ArtifactBackend {
   /** Null when the artifact is missing or was never completely published. */
@@ -21,7 +21,10 @@ export interface ArtifactBackend {
     /** Null when the payload is gone or larger than `maxBytes`. */
     readContent(maxBytes: number): Promise<Buffer | null>;
   } | null>;
-  /** All or nothing for readers; removes what it wrote when it fails. */
+  /**
+   * All or nothing for readers; removes what it wrote when it fails. Refuses an
+   * id that is already stored, and leaves that artifact alone.
+   */
   write(artifact: {
     artifactId: string;
     content: Buffer;
@@ -65,24 +68,25 @@ export function storageFailure(operation: string, cause: unknown): ArtifactStora
 }
 
 /**
- * An expiring artifact's marker is named `<expiresAt>-<artifactId>`, so the
- * sweep can tell which artifacts are due from a listing alone.
+ * A marker is named `<dueAt>-<artifactId>`, so the sweep can tell from a listing
+ * alone which artifacts to look at: one that expires then, or one whose publish
+ * or delete must have ended by then.
  */
-export function expiryMarkerName(expiresAt: number, artifactId: string): string {
-  return `${expiresAt}-${artifactId}`;
+export function expiryMarkerName(dueAt: number, artifactId: string): string {
+  return `${dueAt}-${artifactId}`;
 }
 
 export function parseExpiryMarkerName(
   name: string,
-): { expiresAt: number; artifactId: string } | null {
+): { dueAt: number; artifactId: string } | null {
   const separator = name.indexOf("-");
   if (separator <= 0) return null;
-  const expiresAt = Number(name.slice(0, separator));
+  const dueAt = Number(name.slice(0, separator));
   const artifactId = name.slice(separator + 1);
-  if (!Number.isSafeInteger(expiresAt) || !ARTIFACT_ID_PATTERN.test(artifactId)) {
+  if (!Number.isSafeInteger(dueAt) || !ARTIFACT_ID_PATTERN.test(artifactId)) {
     return null;
   }
-  return name === expiryMarkerName(expiresAt, artifactId)
-    ? { expiresAt, artifactId }
+  return name === expiryMarkerName(dueAt, artifactId)
+    ? { dueAt, artifactId }
     : null;
 }

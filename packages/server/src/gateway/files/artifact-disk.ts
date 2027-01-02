@@ -114,7 +114,9 @@ export class DiskArtifactBackend implements ArtifactBackend {
       this.metadataPath(artifactId),
       ARTIFACT_METADATA_MAX_BYTES,
     );
-    if (!metadata) return null;
+    if (!metadata || !(await this.directoryIsUnchanged(artifactId, dirStat))) {
+      return null;
+    }
     return {
       metadata,
       readContent: async (maxBytes) => {

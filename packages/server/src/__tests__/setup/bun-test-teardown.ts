@@ -8,6 +8,9 @@
  */
 import { afterAll } from 'bun:test';
 
+// Files a test stores stay on local disk, whatever the developer's shell names.
+delete process.env.LOBU_ARTIFACTS_S3_BUCKET;
+
 afterAll(async () => {
   const { stopDbForGatewayTests } = await import('../../gateway/__tests__/helpers/db-setup.js');
   await stopDbForGatewayTests();

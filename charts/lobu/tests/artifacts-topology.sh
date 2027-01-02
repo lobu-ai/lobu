@@ -66,6 +66,13 @@ expect_render_failure \
   --set app.replicaCount=2 \
   --set app.artifacts.enabled=false
 
+# The server trims the bucket's name, so a blank one is no bucket.
+expect_render_failure \
+  "app.replicaCount > 1 requires app.artifacts.enabled=true" \
+  --show-only templates/deployment.yaml \
+  --set app.replicaCount=2 \
+  --set-string 'app.env.LOBU_ARTIFACTS_S3_BUCKET=  '
+
 # ...and the single-replica default must still render: pod-local artifacts are
 # correct when there is only ever one pod to serve them.
 single_replica_render="$(render --set app.replicaCount=1 --set app.artifacts.enabled=false)"
@@ -76,3 +83,8 @@ grep -q 'replicas: 1' <<<"$single_replica_render"
 bucket_render="$(render --set app.replicaCount=2 --set app.env.LOBU_ARTIFACTS_S3_BUCKET=files)"
 grep -q 'replicas: 2' <<<"$bucket_render"
 grep -q 'name: LOBU_ARTIFACTS_S3_BUCKET' <<<"$bucket_render"
+
+# Only the app may hold the bucket's key. Workers run customers' code.
+key_args=(--set secretName=shared --set app.artifacts.bucketSecretName=bucket-key --set app.env.LOBU_ARTIFACTS_S3_BUCKET=files)
+[ "$(render "${key_args[@]}" | grep -c 'name: bucket-key$')" -eq 1 ]
+render "${key_args[@]}" --show-only templates/deployment.yaml | grep -q 'name: bucket-key$'

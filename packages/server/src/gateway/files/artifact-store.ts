@@ -226,7 +226,7 @@ export class ArtifactStore {
       new DiskArtifactBackend(resolveArtifactsDir(baseDir));
   }
 
-  private async openVerified(artifactId: string): Promise<{
+  private async openVerified(artifactId: string, now = Date.now()): Promise<{
     metadata: StoredArtifactMetadata;
     readContent: (maxBytes: number) => Promise<Buffer | null>;
   } | null> {
@@ -237,7 +237,7 @@ export class ArtifactStore {
       const parsed = JSON.parse(stored.metadata.toString("utf8")) as unknown;
       if (!isStoredArtifactMetadata(parsed, artifactId)) return null;
       // Expired reads as missing even before the sweep has removed it.
-      if (parsed.expiresAt !== undefined && Date.now() >= parsed.expiresAt) {
+      if (parsed.expiresAt !== undefined && now >= parsed.expiresAt) {
         return null;
       }
       return { metadata: parsed, readContent: stored.readContent };
@@ -372,24 +372,28 @@ export class ArtifactStore {
   }
 
   /**
-   * Delete every artifact whose retention has run out. Safe to run from
-   * several servers at once: removal tolerates a concurrent loser, and a
-   * marker is removed only after its artifact is gone.
+   * Delete every artifact whose retention has run out, and what an interrupted
+   * publish or delete left. A marker alone condemns nothing: an artifact that is
+   * still valid stays. Safe to run from several servers at once: removal
+   * tolerates a concurrent loser, and a marker is removed only after its
+   * artifact is gone.
    */
   async sweepExpired(now = Date.now()): Promise<{ deleted: number }> {
     let deleted = 0;
     try {
       for (const marker of await this.backend.listExpiryMarkers()) {
         const parsed = parseExpiryMarkerName(marker);
-        if (!parsed || parsed.expiresAt > now) continue;
-        await this.backend.remove(parsed.artifactId);
+        if (!parsed || parsed.dueAt > now) continue;
+        if (!(await this.openVerified(parsed.artifactId, now))) {
+          await this.backend.remove(parsed.artifactId);
+          deleted += 1;
+        }
         await this.backend.removeExpiryMarker(marker);
-        deleted += 1;
       }
     } catch (error) {
       throw storageFailure("cleanup", error);
     }
-    if (deleted > 0) logger.info(`Deleted ${deleted} expired artifacts`);
+    if (deleted > 0) logger.info(`Deleted ${deleted} expired or incomplete artifacts`);
     return { deleted };
   }
 

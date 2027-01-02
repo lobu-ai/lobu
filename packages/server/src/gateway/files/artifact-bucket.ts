@@ -15,11 +15,17 @@ import {
   storageFailure,
 } from "./artifact-backend";
 
+/** Long after any publish or delete has ended, the sweep checks what it left. */
+const SETTLED_AFTER_MS = 60 * 60 * 1000;
+
 /**
  * Artifacts in an S3-compatible bucket, shared by every replica.
  *
  * Objects cannot be renamed or written together, so `metadata.json` is the
- * commit marker: it is written last, and an artifact without it does not exist.
+ * commit marker: written last and deleted first, and an artifact without it
+ * does not exist. A publish or delete that stops halfway can leave a payload
+ * nobody can see. Each one therefore first puts an expiry marker, and the sweep
+ * removes whatever that marker names and is not a complete artifact.
  */
 class BucketArtifactBackend implements ArtifactBackend {
   constructor(
@@ -46,10 +52,23 @@ class BucketArtifactBackend implements ArtifactBackend {
     }
   }
 
-  private async put(key: string, body: Buffer | string): Promise<void> {
+  private async put(
+    key: string,
+    body: Buffer | string,
+    condition?: { IfNoneMatch: "*" },
+  ): Promise<void> {
     await this.client.send(
-      new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body }),
+      new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body, ...condition }),
     );
+  }
+
+  private async putMarker(
+    artifactId: string,
+    dueAt = Date.now() + SETTLED_AFTER_MS,
+  ): Promise<string> {
+    const marker = expiryMarkerName(dueAt, artifactId);
+    await this.put(`${ARTIFACT_EXPIRY_DIRNAME}/${marker}`, "");
+    return marker;
   }
 
   private async deleteObject(key: string): Promise<void> {
@@ -76,18 +95,16 @@ class BucketArtifactBackend implements ArtifactBackend {
     metadata,
     expiresAt,
   }: Parameters<ArtifactBackend["write"]>[0]): Promise<void> {
+    await this.putMarker(artifactId, expiresAt);
+    // Claims the id. When this fails the payload there may be someone else's,
+    // so it is not ours to remove.
+    await this.put(`${artifactId}/${ARTIFACT_PAYLOAD_FILENAME}`, content, {
+      IfNoneMatch: "*",
+    });
     try {
-      // Marker first: a crash after the artifact lands must still leave the
-      // sweep a way to find it. A marker without its artifact is harmless.
-      if (expiresAt !== undefined) {
-        await this.put(
-          `${ARTIFACT_EXPIRY_DIRNAME}/${expiryMarkerName(expiresAt, artifactId)}`,
-          "",
-        );
-      }
-      await this.put(`${artifactId}/${ARTIFACT_PAYLOAD_FILENAME}`, content);
       await this.put(`${artifactId}/${ARTIFACT_METADATA_FILENAME}`, metadata);
     } catch (error) {
+      // The metadata may have landed although the request failed.
       try {
         await this.remove(artifactId);
       } catch (cleanupError) {
@@ -101,10 +118,10 @@ class BucketArtifactBackend implements ArtifactBackend {
   }
 
   async remove(artifactId: string): Promise<void> {
-    // Payload first: if the second delete fails, the artifact already reads as
-    // missing and its metadata still names what a retry has to finish.
-    await this.deleteObject(`${artifactId}/${ARTIFACT_PAYLOAD_FILENAME}`);
+    const marker = await this.putMarker(artifactId);
     await this.deleteObject(`${artifactId}/${ARTIFACT_METADATA_FILENAME}`);
+    await this.deleteObject(`${artifactId}/${ARTIFACT_PAYLOAD_FILENAME}`);
+    await this.removeExpiryMarker(marker);
   }
 
   async listExpiryMarkers(): Promise<string[]> {
