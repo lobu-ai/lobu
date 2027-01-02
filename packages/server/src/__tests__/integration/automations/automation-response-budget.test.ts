@@ -106,7 +106,7 @@ describe('Automation response byte budget', () => {
         cursor = { before_occurred_at: r.page.next_cursor.occurred_at, before_id: r.page.next_cursor.id };
       }
       const completed = await client.automations.completeWindow({
-        automation_id: '${created.automation_id}', run_id: runId, window_tokens: tokens, extracted_data: { signals: [] },
+        automation_id: '${created.automation_id}', run_id: runId, window_tokens: tokens, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       });
       return { ids, pages, firstCount, completed };
     }`);

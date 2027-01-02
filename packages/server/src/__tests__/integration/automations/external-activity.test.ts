@@ -86,7 +86,7 @@ describe('external Automation activity', () => {
     const claim = await api.automations.claimNextWindow({ automation_id: id });
     expect((await dispatchPendingAutomationRuns({ db: sql })).claimed).toBe(0);
     await api.automations.completeWindow({ automation_id: id, run_id: claim.run_id,
-      window_token: claim.context.window_token, extracted_data: { signals: [] } });
+      window_token: claim.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
     expect(await work()).toEqual([]);
     await expect(api.automations.claimNextWindow({ automation_id: id })).rejects.toThrow(/not due/);
   });
@@ -254,7 +254,7 @@ describe('external Automation activity', () => {
     const claim = await api.automations.claimNextWindow({ automation_id: id });
     expect(claim.run_id).toBe(run.run_id);
     await api.automations.completeWindow({ automation_id: id, run_id: claim.run_id,
-      window_token: claim.context.window_token, extracted_data: { signals: [] } });
+      window_token: claim.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
   });
 
   it('advertises scheduled external work without starting the owning managed agent, and completion clears due work', async () => {
@@ -274,7 +274,7 @@ describe('external Automation activity', () => {
     } });
     expect(await work({ ...ctx, clientId: 'synthetic-other-client' })).toEqual([]);
     await api.automations.completeWindow({ automation_id: id, run_id: claim.run_id,
-      window_token: claim.context.window_token, extracted_data: { signals: [] } });
+      window_token: claim.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
     expect(await work()).toEqual([]);
     const [state] = await sql`SELECT next_run_at > NOW() AS future, next_window_start FROM automations WHERE id = ${Number(id)}`;
     expect(state.future).toBe(true);
@@ -351,7 +351,7 @@ describe('external Automation activity', () => {
     expect(claimed.status).toBe('running');
     expect(typeof claimed.approved_input.source_fingerprint).toBe('string');
     await api.automations.completeWindow({ automation_id: id, run_id: claim.run_id,
-      window_token: claim.context.window_token, extracted_data: { signals: [] } });
+      window_token: claim.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
     await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 minute' WHERE id = ${Number(id)}`;
     await expect(api.automations.claimNextWindow({ automation_id: id })).resolves.toMatchObject({ status: 'completed', skipped_unchanged: true });
     const [counts] = await sql`SELECT COUNT(*)::int AS total,
@@ -368,7 +368,7 @@ describe('external Automation activity', () => {
     const first = await api.automations.claimNextWindow({ automation_id: id });
     expect(first).toMatchObject({ status: 'claimed' });
     await api.automations.completeWindow({ automation_id: id, run_id: first.run_id,
-      window_token: first.context.window_token, extracted_data: { signals: [] } });
+      window_token: first.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
     await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 minute' WHERE id = ${Number(id)}`;
     const second = await api.automations.claimNextWindow({ automation_id: id });
     expect(second).not.toMatchObject({ skipped_unchanged: true });
@@ -386,7 +386,7 @@ describe('external Automation activity', () => {
     expect(claim.context.window_start).toBe(skipped.approved_input.window_end);
     expect(JSON.stringify(claim.context)).toContain('Late source item');
     await api.automations.completeWindow({ automation_id: id, run_id: claim.run_id,
-      window_token: claim.context.window_token, extracted_data: { signals: [] } });
+      window_token: claim.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
     const [state] = await sql`SELECT next_window_start FROM automations WHERE id = ${Number(id)}`;
     expect(new Date(state.next_window_start).toISOString()).toBe(claim.context.window_end);
   });
@@ -427,7 +427,7 @@ describe('external Automation activity', () => {
       { ...ctx, clientId: 'synthetic-next-client' });
     expect(next.context.window_start).toBe(claim.context.window_start);
     await expect(api.automations.completeWindow({ automation_id: id, run_id: claim.run_id,
-      window_token: claim.context.window_token, extracted_data: { signals: [] } })).rejects.toThrow();
+      window_token: claim.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' })).rejects.toThrow();
   });
 
   it.each([
@@ -554,7 +554,7 @@ describe('external Automation activity', () => {
     expect(await markAsRead(ctx.organizationId!, ctx.userId!, eventId!)).toBe(true);
     const claim = await api.automations.claimNextWindow({ automation_id: first });
     await api.automations.completeWindow({ automation_id: first, run_id: claim.run_id,
-      window_token: claim.context.window_token, extracted_data: { signals: [] } });
+      window_token: claim.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
     expect(await attention(await fresh())).toBeNull();
 
     // A member cannot claim or complete external work, so it is never told of
@@ -667,7 +667,7 @@ describe('external Automation activity', () => {
     expect((await adminApi.automations.listDue()).due).toEqual(expect.arrayContaining([expect.objectContaining({
       automation_id: Number(mine), state: 'claimed_by_you', run_id: claim.run_id })]));
     await adminApi.automations.completeWindow({ automation_id: mine, run_id: claim.run_id,
-      window_token: claim.context.window_token, extracted_data: { signals: [] } });
+      window_token: claim.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
     expect(await ids(adminApi)).toEqual([Number(theirs)]);
   });
 
@@ -681,7 +681,7 @@ describe('external Automation activity', () => {
     expect(snapshot.approved_input.agent_id ?? null).toBe(hasOwner ? agentId : null);
     const content = await handleAutomationMode({ automation_id: Number(id), run_id: result.run_id }, ENV, sql, { ...ctx, organizationId: ctx.organizationId!, userId: ctx.userId ?? null });
     await handleCompleteWindow({ action: 'complete_window', automation_id: id, run_id: result.run_id,
-      window_token: content.window_token, extracted_data: { signals: [] } } as never, ENV, ctx);
+      window_token: content.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' } as never, ENV, ctx);
     expect(await work()).toEqual([]);
   });
 
@@ -692,7 +692,7 @@ describe('external Automation activity', () => {
     expect((await work())[0]).toMatchObject({ state: 'claimed_by_you', run_id: claim.run_id });
     const continued = await api.automations.claimNextWindow({ automation_id: id, run_id: claim.run_id });
     await api.automations.completeWindow({ automation_id: id, run_id: claim.run_id,
-      window_token: continued.context.window_token, extracted_data: { signals: [] } });
+      window_token: continued.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' });
     expect(await work()).toEqual([]);
   });
 
@@ -723,7 +723,7 @@ describe('external Automation activity', () => {
       ENV, original);
     expect(claim.run_id).toBe(run.run_id);
     await handleCompleteWindow({ action: 'complete_window', automation_id: id, run_id: claim.run_id,
-      window_token: claim.context.window_token, extracted_data: { signals: [] } } as never, ENV, original);
+      window_token: claim.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' } as never, ENV, original);
     expect(await work(original)).toEqual([]);
   });
 
@@ -745,7 +745,7 @@ describe('external Automation activity', () => {
       agentId: 'synthetic-other-agent' };
     const content = await handleAutomationMode({ automation_id: Number(id), run_id: run.run_id }, ENV, sql, other);
     await expect(handleCompleteWindow({ action: 'complete_window', automation_id: id, run_id: run.run_id,
-      window_token: content.window_token, extracted_data: { signals: [] } } as never, ENV, other)).rejects.toThrow(/another agent/);
+      window_token: content.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' } as never, ENV, other)).rejects.toThrow(/another agent/);
     const [state] = await sql`SELECT status FROM runs WHERE id = ${run.run_id}`;
     expect(state.status).toBe('pending');
   });
@@ -772,7 +772,7 @@ describe('external Automation activity', () => {
     const authenticated = { ...ctx, clientId: 'synthetic-authenticated-client' };
     const claim = await handleClaimNextWindow({ action: 'claim_next_window', automation_id: id } as never, ENV, authenticated);
     await handleCompleteWindow({ action: 'complete_window', automation_id: id, run_id: claim.run_id,
-      window_token: claim.context.window_token, extracted_data: { signals: [] },
+      window_token: claim.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       client_id: 'synthetic-spoofed-client',
       run_metadata: { client_id: 'synthetic-smuggled-client' } } as never, ENV, authenticated);
     const [row] = await sql`SELECT run_metadata FROM runs WHERE id = ${claim.run_id}`;
@@ -783,7 +783,7 @@ describe('external Automation activity', () => {
     const sessionOnly = { ...ctx, clientId: null };
     const claim2 = await handleClaimNextWindow({ action: 'claim_next_window', automation_id: id2 } as never, ENV, sessionOnly);
     await handleCompleteWindow({ action: 'complete_window', automation_id: id2, run_id: claim2.run_id,
-      window_token: claim2.context.window_token, extracted_data: { signals: [] },
+      window_token: claim2.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       run_metadata: { client_id: 'synthetic-smuggled-client' } } as never, ENV, sessionOnly);
     const [row2] = await sql`SELECT run_metadata FROM runs WHERE id = ${claim2.run_id}`;
     expect(row2.run_metadata?.client_id).toBeUndefined();

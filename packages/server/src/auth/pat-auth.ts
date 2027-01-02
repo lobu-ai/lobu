@@ -80,10 +80,11 @@ export function extractPatBearer(
 export async function authenticatePat(
 	sql: DbClient,
 	bearerValue: string,
+	options?: { acceptInference?: boolean },
 ): Promise<PatAuthResult> {
 	let patInfo: AuthInfo | null;
 	try {
-		patInfo = await new PersonalAccessTokenService(sql).verify(bearerValue);
+		patInfo = await new PersonalAccessTokenService(sql).verify(bearerValue, options);
 	} catch {
 		return {
 			ok: false,

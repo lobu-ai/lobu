@@ -161,7 +161,7 @@ describe('Automation windows on the arrival axis', () => {
       automation_id: String(automationId),
       run_id: claimed.run_id,
       window_token: claimed.context.window_token,
-      extracted_data: { signals: [] },
+      extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     });
   }
 
@@ -463,7 +463,7 @@ describe('an Automation window and a writer still open across it', () => {
       automation_id: String(automationId),
       run_id: claimed.run_id,
       window_token: claimed.context.window_token,
-      extracted_data: { signals: [] },
+      extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     });
   }
 

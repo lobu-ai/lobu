@@ -63,6 +63,18 @@ export function resolveAutomationExecutor(
   return { kind: "external", agentId: null };
 }
 
+/**
+ * Whether a run's frozen `approved_input` leaves it to an external client. The
+ * run owns this, not the live Automation: a later edit cannot move it. A script
+ * run has no agent or device either, and belongs to the runtime.
+ */
+export function isExternallyExecutedRun(approvedInput: Record<string, unknown>): boolean {
+  const kind = (approvedInput.executor as { kind?: string } | undefined)?.kind;
+  if (kind === 'external') return true;
+  const assigned = (value: unknown) => typeof value === 'string' && value.trim() !== '';
+  return kind !== 'script' && !assigned(approvedInput.agent_id) && !assigned(approvedInput.device_worker_id);
+}
+
 /** SQL counterpart for config discovery/admission, never for frozen runs.
  * `alias` is a trusted table alias supplied by the caller, not user input. */
 export function externalAutomationPredicate(sql: DbClient, alias: string) {

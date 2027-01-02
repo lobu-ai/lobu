@@ -130,6 +130,7 @@ export function runErrorCode(
 	runType: unknown,
 	errorMessage: unknown,
 ): AgentErrorCode | null {
+	if (isReleasedRunError(errorMessage)) return null;
 	if (typeof runType !== "string" || !AGENT_RUN_TYPES.has(runType)) return null;
 	if (typeof errorMessage !== "string" || !errorMessage) return null;
 	return (
@@ -172,6 +173,18 @@ export function runFailureCode(
 export const SUPERSEDED_BY_ARRIVAL_MARK = "Superseded by the Automation arrival mark";
 
 /**
+ * Opens the `error_message` of a run its external client gave back with
+ * `release_window`. The rest is the client's own explanation, so it is shown as
+ * written: a reason that mentions a rate limit is not this platform's provider
+ * failure and must not be replaced by that failure's catalog text.
+ */
+export const RELEASED_RUN_ERROR_PREFIX = "Released by the external client: ";
+
+function isReleasedRunError(message: unknown): boolean {
+	return typeof message === "string" && message.startsWith(RELEASED_RUN_ERROR_PREFIX);
+}
+
+/**
  * Classify a terminal run. Returns null for non-terminal statuses and for
  * `cancelled` (a human choice — neither infra nor agent evidence).
  */
@@ -197,6 +210,9 @@ export function classifyRunOutcome(input: {
 			return null;
 	}
 	if (input.executionStarted === false) return "infra_error";
+	// Same verdict as the expired lease it replaces: the work was not attempted
+	// to the end, so there is no output to score.
+	if (isReleasedRunError(input.errorMessage)) return "infra_error";
 
 	if (input.errorCode && KNOWN_AGENT_ERROR_CODES.has(input.errorCode)) {
 		return "infra_error";

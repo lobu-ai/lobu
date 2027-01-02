@@ -474,6 +474,34 @@ export class AuthProfilesManager {
     );
   }
 
+  /**
+   * The credential `userId` signed in with personally, for this agent or for
+   * all their agents in the workspace, in that order. Unlike `getBestProfile`
+   * it never reads the agent owner's, ephemeral, declared or runtime profiles,
+   * so a caller outside Lobu can spend only its own sign-in.
+   */
+  async getOwnCredential(
+    organizationId: string,
+    agentId: string,
+    provider: string,
+    userId: string
+  ): Promise<string | undefined> {
+    return orgContext.run({ organizationId }, async () => {
+      for (const rowAgentId of [agentId, orgBucketAgentId(organizationId)]) {
+        const profiles = await this.getStoredProviderProfiles(rowAgentId, provider, userId);
+        for (const profile of profiles) {
+          if (isRefreshSuspended(profile)) continue;
+          const credential = await this.ensureFreshCredential(profile, { userId, agentId: rowAgentId });
+          const expiresAt = profile.metadata?.expiresAt;
+          // An unchanged credential past its expiry means nothing refreshed it.
+          const lapsed = expiresAt !== undefined && expiresAt <= Date.now();
+          if (credential && !(lapsed && credential === profile.credential)) return credential;
+        }
+      }
+      return undefined;
+    });
+  }
+
   private async resolveProfiles(
     agentId: string,
     profiles: AuthProfile[]
