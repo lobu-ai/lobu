@@ -3,22 +3,26 @@ import { createServer, type Http2Server, type IncomingHttpHeaders } from "node:h
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAuth } from "../../../auth";
+import { ssoProviderIdOf, withRequestPerson } from "../../../auth/sso/access";
 import type { Env } from "../../../index";
 import { sendApns } from "../../../notifications/apns";
 import { announceDrafts, pushNotificationTask } from "../../../notifications/push";
 import type { PushTaskPayload } from "../../../notifications/push-queue";
 import { createNotificationForUsers, listNotifications, markAsRead } from "../../../notifications/service";
 import { PUSH_NOTIFICATION_TASK } from "../../../scheduled/task-definitions";
+import { type AuthContext, executeTool } from "../../../tools/execute";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
 	createTestConnection,
 	createTestConnectorDefinition,
+	createTestEntity,
 	createTestEnv,
 	createTestOrganization,
 	createTestSession,
 	createTestUser,
+	grantTestResource,
 } from "../../setup/test-fixtures";
 
 const sql = getTestDb();
@@ -131,6 +135,72 @@ describe("phone alerts", () => {
 		expect(await announceDrafts()).toBe(1);
 	});
 
+	it.each(["private", "feed", "card"] as const)("preserves the draft's %s access restrictions on the stored notice", async (restriction) => {
+		const h = await setup();
+		const other = await createTestUser();
+		await addUserToOrganization(other.id, h.org.id, "member");
+		const runId = await draft(h);
+		const [run] = await sql<{ connection_id: number }>`SELECT connection_id FROM runs WHERE id = ${runId}`;
+		if (restriction === "private") {
+			await sql`UPDATE connections SET visibility = 'private' WHERE id = ${run!.connection_id}`;
+		} else {
+			const resource = await createTestEntity({ name: "Restricted draft", entity_type: "$resource", organization_id: h.org.id, created_by: h.user.id });
+			await grantTestResource({ organizationId: h.org.id, userId: h.user.id, resourceId: resource.id });
+			if (restriction === "feed") {
+				await sql`UPDATE feeds SET entity_ids = ARRAY[${resource.id}]::bigint[] WHERE connection_id = ${run!.connection_id}`;
+			} else {
+				await sql`
+					INSERT INTO events (organization_id, connection_id, run_id, entity_ids, origin_id, title, semantic_type, occurred_at)
+					VALUES (${h.org.id}, ${run!.connection_id}, ${runId}, ARRAY[${resource.id}]::bigint[], 'restricted-draft-card', 'Draft', 'operation', NOW())
+				`;
+			}
+		}
+		expect(await announceDrafts()).toBe(1);
+		const [task] = (await queued()) as [PushTaskPayload];
+		const read = async (userId: string, memberRole: "owner" | "member") => {
+			const caller: AuthContext = {
+				organizationId: h.org.id, tokenOrganizationId: h.org.id, userId, memberRole,
+				agentId: null, requestedAgentId: null, isAuthenticated: true, clientId: null,
+				scopes: ["mcp:read"], tokenType: "session", requestUrl: "http://localhost/", baseUrl: "http://localhost",
+				scopedToOrg: true, allowCrossOrg: false, grantedOrganizationIds: null, directSearchFederation: false,
+			};
+			return executeTool("read_knowledge", { content_ids: [task.eventId] }, createTestEnv() as Env, caller) as Promise<{ content: unknown[] }>;
+		};
+		expect((await read(other.id, "member")).content).toEqual([]);
+		expect(JSON.stringify((await read(h.user.id, "owner")).content)).toContain(POST_URL);
+		expect(await deliver(task)).toBe("sent");
+	});
+
+	it.each([
+		{ status: "failed", activated: false, identity: "exact", approval: "auto", expired: false },
+		{ status: "failed", activated: true, identity: "exact", approval: "auto", expired: false },
+		{ status: "claimed", activated: false, identity: "exact", approval: "auto", expired: false },
+		{ status: "running", activated: true, identity: "exact", approval: "auto", expired: false },
+		{ status: "pending", activated: true, identity: "exact", approval: "auto", expired: false },
+		{ status: "pending", activated: false, identity: "legacy", approval: "auto", expired: false },
+		{ status: "pending", activated: false, identity: "exact", approval: "pending", expired: false },
+		{ status: "pending", activated: false, identity: "exact", approval: "rejected", expired: false },
+		{ status: "pending", activated: false, identity: "exact", approval: "auto", expired: true },
+	])("skips a queued draft that is no longer ready: %j", async (state) => {
+		const h = await setup();
+		const runId = await draft(h);
+		expect(await announceDrafts()).toBe(1);
+		const [task] = (await queued()) as [PushTaskPayload];
+		const [worker] = state.activated ? await sql<{ id: string }>`
+			INSERT INTO device_workers (user_id, worker_id, platform, capabilities, organization_id, last_seen_at)
+			VALUES (${h.user.id}, 'push-test-browser', 'chrome-extension', '[]'::jsonb, ${h.org.id}, NOW()) RETURNING id
+		` : [];
+		await sql`
+			UPDATE runs SET status = ${state.status}, activated_at = ${state.activated ? new Date() : null},
+				activated_by_device_worker_id = ${worker?.id ?? null}::uuid, activation_tab_id = ${state.activated ? 17 : null},
+				run_metadata = ${sql.json({ page_activation_identity: state.identity })}, approval_status = ${state.approval},
+				expires_at = ${state.expired ? new Date(Date.now() - 60_000) : new Date(Date.now() + 60_000)}
+			WHERE id = ${runId}
+		`;
+		expect(await deliver(task)).toBe("skipped");
+		expect(apple.got).toHaveLength(0);
+	});
+
 	it("rings for a decision, stays quiet for a message, and skips what was handled", async () => {
 		const h = await setup();
 		const [run] = await sql<{ id: number }>`
@@ -212,10 +282,25 @@ describe("a phone's address on its sign-in", () => {
 			body: JSON.stringify(body),
 		});
 		const auth = await createAuth({ ...createTestEnv(), PUBLIC_WEB_URL: "http://localhost:8787" } as Env, request);
-		return auth.handler(request);
+		return withRequestPerson(() => auth.handler(request));
 	};
 	const stored = async (id: string) =>
 		(await sql<{ address: string | null }>`SELECT "pushAddress" AS address FROM session WHERE id = ${id}`)[0]?.address;
+
+	it("lets a company sign-in register and clear its own address while retaining its confinement", async () => {
+		const h = await setup();
+		const providerId = ssoProviderIdOf(h.org.id);
+		await sql`INSERT INTO "ssoProvider" (id, "providerId", issuer, domain, "organizationId")
+			VALUES ('push-sso-provider', ${providerId}, 'https://idp.example', 'push.example', ${h.org.id})`;
+		await sql`UPDATE session SET "ssoProviderId" = ${providerId}, "activeOrganizationId" = ${h.org.id}, "pushAddress" = NULL WHERE id = ${h.session.sessionId}`;
+		expect((await update(h.session.cookieHeader, { pushAddress: ADDRESS })).status).toBe(200);
+		expect(await stored(h.session.sessionId)).toBe(ADDRESS);
+		expect((await update(h.session.cookieHeader, { pushAddress: null })).status).toBe(200);
+		expect(await stored(h.session.sessionId)).toBeNull();
+		await update(h.session.cookieHeader, { pushAddress: ADDRESS, ssoProviderId: null, activeOrganizationId: "other-workspace" });
+		const [session] = await sql`SELECT "ssoProviderId", "activeOrganizationId" FROM session WHERE id = ${h.session.sessionId}`;
+		expect(session).toMatchObject({ ssoProviderId: providerId, activeOrganizationId: h.org.id });
+	});
 
 	it("is set by its own session, moves with the phone, and is never returned", async () => {
 		const first = await createTestSession((await createTestUser()).id);

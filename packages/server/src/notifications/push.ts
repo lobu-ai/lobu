@@ -114,6 +114,12 @@ export async function pushNotificationTask(
 		WHERE t.event_id = ${eventId} AND t.user_id = ${session.userId}
 			AND s."pushAddress" IS NOT NULL
 			AND ${filter.visible} AND ${filter.unread}
+			AND (t.browser_run_id IS NULL OR e.metadata->>'notification_type' = 'action_approval_needed' OR (
+				draft.run_type = 'action' AND draft.status = 'pending'
+				AND draft.activated_at IS NULL
+				AND draft.run_metadata->>'page_activation_identity' = 'exact'
+				AND draft.expires_at > current_timestamp
+			))
 		LIMIT 1
 	`;
 	if (!row || row.announced || !sessionOpensWorkspace(row, organizationId)) return "skipped";
