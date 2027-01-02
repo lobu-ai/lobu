@@ -212,6 +212,70 @@ describe("automation health surfacing (#2033)", () => {
     expect(row?.last_scheduling_error).toBe("No model is configured");
   });
 
+  it("keeps a reported block through retry errors until work succeeds", async () => {
+    const { automationId, ctx } = await createScheduledAutomation();
+    const sql = getTestDb();
+    const record = async (output: Record<string, string | null | Record<string, string>> | null) => {
+      await sql`
+        INSERT INTO runs (organization_id, run_type, automation_id, status,
+          approval_status, action_output, error_message, completed_at)
+        VALUES (${ctx.organizationId}, 'automation', ${automationId},
+          ${output ? "completed" : "failed"}, 'auto',
+          ${output ? sql.json(output) : null}, ${output ? null : "retry conflict"}, now())
+      `;
+    };
+    const check = async (reason?: string, retry = false) => {
+      const list = await manageAutomations({ action: "list" }, {} as Env, ctx);
+      if (list.action !== "list") throw new Error("expected list");
+      const row = list.automations.find(
+        (a) => String(a.automation_id) === String(automationId),
+      ) as { health?: string; health_reasons?: string[]; last_scheduling_error?: string } | undefined;
+      const detail = await getAutomation({ automation_id: String(automationId), page_size: 1 }, {} as Env, ctx);
+      for (const item of [row, detail.automation]) {
+        expect(item?.health).toBe(reason ? "degraded" : "healthy");
+        if (reason) expect(item?.health_reasons?.[0]).toContain(reason);
+        if (retry) expect(item?.last_scheduling_error).toBe("retry conflict");
+      }
+    };
+
+    await record({ status: "blocked", reason: "ticket dependency", health_error: "item error" });
+    await check();
+    await record({ $automation_health: { status: "blocked", reason: "account suspended" } });
+    await check("account suspended");
+    await record(null);
+    await check("account suspended", true);
+    await record({ status: "waiting", health_error: "" });
+    await record({ status: "waiting", health_error: null });
+    // Unrelated receipts can outnumber the recent failure-rate window.
+    await sql`
+      INSERT INTO runs (organization_id, run_type, automation_id, status,
+        approval_status, action_output, completed_at)
+      SELECT ${ctx.organizationId}, 'automation', ${automationId}, 'completed',
+        'auto', '{}'::jsonb, now() FROM generate_series(1, 150)
+    `;
+    await check("account suspended");
+    await record({ status: "done", health_error: null });
+    await record({ $automation_health: { status: "waiting" } });
+    await record({ $automation_health: "healthy" });
+    await check("account suspended");
+    await record({ $automation_health: { status: "healthy" } });
+    // A late completion of an older run must not revive the block.
+    await sql`
+      UPDATE runs SET completed_at = clock_timestamp()
+      WHERE automation_id = ${automationId} AND action_output #>> '{$automation_health,status}' = 'blocked'
+    `;
+    await check();
+    await record({ $automation_health: { status: "blocked" } });
+    await check("Blocked");
+    await record({ $automation_health: { status: "blocked", reason: "source unavailable" } });
+    await check("source unavailable");
+    await sql`UPDATE automations SET schedule_auto_paused_at = now(),
+      consecutive_scheduled_failures = 5 WHERE id = ${automationId}`;
+    await check("source unavailable");
+    await record({ $automation_health: { status: "healthy" } });
+    await check("auto-paused");
+  });
+
   it.each(["claimed", "running"])(
     "surfaces an old %s run as degraded in list and detail",
     async (status) => {

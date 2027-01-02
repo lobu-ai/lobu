@@ -1,3 +1,4 @@
+import { normalizeLinkedInPostUrl } from "../linkedin-draft-program";
 import { runSync } from "./sync-harness";
 import { beforeAll, describe, expect, mock, test } from "bun:test";
 import { JSDOM } from "jsdom";
@@ -20,7 +21,6 @@ let parseCompanyUpdates: any;
 let normalizeLinkedInSlug: any;
 let normalizeLinkedInMemberId: any;
 let LINKEDIN_IDENTITY: any;
-let normalizeLinkedInPostUrl: any;
 let isGenericLinkedInFeedUrl: any;
 let isLinkedInAuthWall: any;
 let prepareLinkedInComment: any;
@@ -78,7 +78,6 @@ beforeAll(async () => {
   isHomeFeedNoise = mod.isHomeFeedNoise;
   filterPostsSinceCheckpoint = mod.filterPostsSinceCheckpoint;
   parseCompanyUpdates = mod.parseCompanyUpdates;
-  normalizeLinkedInPostUrl = mod.normalizeLinkedInPostUrl;
   isGenericLinkedInFeedUrl = mod.isGenericLinkedInFeedUrl;
   isLinkedInAuthWall = mod.isLinkedInAuthWall;
   prepareLinkedInComment = mod.prepareLinkedInComment;

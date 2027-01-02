@@ -62,6 +62,7 @@ import {
 import { nextRunAt as nextRunAtFromCron } from '../utils/cron';
 import { ToolUserError } from '../utils/errors';
 import { stableJson } from '../utils/insert-event';
+import { withoutFileLinkTokens } from '../gateway/files/artifact-store';
 import logger from '../utils/logger';
 import { isUniqueViolation } from '../utils/pg-errors';
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from '../utils/run-statuses';
@@ -1849,7 +1850,8 @@ export async function createConnectorOperationRun(params: {
       Number(prior.connection_id) === params.connectionId &&
       prior.connector_key === params.connectorKey &&
       prior.action_key === params.operationKey &&
-      stableJson(prior.action_input ?? {}) === stableJson(params.operationInput) &&
+      // A retry may name the same file by a link signed afresh.
+      withoutFileLinkTokens(stableJson(prior.action_input ?? {})) === withoutFileLinkTokens(stableJson(params.operationInput)) &&
       prior.policy_principal_kind === (params.policyPrincipalKind ?? null) &&
       prior.policy_principal_id === (params.policyPrincipalId ?? null) &&
       prior.created_by_user_id === (params.createdByUserId ?? null);

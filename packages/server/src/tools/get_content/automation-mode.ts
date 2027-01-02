@@ -52,12 +52,9 @@ import { parseJson, parseRecordArray, toNullableScore } from './types';
 import { stableJson } from '../../utils/insert-event';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { entityReadRestrictions } from '../../authz/entity-read-policy';
+import { withFileLinks } from '../../authz/event-files';
 import { eventReadSqlLiteral } from '../../authz/event-read-scope';
-import { recordRunReads } from '../../authz/event-inheritance';
-import { ArtifactStore } from '../../gateway/files/artifact-store';
-import { getLobuCoreServices } from '../../lobu/gateway';
-import { resolvePublicGatewayUrl } from '../../utils/public-origin';
-import { refreshEventArtifactDownloadUrls } from './render';
+import { type LiveReads, recordRunReads } from '../../authz/event-inheritance';
 
 // ============================================
 // Content Query (inlined from automation-content-query)
@@ -209,6 +206,8 @@ async function queryContentData(
   sourcesPage: Record<string, { returned: number; limit: number; has_more: boolean; next_cursor?: string; window_axis?: string; feed_id?: number }>;
   sourcePages: SourceWindowPage[];
   requiredSources: Array<{ name: string; feed_id: number }>;
+  /** The feeds this page read live, and what they were linked to at that moment. */
+  liveReads: LiveReads;
   totalCount: number;
   totalCountChars: number;
   exceedsRowLimit: boolean;
@@ -259,6 +258,7 @@ async function queryContentData(
   const metricSources = params.sourcePage ? [] : normalizedSources.filter(isMetricSource);
   const feedSources = normalizedSources.filter((source) => source.kind === 'feed');
   const requiredSources = feedSources.map((source) => ({ name: source.name, feed_id: source.feedId! }));
+  const liveReads: LiveReads = { feedIds: [], linkedEntityIds: [] };
   const sourcePages: SourceWindowPage[] = [];
   if (params.sourcePage && !requiredSources.some((source) => source.name === params.sourcePage!.name && source.feed_id === params.sourcePage!.feed_id)) {
     throw new ToolUserError('Source continuation no longer matches this Automation source.', 409);
@@ -497,9 +497,11 @@ async function queryContentData(
       })));
     for (const { source, result } of livePages) {
       results[source.name] = result.rows;
+      liveReads.feedIds.push(source.feedId!);
+      liveReads.linkedEntityIds.push(...result.linkedEntityIds!);
       const receipt: SourceWindowPage = {
         name: source.name, feed_id: source.feedId!, revision: result.sourceRevision!,
-        axis: result.window!.axis, returned: result.rows.length,
+        axis: result.window!.axis, returned: result.rows.length, linked_entity_ids: result.linkedEntityIds,
         ...(params.sourcePage?.next_cursor ? { before_cursor: params.sourcePage.next_cursor } : {}),
         ...(result.next_cursor ? { next_cursor: result.next_cursor } : {}),
       };
@@ -569,6 +571,7 @@ async function queryContentData(
     sourcesPage,
     sourcePages,
     requiredSources,
+    liveReads,
     page: pageResult,
     totalCount,
     totalCountChars,
@@ -779,6 +782,8 @@ export async function handleAutomationMode(
       windowEnd: string;
       leaseExpiresAt?: string;
       templateVersionId: number | null;
+      /** Bytes the claim adds to this response, kept free while choosing rows. */
+      reservedBytes?: number;
     };
     throwOnSourceError?: boolean;
   }
@@ -1069,47 +1074,16 @@ export async function handleAutomationMode(
     automation.organization_id as string,
     contentData.readableEvents
   );
-  // Custom SQL need only project id. Hydrate attachment bindings from readable
-  // events rather than trusting missing or authored source columns, keeping the
-  // declared projection intact. Refresh before normalization so both projections
-  // carry reader-bound links and their signed bytes count toward the budget.
-  // A context row's id need not be an event's, so a link is renewed only when the
-  // event with that id carries its file. The row stays outside the window.
-  const attachmentRows = [...eventSourceNames, ...contextSourceNames]
-    .flatMap((name) => (sourcesContent[name] ?? []) as ContentItem[])
-    .filter((item) => Array.isArray(item.attachments) && item.attachments.length > 0);
-  const attachmentIds = [...new Set(attachmentRows.map((item) => Number(item.id)))]
-    .filter((id) => Number.isSafeInteger(id) && id > 0);
-  const readable = contentData.readableEvents;
-  const bindingParams = [...readable.params, pgBigintArray(attachmentIds), automation.organization_id];
-  const bindingRows = attachmentIds.length > 0
-    ? await sql.unsafe<Pick<ContentItem, 'id' | 'origin_id' | 'connection_id' | 'feed_id'> & { artifact_ids: unknown[] | null }>(
-        `SELECT e.id, e.origin_id, e.connection_id, e.feed_id,
-                jsonb_path_query_array(e.attachments, '$[*].artifact_id') AS artifact_ids
-         FROM (${readable.sql}) readable JOIN public.events e ON e.id = readable.id
-         WHERE readable.id = ANY($${bindingParams.length - 1}::bigint[])
-           AND e.organization_id = $${bindingParams.length}`,
-        bindingParams as never[]
-      )
-    : [];
-  const bindings = new Map(bindingRows.map((row) => [Number(row.id), row]));
-  const artifactStore = getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore();
-  for (const row of attachmentRows) {
-    const binding = bindings.get(Number(row.id));
-    row.attachments = row.attachments!.map((attachment) => {
-      if (!binding?.artifact_ids?.includes(attachment?.artifact_id)) return attachment;
-      const item = { ...binding, attachments: [attachment] };
-      refreshEventArtifactDownloadUrls({
-        items: [item],
-        ctx: {
-          ...context, userId: visibilityUserId,
-          isAuthenticated: context.isAuthenticated ?? false, tokenType: context.tokenType ?? 'anonymous',
-        },
-        publicGatewayUrl: resolvePublicGatewayUrl(),
-        artifactStore,
-      });
-      return item.attachments[0];
-    });
+  // Before normalization, so both projections carry this reader's links and
+  // their bytes count toward the budget.
+  const fileReader = {
+    ...context, userId: visibilityUserId,
+    isAuthenticated: context.isAuthenticated ?? false, tokenType: context.tokenType ?? 'anonymous',
+  };
+  for (const name of [...eventSourceNames, ...contextSourceNames]) {
+    for (const row of (sourcesContent[name] ?? []) as ContentItem[]) {
+      if (Array.isArray(row.attachments)) row.attachments = withFileLinks(row.attachments, fileReader);
+    }
   }
   let allContent = normalizeEventSources(sourcesContent, eventSourceNames, indexingStatuses);
 
@@ -1141,8 +1115,7 @@ export async function handleAutomationMode(
   const tokenRunId = boundRunId ?? null;
   const recordReads = async () => {
     if (tokenRunId != null) {
-      await recordRunReads(sql, context, automationId, tokenRunId, contentIds,
-        contentData.requiredSources.map((source) => source.feed_id));
+      await recordRunReads(sql, context, automationId, tokenRunId, contentIds, contentData.liveReads);
     }
   };
   const signWindow = () => generateWindowToken(
@@ -1315,10 +1288,13 @@ export async function handleAutomationMode(
 
   const serializedBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8');
   const initial = response();
-  if (serializedBytes(initial) <= AUTOMATION_READ_MAX_BYTES) {
+  const initialBytes = serializedBytes(initial);
+  const rowBudget = AUTOMATION_READ_MAX_BYTES - (context.claimedWindow?.reservedBytes ?? 0);
+  const returnInitial = async () => {
     await recordReads();
     return initial;
-  }
+  };
+  if (initialBytes <= rowBudget) return returnInitial();
 
   // Reserve the entire fixed envelope before admitting primary event rows.
   // Context sources have no cursor: never trim them to make a response fit.
@@ -1337,7 +1313,13 @@ export async function handleAutomationMode(
       'No source rows were skipped and the window was not completed.',
     422
   );
-  if (!contentPage) throw cannotFit();
+  // Rows are dropped to honor the reservation, but it never refuses a response
+  // that fits without it: a script can still reduce it before returning.
+  const returnUntrimmed = () => {
+    if (initialBytes > AUTOMATION_READ_MAX_BYTES) throw cannotFit();
+    return returnInitial();
+  };
+  if (!contentPage) return returnUntrimmed();
 
   const normalizedBytes = new Map(initial.content.map((row) => {
     const record = row as Record<string, unknown>;
@@ -1350,6 +1332,7 @@ export async function handleAutomationMode(
   const seenPrimaryIds = new Set<number>();
 
   let retained = 0;
+  let retainedUnreserved = 0;
   for (const [index, row] of primaryRows.entries()) {
     const id = Number((row as Record<string, unknown>).id);
     usedBytes += serializedBytes(row) + 1;
@@ -1359,14 +1342,16 @@ export async function handleAutomationMode(
     }
     // A primary row can replace a larger auxiliary representation of the same
     // event, so later prefixes may fit even if an earlier prefix did not.
-    if (usedBytes <= AUTOMATION_READ_MAX_BYTES) retained = index + 1;
+    if (usedBytes <= rowBudget) retained = index + 1;
+    if (usedBytes <= AUTOMATION_READ_MAX_BYTES) retainedUnreserved = index + 1;
   }
-  if (retained === 0 || retained === primaryRows.length) throw cannotFit();
+  if (retained === 0 && initialBytes > AUTOMATION_READ_MAX_BYTES) retained = retainedUnreserved;
+  if (retained === 0 || retained === primaryRows.length) return returnUntrimmed();
 
   const keptRows = primaryRows.slice(0, retained);
   const last = keptRows[keptRows.length - 1] as Record<string, unknown>;
   const lastId = Number(last.id);
-  if (!last.occurred_at || !Number.isFinite(lastId)) throw cannotFit();
+  if (!last.occurred_at || !Number.isFinite(lastId)) return returnUntrimmed();
   sourcesContent = { ...sourcesContent, content: keptRows };
   allContent = normalizeEventSources(sourcesContent, eventSourceNames, indexingStatuses);
   contentIds = allContent.map(item => Math.trunc(Number((item as Record<string, unknown>).id)))

@@ -1,5 +1,6 @@
 import { beforeAll, expect, mock, test } from "bun:test";
 import { JSDOM } from "jsdom";
+import { stageInPage } from "./browser-draft-harness";
 import { connectorSdkMock } from "./connector-sdk.mock";
 
 mock.module("@lobu/connector-sdk", connectorSdkMock);
@@ -65,9 +66,11 @@ function thread(html: string) {
     row.insertAdjacentHTML("beforeend", box('parent-id="t1_def456"'));
     row.querySelector("faceplate-form")!.removeAttribute("hidden");
   });
+  const focus = window.HTMLElement.prototype.focus;
   window.HTMLElement.prototype.focus = function () {
     if (this.localName === "comment-composer-host")
       this.querySelector("faceplate-form")!.removeAttribute("hidden");
+    else focus.call(this);
   };
   document.addEventListener("paste", (event: any) => {
     event.target.innerHTML = event.clipboardData
@@ -204,7 +207,10 @@ function addPhoneBox({ document }: ReturnType<typeof thread>) {
   const editor = document.createElement("div");
   editor.setAttribute("contenteditable", "true");
   phoneBox.attachShadow({ mode: "open" }).append(editor);
-  Object.defineProperty(phoneBox, "value", { get: () => editor.textContent });
+  Object.defineProperty(phoneBox, "value", {
+    configurable: true,
+    get: () => editor.textContent,
+  });
   document.execCommand = ((_c: string, _s: boolean, text: string) => {
     editor.textContent += text;
     return true;
@@ -212,6 +218,40 @@ function addPhoneBox({ document }: ReturnType<typeof thread>) {
   document.querySelector("comment-composer-host")!.append(phoneBox);
   return { phoneBox, editor };
 }
+
+test("the browser bundle fills only the named reply, even with focus on the post", async () => {
+  const page = thread(
+    '<comment-composer-host post-id="t3_abc123" parent-id="t1_def456"></comment-composer-host>' +
+      '<comment-composer-host post-id="t3_abc123"><textarea></textarea></comment-composer-host>'
+  );
+  const { document } = page;
+  document.defaultView!.history.replaceState({}, "", replyUrl);
+  const { editor } = addPhoneBox(page);
+  const post = document.querySelector("textarea")!;
+  post.focus();
+  const draft = {
+    connector_key: "reddit", operation_key: "prepare_comment",
+    url: replyUrl, reply: "A reply", input: { url: replyUrl, body: "A reply" },
+  };
+  try {
+    for (const changed of [
+      { operation_key: "unknown" }, { reply: "Changed" }, { url: threadUrl },
+      { input: { ...draft.input, url: threadUrl } },
+    ]) {
+      await expect(stageInPage(document, { ...draft, ...changed })).rejects.toThrow();
+    }
+    expect(editor.textContent).toBe("");
+    await stageInPage(document, draft);
+    expect(editor.textContent).toBe(draft.reply);
+    editor.textContent = "My edit";
+    await expect(stageInPage(document, draft)).rejects.toThrow();
+    expect(editor.textContent).toBe("My edit");
+    expect(post.value).toBe("");
+    expect(page.clicks).toEqual([]);
+  } finally {
+    document.defaultView!.close();
+  }
+});
 
 test("fills the plain box of Reddit's phone layout, which ignores a paste", async () => {
   const page = thread(
@@ -235,6 +275,47 @@ test("fills the plain box of Reddit's phone layout, which ignores a paste", asyn
   );
   expect(phoneBox.value).toBe("The user's own words");
   expect(page.clicks).toEqual([]);
+});
+
+// A Safari extension runs beside the page's own code: it sees Reddit's elements,
+// but not the focus() and `value` that Reddit defines on them.
+test("a Safari extension opens and fills the phone box through its elements alone", async () => {
+  const page = thread(
+    `<comment-composer-host post-id="t3_abc123">
+      <faceplate-textarea-input data-testid="trigger-button"></faceplate-textarea-input>
+      <faceplate-form hidden></faceplate-form>
+    </comment-composer-host>`
+  );
+  const { document } = page;
+  const { phoneBox, editor } = addPhoneBox(page);
+  const host = document.querySelector<HTMLElement>("comment-composer-host")!;
+  host.focus = () => {};
+  delete phoneBox.value;
+  Object.defineProperty(editor, "innerText", { get: () => editor.textContent });
+  const form = document.querySelector("faceplate-form")!;
+  form.append(phoneBox);
+  editor.getClientRects = () => (form.hasAttribute("hidden") ? [] : [{}]) as any;
+  const field = document.createElement("textarea");
+  document
+    .querySelector("faceplate-textarea-input")!
+    .attachShadow({ mode: "open" })
+    .append(field);
+  field.addEventListener("focus", () => form.removeAttribute("hidden"));
+  const body = "First point\n\nSecond point";
+  try {
+    await stageInPage(document, {
+      connector_key: "reddit",
+      operation_key: "prepare_comment",
+      url: threadUrl,
+      reply: body,
+      input: { url: threadUrl, body },
+    });
+    expect(editor.textContent).toBe(body);
+    expect(field.value).toBe("");
+    expect(page.clicks).toEqual([]);
+  } finally {
+    document.defaultView!.close();
+  }
 });
 
 test("with both boxes on the page, fills the one that is showing", async () => {

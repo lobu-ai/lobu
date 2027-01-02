@@ -5,7 +5,7 @@
  * general JSON redactor: non-browser connectors remain byte-identical.
  */
 
-const BROWSER_REDACTED_MARKER = "REDACTED";
+export const BROWSER_REDACTED_MARKER = "REDACTED";
 
 /** Shared, case-insensitive OAuth callback parameter vocabulary. */
 const BROWSER_SENSITIVE_URL_KEYS = [

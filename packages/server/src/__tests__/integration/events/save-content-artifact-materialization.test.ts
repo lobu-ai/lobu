@@ -18,9 +18,12 @@ import {
   ArtifactStore,
   eventArtifactBinding,
 } from '../../../gateway/files/artifact-store';
+import { createPublicFileRoutes } from '../../../gateway/routes/public/files';
 import * as lobuGateway from '../../../lobu/gateway';
+import { sanitizeBrowserPayload } from '../../../utils/browser-ingestion-sanitizer';
 import * as insertEventModule from '../../../utils/insert-event';
 import type { ToolContext } from '../../../tools/registry';
+import { getContent } from '../../../tools/get_content';
 import { saveContent } from '../../../tools/save_content';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
@@ -29,6 +32,7 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
+  grantTestResource,
 } from '../../setup/test-fixtures';
 
 describe('saveContent > inline attachment materialization', () => {
@@ -134,6 +138,125 @@ describe('saveContent > inline attachment materialization', () => {
       }),
     });
     expect(wrongBinding).toBeNull();
+  });
+
+  describe('links', () => {
+    type File = { artifact_id: string; download_url: string; url?: string };
+    const save = async (args: Record<string, unknown>, by = ctx()) => await saveContent(
+      { entity_ids: [entityId], content: 'a photo', semantic_type: 'note', ...args } as never, {} as never, by
+    ) as unknown as { id: number; attachments: File[] };
+    const read = async (id: number, by = ctx()) => {
+      const { content } = await getContent({ content_ids: [id] } as never, {} as never, by);
+      return (content[0]?.attachments as File[] | undefined)?.[0].download_url;
+    };
+    const stored = async (id: number) => {
+      const [row] = await getTestDb()`SELECT attachments FROM events WHERE id = ${id}`;
+      return (row.attachments as Array<Record<string, unknown>>)[0];
+    };
+    const open = async (url: string) => {
+      const { pathname, search } = new URL(url);
+      return (await createPublicFileRoutes(artifactStore).request(pathname.replace(/^\/lobu/, '') + search)).status;
+    };
+    const photo = () => ({
+      kind: 'image', filename: 'a.jpg', mime_type: 'image/jpeg', data: Buffer.from('photo').toString('base64'),
+    });
+
+    it('keeps the file and makes every reader a link of their own', async () => {
+      const source = await save({ attachments: [photo()] });
+      const [file] = source.attachments;
+      expect(await open(file.download_url)).toBe(200);
+      expect(await stored(source.id)).not.toHaveProperty('download_url');
+
+      // The photo belongs to a restricted note; an open note reuses it.
+      const group = await createTestEntity({
+        name: 'Photo group', entity_type: '$resource', organization_id: org.id, created_by: user.id,
+      });
+      await grantTestResource({ organizationId: org.id, userId: user.id, resourceId: group.id });
+      await getTestDb()`UPDATE events SET entity_ids = entity_ids || ${group.id}::bigint WHERE id = ${source.id}`;
+      const page = 'https://photos.example.test/album';
+      const note = { idempotency_key: 'photo-note', content: 'about the photo', attachments: [{ ...file, url: page }] };
+      const copy = await save(note);
+      expect(copy.attachments[0].url).toBe(page);
+      expect(copy.attachments[0].artifact_id).toBe(file.artifact_id);
+      expect(await open(copy.attachments[0].download_url)).toBe(200);
+      expect(await open((await read(copy.id))!)).toBe(200);
+      expect(await stored(copy.id)).not.toHaveProperty('download_url');
+
+      const colleague = await createTestUser({ email: 'artifact-colleague@example.com' });
+      await addUserToOrganization(colleague.id, org.id, 'member');
+      const as = { ...ctx(), userId: colleague.id, memberRole: 'member' };
+      expect(await open((await read(copy.id, as))!)).toBe(404);
+      const replay = await save({ ...note, attachments: [] }, as);
+      expect(replay.id).toBe(copy.id);
+      expect(await open(replay.attachments[0].download_url)).toBe(404);
+      // A link that names nobody opens no event's file, whoever asks for it.
+      expect(await open(artifactStore.buildDownloadUrl('http://localhost/lobu', file.artifact_id))).toBe(404);
+    });
+
+    it('answers a retry that sends an expired link with one that opens', async () => {
+      const first = await save({ idempotency_key: 'expired-link', attachments: [photo()] });
+      const [file] = first.attachments;
+      const expired = artifactStore.buildDownloadUrl('http://localhost/lobu', file.artifact_id, -1);
+      expect(await open(expired)).toBe(401);
+      const retry = await save({ idempotency_key: 'expired-link', attachments: [{ ...file, download_url: expired }] });
+      expect(retry.id).toBe(first.id);
+      expect(await open(retry.attachments[0].download_url)).toBe(200);
+    });
+
+    it('opens a file whose stored link had its token blanked', async () => {
+      // Browser events used to keep the link, with every token in it blanked.
+      const { id, attachments } = await save({ attachments: [photo()] });
+      const blanked = sanitizeBrowserPayload(attachments);
+      expect(await open(blanked[0].download_url)).toBe(401);
+      const sql = getTestDb();
+      await sql`UPDATE events SET attachments = ${sql.json(blanked as never)} WHERE id = ${id}`;
+      expect(await open((await read(id))!)).toBe(200);
+    });
+
+    it('follows the newest version of the event the file was stored with', async () => {
+      const originId = 'resynced-photo';
+      const put = (entityIds: number[], content: string, attachments?: unknown[]) => insertEventModule.insertEvent({
+        entityIds, organizationId: org.id, originId, content, semanticType: 'note', attachments,
+      });
+      const file = await artifactStore.publish({
+        buffer: Buffer.from('photo'), filename: 'a.jpg', publicGatewayUrl: 'http://localhost/lobu',
+        binding: eventArtifactBinding({ organizationId: org.id, originId }),
+      });
+      const first = await put([entityId], 'open', [{ artifact_id: file.artifactId, download_url: file.downloadUrl }]);
+      const url = (await read(Number(first.id)))!;
+      expect(await open(url)).toBe(200);
+      const closed = await createTestEntity({
+        name: 'Closed group', entity_type: '$resource', organization_id: org.id, created_by: user.id,
+      });
+      await put([entityId, closed.id], 'moved');
+      expect(await open(url)).toBe(404);
+    });
+
+    it('stops opening files of a deleted public workspace', async () => {
+      const { id } = await save({ attachments: [photo()] });
+      const sql = getTestDb();
+      await sql`UPDATE organization SET visibility = 'public' WHERE id = ${org.id}`;
+      try {
+        const visitor = { ...ctx(), userId: null, memberRole: null, isAuthenticated: false, tokenType: 'anonymous', scopes: null } as ToolContext;
+        const url = (await read(id, visitor))!;
+        expect(await open(url)).toBe(200);
+        await sql`UPDATE organization SET metadata = ${JSON.stringify({ deletion_requested_at: new Date().toISOString() })} WHERE id = ${org.id}`;
+        expect(await open(url)).toBe(404);
+      } finally {
+        await sql`UPDATE organization SET visibility = 'private', metadata = NULL WHERE id = ${org.id}`;
+      }
+    });
+
+    it.each([
+      'https://files.example.test/api/v1/files/11111111-1111-4111-8111-111111111111?version=7#page=2',
+      'https://other-lobu.example.test/api/v1/files/11111111-1111-4111-8111-111111111111?token=aa%3Abb%3Acc',
+    ])('leaves the outside link %s as it came', async (url) => {
+      const attachment = { kind: 'file', artifact_id: new URL(url).pathname.split('/').at(-1), download_url: url };
+      const { id, attachments } = await save({ attachments: [attachment] });
+      expect(attachments).toEqual([attachment]);
+      expect(await stored(id)).toEqual(attachment);
+      expect(await read(id)).toBe(url);
+    });
   });
 
   it('deletes what it published when the insert fails', async () => {

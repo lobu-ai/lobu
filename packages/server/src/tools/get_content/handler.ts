@@ -18,7 +18,6 @@ import {
 import { withAccessRemedy } from '../../tools/access-fix';
 import { type DbClient, getDb, pgBigintArray } from '../../db/client';
 import { AUTOMATION_RUN_SOURCE } from '../../gateway/automation-run-session';
-import { ArtifactStore } from '../../gateway/files/artifact-store';
 import { parseAutomationRunConversationId } from '../../gateway/permissions/automation-run-intent';
 import type { Env } from '../../index';
 import {
@@ -26,7 +25,7 @@ import {
   issueTemplateActionCapabilityWindow,
   TEMPLATE_ACTION_CAPABILITY_META_KEY,
 } from '../../interactions/template-action-capability';
-import { getLobuCoreServices } from '../../lobu/gateway';
+import { withFileLinks } from '../../authz/event-files';
 import { eventReadScopeFromToolContext, eventReadSqlLiteral } from '../../authz/event-read-scope';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { ToolUserError } from '../../utils/errors';
@@ -39,7 +38,6 @@ import { searchContentByText } from '../../utils/content-search';
 import { parseDateAlias, parseUntilDate } from '../../utils/date-aliases';
 import logger from '../../utils/logger';
 import { requireOrgReadAccess, requireReadAccess } from '../../utils/organization-access';
-import { resolvePublicGatewayUrl } from '../../utils/public-origin';
 import { rewriteQueries } from '../../utils/query-rewriter';
 import {
   buildContentUrl,
@@ -58,7 +56,6 @@ import {
 import {
   buildContentItems,
   hydrateToolInvocationRequests,
-  refreshEventArtifactDownloadUrls,
 } from './render';
 import {
   GetContentSchema,
@@ -967,13 +964,9 @@ async function getContentImpl(
       includePrivateAttribution: ctx.memberRole != null,
       ...(pendingOnly && { indexingStatus: 'pending' }),
     });
-    refreshEventArtifactDownloadUrls({
-      items: contentItems,
-      ctx,
-      publicGatewayUrl: resolvePublicGatewayUrl(),
-      artifactStore:
-        getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore(),
-    });
+    for (const item of contentItems) {
+      if (Array.isArray(item.attachments)) item.attachments = withFileLinks(item.attachments, ctx);
+    }
     // Verbatim requests are served ONLY on an explicit `content_ids` read. A
     // list or search page is an ambient read — inlining every retained request
     // there would spray each caller's exact SQL/script across pages nobody

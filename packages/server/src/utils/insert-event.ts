@@ -9,6 +9,7 @@ import { retryWithBackoff } from '@lobu/core';
 import { canRestoreParentConnection } from '../authz/event-inheritance';
 import { type DbClient, getDb, parsePgNumberArray } from '../db/client';
 import { notifyEventContentChanged } from '../events/emitter';
+import { withoutFileLinks } from '../gateway/files/artifact-store';
 import { stripIdentityScopeProjectionMetadata } from '../identity/scope-projection';
 import { getActingAutomationScope } from './acting-automation-context';
 import {
@@ -276,7 +277,7 @@ const DURABLE_ATTACHMENT_KEYS = ['kind', 'mime_type', 'sha256'] as const;
 function semanticAttachmentState(attachments: unknown[] | undefined): string {
   if (!Array.isArray(attachments)) return stableJson([]);
   return stableJson(
-    attachments.map((attachment) => {
+    withoutFileLinks(attachments).map((attachment) => {
       if (!attachment || typeof attachment !== 'object' || Array.isArray(attachment)) {
         return attachment;
       }
@@ -755,6 +756,7 @@ export async function insertEvent(
   // Automation output, and approval metadata all converge here. toPgTextDeep
   // preserves Dates and other class instances.
   params = toPgTextDeep(params) as InsertEventParams;
+  if (params.attachments) params = { ...params, attachments: withoutFileLinks(params.attachments) };
   if (!options?.trustedIdentityScopeProjections) {
     params = {
       ...params,

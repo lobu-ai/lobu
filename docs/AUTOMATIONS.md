@@ -166,6 +166,46 @@ Project evaluations belong in `examples/<project>/evals/` and drive real SDK
 handlers against disposable Postgres. Model-driven evaluations use the existing
 Agent API and `packages/promptfoo-provider`.
 
+## Reporting a block and recovery
+
+A script can include an optional top-level `$automation_health` in its return
+value. A window processor can include it in `automations.completeWindow`
+`extracted_data` alongside the actual work. Use this shape for the signal:
+
+```ts
+type AutomationHealthReport =
+  | { status: "blocked"; reason: string }
+  | { status: "healthy" };
+```
+
+For example, a script can finish processing records but lose access to a
+supplementary source. Report both the result and the state of that check.
+
+```ts
+return {
+  records,
+  $automation_health: sourceError
+    ? { status: "blocked", reason: sourceError.message }
+    : { status: "healthy" },
+};
+```
+
+Send a healthy report only after verifying recovery. Omit the field if the
+check did not run. The highest completed run ID with either recognized status
+wins, even if an older run finishes later. Other results, failed retries and
+unrecognized signals leave that report in place. Ordinary output fields such
+as `status`, `reason` and `health_error` have no platform meaning. Historical
+outputs without the signal are not reinterpreted.
+
+A block adds a reason to Automation health for readers of the reporting run.
+Use a short, non-sensitive reason. The display uses up to 500 characters and
+shows `Blocked` for a missing, blank or non-string reason. Recovery clears
+only this signal. A schedule pause or other execution error can still apply.
+
+The signal does not change scheduling, retry policy or the window completion
+rules. An external client must still explain an empty result with `note`.
+If it could not process the window, use `automations.releaseWindow` instead.
+
 ## Scheduling and admission
 
 Feeds and scheduled Automations share cron parsing, due-item materialization,
@@ -264,13 +304,20 @@ workspace after `client.org(slug)`.
    Automations does not by itself authorize inbox reads.
 2. `automations.claimNextWindow(next_action.input)` leases the window. Take the
    task from the first page's `context.instructions`, the prompt and skills of the
-   run's pinned version, never a cached copy. A `status: "completed"` receipt
-   needs no further call.
+   run's pinned version, never a cached copy. `context.window_guidance` beside it
+   says how to page, finish, give back and renew the window. A
+   `status: "completed"` receipt needs no further call.
 3. `automations.completeWindow({ automation_id, run_id, window_token,
    extracted_data })` finishes every window you processed, quiet ones included.
    An empty result needs a `note` saying what you checked. If you could not do
    the work, call `automations.releaseWindow` instead. A 409 means the work
    changed or another client claimed it: refresh `listDue`.
+
+The guidance is the same for every Automation and comes from the server, so it is
+current even for a run pinned to an old version. Keep it out of prompts: a prompt
+says what the job is, what counts as a result, and when a partial read is enough.
+When `trigger` returns `next_action.kind: "complete_window"`, the run has no lease
+and `next_action.guidance` carries its version of the text.
 
 Claiming and completing a window write to the workspace, so only callers with
 workspace write access (owners, admins, and Automation or agent tokens) see due
@@ -925,19 +972,26 @@ becomes private before dispatch, a shared channel cannot receive the digest.
 
 What a run or its reaction saves with `save_memory` follows the same rules. An
 external processor's save does too, while it holds the window lease and names the
-run in `automation_source`. Attachments follow their event: when a reader loses
-access to it, the download links they were given stop working. Take links from
-`knowledge.read`: the one stored in the `attachments` column does not open. A
-`context: true` source gets working links when its rows select the event's `id`.
+run in `automation_source`.
 
-The run's event sources, triggering events and live feeds count. Sources marked
+An event stores which file it has, never a link to it, so the `attachments`
+column in SQL has none. `knowledge.read` and an Automation's sources give each
+reader links of their own, which last a day. A file stays with the event it was
+first saved on, also when a later memory reuses it: a link opens only while its
+reader can read that event.
+
+The run's event sources, triggering events and live feeds count, and so does a
+later page its reaction reads with the same `automation_id` and `run_id`. A live
+feed counts with its connection's groups and its own, as they were when the run
+read it and as they are when it writes. Sources marked
 `context: true`, channel, entity and metric sources, and anything the agent looks
 up during the run do not, and neither do entity outputs. Sharing a connection
 also shares its other content, subject to the remaining resource limits.
 
 A live read through a connection is checked like a stored event, before the
 connector runs. A reader needs every restricted group the feed or connection is
-linked to. If the connection syncs its own permissions and the feed names no
+linked to, except the person who made the connection, who can always read it
+live. If the connection syncs its own permissions and the feed names no
 group, only the person who made the connection can read it live, because a shared
 login cannot tell readers apart.
 

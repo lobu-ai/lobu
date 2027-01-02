@@ -104,7 +104,7 @@ async function setup(
 async function completeRun(
   h: Harness,
   extracted: Record<string, unknown>,
-  options: { client?: TestApiClient; beforeComplete?: (runId: number) => Promise<void> } = {}
+  options: { client?: TestApiClient; limit?: number; beforeComplete?: (runId: number) => Promise<void> } = {}
 ) {
   const client = options.client ?? h.api;
   await h.sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '10 minutes' WHERE id = ${h.automationId}`;
@@ -127,6 +127,7 @@ async function completeRun(
   }).knowledge.read({
     automation_id: h.automationId,
     run_id: queued.runId,
+    ...(options.limit ? { limit: options.limit } : {}),
   })) as { window_token: string };
   await options.beforeComplete?.(Number(queued.runId));
   await client.automations.completeWindow({
@@ -409,6 +410,35 @@ describe('Automation event output entity_ids', () => {
       expect(await outputRows(h)).toEqual([]);
     });
 
+    it('answers a repeated save although its run has since read what a new save would refuse', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      // Newest first, so a one-row page reads the chat and leaves the group unread.
+      const group = await addGroup(h);
+      await addSource(h, 'org', [group]);
+      await h.sql`UPDATE events SET occurred_at = NOW() - INTERVAL '1 minute' WHERE organization_id = ${h.workspace.org.id}`;
+      await addChat(h);
+      await h.sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
+      const runId = Number(await completeRun(h, { risks: [] }, { limit: 1 }));
+      const reaction = h.api.withAuth({ actingAutomationId: h.automationId, actingRunId: runId });
+      const save = (idempotency_key: string) => reaction.knowledge.save({
+        content: 'Digest of the chat', semantic_type: 'note', idempotency_key,
+      }) as Promise<{ id: number }>;
+      const first = await save('chat-digest');
+      const read = (cursor: object = {}) => reaction.knowledge.read({
+        automation_id: h.automationId, run_id: runId, limit: 1, ...cursor,
+      }) as Promise<{ page: { next_cursor?: { occurred_at: string; id: number } } }>;
+      const { next_cursor: next } = (await read()).page;
+      await read({ before_occurred_at: next!.occurred_at, before_id: next!.id });
+      await expect(save('later-digest')).rejects.toMatchObject({ httpStatus: 409 });
+      expect((await save('chat-digest')).id).toBe(first.id);
+      // A key reused for something else says so, whatever the first note carries.
+      const reuse = (semantic_type: string, entity_ids?: number[]) => h.api.knowledge.save({
+        content: 'Kept for the group', semantic_type, idempotency_key: 'group-note', entity_ids,
+      });
+      await reuse('note', [group]);
+      await expect(reuse('guidance')).rejects.toThrow(/already belongs to semantic type 'note'/);
+    });
+
     it('keeps a chat message stamped by its own group readable to that group', async () => {
       const h = await setup({ risks: { event: 'observation' } });
       await addChat(h, [await addGroup(h)]);
@@ -525,6 +555,46 @@ describe('Automation event output entity_ids', () => {
       expect(await canRead(workspace.member, id)).toBe(true);
     });
 
+    it('adds the groups a reaction reads after its run completed', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      const { workspace } = h;
+      const { owner, member } = workspace.users;
+      const [first, later] = [await addGroup(h), await createTestEntity({
+        name: 'Later group', entity_type: '$resource', organization_id: workspace.org.id, created_by: owner.id,
+      })];
+      const grantLater = (userId: string) =>
+        grantTestResource({ organizationId: workspace.org.id, userId, resourceId: later.id });
+      await grantLater(owner.id);
+      // Newest first, so a one-row page leaves the second group unread.
+      await addSource(h, 'org', [later.id]);
+      await addSource(h, 'org', [first]);
+      await h.sql`UPDATE events SET occurred_at = NOW() - INTERVAL '1 minute'
+        WHERE organization_id = ${workspace.org.id} AND ${later.id}::bigint = ANY(entity_ids)`;
+      await h.sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
+      const runId = Number(await completeRun(h, { risks: [] }, { limit: 1 }));
+
+      const reaction = h.api.withAuth({ actingAutomationId: h.automationId, actingRunId: runId });
+      const save = async (content: string) => Number((await reaction.knowledge.save({
+        content, semantic_type: 'note',
+      }) as { id: number }).id);
+      type Page = { content: Array<{ id: number }>; page: { next_cursor?: { occurred_at: string; id: number } } };
+      const read = (cursor?: { occurred_at: string; id: number }) => reaction.knowledge.read({
+        automation_id: h.automationId, run_id: runId, limit: 1,
+        ...(cursor ? { before_occurred_at: cursor.occurred_at, before_id: cursor.id } : {}),
+      }) as Promise<Page>;
+      expect(await canRead(workspace.member, await save('Digest of the first page'))).toBe(true);
+      const { next_cursor: cursor } = (await read()).page;
+      expect((await read(cursor)).content).toHaveLength(1);
+      // A group its source loses after the read still counts.
+      await h.sql`UPDATE events SET entity_ids = array_remove(entity_ids, ${later.id}::bigint)
+        WHERE organization_id = ${workspace.org.id} AND ${later.id}::bigint = ANY(entity_ids)`;
+      const id = await save('Digest of both pages');
+      expect(await canRead(workspace.owner, id)).toBe(true);
+      expect(await canRead(workspace.member, id)).toBe(false);
+      await grantLater(member.id);
+      expect(await canRead(workspace.member, id)).toBe(true);
+    });
+
     it('keeps a coworker preview out of the executing run source requirements', async () => {
       const h = await setup({ risks: { event: 'observation' } });
       await addSource(h, 'private');
@@ -636,9 +706,9 @@ describe('Automation event output entity_ids', () => {
             read.sources.background[0].attachments[0].download_url,
           ]);
           for (const url of links) expect(await download(url)).toBe(200);
-          // The stored link names no reader, so copying it out with SQL gives nothing.
-          const [stored] = await h.sql`SELECT attachments->0->>'download_url' AS url FROM events WHERE id = ${id}`;
-          expect(await download(String(stored.url))).toBe(404);
+          // The event keeps no link, so there is none to copy out with SQL.
+          const [stored] = await h.sql`SELECT attachments->0 AS file FROM events WHERE id = ${id}`;
+          expect(stored.file).not.toHaveProperty('download_url');
 
           await withAclEdgeWrite(h.sql, (tx) => tx`
             UPDATE entity_relationships SET deleted_at = NOW()
@@ -716,8 +786,8 @@ describe('Automation event output entity_ids', () => {
           for (const read of [preview, claimed.context as AttachmentRead]) {
             expect(read.sources.content[0]).not.toHaveProperty('connection_id');
             expect(read.sources.content[0]).not.toHaveProperty('feed_id');
-            expect(read.sources.mismatched[0].attachments[0].download_url).toBe(artifact.downloadUrl);
-            for (const [{ attachments: [{ download_url: url }] }] of [read.content, read.sources.content, read.sources.background]) {
+            const { content, background, mismatched } = read.sources;
+            for (const [{ attachments: [{ download_url: url }] }] of [read.content, content, background, mismatched]) {
               const { pathname, search } = new URL(url);
               const response = await createPublicFileRoutes(store).request(pathname.replace(/^\/lobu/, '') + search);
               expect(response.status).toBe(200);

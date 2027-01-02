@@ -877,6 +877,9 @@ describe("runIssueTracker", () => {
       { health: { connection: "synthetic", workspaces: ["kept"] } }
     )) as { created: number; health_error: string | null };
     expect(result.health_error).toContain("the source is busy");
+    expect(result).toMatchObject({
+      $automation_health: { status: "blocked", reason: result.health_error },
+    });
     expect(result.created).toBe(1);
     expect(created).toHaveLength(1);
     expect(notices).toContainEqual(
@@ -914,6 +917,7 @@ describe("runIssueTracker", () => {
       client as never
     )) as { health_error: string | null; health_workspaces: string[] };
     expect(result.health_error).toBeNull();
+    expect(result).toMatchObject({ $automation_health: { status: "healthy" } });
     expect(result.health_workspaces).toEqual(HEALTH_SCOPE.workspaces);
   });
 });

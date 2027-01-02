@@ -4,7 +4,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { decrypt, encrypt } from "@lobu/core";
-import type { EventAttachmentReader } from "../../authz/event-attachment-reader";
+import type { EventFileReader } from "../../authz/event-files";
+import { BROWSER_REDACTED_MARKER } from "../../utils/browser-ingestion-sanitizer";
 import baseLogger from "../../utils/logger";
 
 const logger = baseLogger.child({ module: "artifact-store" });
@@ -112,6 +113,82 @@ export function eventArtifactBinding(params: {
         ? `feed:${params.feedId}`
         : "unscoped";
   return `event:${params.organizationId}:${sourceScope}:${params.originId}`;
+}
+
+/** The event a file was stored with, as {@link eventArtifactBinding} wrote it. */
+export function parseEventArtifactBinding(binding: string | undefined): {
+  organizationId: string;
+  connectionId: number | null;
+  feedId: number | null;
+  originId: string;
+} | undefined {
+  const match = binding?.match(/^event:([^:]+):(?:(connection|feed):(\d+)|unscoped):(.+)$/s);
+  if (!match) return undefined;
+  const [, organizationId, scope, id, originId] = match;
+  return {
+    organizationId: organizationId!,
+    connectionId: scope === "connection" ? Number(id) : null,
+    feedId: scope === "feed" ? Number(id) : null,
+    originId: originId!,
+  };
+}
+
+interface DownloadTokenPayload {
+  artifactId?: string;
+  exp?: number;
+  reader?: EventFileReader;
+}
+
+/** What a download token says, even an expired one; undefined when this deployment did not make it. */
+function openDownloadToken(token: string): DownloadTokenPayload | undefined {
+  if (token.length === 0 || token.length > DOWNLOAD_TOKEN_MAX_CHARS) return undefined;
+  try {
+    return JSON.parse(decrypt(token)) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The file an attachment names, when it is one of ours: an `artifact_id` with
+ * no link, or with one this deployment made for it. The token decides, not the
+ * address: ours may have changed, and another site can use the same path. A
+ * blanked token opens nothing anywhere, so it counts as no link.
+ * `url` is where the file came from, never a link to our copy.
+ */
+export function ownFileId(attachment: unknown): string | undefined {
+  const { artifact_id: id, download_url: link } = (attachment ?? {}) as { artifact_id?: unknown; download_url?: unknown };
+  if (typeof id !== "string" || !ARTIFACT_ID_PATTERN.test(id)) return undefined;
+  if (link == null) return id;
+  try {
+    const { pathname, searchParams } = new URL(String(link));
+    const token = searchParams.get("token") ?? "";
+    return pathname.endsWith(`/api/v1/files/${id}`)
+      && (token === BROWSER_REDACTED_MARKER || openDownloadToken(token)?.artifactId === id) ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const FILE_LINK = /(\/api\/v1\/files\/([0-9a-f-]{36}))\?token=([0-9a-f]+(?:(?::|%3a)[0-9a-f]+){2})/gi;
+
+/**
+ * Serialized JSON with the token of each link this deployment made replaced by
+ * a line break, so it names the same file every time. JSON never holds a raw
+ * line break, so no other text can look the same.
+ */
+export function withoutFileLinkTokens(json: string): string {
+  return json.replace(FILE_LINK, (link: string, path: string, id: string, token: string) =>
+    openDownloadToken(token.replace(/%3a/gi, ":"))?.artifactId === id ? `${path}?token=\n` : link);
+}
+
+/** Attachments as an event keeps them: which file it is, never a link to it. */
+export function withoutFileLinks<T>(attachments: T[]): T[] {
+  return attachments.map((attachment) => {
+    if (!ownFileId(attachment)) return attachment;
+    const { download_url: _link, ...stored } = attachment as { download_url?: unknown };
+    return stored as T;
+  });
 }
 
 function normalizeBaseUrl(publicGatewayUrl: string): string {
@@ -483,7 +560,6 @@ export class ArtifactStore {
         normalizeBaseUrl(params.publicGatewayUrl),
         artifactId,
         ttlMs,
-        params.binding,
       ),
       sha256: checksum,
     };
@@ -584,30 +660,20 @@ export class ArtifactStore {
   }
 
   /**
-   * A token carries the binding it was minted for so the download route can
-   * enforce it without the minting side touching the filesystem. Only this
-   * process can mint one (the payload is encrypted with the app key), so the
-   * binding inside is as trustworthy as the artifact id beside it.
-   *
-   * A tokenless-ref re-sign (`resignFileRefs`) still mints unbound tokens: the
-   * ids come from a transcript the caller is already authorized to read, and
-   * there is no per-ref binding to carry. Unbound stays exactly as permissive
-   * as it is today; bound is strictly tighter.
-   *
-   * `reader` names the caller an event attachment link was made for, so the
-   * route can check that they may still read the event.
+   * `reader` names the caller a link to an event's file was made for. The
+   * download route decides from the file's own binding whether one is needed
+   * and whether they may still read that event, so making a link touches no
+   * storage and grants nothing by itself.
    */
   createDownloadToken(
     artifactId: string,
     ttlMs = this.defaultTtlMs,
-    binding?: string,
-    reader?: EventAttachmentReader,
+    reader?: EventFileReader,
   ): string {
     return encrypt(
       JSON.stringify({
         artifactId,
         exp: Date.now() + ttlMs,
-        ...(binding ? { binding } : {}),
         ...(reader ? { reader } : {}),
       }),
     );
@@ -619,49 +685,24 @@ export class ArtifactStore {
   ): {
     valid: boolean;
     error?: string;
-    binding?: string;
-    reader?: EventAttachmentReader;
+    reader?: EventFileReader;
   } {
-    if (
-      token.length === 0 ||
-      token.length > DOWNLOAD_TOKEN_MAX_CHARS ||
-      !ARTIFACT_ID_PATTERN.test(artifactId)
-    ) {
-      return { valid: false, error: "malformed" };
+    const payload = ARTIFACT_ID_PATTERN.test(artifactId) ? openDownloadToken(token) : undefined;
+    if (!payload) return { valid: false, error: "malformed" };
+    if (payload.artifactId !== artifactId) {
+      return { valid: false, error: "artifact_mismatch" };
     }
-    try {
-      const payload = JSON.parse(decrypt(token)) as {
-        artifactId?: string;
-        exp?: number;
-        binding?: unknown;
-        reader?: EventAttachmentReader;
-      };
-      if (payload.artifactId !== artifactId) {
-        return { valid: false, error: "artifact_mismatch" };
-      }
-      if (!payload.exp || Date.now() > payload.exp) {
-        return { valid: false, error: "expired" };
-      }
-      const binding =
-        typeof payload.binding === "string" && payload.binding.length > 0
-          ? payload.binding
-          : undefined;
-      return {
-        valid: true,
-        ...(binding ? { binding } : {}),
-        ...(payload.reader ? { reader: payload.reader } : {}),
-      };
-    } catch {
-      return { valid: false, error: "malformed" };
+    if (!payload.exp || Date.now() > payload.exp) {
+      return { valid: false, error: "expired" };
     }
+    return { valid: true, ...(payload.reader ? { reader: payload.reader } : {}) };
   }
 
   buildDownloadUrl(
     publicGatewayUrl: string,
     artifactId: string,
     ttlMs = this.defaultTtlMs,
-    binding?: string,
-    reader?: EventAttachmentReader,
+    reader?: EventFileReader,
   ): string {
     const baseUrl = normalizeBaseUrl(publicGatewayUrl);
     // Concatenate onto the base rather than `new URL("/api/v1/...", baseUrl)`:
@@ -673,7 +714,7 @@ export class ArtifactStore {
     );
     url.searchParams.set(
       "token",
-      this.createDownloadToken(artifactId, ttlMs, binding, reader),
+      this.createDownloadToken(artifactId, ttlMs, reader),
     );
     return url.toString();
   }

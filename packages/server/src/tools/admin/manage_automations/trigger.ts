@@ -5,6 +5,7 @@
 
 import { assertAutomationModuleConfiguration } from "../../../automations/preparation";
 import { transform } from "esbuild";
+import { TRIGGERED_WINDOW_GUIDANCE } from "../../../automations/external-window-guidance";
 import { getDb, type DbClient } from "../../../db/client";
 import type { Env } from "../../../index";
 import { isLobuGatewayRunning } from "../../../lobu/gateway";
@@ -117,6 +118,7 @@ async function loadTriggerExecution(
         },
         // biome-ignore lint/suspicious/noThenProperty: Public protocol field required by the trigger handoff contract.
         then: "automations.completeWindow",
+        guidance: TRIGGERED_WINDOW_GUIDANCE,
       },
     };
   }

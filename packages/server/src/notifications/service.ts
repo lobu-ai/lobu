@@ -41,6 +41,7 @@ import {
 import logger from "../utils/logger";
 import { isUniqueViolation } from "../utils/pg-errors";
 import { withdrawUnopenedDraft } from "./browser-handoff";
+import { enqueuePush } from "./push-queue";
 import { type ConversationAudience, conversationMayReadEvent } from "./event-audience";
 import { buildEventChatMessage } from "./event-card";
 import { CONNECTOR_OPERATION_APPROVAL_KIND } from "../utils/platform-notification-kinds";
@@ -1439,7 +1440,7 @@ async function runNoticeAccess(params: CreateNotificationParams, sql: DbClient) 
  * for access only (see `approvalNoticeExclusionSql`).
  */
 async function subjectNoticeAccess(
-	params: Pick<CreateNotificationParams, "organizationId" | "resourceType" | "resourceId">,
+	params: Pick<CreateNotificationParams, "organizationId" | "resourceType" | "resourceId" | "browserRunId">,
 	sql: DbClient,
 ): Promise<{ connectionId: number | null; entityIds: number[] }> {
 	const [card] = params.resourceType === "event" && params.resourceId
@@ -1451,9 +1452,27 @@ async function subjectNoticeAccess(
 			WHERE e.id = ${params.resourceId}::bigint AND e.organization_id = ${params.organizationId}
 		`
 		: [];
+	// A fallback draft notice has no subject event supplied by an agent. Its
+	// URL still repeats private data: retain the run's connection and both the
+	// stored operation card's links and the connection's current feed stamps.
+	const [draft] = params.browserRunId != null
+		? await sql<{ connection_id: number | null; entity_ids: unknown }>`
+			SELECT r.connection_id, ARRAY(
+				SELECT unnest(e.entity_ids) FROM events e
+				WHERE e.organization_id = r.organization_id AND e.run_id = r.id AND e.semantic_type = 'operation'
+				UNION ALL
+				SELECT unnest(f.entity_ids) FROM feeds f
+				WHERE f.organization_id = r.organization_id AND f.connection_id = r.connection_id AND f.deleted_at IS NULL
+			) AS entity_ids
+			FROM runs r
+			WHERE r.id = ${params.browserRunId} AND r.organization_id = ${params.organizationId}
+				AND r.run_type = 'action' AND r.activation_kind = 'page_visit'
+		`
+		: [];
 	return {
-		connectionId: card?.connection_id == null ? null : Number(card.connection_id),
-		entityIds: parsePgNumberArray(card?.entity_ids),
+		connectionId: card?.connection_id != null ? Number(card.connection_id)
+			: draft?.connection_id != null ? Number(draft.connection_id) : null,
+		entityIds: [...new Set([...parsePgNumberArray(card?.entity_ids), ...parsePgNumberArray(draft?.entity_ids)])],
 	};
 }
 
@@ -1588,6 +1607,7 @@ export async function createNotificationForUsers(
           parentRunId: params.runId ?? undefined,
         },
       }]);
+			await enqueuePush(tx, params.organizationId, event.id, userIds);
 			return event.id;
 		};
 		eventId = transaction ? await transaction.savepoint(persist) : await sql.begin(persist);
@@ -1691,7 +1711,7 @@ function draftSettledSql(
 			AND draft.organization_id = e.organization_id
 			AND (draft.status = 'completed' OR (
 				draft.activation_kind = 'page_visit'
-				AND draft.activated_at IS NULL
+				AND draft.activated_at IS NULL AND draft.claimed_by IS NULL
 				AND (draft.status IN ('timeout', 'cancelled')
 					OR (draft.status = 'pending' AND draft.expires_at <= current_timestamp))
 			))
@@ -1746,7 +1766,7 @@ function reachableNotificationSql(sql: DbClient, userId: string, { organizationI
 	const access = connectionFkVisibilitySql("e", organization, principal)
 		+ resourceVisibilitySql("e", organization, principal, "NULL::text");
 	return sql`${sql.unsafe(inlineSqlParams(readable, params))}
-	AND (e.automation_id IS NULL OR e.metadata->>'notification_type' NOT IN ('generic', 'agent_message')
+	AND ((e.automation_id IS NULL AND t.browser_run_id IS NULL) OR e.metadata->>'notification_type' NOT IN ('generic', 'agent_message')
 		OR (TRUE ${sql.unsafe(access)})) AND (
 		EXISTS (
 			SELECT 1 FROM public."member" reader
@@ -1819,7 +1839,8 @@ export async function listNotifications(opts: {
 		AND browser_run.approval_status IN ('auto', 'approved')
 		AND browser_run.activation_kind = 'page_visit'
 		AND (
-			(browser_run.status IN ('pending', 'running') AND browser_run.activated_at IS NOT NULL)
+			browser_run.status = 'running'
+			OR (browser_run.status = 'pending' AND browser_run.activated_at IS NOT NULL)
 			OR (browser_run.status = 'pending' AND browser_run.activated_at IS NULL
 				AND browser_run.run_metadata->>'page_activation_identity' = 'exact'
 				AND browser_run.expires_at > current_timestamp)
@@ -1872,7 +1893,9 @@ export async function listNotifications(opts: {
             'run_id', browser_run.id,
             'state', 'expired',
             'expires_at', browser_run.expires_at,
-            'error_message', ${UNOPENED_DRAFT_EXPIRED}::text
+            -- Claimed without a device: its owner's own browser opened it.
+            'error_message', CASE WHEN browser_run.claimed_by IS NULL THEN ${UNOPENED_DRAFT_EXPIRED}::text
+              ELSE 'The browser draft could not be populated. Recreate it to try again.' END
           )
         WHEN browser_run.status IN ('failed', 'timeout', 'cancelled')
           OR browser_run.approval_status NOT IN ('auto', 'approved') THEN
@@ -1892,8 +1915,8 @@ export async function listNotifications(opts: {
             'expires_at', browser_run.expires_at,
             'error_message', NULL
           )
-        WHEN browser_run.activated_at IS NOT NULL
-          AND browser_run.status IN ('pending', 'running') THEN
+        WHEN browser_run.status = 'running'
+          OR (browser_run.status = 'pending' AND browser_run.activated_at IS NOT NULL) THEN
           jsonb_build_object(
             'run_id', browser_run.id,
             'state', 'preparing',

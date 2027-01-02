@@ -852,7 +852,7 @@ export const ManageAutomationsSchema = Type.Object(
     window_tokens: Type.Optional(
       Type.Array(Type.String(), {
         description:
-          "[complete_window] Every signed page token for the same Automation window. Content IDs are unioned and linked atomically; incomplete page chains are rejected.",
+          "[complete_window] Every signed page token for the same Automation window. Content IDs are unioned and linked atomically. Unread pages are marked handled too.",
       })
     ),
     client_id: Type.Optional(
@@ -1117,6 +1117,12 @@ export const AutomationClaimNextWindowContextSchema = Type.Object({
       ),
     })
   ),
+  /**
+   * How to page, finish, give back and renew this window: the same text for
+   * every Automation, owned by the server and not by the pinned version. On the
+   * same pages as `instructions`.
+   */
+  window_guidance: Type.Optional(Type.String()),
 });
 export type AutomationClaimNextWindowContext = Static<
   typeof AutomationClaimNextWindowContextSchema
@@ -1219,6 +1225,8 @@ export const AutomationTriggerExecutionSchema = Type.Union([
       }),
       // biome-ignore lint/suspicious/noThenProperty: Public protocol field required by the trigger handoff contract.
       then: Type.Literal("automations.completeWindow"),
+      /** How to finish or give back the run. */
+      guidance: Type.String(),
     }),
   }),
   Type.Object({

@@ -2,6 +2,7 @@ name: Codex Review
 
 # Runs the `make review` driver for PRs whose author session cannot: once CI is
 # green on a ready PR that has no `pi-review` verdict yet, or by hand for one PR.
+# A draft whose CI is already green is picked up when it is marked ready.
 # Codex reaches the model through Lobu's proxy with an `inference:run` token, so
 # the ChatGPT sign-in itself stays in Lobu (docs/SECURITY.md, Credentials).
 #
@@ -14,6 +15,9 @@ on:
   workflow_run:
     workflows: [CI]
     types: [completed]
+  # Runs main's copy of this file, and no step executes PR code (see below).
+  pull_request_target:
+    types: [ready_for_review]
   workflow_dispatch:
     inputs:
       pr:
@@ -27,12 +31,16 @@ jobs:
   select:
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.pull_request.base.ref == 'main' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       pull-requests: read
       statuses: read
@@ -47,11 +55,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           REQUESTED_PR: ${{ inputs.pr }}
-          EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
+          READY_PR: ${{ github.event.pull_request.number }}
+          EVENT_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           skip() { echo "$1"; exit 0; }
-          pr="$REQUESTED_PR"
+          pr="${REQUESTED_PR:-$READY_PR}"
           if [ -z "$pr" ]; then
             pr="$(gh api "repos/$REPO/commits/$EVENT_SHA/pulls?per_page=100" \
               --jq '[.[] | select(.state == "open" and .base.ref == "main")][0].number // empty')"
@@ -68,10 +77,18 @@ jobs:
           if [ -z "$REQUESTED_PR" ]; then
             [ "$head_sha" = "$EVENT_SHA" ] || skip 'Superseded by a newer commit.'
             [ "$(jq -r .draft <<< "$metadata")" = false ] || skip 'Draft PR.'
-            # An error is an unfinished review, not a verdict.
+            if [ -n "$READY_PR" ]; then
+              ci="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head_sha&event=pull_request&per_page=1" \
+                --jq '.workflow_runs[0].conclusion // empty')"
+              [ "$ci" = success ] || skip 'CI is not green yet; its completion starts the review.'
+            fi
+            # An error is an unfinished review, not a verdict. The driver links
+            # the PR only once a review ends, so a linked pending status is a
+            # finished review that was waiting for CI.
             state="$(gh api "repos/$REPO/commits/$head_sha/status?per_page=100" \
-              --jq '[.statuses[] | select(.context == "pi-review")][0].state // empty')"
-            case "$state" in ''|error) ;; *) skip "pi-review is already $state." ;; esac
+              --jq '[.statuses[] | select(.context == "pi-review")][0]
+                | if .state == "pending" and (.target_url // "") != "" then "waiting" else .state // empty end')"
+            case "$state" in ''|error|waiting) ;; *) skip "pi-review is already $state." ;; esac
           fi
           {
             echo "pr=$pr"

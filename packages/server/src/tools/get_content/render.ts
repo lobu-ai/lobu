@@ -7,13 +7,8 @@
 import type { ContentItem } from '@lobu/connector-sdk';
 import { parseJsonObject } from '@lobu/core';
 import { compileConnectionRowVisibility } from '../../authz/connection-visibility';
-import { eventAttachmentReader } from '../../authz/event-attachment-reader';
 import { type EventReadScope, eventReadSql } from '../../authz/event-read-scope';
 import { type DbClient, parsePgNumberArray, pgBigintArray, pgTextArray } from '../../db/client';
-import {
-  type ArtifactStore,
-  eventArtifactBinding,
-} from '../../gateway/files/artifact-store';
 import { toNumberOrUndefined } from '../../utils/content-search/types';
 import { resolveEntityRender } from '../../utils/default-entity-template';
 import { getConfiguredEmbeddingModel, indexingStatusSql } from '../../utils/embeddings';
@@ -27,77 +22,6 @@ import type {
   ReadKnowledgeItem,
 } from './types';
 import { parseRecordArray, toNullableScore } from './types';
-
-/**
- * True when `url` is this deployment's own download link for `artifactId`.
- * Path-suffix match, so it holds across the gateway's base-path mounts
- * (`/lobu/api/v1/files/...`) without depending on the configured origin.
- */
-function isOwnArtifactUrl(url: string, artifactId: string): boolean {
-  try {
-    return new URL(url).pathname.endsWith(
-      `/api/v1/files/${encodeURIComponent(artifactId)}`
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Persisted attachment `download_url`s carry an expiring token, so a row read
- * back after the TTL hands out a dead link. Re-mint each one against the
- * event's own binding, for this caller: the download route checks that they
- * may still read the event.
- *
- * Deliberately no filesystem access: `buildDownloadUrl` only encrypts
- * `{artifactId, exp, binding, reader}` with the app key, and the download route
- * verifies the binding against stored metadata when the bytes are actually
- * requested. Verifying here instead would put an lstat + metadata read + JSON
- * parse on every attachment of every listing page — per-row I/O on a
- * user-facing read path, for an answer the download route has to recompute
- * anyway.
- */
-export function refreshEventArtifactDownloadUrls(opts: {
-  items: Pick<ContentItem, 'id' | 'attachments' | 'origin_id' | 'connection_id' | 'feed_id'>[];
-  ctx: Parameters<typeof eventAttachmentReader>[0];
-  publicGatewayUrl: string;
-  artifactStore: Pick<ArtifactStore, 'buildDownloadUrl'>;
-}): void {
-  for (const item of opts.items) {
-    if (!Array.isArray(item.attachments) || !item.origin_id) continue;
-    const binding = eventArtifactBinding({
-      organizationId: opts.ctx.organizationId,
-      connectionId: item.connection_id,
-      feedId: item.feed_id,
-      originId: item.origin_id,
-    });
-    const reader = eventAttachmentReader(opts.ctx, Number(item.id));
-    item.attachments = item.attachments.map((attachment) => {
-      const artifactId = attachment.artifact_id;
-      // Only re-sign a URL this gateway minted for this exact artifact.
-      // `attachments` is free-form on the save_content path, so an agent can
-      // put anything here; a connector-supplied external link must survive
-      // untouched rather than be replaced by a Lobu URL.
-      if (
-        typeof artifactId !== 'string' ||
-        typeof attachment.download_url !== 'string' ||
-        !isOwnArtifactUrl(attachment.download_url, artifactId)
-      ) {
-        return attachment;
-      }
-      return {
-        ...attachment,
-        download_url: opts.artifactStore.buildDownloadUrl(
-          opts.publicGatewayUrl,
-          artifactId,
-          undefined,
-          binding,
-          reader
-        ),
-      };
-    });
-  }
-}
 
 /**
  * Gated payload keys: the request itself and its size. `request_status` is

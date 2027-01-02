@@ -58,6 +58,8 @@ import {
   AUTOMATION_PREPARATION_TASK,
   SOURCE_FEED_LISTENER_TASK,
   NOTIFICATION_DELIVERY_TASK,
+  PUSH_NOTIFICATION_TASK,
+  ANNOUNCE_DRAFTS_TASK,
   INTERACTIVE_EVENT_CARD_REFRESH_TASK,
   WORKSPACE_EVENT_ACTIVATION_TASK,
   WORKSPACE_PURGE_TASK,
@@ -84,6 +86,8 @@ import {
   refreshInteractiveEventCardTask,
   type InteractiveEventCardRefreshTaskPayload,
 } from '../notifications/service';
+import { announceDrafts, pushNotificationTask } from '../notifications/push';
+import type { PushTaskPayload } from '../notifications/push-queue';
 import {
   createThreadForAgent,
   enqueueAgentMessage,
@@ -619,6 +623,19 @@ function registerMaintenanceTasks(
       { taskRunId: ctx.taskRunId, attempt: ctx.attempt },
     );
   });
+
+  scheduler.register(PUSH_NOTIFICATION_TASK, async (ctx) => {
+    await pushNotificationTask(ctx.payload as PushTaskPayload);
+  });
+
+  scheduler.register(
+    ANNOUNCE_DRAFTS_TASK,
+    async () => {
+      const announced = await announceDrafts();
+      if (announced > 0) logger.info({ announced }, '[task] announce-drafts completed');
+    },
+    { cron: '* * * * *' },
+  );
 
   // The Automation material-change digest (#3663). Queued inside
   // `complete_window`'s window transaction only for runs that committed
