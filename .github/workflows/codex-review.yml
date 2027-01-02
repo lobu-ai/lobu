@@ -1,0 +1,161 @@
+name: Codex Review
+
+# Runs the `make review` driver for a PR whose author session cannot. A PR
+# comment that starts with `/codex-review`, once CI is green, asks for one
+# review. Nothing runs without it. GitHub keeps only the latest pi-review status
+# of a commit, so as with `make review` on two machines, the review that ends
+# last decides: ask for this one instead of a local review, not alongside one.
+# Codex reaches the model through Lobu's proxy with an `inference:run` token, so
+# the ChatGPT sign-in itself stays in Lobu (docs/SECURITY.md, Credentials).
+#
+# The `codex-review` environment holds the configuration. Limit it to `main`:
+#   secret   LOBU_INFERENCE_TOKEN  a token with only `inference:run`
+#   secret   LOBU_CODEX_BASE_URL   .../lobu/api/proxy/openai-codex/a/<agent>/o/<org>/u/<user>/codex
+#                                  (secret, so this public log masks the ids)
+#   variable CODEX_REVIEW_MODEL    a model that agent lists
+on:
+  # Runs main's copy of this file. GitHub's default policy for public
+  # repositories blocks pull_request_target, so a label cannot start it.
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+# Requests run one after another and share one saved state, so this behaves like
+# one machine running `make review`: verdicts and follow-ups are never split
+# between PRs or overtaken. The test is the same as the request job's `if`, so
+# other comments do not wait here.
+concurrency:
+  group: >-
+    ${{ github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/codex-review') &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+        'codex-review' ||
+        format('codex-review-run-{0}', github.run_id) }}
+  queue: max
+
+jobs:
+  request:
+    if: >-
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/codex-review') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      head_ref: ${{ steps.pr.outputs.head_ref }}
+    steps:
+      - name: Check the PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          pr="$(gh api "repos/$REPO/pulls/$PR")"
+          jq -e --arg repo "$REPO" \
+            '.state == "open" and .base.ref == "main" and .head.repo.full_name == $repo' \
+            <<< "$pr" >/dev/null \
+            || { echo '::error::Only open same-repository PRs to main can be reviewed.'; exit 1; }
+          head_sha="$(jq -r .head.sha <<< "$pr")"
+          # The driver publishes success only on green CI, so an earlier review
+          # would have to be run twice.
+          green="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head_sha&status=success&per_page=1" --jq .total_count)"
+          [ "$green" != 0 ] || { echo '::error::CI is not green for this commit yet. Ask again once it is.'; exit 1; }
+          {
+            echo "head_sha=$head_sha"
+            echo "head_ref=$(jq -r .head.ref <<< "$pr")"
+          } >> "$GITHUB_OUTPUT"
+
+  review:
+    needs: request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    cache-mode: write
+    environment: codex-review
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: write
+      pull-requests: write
+      statuses: write
+    steps:
+      # The driver, its prompt and its schema come from main. The PR is fetched as
+      # Git data, as in Review Policy: nothing in it is executed outside Codex's
+      # sandbox.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          path: trusted
+          persist-credentials: false
+
+      # The driver saves its verdicts here: a rerun publishes a saved verdict
+      # without asking the model again, and the review after a fix starts from the
+      # earlier findings. No PR code runs in this job to poison it.
+      - uses: actions/cache/restore@v6
+        with:
+          path: trusted/.git/lobu-review-cache
+          key: codex-review-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: codex-review-state-
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: trusted/.node-version
+
+      - name: Install Codex
+        run: |
+          set -euo pipefail
+          npm install --global --no-audit --no-fund @openai/codex@0.180.0
+          # Ubuntu 24.04 blocks the user namespaces Codex's sandbox is built on.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Review
+        working-directory: trusted
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOBU_INFERENCE_TOKEN: ${{ secrets.LOBU_INFERENCE_TOKEN }}
+          BASE_URL: ${{ secrets.LOBU_CODEX_BASE_URL }}
+          HEAD_SHA: ${{ needs.request.outputs.head_sha }}
+          HEAD_REF: ${{ needs.request.outputs.head_ref }}
+          REVIEW_PR: ${{ github.event.issue.number }}
+          REVIEWER_CLI: codex
+          CODEX_REVIEW_MODEL: ${{ vars.CODEX_REVIEW_MODEL }}
+          CODEX_REVIEW_EFFORT: xhigh
+          REVIEW_MAX_AUTOFIX_PASSES: "0"
+          # Fully qualified, so a PR branch named origin/main cannot become the base.
+          BASE: refs/remotes/origin/main
+        run: |
+          set -euo pipefail
+          export CODEX_HOME="$HOME/.codex-review"
+          mkdir -p "$CODEX_HOME"
+          # The commands Codex runs read PR content, so they never see a token.
+          jq -rn '"model_provider = \"lobu\"
+          [model_providers.lobu]
+          name = \"Lobu\"
+          base_url = \(env.BASE_URL | @json)
+          env_key = \"LOBU_INFERENCE_TOKEN\"
+          wire_api = \"responses\"
+          [shell_environment_policy]
+          exclude = [\"*TOKEN*\", \"*SECRET*\"]"' > "$CODEX_HOME/config.toml"
+          codex sandbox bash -c '[ -z "$(cat /proc/[0-9]*/environ 2>/dev/null | tr "\0" "\n" | grep -E "^(GH_TOKEN|LOBU_INFERENCE_TOKEN)=")" ]' \
+            || { echo '::error::The Codex sandbox is unavailable or exposes a token.'; exit 1; }
+
+          # The driver finds the PR through the branch name and its upstream.
+          git -c core.hooksPath=/dev/null worktree add -q --track -B "$HEAD_REF" ../pr "origin/$HEAD_REF"
+          cd ../pr
+          [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ] || { echo '::error::Superseded by a newer commit.'; exit 1; }
+          bash ../trusted/scripts/review.sh
+
+      - uses: actions/cache/save@v6
+        if: always()
+        with:
+          path: trusted/.git/lobu-review-cache
+          key: codex-review-state-${{ github.run_id }}-${{ github.run_attempt }}
