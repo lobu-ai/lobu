@@ -967,8 +967,10 @@ exception is an output the Automation can no longer read, for example because
 the connection was deleted. The next version then follows its own sources only.
 
 The change set and digest notification of a completed run inherit its source
-limits. Inbox reads and queued chat delivery check current access. If a source
-becomes private before dispatch, a shared channel cannot receive the digest.
+limits, and so does every notification the run or its reaction sends. A question
+it asks (`input_schema`) does not: its reviewers must be able to open it. Inbox
+reads and queued chat delivery check current access, so a shared channel never
+receives a notification made from a private source.
 
 What a run or its reaction saves with `save_memory` follows the same rules. An
 external processor's save does too, while it holds the window lease and names the

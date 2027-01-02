@@ -214,8 +214,8 @@ export async function recordCompletedReads(
 export async function loadAutomationRunAccess(
   sql: DbClient, organizationId: string, run: { automationId: number; runId: number },
 ) {
-  const [row] = await sql<{ status: string; event_ids: unknown; read: Partial<RunReads> }>`
-    SELECT r.status, ARRAY(
+  const [row] = await sql<{ event_ids: unknown; read: Partial<RunReads> }>`
+    SELECT ARRAY(
       SELECT event_id FROM automation_run_events WHERE run_id = r.id
       UNION ALL
       SELECT id FROM events WHERE run_id = r.id AND organization_id = r.organization_id
@@ -227,7 +227,6 @@ export async function loadAutomationRunAccess(
   `;
   if (!row) return null;
   return {
-    completed: row.status === 'completed',
     sources: await loadRunSourceAccess(sql, organizationId,
       [...parsePgNumberArray(row.event_ids), ...(row.read.event_ids ?? [])], row.read.feed_ids ?? [], row.read.group_ids),
   };
