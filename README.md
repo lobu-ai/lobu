@@ -18,6 +18,8 @@ Your work is spread across apps, browser tabs and chats, and each AI agent sees 
 
 An example: the [Chrome extension](https://chromewebstore.google.com/detail/lobu/jhgcecbdpnoehfnhpdfihlchjddapepi) lets Lobu read a chat in your signed-in tab. An Automation links it to the right person, company, ticket and renewal. Your agents work from those records, pick up where another one stopped, and leave the reply for you to send.
 
+Connectors can use an app's API, your signed-in browser, or your Mac through computer use and the shell. There are also connectors for databases, webhooks and MCP servers, and you can [write your own](https://lobu.ai/guides/author-a-connector/).
+
 ## Get started
 
 ### Quickest: the hosted version
