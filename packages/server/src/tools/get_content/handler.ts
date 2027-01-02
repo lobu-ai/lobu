@@ -971,6 +971,7 @@ async function getContentImpl(
       sql,
       rawContent,
       read: eventRead,
+      reader: ctx,
       ownerSlug,
       baseUrl,
       includePrivateAttribution: ctx.memberRole != null,

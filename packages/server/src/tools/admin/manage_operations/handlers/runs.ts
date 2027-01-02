@@ -178,12 +178,12 @@ function runDeviceAttribution(sql: ReturnType<typeof getDb>) {
     END`;
 }
 
-/** An operation's result, or the error it ended with, is a read of its connection, whoever started it. */
+/** The result of a read operation is a read of its connection, whoever started it. */
 async function recordResultReads(
   ctx: ToolContext,
   rows: ReadonlyArray<Record<string, unknown>>,
 ): Promise<void> {
-  const answered = rows.filter((row) => row.output != null || row.error_message != null);
+  const answered = rows.filter((row) => row.output != null);
   await recordSourceReads(ctx, "operation", { operationIds: answered.map((row) => Number(row.id)) });
 }
 

@@ -28,7 +28,7 @@ import { isPersonInWebApp } from "../../../../auth/direct-user-context";
 import { POLICY_PERSON_ID_METADATA_KEY, resolvePolicyPerson } from "../../../../authz/policy-person";
 import { latestPolicyCodeResults, POLICY_CODE_METADATA_KEY, type PolicyCodeLookup } from "../../../../authz/policy-code";
 import { POLICY_CONVERSATION_METADATA_KEY, type PolicyConversationRef, readPolicyConversation, resolvePolicyConversation } from "../../../../authz/policy-conversation";
-import { OPERATION_KIND_KEY, recordSourceReads } from "../../../../authz/private-reads";
+import { OPERATION_CLIENT_KEY, OPERATION_KIND_KEY, recordSourceReads } from "../../../../authz/private-reads";
 import { authzScopeFromToolContext } from "../../../../authz/scope";
 import { type DbClient, getDb, parsePgNumberArray } from "../../../../db/client";
 import { chatAccessOfToolContext, DEVICE_ACCESS_REFUSED, decideDeviceAccess } from "../../../../authz/device-access";
@@ -1388,6 +1388,7 @@ export async function handleExecute(
 		...(requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: requestTitle } : {}),
 		...policyMetadata(classify, code),
 		[OPERATION_KIND_KEY]: operation.kind,
+		...(ctx.clientId ? { [OPERATION_CLIENT_KEY]: ctx.clientId } : {}),
 		approval_notification: notificationContext,
 		...(turnOrigin ? { turn_origin: turnOrigin } : {}),
 	};
@@ -1717,7 +1718,7 @@ export async function handleExecute(
  * Answer an operation call, and list a read operation's connection on the
  * Automation run that made it. That is checked once there is an answer, or the
  * caller gave up waiting for one: an operation that was held or refused, or
- * that nothing took, read nothing.
+ * that failed with nothing to show, read nothing.
  */
 export async function recordOperationRead(
 	ctx: ToolContext,

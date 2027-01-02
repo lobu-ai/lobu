@@ -12,7 +12,6 @@ import {
   createTestAgent,
   createTestConnection,
   createTestConnectorDefinition,
-  createTestEvent,
   createTestPAT,
   createTestUser,
   seedOwnerContext,
@@ -145,14 +144,12 @@ describe("connector delegation through the public operation lifecycle", () => {
     await sql`UPDATE connections SET visibility='private' WHERE id=${params.request.connection_id}`;
     const [automation] = await sql`INSERT INTO automations(id,automation_group_id,organization_id,created_by,name,slug)
       VALUES(1,1,${org.id},${user.id},'Delegating','delegating') RETURNING id`;
-    const lease = caller === "an app" ? encodeExternalAutomationClaimOwner({ userId: user.id, agentId: null, clientId: "app-one" }) : null;
+    const lease = caller === "an app" ? encodeExternalAutomationClaimOwner({ userId: user.id, agentId: null, clientId: "pat_7" }) : null;
     const [run] = await sql`INSERT INTO runs(organization_id,run_type,automation_id,status,claimed_by,expires_at)
       VALUES(${org.id},'automation',${automation.id},'running',${lease},now()+interval '10 minutes') RETURNING id`;
     if (lease) {
       await sql`UPDATE runs SET policy_principal_kind='user', policy_principal_id=${user.id} WHERE id=${params.parentRunId}`;
-      await sql`INSERT INTO oauth_clients(id,client_name,redirect_uris) VALUES('app-one','App','{}') ON CONFLICT DO NOTHING`;
-      const card = await createTestEvent({ organization_id: org.id, content: "Run card" });
-      await sql`UPDATE events SET run_id=${params.parentRunId}, client_id='app-one' WHERE id=${card.id}`;
+      await sql`UPDATE runs SET run_metadata=${sql.json({ operation_client_id: "pat_7" })} WHERE id=${params.parentRunId}`;
     } else {
       await sql`UPDATE runs SET automation_id=${automation.id} WHERE id=${params.parentRunId}`;
     }

@@ -245,6 +245,16 @@ describe('private accounts an Automation run reads', () => {
     expect(await connectionIds(runId)).toEqual([connections.private.id]);
   });
 
+  it('counts the private message shown with a reply to it', async () => {
+    await sql`UPDATE events SET origin_id = 'private-parent' WHERE id = ${connections.private.eventId}`;
+    const reply = await createTestEvent({ organization_id: workspace.org.id, connection_id: connections.org.id, content: 'A reply' });
+    await sql`UPDATE events SET origin_parent_id = 'private-parent' WHERE id = ${reply.id}`;
+    const runId = await addRun();
+    const { content } = await script(runId).knowledge.read({ content_ids: [reply.id] }) as { content: Array<{ parent_context: { text_content: string } }> };
+    expect(content[0].parent_context.text_content).toContain('quokka');
+    expect(await connectionIds(runId)).toEqual([connections.private.id]);
+  });
+
   it('does not count sending through a private account', async () => {
     const runId = await addRun();
     await script(runId).operations.execute({ connection_id: connections.private.id, operation_key: 'send', input: {} });
@@ -253,19 +263,18 @@ describe('private accounts an Automation run reads', () => {
     expect(await connectionIds(runId)).toEqual([]);
   });
 
-  it('counts the stored result of a lookup another run made, unless nothing was looked up', async () => {
+  it('counts the stored result of a lookup another run made, unless nothing came back', async () => {
     const earlier = await addRun();
     await script(earlier).operations.execute({ connection_id: connections.private.id, operation_key: 'look_up', input: {} });
     await finish(earlier);
     const [lookup] = await sql`SELECT id, run_metadata FROM runs WHERE parent_run_id = ${earlier}`;
-    // What admission and an unanswered device leave behind.
-    const copy = async (changes: { claimed: boolean; status: string; metadata?: object }) => {
+    const copy = async (status: string, output: object | null, kind: string | null = 'read') => {
       const [run] = await sql`
         INSERT INTO runs (organization_id, run_type, connection_id, connector_key, action_key, approval_status, status,
-          claimed_at, error_message, created_by_user_id, run_metadata)
-        SELECT organization_id, run_type, connection_id, connector_key, action_key, approval_status, ${changes.status},
-          CASE WHEN ${changes.claimed} THEN NOW() END, 'No answer', created_by_user_id,
-          run_metadata || ${sql.json({ ...changes.metadata })}::jsonb FROM runs WHERE id = ${lookup.id} RETURNING id`;
+          claimed_at, error_message, action_output, created_by_user_id, run_metadata)
+        SELECT organization_id, run_type, connection_id, connector_key, action_key, approval_status, ${status},
+          NOW(), 'No answer', ${output && sql.json(output)}::jsonb, created_by_user_id,
+          run_metadata || ${sql.json({ operation_kind: kind })}::jsonb FROM runs WHERE id = ${lookup.id} RETURNING id`;
       return Number(run.id);
     };
     const counted = async (read: (client: Sdk) => Promise<unknown>) => {
@@ -275,10 +284,12 @@ describe('private accounts an Automation run reads', () => {
       await finish(runId);
       return ids;
     };
-    const refused = await copy({ claimed: true, status: 'failed', metadata: { not_started: true } });
-    const unanswered = await copy({ claimed: false, status: 'timeout' });
-    const sent = await copy({ claimed: true, status: 'completed', metadata: { operation_kind: 'write' } });
-    for (const id of [refused, unanswered, sent]) expect(await counted((client) => client.operations.getRun(id))).toEqual([]);
+    for (const id of [
+      await copy('failed', null), await copy('failed', {}), await copy('timeout', null),
+      await copy('completed', { sent: true }, 'write'), await copy('completed', { clicked: true }, null),
+    ]) expect(await counted((client) => client.operations.getRun(id))).toEqual([]);
+    const partial = await copy('failed', { found: 'quokka' });
+    expect(await counted((client) => client.operations.getRun(partial))).toEqual([connections.private.id]);
     expect(await counted((client) => client.operations.getRun(Number(lookup.id)))).toEqual([connections.private.id]);
     expect(await counted((client) => client.operations.listRuns({ limit: 50 }))).toEqual([connections.private.id]);
   });
@@ -296,6 +307,10 @@ describe('private accounts an Automation run reads', () => {
     expect(await connectionIds(held)).toEqual([]);
     await app('app-one').knowledge.read({ content_ids: [connections.private.eventId] });
     expect(await connectionIds(held)).toEqual([connections.private.id]);
+    // What a connector's inner call finds the app's window by.
+    const { run_id } = await app('app-one').operations.execute({ connection_id: connections.org.id, operation_key: 'look_up', input: {} }) as { run_id: number };
+    const [operation] = await sql`SELECT run_metadata->>'operation_client_id' AS client FROM runs WHERE id = ${run_id}`;
+    expect(operation.client).toBe('app-one');
   });
 
   it('does not list what an app reads in another workspace than the window it holds', async () => {

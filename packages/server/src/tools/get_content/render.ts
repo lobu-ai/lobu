@@ -8,6 +8,7 @@ import type { ContentItem } from '@lobu/connector-sdk';
 import { parseJsonObject } from '@lobu/core';
 import { compileConnectionRowVisibility } from '../../authz/connection-visibility';
 import { type EventReadScope, eventReadSql } from '../../authz/event-read-scope';
+import { recordSourceReads, type RunReader } from '../../authz/private-reads';
 import { type DbClient, parsePgNumberArray, pgBigintArray, pgTextArray } from '../../db/client';
 import { toNumberOrUndefined } from '../../utils/content-search/types';
 import { resolveEntityRender } from '../../utils/default-entity-template';
@@ -173,6 +174,8 @@ export async function buildContentItems(opts: {
    * actor-owned audit rows; never hydrate workspace references.
    */
   read: EventReadScope | null;
+  /** Who reads, for the parents and roots shown with a row (authz/private-reads.ts). */
+  reader: RunReader | null;
   ownerSlug: string | null;
   baseUrl: string | undefined;
   includePrivateAttribution: boolean;
@@ -183,6 +186,7 @@ export async function buildContentItems(opts: {
     sql,
     rawContent,
     read,
+    reader,
     ownerSlug,
     baseUrl,
     includePrivateAttribution,
@@ -275,7 +279,7 @@ export async function buildContentItems(opts: {
     read !== null && contextOriginIds.length > 0
       ? sql.unsafe<Record<string, unknown>>(`
         SELECT DISTINCT ON (p.origin_id, p.connection_id)
-          p.origin_id, p.connection_id, p.author_name, p.title, p.payload_text, p.occurred_at,
+          p.id, p.origin_id, p.connection_id, p.author_name, p.title, p.payload_text, p.occurred_at,
           to_jsonb(p.occurred_at) AS occurred_at_json, p.source_url, p.score
         FROM current_event_records p
         WHERE p.origin_id = ANY($1::text[])
@@ -287,6 +291,8 @@ export async function buildContentItems(opts: {
       ? new Map(rawContent.map((f) => [Number(f.id), indexingStatus]))
       : loadIndexingStatuses(sql, rawContent.map((f) => Number(f.id)), organizationId),
   ]);
+
+  if (reader) await recordSourceReads(reader, 'stored_items', { eventIds: contextRows.map((row) => Number(row.id)) });
 
   const attributionMap = new Map<number, ContentRow>();
   for (const row of attributionRows) {

@@ -21,8 +21,9 @@ import { runReadsSql, withReads } from './event-inheritance';
 import { chatConnectionSql, neverGraphedSql, SOURCE_CONNECTIONS } from './resource-visibility';
 import type { AuthzScope } from './scope';
 
-/** `runs.run_metadata` key of an operation run: whether the operation reads or writes. */
+/** Kept on an operation run: whether it reads or writes, and the app that asked, for a connector's inner calls. */
 export const OPERATION_KIND_KEY = 'operation_kind';
+export const OPERATION_CLIENT_KEY = 'operation_client_id';
 
 /** Who is reading: enough to find the Automation run behind a call. */
 export type RunReader = Pick<
@@ -40,7 +41,7 @@ interface ReadSources {
   eventIds?: number[];
   /** `channel_messages` rows. */
   messageIds?: number[];
-  /** Operation runs. Only a read that ran, or is on its way to run, counts. */
+  /** Operation runs. Only a read that returned something, or is on its way to, counts. */
   operationIds?: number[];
 }
 
@@ -65,12 +66,10 @@ async function runsOfReader(sql: DbClient, reader: RunReader) {
     return rows.length === 0 ? null : { ids: rows.map((row) => Number(row.id)), held: (db: DbClient) => db`TRUE` };
   }
   if (!reader.userId && !reader.agentId && !reader.clientId) return null;
-  // A connector's inner call for an app names no app, only the operation the app
-  // made, whose card does.
-  const [parent] = reader.actingRunId == null || reader.clientId ? [] : await sql<{ client_id: string }>`
-    SELECT e.client_id FROM runs r JOIN events e ON e.run_id = r.id AND e.organization_id = r.organization_id
-    WHERE r.id = ${reader.actingRunId} AND r.organization_id = ${reader.organizationId} AND r.run_type = 'action'
-      AND e.client_id IS NOT NULL ORDER BY e.id LIMIT 1`;
+  // A connector's inner call for an app names no app, only the operation the app made.
+  const [parent] = reader.actingRunId == null || reader.clientId ? [] : await sql<{ client_id: string | null }>`
+    SELECT run_metadata ->> ${OPERATION_CLIENT_KEY}::text AS client_id FROM runs
+    WHERE id = ${reader.actingRunId} AND organization_id = ${reader.organizationId} AND run_type = 'action'`;
   const claimedBy = encodeExternalAutomationClaimOwner({ ...reader, clientId: reader.clientId ?? parent?.client_id });
   const held = (db: DbClient) => db`organization_id = ${reader.organizationId}
     AND run_type = 'automation' AND automation_id IS NOT NULL AND status = 'running'
@@ -100,10 +99,8 @@ async function privateConnectionsOf(sql: DbClient, organizationId: string, sourc
       SELECT r.connection_id, TRUE FROM runs r
       WHERE r.id = ANY(${ids('operationIds')}::bigint[]) AND r.run_type = 'action'
         AND r.approval_status IN ('auto', 'approved')
-        AND (r.claimed_at IS NOT NULL OR r.status IN ('pending', 'claimed', 'running'))
-        AND r.run_metadata -> 'not_started' IS DISTINCT FROM 'true'::jsonb
-        -- A run from before the kind was kept may have been a read.
-        AND COALESCE(r.run_metadata ->> ${OPERATION_KIND_KEY}::text, 'read') = 'read'
+        AND (r.status IN ('pending', 'claimed', 'running', 'completed') OR r.action_output <> '{}'::jsonb)
+        AND r.run_metadata ->> ${OPERATION_KIND_KEY}::text = 'read'
       UNION ALL
       SELECT f.connection_id, ${grouped("COALESCE(f.entity_ids, '{}') || COALESCE(c.entity_ids, '{}')")}
       FROM feeds f JOIN connections c ON c.id = f.connection_id
