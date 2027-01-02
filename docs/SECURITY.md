@@ -41,6 +41,7 @@ The runtime bounds each turn with memory and wall-clock limits. A heartbeat lets
 ## Credentials
 
 - The gateway resolves MCP credentials for the caller. The agent turn receives a scoped credential for the gateway. The gateway supplies the provider key when forwarding the request.
+- A client outside Lobu, such as a Codex CLI in CI, can call a model with a personal access token carrying only `inference:run`. A workspace owner or admin signed in to the web app mints it with `POST /api/<workspace>/tokens` and `{"name":"codex-ci","scope":"inference:run","expiresInDays":30}`; the expiry is required, 90 days at most. The token works only for `POST /lobu/api/proxy/openai-codex/a/<agentId>/o/<organizationId>/u/<userId>/codex/responses`, for a model that agent lists explicitly, and only with its owner's own ChatGPT sign-in, never another person's, the workspace's or the deployment's. Every other route refuses it. Each call is recorded with its token, model, status and time, never its content.
 - For a connector job's OAuth access token, the host supplies a temporary `lobu_secret_<uuid>` placeholder and substitutes the token into an admitted outbound request. That protection applies to the job's OAuth credential. Connection configuration, session state and previous credentials supplied to an authentication run may contain secrets the connector can read.
 - A connector can grant a remote command a short-lived provider credential. Restrict the command's environment and permissions accordingly. Device-pinned runs have separate credential handling.
 
