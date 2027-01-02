@@ -125,11 +125,17 @@ export interface LiveReads {
 /** Server-owned `runs.run_metadata` key: what a run has read so far. */
 export const RUN_READ_SOURCES_KEY = 'read_sources';
 
+interface RunReads { event_ids: number[]; feed_ids: number[]; group_ids: number[] }
+
+/** A run's list. One that completed before the list existed has only its feed coverage. */
+const runReadsSql = (sql: DbClient) => sql`COALESCE(run_metadata -> ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object(
+  'feed_ids', jsonb_path_query_array(COALESCE(run_metadata, '{}'::jsonb), '$.source_coverage[*].feed_id')))`;
+
 /** A run's metadata with more reads on its list. Nothing is ever taken off. */
-function withReads(sql: DbClient, read: { event_ids: number[]; feed_ids: number[]; group_ids: number[] }) {
-  const merged = (key: keyof typeof read) => sql`(
+function withReads(sql: DbClient, read: RunReads) {
+  const merged = (key: keyof RunReads) => sql`(
     SELECT COALESCE(jsonb_agg(DISTINCT item), '[]'::jsonb) FROM jsonb_array_elements(
-      COALESCE(run_metadata #> ARRAY[${RUN_READ_SOURCES_KEY}, ${key}]::text[], '[]'::jsonb) || ${sql.json(read[key])}::jsonb
+      COALESCE(${runReadsSql(sql)} -> ${key}::text, '[]'::jsonb) || ${sql.json(read[key])}::jsonb
     ) item)`;
   return sql`COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object(
     ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object('event_ids', ${merged('event_ids')},
@@ -199,28 +205,22 @@ export async function recordCompletedReads(tx: DbClient, runId: number, feedIds:
 export async function loadAutomationRunAccess(
   sql: DbClient, organizationId: string, run: { automationId: number; runId: number },
 ) {
-  const [row] = await sql<{
-    status: string; event_ids: unknown; coverage: Array<{ feed_id: number }> | null;
-    read: { event_ids: number[]; feed_ids: number[]; group_ids?: number[] } | null;
-  }>`
+  const [row] = await sql<{ status: string; event_ids: unknown; read: Partial<RunReads> }>`
     SELECT r.status, ARRAY(
       SELECT event_id FROM automation_run_events WHERE run_id = r.id
       UNION ALL
       SELECT id FROM events WHERE run_id = r.id AND organization_id = r.organization_id
         AND metadata ? 'automation_output'
-    ) AS event_ids, r.run_metadata->'source_coverage' AS coverage,
-      r.run_metadata -> ${RUN_READ_SOURCES_KEY}::text AS read
+    ) AS event_ids, ${runReadsSql(sql)} AS read
     FROM runs r WHERE r.organization_id = ${organizationId}
       AND r.id = ${run.runId} AND r.automation_id = ${run.automationId}
       AND r.run_type = 'automation'
   `;
   if (!row) return null;
-  // A run that completed before the list existed has only its coverage.
-  const read = row.read ?? { event_ids: [], feed_ids: (row.coverage ?? []).map((source) => source.feed_id) };
   return {
     completed: row.status === 'completed',
     sources: await loadRunSourceAccess(sql, organizationId,
-      [...parsePgNumberArray(row.event_ids), ...read.event_ids], read.feed_ids, read.group_ids),
+      [...parsePgNumberArray(row.event_ids), ...(row.read.event_ids ?? [])], row.read.feed_ids ?? [], row.read.group_ids),
   };
 }
 

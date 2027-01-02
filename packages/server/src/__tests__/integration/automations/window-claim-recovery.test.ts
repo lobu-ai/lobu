@@ -326,7 +326,7 @@ describe('Automation window claim and recovery', () => {
     expect(parsePgNumberArray(linked)).not.toContain(Number(group.id));
   }, 30_000);
 
-  it.each(['never read', 'read only in part'] as const)(
+  it.each(['never read', 'read only in part', 'read before runs kept a list'] as const)(
     'knows a live feed was %s on everything a run makes',
     async (reading) => {
       const run = await queuedLiveRun();
@@ -334,24 +334,29 @@ describe('Automation window claim and recovery', () => {
         name: 'Feed readers', entity_type: '$resource', organization_id: orgId, created_by: userId,
       });
       await grantTestResource({ organizationId: orgId, userId, resourceId: group.id });
-      await sql`UPDATE feeds SET entity_ids = ${pgBigintArray([group.id])}::bigint[] WHERE organization_id = ${orgId}`;
-      const read = (page: object) => api.knowledge.read({
+      await sql`UPDATE feeds SET entity_ids = ${pgBigintArray([group.id])}::bigint[]
+        WHERE id = (SELECT MIN(id) FROM feeds WHERE organization_id = ${orgId})`;
+      const read = (page: object, by = api) => by.knowledge.read({
         automation_id: automationId, run_id: run.runId, limit: 2, ...page,
       }) as Promise<ClaimContext>;
       // A page further into the stored events skips the live feeds. Completing
       // with only a feed's second page leaves its coverage without a start, and
       // without a digest the page is all that says what was read.
-      const page = reading === 'never read'
-        ? await read({ before_occurred_at: new Date().toISOString(), before_id: 1 })
-        : await read({ source_name: 'alpha', source_cursor: (await read({})).sources_page?.alpha.next_cursor });
+      const next = (name: string, from: ClaimContext) => ({ source_name: name, source_cursor: from.sources_page?.[name].next_cursor });
+      const first = reading === 'never read' ? null : await read({});
+      const page = await read(first ? next('alpha', first) : { before_occurred_at: new Date().toISOString(), before_id: 1 });
       await api.automations.completeWindow({ automation_id: String(automationId), run_id: run.runId,
-        window_token: page.window_token, extracted_data: { signals: reading === 'never read' ? [{ content: 'Digest' }] : [] } });
-      const note = await api.withAuth({ actingAutomationId: automationId, actingRunId: run.runId })
-        .knowledge.save({ content: 'Note', semantic_type: 'note' } as never) as { id: number };
+        window_token: page.window_token, extracted_data: { signals: first ? [] : [{ content: 'Digest' }] } });
+      const reaction = api.withAuth({ actingAutomationId: automationId, actingRunId: run.runId });
+      if (first && reading === 'read before runs kept a list') {
+        await sql`UPDATE runs SET run_metadata = run_metadata - 'read_sources' WHERE id = ${run.runId}`;
+        await read(next('İşler 🌍', first), reaction);
+      }
+      const note = await reaction.knowledge.save({ content: 'Note', semantic_type: 'note' } as never) as { id: number };
       const made = await sql`SELECT entity_ids FROM events
         WHERE id = ${note.id} OR (run_id = ${run.runId} AND payload_text = 'Digest')`;
       const carries = made.map((row) => parsePgNumberArray(row.entity_ids).includes(Number(group.id)));
-      expect(carries).toEqual(reading === 'never read' ? [false, false] : [true]);
+      expect(carries).toEqual(first ? [true] : [false, false]);
     }, 30_000);
 
   it.each(['its connection carries', 'its feed dropped after the read'] as const)(
