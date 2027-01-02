@@ -1,0 +1,177 @@
+name: Codex Review
+
+# Runs the `make review` driver for PRs whose author session cannot: once CI is
+# green on a ready PR that has no `pi-review` verdict yet, or by hand for one PR.
+# Codex reaches the model through Lobu's proxy with an `inference:run` token, so
+# the ChatGPT sign-in itself stays in Lobu (docs/SECURITY.md, Credentials).
+#
+# The `codex-review` environment holds the configuration. Limit it to `main`, so
+# a workflow edited on a branch cannot read the token:
+#   secret   LOBU_INFERENCE_TOKEN  a token with only `inference:run`
+#   variable LOBU_CODEX_BASE_URL   .../lobu/api/proxy/openai-codex/a/<agent>/o/<org>/u/<user>/codex
+#   variable CODEX_REVIEW_MODEL    a model that agent lists
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to review, even if it is a draft or already has a verdict"
+        type: number
+        required: true
+
+permissions: {}
+
+jobs:
+  select:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      pr: ${{ steps.pick.outputs.pr }}
+      head_sha: ${{ steps.pick.outputs.head_sha }}
+      head_ref: ${{ steps.pick.outputs.head_ref }}
+    steps:
+      - name: Pick the PR, or nothing
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REQUESTED_PR: ${{ inputs.pr }}
+          EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          skip() { echo "$1"; exit 0; }
+          pr="$REQUESTED_PR"
+          if [ -z "$pr" ]; then
+            pr="$(gh api "repos/$REPO/commits/$EVENT_SHA/pulls?per_page=100" \
+              --jq '[.[] | select(.state == "open" and .base.ref == "main")][0].number // empty')"
+            [ -n "$pr" ] || skip 'No open PR to main for this commit.'
+          fi
+          metadata="$(gh api "repos/$REPO/pulls/$pr")"
+          head_sha="$(jq -r .head.sha <<< "$metadata")"
+          if ! jq -e --arg repo "$REPO" \
+              '.state == "open" and .base.ref == "main" and .head.repo.full_name == $repo' \
+              <<< "$metadata" >/dev/null; then
+            [ -z "$REQUESTED_PR" ] || { echo "::error::Only open same-repository PRs to main can be reviewed."; exit 1; }
+            skip 'Not an open same-repository PR to main.'
+          fi
+          if [ -z "$REQUESTED_PR" ]; then
+            [ "$head_sha" = "$EVENT_SHA" ] || skip 'Superseded by a newer commit.'
+            [ "$(jq -r .draft <<< "$metadata")" = false ] || skip 'Draft PR.'
+            # An error is an unfinished review, not a verdict.
+            state="$(gh api "repos/$REPO/commits/$head_sha/status?per_page=100" \
+              --jq '[.statuses[] | select(.context == "pi-review")][0].state // empty')"
+            case "$state" in ''|error) ;; *) skip "pi-review is already $state." ;; esac
+          fi
+          {
+            echo "pr=$pr"
+            echo "head_sha=$head_sha"
+            echo "head_ref=$(jq -r .head.ref <<< "$metadata")"
+          } >> "$GITHUB_OUTPUT"
+
+  review:
+    needs: select
+    if: needs.select.outputs.pr != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: codex-review
+    concurrency:
+      group: codex-review-${{ needs.select.outputs.pr }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Check configuration
+        id: config
+        env:
+          TOKEN_SET: ${{ secrets.LOBU_INFERENCE_TOKEN != '' }}
+          BASE_URL: ${{ vars.LOBU_CODEX_BASE_URL }}
+          MODEL: ${{ vars.CODEX_REVIEW_MODEL }}
+        run: |
+          if [ "$TOKEN_SET" = true ] && [ -n "$BASE_URL" ] && [ -n "$MODEL" ]; then
+            echo ready=true >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo '::error::The codex-review environment is not configured.'
+            exit 1
+          else
+            echo '::notice::The codex-review environment is not configured; skipping.'
+          fi
+
+      # The driver, its prompt and its schema come from main. The PR tree is the
+      # thing under review: nothing in it is executed outside Codex's sandbox.
+      - uses: actions/checkout@v7
+        if: steps.config.outputs.ready
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        if: steps.config.outputs.ready
+        with:
+          ref: ${{ needs.select.outputs.head_sha }}
+          fetch-depth: 0
+          path: pr
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        if: steps.config.outputs.ready
+        with:
+          node-version-file: trusted/.node-version
+
+      - name: Install Codex
+        if: steps.config.outputs.ready
+        run: |
+          set -euo pipefail
+          npm install --global --no-audit --no-fund @openai/codex@0.180.0
+          # Ubuntu 24.04 blocks the user namespaces Codex's sandbox is built on.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Review
+        if: steps.config.outputs.ready
+        working-directory: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOBU_INFERENCE_TOKEN: ${{ secrets.LOBU_INFERENCE_TOKEN }}
+          BASE_URL: ${{ vars.LOBU_CODEX_BASE_URL }}
+          HEAD_SHA: ${{ needs.select.outputs.head_sha }}
+          HEAD_REF: ${{ needs.select.outputs.head_ref }}
+          REVIEWER_CLI: codex
+          CODEX_REVIEW_MODEL: ${{ vars.CODEX_REVIEW_MODEL }}
+          CODEX_REVIEW_EFFORT: xhigh
+          REVIEW_MAX_AUTOFIX_PASSES: "0"
+        run: |
+          set -euo pipefail
+          export CODEX_HOME="$HOME/.codex-review"
+          mkdir -p "$CODEX_HOME"
+          # The commands Codex runs read PR content, so they never see a token.
+          jq -rn '"model_provider = \"lobu\"
+          [model_providers.lobu]
+          name = \"Lobu\"
+          base_url = \(env.BASE_URL | @json)
+          env_key = \"LOBU_INFERENCE_TOKEN\"
+          wire_api = \"responses\"
+          [shell_environment_policy]
+          exclude = [\"*TOKEN*\", \"*SECRET*\"]"' > "$CODEX_HOME/config.toml"
+          codex sandbox bash -c '[ -z "$(cat /proc/[0-9]*/environ 2>/dev/null | tr "\0" "\n" | grep -E "^(GH_TOKEN|LOBU_INFERENCE_TOKEN)=")" ]' \
+            || { echo '::error::The Codex sandbox is unavailable or exposes a token.'; exit 1; }
+
+          # The driver finds the PR through the branch name and its upstream.
+          git checkout -q -B "$HEAD_REF" --track "origin/$HEAD_REF"
+          [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ] || { echo 'Superseded by a newer commit.'; exit 0; }
+          bash ../trusted/scripts/review.sh
