@@ -120,6 +120,7 @@ export async function fillLinkedInDraft(input, kit) {
           ? "LinkedIn shows Start a post only while its tab is in front; recreate the draft and stay on the tab until it is filled"
           : "The personal post composer entry point is unavailable"
       );
+    kit.allowNavigation(selectors.post.composeUrl);
     openers()[0].click();
     await kit.waitFor(() => editors().length === 1, 10000);
     if (editors().length === 1) editor = editors()[0];
@@ -216,11 +217,16 @@ export async function fillLinkedInComment(input, kit) {
   function findOpener() {
     // SAFETY: an open comment box labels its submit button "Comment" as well,
     // so while any text box exists, even one not recognized, nothing is clicked.
-    const boxes = [...document.querySelectorAll('[contenteditable="true"]')];
+    const boxes = [
+      ...document.querySelectorAll('[contenteditable="true"]'),
+      ...[...document.querySelectorAll("textarea")].filter(visible),
+    ];
     if (boxes.some((el) => !inMessaging(el))) return undefined;
     return [...document.querySelectorAll('button, [role="button"]')].find(
       (el) =>
         visible(el) &&
+        // A button that would submit a form is never an opener.
+        !(el.form && el.type === "submit") &&
         isOpenLabel(
           el.getAttribute("aria-label") || el.innerText || el.textContent
         )
@@ -231,6 +237,7 @@ export async function fillLinkedInComment(input, kit) {
   let composer = findComposer();
   // LinkedIn ignores the control until it finishes loading, so try again.
   for (let attempt = 0; !composer && attempt < 3; attempt++) {
+    kit.assertCurrent();
     findOpener()?.click();
     composer = await kit.waitFor(findComposer, 4000);
   }

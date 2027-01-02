@@ -3,12 +3,14 @@ import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import { type DbClient, getDb, parsePgTextArray } from "../db/client";
 import { emit } from "../events/emitter";
 import { runClearedHold, runsWithoutHold } from "../authz/connector-policy";
-import { resolveRunConnectorPolicy } from "../authz/operation-run-policy";
+import { applyRunConnectorPolicyAtClaim, evaluateRunPolicies, resolveRunConnectorPolicy } from "../authz/operation-run-policy";
 import { getOperationForConnection } from "../operations/connector-operations";
 import { validateOperationInput } from "../operations/input-validation";
-import { DEFAULT_PAGE_ACTIVATION_SECONDS } from "../runs/page-activation";
+import { PolicyEvaluationNeeded } from "../policies/custom";
+import { DEFAULT_PAGE_ACTIVATION_SECONDS, normalizePageActivationUrl } from "../runs/page-activation";
 import { createConnectorOperationRun } from "../runs/queue-service";
 import { supersedeActionEvent } from "../tools/admin/approval-events";
+import { DEVICE_MOVED_TOMBSTONE } from "../utils/device-pin-tombstones";
 import { ToolUserError } from "../utils/errors";
 
 type HandoffSource = {
@@ -141,6 +143,166 @@ export async function withdrawUnopenedDraft(
 	);
 }
 
+export type OwnBrowserDraftState = "filling" | "filled" | "failed";
+
+/**
+ * A draft that its owner fills in their own signed-in browser, as Safari on an
+ * iPhone does, instead of in a paired Chrome. The run is claimed before the
+ * page changes, under the same policy and usage limits as a worker's claim, so
+ * no other browser can fill it too. Only the sign-in that claimed it can finish
+ * it, or give it back when nothing was filled. An abandoned claim is timed out
+ * by the stale-run reaper. It is never recorded as submitted.
+ */
+export async function settleOwnBrowserDraft(
+	organizationId: string,
+	userId: string,
+	eventId: number,
+	draft: { runId: number; url: string; state: OwnBrowserDraftState; sessionId: string },
+): Promise<boolean> {
+	// Only the claim needs the notice. Dismissing it meanwhile leaves the run with
+	// the browser that holds it, which must still be able to end it.
+	if (draft.state === "filling") {
+		const source = await loadHandoffSource(organizationId, userId, eventId).catch((error) => {
+			if (error instanceof ToolUserError && error.httpStatus === 404) return null;
+			throw error;
+		});
+		if (!source || Number(source.browser_run_id) !== draft.runId) return false;
+	}
+	const owner = `${OWN_BROWSER_CLAIM_PREFIX}${draft.sessionId}`;
+	const settled = draft.state === "filling"
+		? await claimOwnBrowserDraft(organizationId, userId, draft.runId, draft.url, owner)
+		: await getDb().begin((tx) => draft.state === "filled"
+			? completeOwnBrowserDraft(tx, organizationId, userId, draft.runId, draft.url, owner)
+			: releaseOwnBrowserDraft(tx, organizationId, userId, draft.runId, draft.url, owner));
+	if (settled) emit(organizationId, { keys: ["notifications", "notifications-unread-count", "activity-feed"] });
+	return settled;
+}
+
+const OWN_BROWSER_CLAIM_PREFIX = "own-browser:";
+
+async function claimOwnBrowserDraft(
+	organizationId: string,
+	userId: string,
+	runId: number,
+	url: string,
+	owner: string,
+): Promise<boolean> {
+	const claim = () => getDb().begin(async (tx) => {
+		const ready = await tx`
+			SELECT r.id FROM runs r
+			JOIN connections c ON c.id = r.connection_id AND c.organization_id = r.organization_id
+			WHERE r.id = ${runId}
+				AND r.organization_id = ${organizationId}
+				AND r.created_by_user_id = ${userId}
+				AND r.run_type = 'action'
+				AND r.activation_kind = 'page_visit'
+				AND r.run_metadata->>'page_activation_identity' = 'exact'
+				AND r.activated_at IS NULL
+				AND r.status = 'pending'
+				AND r.approval_status IN ('auto', 'approved')
+				AND r.expires_at > current_timestamp
+				AND ${url} = ANY(r.activation_target_urls)
+				AND c.status = 'active' AND c.deleted_at IS NULL
+				AND c.error_message IS DISTINCT FROM ${DEVICE_MOVED_TOMBSTONE}
+			FOR UPDATE OF r
+		`;
+		if (ready.length === 0) return false;
+		// Settles or parks the run itself when current policy no longer allows it.
+		if (!await applyRunConnectorPolicyAtClaim({ organizationId, runId, sql: tx })) return false;
+		const claimed = await tx`
+			UPDATE runs
+			SET status = 'running', claimed_at = current_timestamp,
+				last_heartbeat_at = current_timestamp, claimed_by = ${owner},
+				run_metadata = jsonb_set(run_metadata, '{page_activation_url}', to_jsonb(${url}::text))
+			WHERE id = ${runId} AND status = 'pending' AND expires_at > clock_timestamp()
+			RETURNING id
+		`;
+		return claimed.length === 1;
+	});
+	try {
+		return await claim();
+	} catch (error) {
+		// A custom policy is evaluated outside the claim, then claimed once more.
+		if (!(error instanceof PolicyEvaluationNeeded)) throw error;
+		await evaluateRunPolicies(organizationId, runId);
+		return claim();
+	}
+}
+
+async function completeOwnBrowserDraft(
+	tx: DbClient,
+	organizationId: string,
+	userId: string,
+	runId: number,
+	url: string,
+	owner: string,
+): Promise<boolean> {
+	const output = { prepared: true, submitted: false, page_url: url };
+	const [run] = await tx<{ approval_status: string }>`
+		UPDATE runs
+		SET status = 'completed', completed_at = current_timestamp, action_output = ${tx.json(output)}
+		WHERE id = ${runId} AND organization_id = ${organizationId}
+			AND created_by_user_id = ${userId}
+			AND status = 'running' AND claimed_by = ${owner}
+			AND run_metadata->>'page_activation_url' = ${url}
+		RETURNING approval_status
+	`;
+	if (!run) return false;
+	const card = await supersedeActionEvent(
+		runId,
+		organizationId,
+		"completed",
+		(operation) => `${operation} — completed`,
+		(operation) => `Action completed: ${operation}`,
+		{ action_output: output },
+		null,
+		tx,
+	);
+	if (card === undefined && run.approval_status === "approved") {
+		throw new Error(`Cannot complete approval run ${runId}: its approval card is missing`);
+	}
+	return true;
+}
+
+async function releaseOwnBrowserDraft(
+	tx: DbClient,
+	organizationId: string,
+	userId: string,
+	runId: number,
+	url: string,
+	owner: string,
+): Promise<boolean> {
+	const released = await tx`
+		UPDATE runs
+		SET status = 'pending', claimed_at = NULL, last_heartbeat_at = NULL, claimed_by = NULL,
+			run_metadata = run_metadata - 'page_activation_url'
+		WHERE id = ${runId} AND organization_id = ${organizationId}
+			AND created_by_user_id = ${userId}
+			AND status = 'running' AND claimed_by = ${owner}
+			AND run_metadata->>'page_activation_url' = ${url}
+		RETURNING id
+	`;
+	if (released.length === 0) return false;
+	// Dismissed while it was being filled: the owner no longer wants it offered.
+	const offered = await tx`
+		SELECT 1 FROM notification_targets
+		WHERE browser_run_id = ${runId} AND user_id = ${userId}
+		LIMIT 1
+	`;
+	if (offered.length === 0) await withdrawUnopenedDraft(tx, organizationId, userId, runId);
+	return true;
+}
+
+/** The page a browser reports, in the form activation targets are stored in. */
+export function draftPageUrl(value: unknown): string | null {
+	if (typeof value !== "string") return null;
+	try {
+		return normalizePageActivationUrl(value);
+	} catch {
+		return null;
+	}
+}
+
 /**
  * Recreate an expired page-activation run from the exact notification the
  * signed-in owner clicked. The target row is the serialization point: two app
@@ -182,7 +344,7 @@ export async function recreateBrowserHandoff(
 	}
 	if (
 		!isFailedOrCancelled(source) &&
-		(source.status === "completed" || source.activated_at != null)
+		(source.status === "running" || source.status === "completed" || source.activated_at != null)
 	) {
 		throw new ToolUserError(
 			"This draft handoff was already activated. Open the existing browser tab or dismiss the card.",

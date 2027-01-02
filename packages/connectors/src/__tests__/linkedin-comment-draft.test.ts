@@ -1,5 +1,6 @@
 import { beforeAll, expect, mock, test } from "bun:test";
 import { JSDOM } from "jsdom";
+import { stageInPage } from "./browser-draft-harness";
 import { connectorSdkMock } from "./connector-sdk.mock";
 
 mock.module("@lobu/connector-sdk", connectorSdkMock);
@@ -68,6 +69,38 @@ function commentPage(html: string) {
   return { dom, commands, clicks, prepare, loadsAfter };
 }
 
+test("the browser bundle targets the canonical post and leaves Post alone", async () => {
+  const { dom, clicks } = commentPage(
+    '<div tabindex="0" role="textbox" contenteditable="true"></div><button>Post</button>'
+  );
+  const { document } = dom.window;
+  try {
+    await stageInPage(document, {
+      connector_key: "linkedin", operation_key: "prepare_comment",
+      url: postUrl, reply: "A comment", input: { activity_id: "123456789", body: "A comment" },
+    });
+    expect(document.querySelector("[contenteditable]")?.textContent).toBe("A comment");
+    expect(clicks).toEqual([]);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test("the browser bundle explains a post that takes no comments from this user", async () => {
+  // LinkedIn keeps the Comment button when only the author's connections may comment.
+  const { dom } = commentPage('<button aria-label="Comment">1</button>');
+  try {
+    await expect(
+      stageInPage(dom.window.document, {
+        connector_key: "linkedin", operation_key: "prepare_comment",
+        url: postUrl, reply: "A comment", input: { activity_id: "123456789", body: "A comment" },
+      })
+    ).rejects.toThrow("can you comment on it?");
+  } finally {
+    dom.window.close();
+  }
+});
+
 test("a queued comment never overwrites text the user already entered", async () => {
   const { dom, commands, prepare } = commentPage(
     '<div tabindex="0" role="textbox" contenteditable="true">My existing comment</div>'
@@ -116,11 +149,13 @@ test("opens the comment composer, fills it, and never clicks Post", async () => 
   }
 });
 
-test("never clicks Comment while a box it cannot use is already open", async () => {
+test.each([
+  '<form><div contenteditable="true">An unsent comment</div><button>Comment</button></form>',
+  "<textarea>An unsent comment</textarea><button>Comment</button>",
+  '<form><input value="An unsent comment"><button>Comment</button></form>',
+])("never clicks Comment while a box it cannot use is already open: %s", async (open) => {
   // LinkedIn labels the box's own submit button "Comment" too.
-  const { dom, commands, clicks, prepare } = commentPage(
-    '<form><div contenteditable="true">An unsent comment</div><button>Comment</button></form>'
-  );
+  const { dom, commands, clicks, prepare } = commentPage(open);
   try {
     await expect(prepare("Great insight, thanks")).rejects.toThrow();
     expect(clicks).toEqual([]);

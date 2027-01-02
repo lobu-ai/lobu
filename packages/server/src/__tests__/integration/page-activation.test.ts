@@ -5,7 +5,7 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../../index";
 import { provisionMemberAndCoreIdentities } from "../../auth/subject-identities";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
-import { restDeleteNotification, restRecreateBrowserHandoff } from "../../notifications/routes";
+import { restDeleteNotification, restMarkAsRead, restRecreateBrowserHandoff } from "../../notifications/routes";
 import {
 	createNotificationForUsers,
 	getUnreadCount,
@@ -16,6 +16,7 @@ import { reapStaleRuns } from "../../scheduled/check-stalled-executions";
 import { listOrgActivity } from "../../tools/admin/manage_operations/activity-feed";
 import { notify } from "../../tools/admin/notify";
 import type { ToolContext } from "../../tools/registry";
+import { DEVICE_MOVED_TOMBSTONE } from "../../utils/device-pin-tombstones";
 import { dispatchChromeActionToExtension } from "../../worker-api/dispatch-chrome-action";
 import { activatePageRun } from "../../worker-api/page-activation";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
@@ -87,7 +88,7 @@ async function seed() {
 	return { user, org, workers, connection, run };
 }
 
-function appFor(userId: string, orgId: string, boundWorkerId?: string) {
+function appFor(userId: string, orgId: string, boundWorkerId?: string, sessionId?: string) {
 	const app = new Hono<{ Bindings: Env }>();
 	app.use("*", async (c, next) => {
 		c.set("workerAuthMode", "user");
@@ -96,10 +97,15 @@ function appFor(userId: string, orgId: string, boundWorkerId?: string) {
 		c.set("workerOrgIds", [orgId]);
 		c.set("organizationId", orgId);
 		c.set("user", { id: userId } as never);
+		if (sessionId) {
+			c.set("authSource", "session");
+			c.set("session", { id: sessionId, userId } as never);
+		}
 		await next();
 	});
 	app.post("/activate", activatePageRun);
 	app.delete("/notifications/:id", restDeleteNotification);
+	app.patch("/notifications/:id/read", restMarkAsRead);
 	app.post(
 		"/notifications/:id/browser-handoff/recreate",
 		restRecreateBrowserHandoff,
@@ -339,6 +345,131 @@ describe("page-activated operation runs", () => {
 		expect(await (await request(app, "chrome-mini", seeded.run.id, "https://x.com/ada/status/123")).json()).toEqual({ status: "activated" });
 		await dismiss(seeded.user.id, await draftNotice(seeded.user.id));
 		expect(await draft()).toMatchObject({ status: "pending", completed_at: null });
+	});
+
+	async function ownBrowserDraft(approvalStatus: "auto" | "approved" = "auto", otherRecipients: string[] = []) {
+		const seeded = await seed();
+		const page = "https://x.com/ada/status/123";
+		const card = await createTestEvent({
+			organization_id: seeded.org.id, title: "Prepare reply", content: "Synthetic draft", semantic_type: "operation",
+		});
+		await sql`UPDATE events SET run_id = ${seeded.run.id}, interaction_type = 'approval', interaction_status = 'approved' WHERE id = ${card.id}`;
+		await sql`UPDATE runs SET approval_status = ${approvalStatus} WHERE id = ${seeded.run.id}`;
+		const notice = async (userId: string, ...otherUserIds: string[]) => (await createNotificationForUsers([userId, ...otherUserIds], {
+			organizationId: seeded.org.id, type: "agent_message", title: "Prepare a draft",
+			browserUrl: page, browserRunId: seeded.run.id,
+		})).eventId;
+		const own = await notice(seeded.user.id, ...otherRecipients);
+		const phone = appFor(seeded.user.id, seeded.org.id, undefined, "phone");
+		const send = (body: object, app = phone, id = own) => app.request(`/notifications/${id}/read`, {
+			method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ draft: body }),
+		});
+		const say = async (state: string, app = phone, change: object = {}) =>
+			(await (await send({ run_id: seeded.run.id, url: page, state, ...change }, app)).json() as { success: boolean }).success;
+		const run = async () => (await sql`SELECT status, approval_status, claimed_by, activated_at, action_output FROM runs WHERE id = ${seeded.run.id}`)[0];
+		const handoff = async () => (await listNotifications({ organizationId: seeded.org.id, userId: seeded.user.id })).notifications[0]?.browser_handoff;
+		const chrome = async () => (await (await request(phone, "chrome-mini", seeded.run.id, page)).json() as { status: string }).status;
+		return { ...seeded, runId: seeded.run.id, page, own, phone, notice, send, say, run, handoff, chrome };
+	}
+
+	it.each(["auto", "approved"] as const)("lets its owner's own browser claim, give back and finish an %s draft", async (approvalStatus) => {
+		const d = await ownBrowserDraft(approvalStatus);
+		expect(await d.say("filling")).toBe(true);
+		expect(await d.handoff()).toMatchObject({ state: "preparing" });
+		expect((await d.phone.request(`/notifications/${d.own}/browser-handoff/recreate`, { method: "POST" })).status).toBe(409);
+		// Nobody else fills it meanwhile: not Chrome, another tab, or another sign-in.
+		const laptop = appFor(d.user.id, d.org.id, undefined, "laptop");
+		expect(await d.chrome()).toBe("unavailable");
+		for (const state of ["filling", "filled", "failed"]) expect(await d.say(state, laptop)).toBe(false);
+		expect(await d.say("filling")).toBe(false);
+
+		expect(await d.say("failed")).toBe(true);
+		expect(await d.run()).toMatchObject({ status: "pending", claimed_by: null });
+		expect(await d.handoff()).toMatchObject({ state: "ready" });
+		expect(await d.say("filled")).toBe(false);
+
+		expect(await d.say("filling")).toBe(true);
+		expect(await d.say("filled")).toBe(true);
+		expect(await d.run()).toMatchObject({ status: "completed", action_output: { prepared: true, submitted: false } });
+		expect(await d.handoff()).toMatchObject({ state: "completed" });
+		expect(await getUnreadCount(d.org.id, d.user.id)).toBe(0);
+		// Taking it off the list keeps what happened.
+		for (const state of ["filling", "filled", "failed"]) expect(await d.say(state)).toBe(false);
+		expect((await d.phone.request(`/notifications/${d.own}`, { method: "DELETE" })).status).toBe(200);
+		expect(await d.run()).toMatchObject({ status: "completed" });
+	});
+
+	it.each([
+		{ state: "filled", shared: false },
+		{ state: "failed", shared: false },
+		{ state: "filled", shared: true },
+		{ state: "failed", shared: true },
+	] as const)("lets only the claiming browser report $state after the notice is dismissed (shared: $shared)", async ({ state, shared }) => {
+		const other = await createTestUser({ email: `page-dismissed-${Date.now()}@test.com` });
+		const d = await ownBrowserDraft("approved", shared ? [other.id] : []);
+		expect(await d.say("filling")).toBe(true);
+		expect((await d.phone.request(`/notifications/${d.own}`, { method: "DELETE" })).status).toBe(200);
+		expect(await d.run()).toMatchObject({ status: "running" });
+		const elsewhere = await createTestOrganization({ name: "Other browser workspace" });
+		for (const app of [
+			appFor(d.user.id, d.org.id, undefined, "laptop"),
+			appFor(other.id, d.org.id, undefined, "phone"),
+			appFor(d.user.id, elsewhere.id, undefined, "phone"),
+		]) expect(await d.say(state, app)).toBe(false);
+		expect(await d.say(state, d.phone, { url: `${d.page}?other` })).toBe(false);
+		expect(await d.say(state)).toBe(true);
+		// Given back, it is withdrawn: its owner no longer wants it offered.
+		expect(await d.run()).toMatchObject({ status: state === "filled" ? "completed" : "cancelled" });
+		expect(await d.chrome()).toBe("unavailable");
+		expect(await sql`SELECT user_id FROM notification_targets WHERE browser_run_id = ${d.runId}`)
+			.toEqual(shared ? [{ user_id: other.id }] : []);
+		expect(await d.say(state)).toBe(false);
+		expect(await d.say("filling")).toBe(false);
+	});
+
+	it("keeps a draft its owner's own browser opened but never finished", async () => {
+		const d = await ownBrowserDraft();
+		expect(await d.say("filling")).toBe(true);
+		await sql`UPDATE runs SET claimed_at = NOW() - interval '1 day', last_heartbeat_at = NOW() - interval '1 day' WHERE id = ${d.runId}`;
+		await reapStaleRuns();
+		expect(await d.run()).toMatchObject({ status: "timeout" });
+		expect(await d.handoff()).toMatchObject({ state: "expired", error_message: expect.stringContaining("could not be populated") });
+		await sql`UPDATE notification_targets SET read_at = NULL WHERE event_id = ${d.own}`;
+		expect(await getUnreadCount(d.org.id, d.user.id)).toBe(1);
+	});
+
+	it("lets only the owner's signed-in browser claim a draft, for its exact page and while it waits", async () => {
+		const d = await ownBrowserDraft();
+		const body = { run_id: d.runId, url: d.page, state: "filling" };
+		for (const wrong of [{}, { ...body, url: undefined }, { ...body, run_id: "1" }, { ...body, url: "javascript:1" }, { ...body, state: "sent" }]) {
+			expect((await d.send(wrong)).status).toBe(400);
+		}
+		// A token has no browser of its own.
+		expect((await d.send(body, appFor(d.user.id, d.org.id))).status).toBe(403);
+		const other = await createTestUser({ email: `page-filled-${Date.now()}@test.com` });
+		const copy = await d.notice(other.id);
+		expect(await (await d.send(body, appFor(other.id, d.org.id, undefined, "other"), copy)).json()).toEqual({ success: false });
+		expect(await d.say("filling", d.phone, { url: `${d.page}?s=20` })).toBe(false);
+		expect(await d.say("filling", d.phone, { run_id: d.runId + 1 })).toBe(false);
+		await sql`UPDATE runs SET expires_at = NOW() - interval '1 minute' WHERE id = ${d.runId}`;
+		expect(await d.say("filling")).toBe(false);
+		await sql`UPDATE runs SET expires_at = NOW() + interval '1 hour' WHERE id = ${d.runId}`;
+		await sql`UPDATE connections SET error_message = ${DEVICE_MOVED_TOMBSTONE} WHERE id = ${d.connection.id}`;
+		expect(await d.say("filling")).toBe(false);
+		await sql`UPDATE connections SET error_message = NULL WHERE id = ${d.connection.id}`;
+		expect(await d.chrome()).toBe("activated");
+		expect(await d.say("filling")).toBe(false);
+		expect(await d.run()).toMatchObject({ status: "pending", claimed_by: null });
+	});
+
+	it.each([
+		{ effect: "deny", status: "cancelled", approval_status: "rejected" },
+		{ effect: "approval", status: "pending", approval_status: "pending" },
+	] as const)("applies the current $effect policy before an own browser fills", async ({ effect, ...left }) => {
+		const d = await ownBrowserDraft();
+		await upsertEntityApprovalPolicy(d.org.id, { resourceClass: "connector_action", connectorKey: "x", effects: { execute: effect } });
+		expect(await d.say("filling")).toBe(false);
+		expect(await d.run()).toMatchObject({ ...left, claimed_by: null });
 	});
 
 	it("runs the real Chrome activation entry through the server handler with exact query identity", async () => {
