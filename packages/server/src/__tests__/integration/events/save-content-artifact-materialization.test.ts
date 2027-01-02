@@ -30,6 +30,7 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
+  grantTestResource,
 } from '../../setup/test-fixtures';
 
 describe('saveContent > inline attachment materialization', () => {
@@ -137,10 +138,10 @@ describe('saveContent > inline attachment materialization', () => {
     expect(wrongBinding).toBeNull();
   });
 
-  it('returns a link that opens, also for a file another event holds', async () => {
+  it('returns a link that opens, and never one signed for another reader', async () => {
     type Saved = { id: number; attachments: Array<{ artifact_id: string; download_url: string }> };
-    const save = async (args: Record<string, unknown>) => await saveContent(
-      { entity_ids: [entityId], content: 'a photo', semantic_type: 'note', ...args } as never, {} as never, ctx()
+    const save = async (args: Record<string, unknown>, by = ctx()) => await saveContent(
+      { entity_ids: [entityId], content: 'a photo', semantic_type: 'note', ...args } as never, {} as never, by
     ) as unknown as Saved;
     const open = async (url: string) => {
       const { pathname, search } = new URL(url);
@@ -150,15 +151,30 @@ describe('saveContent > inline attachment materialization', () => {
       idempotency_key: 'photo-original',
       attachments: [{ kind: 'image', filename: 'a.jpg', mime_type: 'image/jpeg', data: Buffer.from('photo').toString('base64') }],
     };
-    const { attachments } = await save(original);
-    expect(await open(attachments[0].download_url)).toBe(200);
-
-    const copy = await save({ content: 'the same photo', attachments });
-    expect(copy.attachments[0].artifact_id).toBe(attachments[0].artifact_id);
-    expect(await open(copy.attachments[0].download_url)).toBe(200);
-
+    const source = await save(original);
+    expect(await open(source.attachments[0].download_url)).toBe(200);
     // A retry answers from the stored row, whose own link names no reader.
     expect(await open((await save(original)).attachments[0].download_url)).toBe(200);
+
+    // The file stays with its restricted source; the note about it is open.
+    const sql = getTestDb();
+    const group = await createTestEntity({
+      name: 'Photo group', entity_type: '$resource', organization_id: org.id, created_by: user.id,
+    });
+    await grantTestResource({ organizationId: org.id, userId: user.id, resourceId: group.id });
+    await sql`UPDATE events SET entity_ids = entity_ids || ${group.id}::bigint WHERE id = ${source.id}`;
+    const note = { idempotency_key: 'photo-copy', content: 'about the photo', attachments: source.attachments };
+    const copy = await save(note);
+    expect(copy.attachments[0].artifact_id).toBe(source.attachments[0].artifact_id);
+    expect(await open(copy.attachments[0].download_url)).toBe(200);
+
+    const colleague = await createTestUser({ email: 'artifact-colleague@example.com' });
+    await addUserToOrganization(colleague.id, org.id, 'member');
+    const replay = await save({ ...note, attachments: [] }, { ...ctx(), userId: colleague.id, memberRole: 'member' });
+    expect(replay.id).toBe(copy.id);
+    expect(await open(replay.attachments[0].download_url)).not.toBe(200);
+    const [stored] = await sql`SELECT attachments->0->>'download_url' AS url FROM events WHERE id = ${copy.id}`;
+    expect(await open(String(stored.url))).not.toBe(200);
   });
 
   it('deletes what it published when the insert fails', async () => {

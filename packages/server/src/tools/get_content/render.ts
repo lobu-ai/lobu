@@ -44,6 +44,22 @@ function isOwnArtifactUrl(url: string, artifactId: string): boolean {
 }
 
 /**
+ * Split files a caller took from another event into what the new row may keep,
+ * which file it is, and the links they came with. A link is signed for the
+ * reader it was given to, so it goes back to that caller and is never stored.
+ */
+export function detachArtifactLinks(attachments: unknown[]): { stored: unknown[]; links: Map<string, string> } {
+  const links = new Map<string, string>();
+  const stored = attachments.map((attachment) => {
+    const { artifact_id: id, download_url: url } = attachment as { artifact_id?: unknown; download_url?: unknown };
+    if (typeof id !== 'string' || typeof url !== 'string' || !isOwnArtifactUrl(url, id)) return attachment;
+    links.set(id, url);
+    return { ...(attachment as object), download_url: url.replace(/[?#].*$/, '') };
+  });
+  return { stored, links };
+}
+
+/**
  * Persisted attachment `download_url`s carry an expiring token, so a row read
  * back after the TTL hands out a dead link. Re-mint each one against the
  * event's own binding, for this caller: the download route checks that they

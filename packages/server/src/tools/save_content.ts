@@ -35,7 +35,7 @@ import { getConfiguredEmbeddingModel, indexingStatusSql } from '../utils/embeddi
 import { ArtifactStore, eventArtifactBinding } from '../gateway/files/artifact-store';
 import { getLobuCoreServices } from '../lobu/gateway';
 import { resolvePublicGatewayUrl } from '../utils/public-origin';
-import { refreshEventArtifactDownloadUrls } from './get_content/render';
+import { detachArtifactLinks, refreshEventArtifactDownloadUrls } from './get_content/render';
 import {
   deleteMaterializedArtifacts,
   materializeInlineAttachments,
@@ -602,7 +602,7 @@ async function saveContentImpl(
     // Publishing escapes the insert: every path below that does not end in a row
     // referencing these artifacts has to delete them, or a failed save leaks bytes
     // onto the volume with no owner.
-    let attachments = args.attachments;
+    let attachments = args.attachments && detachArtifactLinks(args.attachments).stored;
     let publishedArtifactIds: string[] = [];
     if (Array.isArray(attachments) && attachments.length > 0) {
       const materialized = await materializeInlineAttachments(
@@ -826,22 +826,17 @@ async function saveContentImpl(
       connection_id: savedEvent.connection_id == null ? undefined : Number(savedEvent.connection_id),
       feed_id: savedEvent.feed_id == null ? undefined : Number(savedEvent.feed_id),
     };
-    const artifactStore = getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore();
     refreshEventArtifactDownloadUrls({
-      items: [item], ctx, publicGatewayUrl: resolvePublicGatewayUrl(), artifactStore,
+      items: [item], ctx, publicGatewayUrl: resolvePublicGatewayUrl(),
+      artifactStore: getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore(),
     });
     // A file taken from another event stays bound to that event, so a link made
-    // for this one cannot open it. Hand back the link the caller gave. The row
-    // is committed by now: an unreachable store must not fail the save.
-    const binding = eventArtifactBinding({
-      organizationId: ctx.organizationId, connectionId: item.connection_id, feedId: item.feed_id, originId: item.origin_id,
+    // for this one cannot open it. Hand back the link this call came with.
+    const { links } = detachArtifactLinks(args.attachments ?? []);
+    savedEvent.attachments = (item.attachments as Array<{ artifact_id?: string }>).map((attachment) => {
+      const given = links.get(attachment.artifact_id ?? '');
+      return given ? { ...attachment, download_url: given } : attachment;
     });
-    savedEvent.attachments = await Promise.all(
-      (savedEvent.attachments as Array<{ artifact_id?: unknown }>).map(async (given, index) =>
-        typeof given.artifact_id === 'string'
-          && await artifactStore.inspect(given.artifact_id, { binding }).catch(() => given) === null
-          ? given : item.attachments[index])
-    );
   }
 
   const inlinePayload =
