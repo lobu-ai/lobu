@@ -41,6 +41,7 @@ import {
 import logger from "../utils/logger";
 import { isUniqueViolation } from "../utils/pg-errors";
 import { withdrawUnopenedDraft } from "./browser-handoff";
+import { enqueuePush } from "./push-queue";
 import { type ConversationAudience, conversationMayReadEvent } from "./event-audience";
 import { buildEventChatMessage } from "./event-card";
 import { CONNECTOR_OPERATION_APPROVAL_KIND } from "../utils/platform-notification-kinds";
@@ -1588,6 +1589,7 @@ export async function createNotificationForUsers(
           parentRunId: params.runId ?? undefined,
         },
       }]);
+			await enqueuePush(tx, params.organizationId, event.id, userIds);
 			return event.id;
 		};
 		eventId = transaction ? await transaction.savepoint(persist) : await sql.begin(persist);
