@@ -32,6 +32,7 @@ import { DEVICE_ACCESS_REFUSED, DEVICE_READ_NEEDS_OWNER, decideDeviceAccess } fr
 import { runsWithoutHold } from '../authz/connector-policy';
 import { resolveActingPrincipal, resolveConnectorPolicy } from '../authz/entity-policy';
 import { DEVICE_FEED_READ_ACTION_KEY } from './device-feed-read-protocol';
+import { recordSourceReads, type RunReader } from '../authz/private-reads';
 import type { AuthzScope, SourceReadScope } from '../authz/scope';
 import { getDb, parsePgNumberArray } from '../db/client';
 import { dbEgressConfig, isCloudMode } from '../utils/cloud-mode';
@@ -77,6 +78,8 @@ interface ConnectorQueryParams {
   signal?: AbortSignal;
   /** Admission class (`lib/source-admission.ts`): public visitors leave members a slot. */
   callerClass: SourceCallerClass;
+  /** Who reads: a run that queries a private connection is recorded (authz/private-reads.ts). */
+  reader: RunReader | null;
   deviceContext?: ToolContext;
 }
 
@@ -176,12 +179,15 @@ export async function runConnectorQuery(p: ConnectorQueryParams): Promise<Connec
     );
   }
   const conn = connRows[0] as QueryConnection;
+  let result: ConnectorQueryResult;
   try {
-    return await queryConnection(p, conn, deadlineAt);
+    result = await queryConnection(p, conn, deadlineAt);
   } catch (error) {
     if (typeof error === 'object' && error !== null) failedConnectors.set(error, conn.connector_key);
     throw error;
   }
+  if (p.reader) await recordSourceReads(p.reader, 'live_read', { connectionIds: [Number(conn.id)] });
+  return result;
 }
 
 function queryConnection(
@@ -518,8 +524,9 @@ export async function readSourceFeed(p: ReadSourceFeedParams): Promise<ReadSourc
       reject(error);
     }, timeoutMs);
   });
+  let result: ReadSourceFeedResult;
   try {
-    return await Promise.race([
+    result = await Promise.race([
       readSourceFeedWithinDeadline({ ...p, signal: controller.signal }, (bridge) => { browser = bridge; }),
       deadline,
     ]);
@@ -528,6 +535,9 @@ export async function readSourceFeed(p: ReadSourceFeedParams): Promise<ReadSourc
     if (timer) clearTimeout(timer);
     p.signal?.removeEventListener('abort', onAbort);
   }
+  // Once read, and no longer on the source's clock.
+  if (p.scope.reader) await recordSourceReads(p.scope.reader, 'live_read', { feedIds: [p.feedId] });
+  return result;
 }
 
 /** The feed, its connection, and the selected connector contract one source read resolves. */

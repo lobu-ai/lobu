@@ -32,6 +32,7 @@ import { resolveActingPrincipal, resolveStoredActingPrincipal } from '../authz/e
 import { applyRunConnectorPolicyAtClaim, CONNECTOR_PARENT_RUN_METADATA_KEY, evaluateStepCodeConditions } from '../authz/operation-run-policy';
 import { POLICY_CODE_METADATA_KEY } from '../authz/policy-code';
 import { POLICY_CONVERSATION_METADATA_KEY, readPolicyConversation, storedPolicyConversation } from '../authz/policy-conversation';
+import { OPERATION_KIND_KEY } from '../authz/private-reads';
 import { PolicyEvaluationNeeded } from '../policies/custom';
 import { getDb, parsePgTextArray, pgTextArray } from '../db/client';
 import { deviceServesWorkspaceSql } from '../utils/device-home';
@@ -872,7 +873,7 @@ export async function dispatchChromeActionToExtension(params: {
   });
   let runId: number;
   try {
-    let policyCode = await evaluateStep();
+    let step = await evaluateStep();
     const createAndClaim = () => sql.begin(async (tx) => {
       // Fence every browser step, including probes, syncs and connector actions.
       // Acquisition and enqueue share the profile-before-run lock order.
@@ -913,7 +914,8 @@ export async function dispatchChromeActionToExtension(params: {
           ...(params.skipAccountProbe ? { [BROWSER_ACCOUNT_PROBE_METADATA_KEY]: true } : {}),
           ...(sourceRead ? { [SOURCE_FEED_READ_METADATA_KEY]: true } : {}),
           ...(conversation ? { [POLICY_CONVERSATION_METADATA_KEY]: conversation } : {}),
-          ...(policyCode.length ? { [POLICY_CODE_METADATA_KEY]: policyCode } : {}),
+          ...(step.kind ? { [OPERATION_KIND_KEY]: step.kind } : {}),
+          ...(step.code.length ? { [POLICY_CODE_METADATA_KEY]: step.code } : {}),
         },
         db: tx,
       });
@@ -942,7 +944,7 @@ export async function dispatchChromeActionToExtension(params: {
         // The conversation changed between evaluation and claim: nothing was
         // created, so evaluate again and retry.
         if (!(err instanceof PolicyEvaluationNeeded) || attempt >= 2) throw err;
-        policyCode = await evaluateStep();
+        step = await evaluateStep();
       }
     }
     if (claim === null) {

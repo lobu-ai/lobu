@@ -542,11 +542,11 @@ describe("WhatsApp Web source chat", () => {
     // trusted in the destination workspace.
     await addUserToOrganization(memberIds[1], linked.targetOrgId, "admin");
     await expect(readSourceFeed({
-      scope: { organizationId: linked.targetOrgId, principal: ownerId, chatAccess: null },
+      scope: { organizationId: linked.targetOrgId, principal: ownerId, chatAccess: null, reader: null },
       feedId, query: "id:SYNTHPRIVATE", limit: 1, deadlineAt: Date.now() + 5_000,
     })).rejects.toMatchObject({ code: "NOT_FOUND" });
     await expect(readSourceFeed({
-      scope: { organizationId: orgId, principal: null, chatAccess: null },
+      scope: { organizationId: orgId, principal: null, chatAccess: null, reader: null },
       automationId: linked.bindingId, feedId, query: "id:SYNTHPRIVATE", limit: 1, deadlineAt: Date.now() + 5_000,
     })).rejects.toMatchObject({ code: "NOT_FOUND" });
 

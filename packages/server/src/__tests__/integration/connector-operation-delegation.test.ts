@@ -3,8 +3,12 @@ import { once } from 'node:events';
 import { app } from '../../index';
 import { DEVICE_MANIFESTS_BY_PLATFORM } from "@lobu/connector-worker/daemon/device-manifests";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { encodeExternalAutomationClaimOwner } from "../../automations/external-claim-owner";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import { POLICY_PAT_PRINCIPAL_METADATA_KEY } from "../../authz/operation-run-policy";
+import { OPERATION_READER_KEY, type RunReader, storedReader } from "../../authz/private-reads";
+import { AUTOMATION_RUN_SOURCE } from "../../gateway/automation-run-session";
+import { buildAutomationRunConversationId } from "../../gateway/permissions/automation-run-intent";
 import { executeConnectorOperation } from "../../worker-api/execute-operation";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
 import {
@@ -38,7 +42,7 @@ function completionBody(shell: Awaited<ReturnType<typeof executeDaemonBuiltin>>)
         ...(shell.errorCode ? { error_code: shell.errorCode } : {}),
       };
 }
-async function fixture() {
+async function fixture(manifest = shellManifest) {
   const { org, user, ctx } = await seedOwnerContext();
   await sql`UPDATE organization SET metadata = ${sql.json({ personal_org_for_user_id: user.id })} WHERE id=${org.id}`;
   const agent = await createTestAgent({
@@ -57,7 +61,7 @@ async function fixture() {
         platform: "headless",
         app_version: "9.9.0",
         capabilities: { "os.shell": true },
-        connector_manifests: [shellManifest],
+        connector_manifests: [manifest],
         capacity_available: 0,
       },
     });
@@ -134,6 +138,30 @@ describe("connector delegation through the public operation lifecycle", () => {
         request: { ...params.request, input: { command: "different" } },
       })
     ).rejects.toThrow(/idempotency/i);
+  });
+  it.each(["a script", "a hosted turn", "an app"] as const)("lists a private device account on the Automation run of %s behind the connector", async (caller) => {
+    const readable = structuredClone(shellManifest);
+    readable.actions_schema!.run.kind = "read";
+    const { params, org, user } = await fixture(readable);
+    await upsertEntityApprovalPolicy(org.id, { resourceClass: "connector_action", connectorKey: "os.shell", effects: { execute: "auto" } });
+    await sql`UPDATE connections SET visibility='private' WHERE id=${params.request.connection_id}`;
+    const [automation] = await sql`INSERT INTO automations(id,automation_group_id,organization_id,created_by,name,slug)
+      VALUES(1,1,${org.id},${user.id},'Delegating','delegating') RETURNING id`;
+    const app = { userId: user.id, agentId: null, clientId: "pat_7" };
+    const lease = caller === "an app" ? encodeExternalAutomationClaimOwner(app) : null;
+    const [run] = await sql`INSERT INTO runs(organization_id,run_type,automation_id,status,claimed_by,expires_at)
+      VALUES(${org.id},'automation',${automation.id},'running',${lease},now()+interval '10 minutes') RETURNING id`;
+    const readers: Record<typeof caller, Partial<RunReader>> = {
+      "a script": { actingAutomationId: automation.id, actingRunId: run.id },
+      "a hosted turn": { clientId: "lobu-worker", sourceContext: {
+        source: AUTOMATION_RUN_SOURCE, conversationId: buildAutomationRunConversationId("agent", automation.id, run.id) } as never },
+      "an app": app,
+    };
+    const reader = { organizationId: org.id, userId: user.id, agentId: null, sourceContext: null, ...readers[caller] };
+    await sql`UPDATE runs SET run_metadata=${sql.json({ [OPERATION_READER_KEY]: storedReader(reader) } as never)} WHERE id=${params.parentRunId}`;
+    expect(await executeConnectorOperation(params)).toMatchObject({ status: "in_progress" });
+    const [listed] = await sql`SELECT run_metadata->'read_sources'->'connection_ids' AS ids FROM runs WHERE id=${run.id}`;
+    expect(listed.ids).toEqual([params.request.connection_id]);
   });
   it("enqueues only on the saved device and keeps that routing on replay", async () => {
     const { params, org, devices } = await fixture();

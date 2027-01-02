@@ -10,6 +10,7 @@ import { type Static, Type } from '@sinclair/typebox';
 import type { QueryContext } from '@lobu/connector-sdk';
 import { parseCollectionSelection } from '@lobu/core/contracts/tools/collection-selection';
 import { attributeFilterSql } from '../../utils/attribute-filters';
+import { recordSqlReads } from '../../authz/private-reads';
 import { type AuthzScope, authzScopeFromToolContext } from '../../authz/scope';
 import { getDb, pgTextArray } from '../../db/client';
 import { entityReadRestrictions } from '../../authz/entity-read-policy';
@@ -477,6 +478,7 @@ export async function querySqlImpl(
         deadlineAt: earliestDeadline(options?.deadlineAt, ctx.deadlineAt),
         signal: ctx.abortSignal,
         callerClass: sourceCallerClass(ctx),
+        reader: ctx,
         deviceContext: ctx,
         limit,
         offset,
@@ -660,6 +662,7 @@ export async function querySqlImpl(
       };
     });
 
+    await recordSqlReads(ctx, scope, tableRefs);
     const rawRows = result.rows as Array<Record<string, unknown>>;
     const totalCount = result.totalCount;
     const rows = result.stripWindowCol

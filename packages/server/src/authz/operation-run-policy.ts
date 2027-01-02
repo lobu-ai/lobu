@@ -8,6 +8,7 @@ import { type DbClient, getDb } from '../db/client';
 import { DEVICE_FEED_READ_ACTION_KEY, SOURCE_FEED_SUBSCRIPTION_METADATA_KEY, isSourceFeedRead, guardedSourceReadScrubAssignments } from '../lib/device-feed-read-protocol';
 import { sourceFeedSubscriptions } from '../runs/source-feed-subscriptions';
 import { getOperationForConnection } from '../operations/connector-operations';
+import type { OperationKind } from '../operations/types';
 import { operationCardLabel, supersedeActionEvent } from '../tools/admin/approval-events';
 import { ownerReviewAdapter, ownerReviewMatchesClaim, staleReview } from '../operations/owner-review';
 import { connectorApprovalMetadata, REQUEST_TITLE_METADATA_KEY } from '../operations/operation-run-card';
@@ -252,7 +253,8 @@ export async function evaluateRunPolicies(organizationId: string, runId: number)
  * step) before its run exists, outside any transaction. Such a run is created
  * and claimed in one transaction, so it is created with these results
  * (`POLICY_CODE_METADATA_KEY`) and its claim only checks they are still fresh.
- * `facts` must be what the run will store: its claim re-reads them.
+ * `facts` must be what the run will store: its claim re-reads them. The step's
+ * declared kind comes with them, for the run to keep.
  */
 export async function evaluateStepCodeConditions(params: {
   organizationId: string;
@@ -260,16 +262,16 @@ export async function evaluateStepCodeConditions(params: {
   actionKey: string;
   actor: ActingPrincipal;
   facts: Omit<PolicyCallFacts, "target">;
-}): Promise<PolicyCodeResult[]> {
+}): Promise<{ kind?: OperationKind; code: PolicyCodeResult[] }> {
   const sql = getDb();
   const resolved = await getOperationForConnection(params.organizationId, params.connectionId, params.actionKey, sql);
-  if (!resolved) return [];
+  if (!resolved) return { code: [] };
   const results: PolicyCodeResult[] = [];
   await resolveConnectorPolicy({ organizationId: params.organizationId, connectionId: params.connectionId, operation: resolved.operation,
     actor: params.actor, sql, skipCallerAllowlists: true, input: params.facts.input,
     code: { mode: 'live', results, facts: async () => params.facts,
       evaluate: (requests, facts) => evaluatePolicyCodeConditions(params.organizationId, requests, facts) } });
-  return latestPolicyCodeResults(results);
+  return { kind: resolved.operation.kind, code: latestPolicyCodeResults(results) };
 }
 
 /**

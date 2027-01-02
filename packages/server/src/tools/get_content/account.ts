@@ -119,7 +119,7 @@ async function readAccountContent(
   if (after) rawContent.reverse();
   const baseUrl = getPublicWebUrl(ctx.requestUrl, ctx.baseUrl);
   const content = await buildContentItems({
-    sql, rawContent, read: null, ownerSlug: 'me',
+    sql, rawContent, read: null, reader: null, ownerSlug: 'me',
     baseUrl,
     includePrivateAttribution: true,
   });

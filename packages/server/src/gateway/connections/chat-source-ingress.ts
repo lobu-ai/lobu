@@ -119,7 +119,7 @@ export async function handleChatSourceIngress(
 
     const read = await readSourceFeed({
       // Server-side ingress for a subscribed Automation: no chat caller.
-      scope: { organizationId, principal: null, chatAccess: null },
+      scope: { organizationId, principal: null, chatAccess: null, reader: null },
       automationId: candidates[0],
       feedId,
       query: `id:${signal.resource_ref}`,

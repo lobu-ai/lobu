@@ -26,6 +26,7 @@ import type { ConnectorPolicyPrincipal } from "../../../../authz/connector-polic
 import { resolvePolicyPrincipal } from "../../../../authz/policy-principal";
 import { compileProposedChangeVisibility, compileRunConnectionVisibility } from "../../../../authz/connection-visibility";
 import { type EventReadScope, eventReadScopeFromToolContext } from "../../../../authz/event-read-scope";
+import { recordSourceReads } from "../../../../authz/private-reads";
 import { listOrgActivity } from "../activity-feed";
 import { ENTITY_CHANGE_ACTION_KEYS } from "../../run-decider";
 import { HELD_ACTION_KEY } from "../../action-tool-registry";
@@ -57,6 +58,11 @@ export async function handleListActivity(
 		kinds: args.kinds,
 		agentId: args.agent_id,
 		caller: ctx,
+	});
+	// A card quotes what a failed operation answered, and nothing of one that completed.
+	await recordSourceReads(ctx, "operation", {
+		operationIds: result.items.flatMap((item) =>
+			item.run_id != null && ["failed", "timeout", "cancelled"].includes(item.status ?? "") ? [Number(item.run_id)] : []),
 	});
 	return {
 		action: "list_activity",
@@ -175,6 +181,15 @@ function runDeviceAttribution(sql: ReturnType<typeof getDb>) {
       WHEN starts_with(r.claimed_by, ${GATEWAY_INLINE_OWNER_PREFIX}) THEN NULL
       ELSE COALESCE(r.executed_by_device_worker_id, r.target_device_worker_id)
     END`;
+}
+
+/** The result of a read operation is a read of its connection, whoever started it. */
+async function recordResultReads(
+  ctx: ToolContext,
+  rows: ReadonlyArray<Record<string, unknown>>,
+): Promise<void> {
+  const answered = rows.filter((row) => row.output != null);
+  await recordSourceReads(ctx, "operation", { operationIds: answered.map((row) => Number(row.id)) });
 }
 
 export async function handleListRuns(
@@ -296,6 +311,7 @@ export async function handleListRuns(
   const [countResult, rows] = await Promise.all([countQuery, query]);
   const hasMore = rows.length > limit;
   const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  await recordResultReads(ctx, pageRows);
   // The caller a policy decided for, named once per distinct caller on the page.
   // An anonymous reader of a public workspace never learns who asked.
   const publicReader = isPublicReader(ctx);
@@ -384,6 +400,7 @@ export async function handleGetRun(
   if (temporaryQuery && row.status === "completed" && ctx.userId) {
     row.output = await consumeDeviceQueryResult(Number(row.id), ctx.organizationId, { userId: ctx.userId });
   }
+  await recordResultReads(ctx, [row]);
 	return {
 		action: "get_run",
 		run: publicRunRecord(

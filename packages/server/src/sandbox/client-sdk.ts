@@ -60,6 +60,7 @@ async function queryConnection(
 			limit: CLIENT_QUERY_MAX_ROWS,
 			signal: ctx.abortSignal,
 			callerClass: sourceCallerClass(ctx),
+			reader: ctx,
 		});
 	} catch (err) {
 		throw pushdownFailureError(err, connectionSlug, "query", ctx.abortSignal);
@@ -121,6 +122,7 @@ import type { ViewsNamespace } from "./namespaces/views";
 import type { SchedulesNamespace } from "./namespaces/schedules";
 import type { SkillsNamespace } from "./namespaces/skills";
 import type { AutomationsNamespace } from "./namespaces/automations";
+import { recordSqlReads } from "../authz/private-reads";
 import { authzScopeFromToolContext } from "../authz/scope";
 import { enforceInboundPreToolGuardrails } from "../tools/inbound-guardrails";
 
@@ -447,6 +449,7 @@ export function buildClientSDK(
 					const failure = classifyReadQueryFailure(error);
 					throw new ToolUserError(failure.message, toolErrorHttpStatus(failure.code), failure.code);
 				}
+				await recordSqlReads(workspaceCtx, scoped.scope, scoped.tableRefs);
 				return rows.map((r) => ({ ...r }));
 			};
 		},

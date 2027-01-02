@@ -41,6 +41,7 @@ import {
   feedLinkedEntityIdsSql,
   feedLinkedToBusinessEntitySql,
 } from '../../authz/channel-about';
+import { recordSourceReads } from '../../authz/private-reads';
 import {
   compileConnectionRowVisibility,
   compileSourceEventVisibility,
@@ -629,6 +630,10 @@ async function handleReadFeed(
     LIMIT 10
   `;
 
+  // A preview holds items of the source.
+  if (runs.some((run) => run.dry_run_preview != null)) {
+    await recordSourceReads(ctx, 'stored_items', { feedIds: [args.feed_id] });
+  }
   return { action: 'read_feed', feed, recent_runs: runs };
 }
 

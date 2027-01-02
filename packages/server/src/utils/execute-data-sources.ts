@@ -304,7 +304,7 @@ export function isReadQuery(sql: string): boolean {
  *    in `WITH events AS (SELECT … FROM events)` is the CTE or the base table —
  *    so we forbid the ambiguity rather than risk an unscoped base-table read.
  */
-function extractTableRefs(
+export function extractTableRefs(
   query: string,
   queryableTableNames: ReadonlySet<string> = QUERYABLE_TABLE_NAMES
 ): string[] {
@@ -359,6 +359,36 @@ function extractTableRefs(
     if (!cteNames.has(n)) refs.add(n);
   }
   return Array.from(refs);
+}
+
+/**
+ * Does each row of this event query come from the one event its `id` names? It
+ * does for a plain SELECT from `events` that projects that table's own `id`
+ * and combines no rows or renames its columns. Anything else may show one event under another's id.
+ */
+export function rowsNameTheirEvent(query: string): boolean {
+  type RawNode = Record<string, unknown>;
+  const res = parseSql(stripPlaceholders(query), Dialect.PostgreSQL);
+  const statements = res.success && res.ast ? [res.ast].flat() : [];
+  const select = (statements[0] as { select?: { expressions?: RawNode[]; group_by?: unknown } } | undefined)?.select;
+  if (statements.length !== 1 || !select || select.group_by) return false;
+  let selects = 0;
+  let combines = false;
+  visitAstNodes(statements[0], (node) => {
+    if (node.select) selects += 1;
+    if (node.window_function || [node.ctes, node.column_aliases].some((list) => Array.isArray(list) && list.length > 0)) combines = true;
+  });
+  if (selects !== 1 || combines || collectAllTableNames(statements[0]).join() !== 'events') return false;
+  const columnName = (node: RawNode | undefined) => identName((node?.column as RawNode | undefined)?.name)?.toLowerCase();
+  let ownId = false;
+  for (const expression of select.expressions ?? []) {
+    const alias = expression.alias as RawNode | undefined;
+    const name = alias ? identName(alias.alias)?.toLowerCase() : columnName(expression);
+    const source = alias ? columnName(alias.this as RawNode | undefined) : name;
+    if (name === 'id' && source !== 'id') return false;
+    ownId ||= expression.star != null || name === 'id';
+  }
+  return ownId;
 }
 
 // ============================================

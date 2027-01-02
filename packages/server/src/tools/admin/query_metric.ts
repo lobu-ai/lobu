@@ -60,6 +60,7 @@ async function queryMetricImpl(
     personalMemoryPrincipal: authzScopeFromToolContext(ctx).personalMemoryPrincipal,
     signal: ctx.abortSignal,
     callerClass: sourceCallerClass(ctx),
+    reader: ctx,
     // Workspace-identity audit rows are owner/admin/system-only; ordinary
     // members must not move a declared metric by counting lifecycle events.
     excludeWorkspaceAudit: !canReadWorkspaceIdentity(ctx),

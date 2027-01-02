@@ -6,6 +6,7 @@
  */
 import type { ChatTurnAccess } from '@lobu/core';
 import { chatAccessOfToolContext, type DeviceAccessCaller } from './device-access';
+import type { RunReader } from './private-reads';
 
 export interface AuthzScope {
   /** The tenant. Every read is partitioned by this first. */
@@ -26,9 +27,10 @@ export interface AuthzScope {
  * every read path states the caller's tier for the device access rule
  * (authz/device-access.ts) instead of silently dropping it. Build one with
  * {@link sourceReadScopeFromToolContext}; a system caller writes the literal
- * with `chatAccess: null`.
+ * with `chatAccess: null`. `reader` is required for the same reason: a live
+ * read by an Automation run is recorded on that run (authz/private-reads.ts).
  */
-export type SourceReadScope = AuthzScope & { chatAccess: ChatTurnAccess | null };
+export type SourceReadScope = AuthzScope & { chatAccess: ChatTurnAccess | null; reader: RunReader | null };
 
 /**
  * Build read scope without replacing the execution identity. An authenticated
@@ -52,13 +54,13 @@ export function authzScopeFromToolContext(ctx: {
 }
 
 /**
- * {@link authzScopeFromToolContext} plus the caller's tier for a live source
- * read. Both tier inputs are required: a caller cannot omit them by accident.
+ * {@link authzScopeFromToolContext} plus the caller's tier and run for a live
+ * source read. Both tier inputs are required: a caller cannot omit them by accident.
  */
 export function sourceReadScopeFromToolContext(
-  ctx: Parameters<typeof authzScopeFromToolContext>[0] & DeviceAccessCaller,
+  ctx: Parameters<typeof authzScopeFromToolContext>[0] & DeviceAccessCaller & RunReader,
 ): SourceReadScope {
-  return { ...authzScopeFromToolContext(ctx), chatAccess: chatAccessOfToolContext(ctx) };
+  return { ...authzScopeFromToolContext(ctx), chatAccess: chatAccessOfToolContext(ctx), reader: ctx };
 }
 
 /**

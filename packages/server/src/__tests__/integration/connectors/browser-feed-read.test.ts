@@ -423,7 +423,8 @@ describe('compiled browser source reads', () => {
     })).rejects.toThrow('Stopped at source reader');
     expect(pageRead).toHaveBeenCalledWith(
       expect.objectContaining({ feed_id: feedId }), 30_000,
-      { organizationId: orgId, principal: userId, agentId: agent.agentId, chatAccess: 'member', personalMemoryPrincipal: null },
+      { organizationId: orgId, principal: userId, agentId: agent.agentId, chatAccess: 'member', personalMemoryPrincipal: null,
+        reader: expect.objectContaining({ agentId: agent.agentId, actingAutomationId }) },
       controller.signal, actingAutomationId,
     );
   });

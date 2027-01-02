@@ -29,6 +29,7 @@ import { canReadWorkspaceIdentity, isInProcessSystemCall, isPublicReader, member
 import { AUDIT_SEMANTIC_TYPE, MEMBER_ENTITY_TYPE_SLUG } from './constants';
 import { canSeeMemberEmail, canSeeMemberList, redactMemberEmail, resolveMemberSchemaFieldsFromSchema } from '../utils/member-entity-type';
 import { type EventReadScope, eventReadScopeFromToolContext, eventReadSql, eventReadSqlLiteral } from '../authz/event-read-scope';
+import { recordSourceReads } from '../authz/private-reads';
 import { type AuthzScope, authzScopeFromToolContext } from '../authz/scope';
 import { compileConnectionRowVisibility } from '../authz/connection-visibility';
 import { hasNoVisibleConnections } from '../utils/connections';
@@ -70,7 +71,7 @@ import { withAccessRemedy } from './access-fix';
 import { recordWorkspaceActivity } from '../sandbox/workspace-activity';
 import { resolveCrossOrgToolContext } from '../sandbox/client-sdk';
 import { enforceInboundPreToolGuardrails } from './inbound-guardrails';
-import { getContent } from './get_content';
+import { getContentImpl } from './get_content/handler';
 import type { AccountToolContext, ToolContext } from './registry';
 import { markAcceptedInternalFields, withValidatedArgs } from './validate-args';
 import { describeError, errorReportLogFields, getErrorMessage } from '@lobu/core';
@@ -1536,7 +1537,7 @@ async function recallExactContentId(
   ctx: ToolContext,
   workspaceSlug: string
 ): Promise<UnifiedSearchResult | null> {
-  const exact = await getContent({ content_ids: [contentId], limit: 50 }, env, ctx);
+  const exact = await getContentImpl({ content_ids: [contentId], limit: 50 }, env, ctx, null);
   const exactItems = (Array.isArray(exact.content) ? exact.content : []) as unknown[] as ContentItem[];
   const content = exactItems
     .filter((item) => Number(item.id) === contentId)
@@ -2559,6 +2560,20 @@ async function filterEntitiesByReadPolicy<T extends { id?: number | string; enti
 }
 
 async function searchWorkspaceImpl(
+  args: SearchArgs,
+  env: Env,
+  ctx: ToolContext,
+  execution: WorkspaceSearchExecution
+): Promise<UnifiedSearchResult> {
+  const result = await searchOneWorkspace(args, env, ctx, execution);
+  await recordSourceReads(ctx, 'stored_items', {
+    eventIds: result.content?.map((item) => item.id),
+    messageIds: result.conversation_messages?.map((item) => item.message_id),
+  });
+  return result;
+}
+
+async function searchOneWorkspace(
   args: SearchArgs,
   env: Env,
   ctx: ToolContext,

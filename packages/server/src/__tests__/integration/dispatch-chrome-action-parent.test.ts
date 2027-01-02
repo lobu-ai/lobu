@@ -272,6 +272,7 @@ describe('dispatchChromeAction parent run authorization', () => {
       });
       expect(child.run_metadata).toEqual({
         [operationRunPolicy.CONNECTOR_PARENT_RUN_METADATA_KEY]: parentRunId,
+        operation_kind: 'write',
         // The parent was stored with the retired `id`; the child is not.
         browser_context: {
           title: 'Owletto · Automation 700',

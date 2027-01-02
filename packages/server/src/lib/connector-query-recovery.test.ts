@@ -58,7 +58,7 @@ beforeEach(() => {
 
 function read(deadlineAt?: number, options: Partial<Parameters<typeof query>[0]> = {}) {
   return query({ scope: { organizationId: 'synthetic-org', principal: 'synthetic-owner' },
-    isAdmin: true, connectionSlug: 'synthetic-source', query: 'SELECT 1', deadlineAt, callerClass: 'member', ...options });
+    isAdmin: true, connectionSlug: 'synthetic-source', query: 'SELECT 1', deadlineAt, callerClass: 'member', reader: null, ...options });
 }
 const failure = (status: number) => Object.assign(new Error('opaque upstream failure'), { httpStatus: status });
 
@@ -169,8 +169,8 @@ describe('source admission through live read entrypoints', () => {
         const read = mode === 'query'
           ? query({ scope: { organizationId: 'synthetic-org', principal: 'synthetic-owner' },
             isAdmin: true, connectionSlug: 'synthetic-source', query: `SELECT ${index}`,
-            callerClass: 'member', deadlineAt, signal: controller.signal })
-          : readFeed({ scope: { organizationId: 'synthetic-org', principal: 'synthetic-owner', chatAccess: 'member' },
+            callerClass: 'member', reader: null, deadlineAt, signal: controller.signal })
+          : readFeed({ scope: { organizationId: 'synthetic-org', principal: 'synthetic-owner', chatAccess: 'member', reader: null },
             feedId: 1, deadlineAt, signal: controller.signal });
         return read.catch(error => { outcomes.push(error); });
       });

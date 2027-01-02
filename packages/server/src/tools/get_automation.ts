@@ -1,5 +1,6 @@
 import { compileRunConnectionVisibility } from '../authz/connection-visibility';
 import { eventReadScopeFromToolContext, eventReadSqlLiteral } from '../authz/event-read-scope';
+import { RUN_READ_SOURCES_KEY } from '../authz/event-inheritance';
 import { visibleAutomationReactions } from '../utils/automation-reactions';
 import { identityMemberIdsSql } from '../utils/entity-identity';
 import { resolveAutomationExecutor } from './admin/manage_automations/executors';
@@ -672,7 +673,13 @@ async function getAutomationImpl(
     const runId = ensureNumber(w.run_id);
     const stats = classificationStatsMap.get(runId);
     const fits = outputsByRunId.has(runId);
-    const { preparation_sources: _prepared, ...sharedMetadata } = w.run_metadata ?? {};
+    const metadata = w.run_metadata && { ...w.run_metadata };
+    if (metadata?.[RUN_READ_SOURCES_KEY]) {
+      // The private connections a run looked up are for the server only.
+      const { connection_ids: _private, ...reads } = metadata[RUN_READ_SOURCES_KEY] as Record<string, unknown>;
+      metadata[RUN_READ_SOURCES_KEY] = reads;
+    }
+    const { preparation_sources: _prepared, ...sharedMetadata } = metadata ?? {};
     return {
       run_id: ensureNumber(w.run_id),
       automation_id: String(w.automation_id),
@@ -691,7 +698,7 @@ async function getAutomationImpl(
       classification_stats: stats,
       model_used: w.model_used ?? '',
       client_id: w.client_id ?? undefined,
-      run_metadata: (isCreator ? w.run_metadata : w.run_metadata && sharedMetadata) ?? undefined,
+      run_metadata: (isCreator ? metadata : metadata && sharedMetadata) ?? undefined,
       execution_time_ms: w.execution_time_ms ?? 0,
       created_at: ensureIsoString(w.created_at, w.window_end) ?? '',
       version_id: w.version_id ?? undefined,
