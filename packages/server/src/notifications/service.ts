@@ -1422,14 +1422,14 @@ export async function deliverNotificationTask(
 	}
 }
 
-/** A completed run's digest or reaction can repeat its input or a keyed
- * output. Use only the server's run links and pinned feed receipts. */
+/** What an Automation run sends can repeat what it read, so it takes on the
+ * same limits as what the run saves, while the run works and after it. */
 async function runNoticeAccess(params: CreateNotificationParams, sql: DbClient) {
 	if (params.automationId == null || params.runId == null ||
 		(params.type !== "generic" && params.type !== "agent_message")) return null;
 	const run = await loadAutomationRunAccess(sql, params.organizationId,
 		{ automationId: params.automationId, runId: params.runId });
-	if (!run?.completed) return null;
+	if (!run) return null;
 	return inheritEventAccess(sql, params.organizationId, params.entityIds ?? [], undefined, undefined, run.sources);
 }
 

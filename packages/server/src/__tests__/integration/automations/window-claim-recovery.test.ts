@@ -10,6 +10,9 @@ import type { Env } from '../../../index';
 import { runAutomationReactionTask } from '../../../automations/reaction-task';
 import { createAutomationRun, planBoundedExternalWindow } from '../../../runs/queue-service';
 import { manageAutomations } from '../../../tools/admin/manage_automations';
+import { notify } from '../../../tools/admin/notify';
+import type { ToolContext } from '../../../tools/registry';
+import { listNotifications } from '../../../notifications/service';
 import { handleClaimNextWindow } from '../../../tools/admin/manage_automations/claim-next-window';
 import { computePendingWindow } from '../../../utils/window-utils';
 import { initWorkspaceProvider } from '../../../workspace';
@@ -394,27 +397,37 @@ describe('Automation window claim and recovery', () => {
         : await claim({ limit: 10 });
       expect(claimed.context.sources?.alpha).toHaveLength(3);
       if (!onConnection) await linkFeeds([finance.id]);
-      const save = () => (unclaimed ? api.withAuth({ actingAutomationId: automationId, actingRunId: claimed.run_id }) : api)
-        .knowledge.save({ content: 'Live note', semantic_type: 'note',
-          ...(unclaimed ? {} : { automation_source: { automation_id: automationId, run_id: claimed.run_id } }),
-        } as never) as Promise<{ id: number }>;
-      const early = unclaimed ? null : await save();
+      const acting = unclaimed ? { actingAutomationId: automationId, actingRunId: claimed.run_id } : {};
+      const source = unclaimed ? {} : { automation_source: { automation_id: automationId, run_id: claimed.run_id } };
+      const write = async () => {
+        const note = await api.withAuth(acting).knowledge.save({
+          content: 'Live note', semantic_type: 'note', ...source } as never) as { id: number };
+        const notice = await notify({ action: 'send', title: 'Live notice', recipients: [userId, colleague.id], ...source }, ENV, {
+          organizationId: orgId, userId, memberRole: 'owner', isAuthenticated: true, tokenType: 'oauth',
+          scopedToOrg: true, allowCrossOrg: false, scopes: ['mcp:admin'], ...acting } as ToolContext);
+        return { note: Number(note.id), notice: Number(notice.event_id) };
+      };
+      const early = unclaimed ? null : await write();
       await api.automations.completeWindow({ automation_id: String(automationId), run_id: claimed.run_id,
         window_token: claimed.context.window_token, extracted_data: { signals: [{ content: 'Live output' }] } });
-      const note = early ?? await save();
+      const written = early ?? await write();
       const [output] = await sql`SELECT id FROM events WHERE run_id = ${claimed.run_id} AND payload_text = 'Live output'`;
 
-      const made = { note: Number(note.id), output: Number(output.id) };
+      const made = { ...written, output: Number(output.id) };
       const readable = async (reader: TestApiClient) => {
         const { content } = await reader.knowledge.read({ content_ids: Object.values(made) }) as { content: Array<{ id: number }> };
         const ids = content.map((row) => Number(row.id));
         return Object.entries(made).filter(([, id]) => ids.includes(id)).map(([name]) => name);
       };
       const reader = await TestApiClient.for({ organizationId: orgId, userId: colleague.id, memberRole: 'member' });
+      const inbox = async (reader: string) => (await listNotifications({ organizationId: orgId, userId: reader }))
+        .notifications.map((row) => Number(row.id));
       expect(await readable(reader)).toEqual([]);
-      expect(await readable(api)).toEqual(['note', 'output']);
+      expect(await inbox(colleague.id)).not.toContain(made.notice);
+      expect(await readable(api)).toEqual(['note', 'notice', 'output']);
       await grant(colleague.id, hr.id);
-      expect(await readable(reader)).toEqual(['note', 'output']);
+      expect(await readable(reader)).toEqual(['note', 'notice', 'output']);
+      expect(await inbox(colleague.id)).toContain(made.notice);
     }, 30_000);
 
   it('rejects a legacy unbound receipt that omits a queued run live sources', async () => {
