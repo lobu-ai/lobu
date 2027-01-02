@@ -101,7 +101,7 @@ describe('Automation run history read access', () => {
       runs[key] = await createAutomationResultRun({
         automationId: Number(automationId), organizationId: ws.org.id,
         windowStart: `2026-11-0${day + 1}T00:00:00Z`, windowEnd: `2026-11-0${day + 2}T00:00:00Z`,
-        extractedData: { summary: `${key}-result` },
+        extractedData: { summary: `${key}-result`, $automation_health: { status: "blocked", reason: `${key}-refusal` } },
       });
       await sql`
         INSERT INTO automation_run_events (run_id, event_id, automation_id)
@@ -415,6 +415,11 @@ describe('Automation run history read access', () => {
           items: Array<{ run_id?: number }>;
         };
         const shown = expected.includes(key) ? [key] : [];
+        // The newest completed report is restricted. A failed retry neither
+        // erases its reason nor lets another reader see it or a stale one.
+        const refusal = expected.includes('restricted') ? ['restricted'] : [];
+        expect(present(automation, 'refusal'), reader).toEqual(refusal);
+        expect(present(automations, 'refusal'), reader).toEqual(refusal);
         const card = items.filter((item) => Number(item.run_id) === Number(failed.id));
         expect({
           get: present(automation, 'error'), list: present(automations, 'error'), activity: present(card, 'error'),

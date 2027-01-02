@@ -225,6 +225,7 @@ interface AutomationQueryRow {
   latest_run_id: number | null;
   automation_run_status: string | null;
   automation_run_outcome: string | null;
+  reported_error: string | null;
   automation_run_error: string | null;
   automation_run_created_at: string | null;
   automation_run_completed_at: string | null;
@@ -594,6 +595,7 @@ async function getAutomationImpl(
         wr.id as latest_run_id,
         wr.status as automation_run_status,
         wr.outcome as automation_run_outcome,
+        work_result.reported_error,
         wr.error_message as automation_run_error,
         wr.created_at as automation_run_created_at,
         wr.completed_at as automation_run_completed_at
@@ -776,6 +778,7 @@ async function getAutomationImpl(
       scheduleAutoPausedAt: automationRow.schedule_auto_paused_at,
       latestRunStatus: automationRow.automation_run_status,
       latestRunCreatedAt: automationRow.automation_run_created_at,
+      reportedError: automationRow.reported_error,
       latestRunError: automationRunError,
       latestRunOutcome: automationRow.automation_run_outcome,
       triggers: automationRow.triggers,

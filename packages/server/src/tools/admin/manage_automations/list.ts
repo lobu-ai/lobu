@@ -90,6 +90,7 @@ export async function handleList(
       wr.id as run_id,
       wr.status as automation_run_status,
       wr.outcome as automation_run_outcome,
+      work_result.reported_error,
       wr.error_message as automation_run_error,
       wr.created_at as automation_run_created_at,
       wr.completed_at as automation_run_completed_at,
@@ -231,6 +232,7 @@ export async function handleList(
 		const {
 			organization_id: _orgId,
 			health_last_event_activation_at: lastEventActivationAt,
+			reported_error: reportedError,
 			...rest
 		} = automation;
 
@@ -256,6 +258,7 @@ export async function handleList(
 			consecutiveScheduledFailures:
 				automation.consecutive_scheduled_failures,
 			scheduleAutoPausedAt: automation.schedule_auto_paused_at,
+			reportedError,
 			latestRunStatus: automation.automation_run_status,
 			latestRunCreatedAt: automation.automation_run_created_at,
 			latestRunError: (rest as Record<string, unknown>).automation_run_error as

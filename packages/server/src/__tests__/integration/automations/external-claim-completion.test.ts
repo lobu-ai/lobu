@@ -385,6 +385,7 @@ describe('external MCP claim then completion', () => {
 
   it.each([
     { label: 'an empty object', data: {} },
+    { label: 'a health signal alone', data: { $automation_health: { status: 'healthy' } } },
     { label: 'only empty lists', data: { reports: [], skipped: [] } },
     { label: 'nested empty values', data: { report: { items: [{}], text: '  ', next: null } } },
   ])('refuses $label without a note and keeps the claim for a retry', async ({ data }) => {

@@ -1104,6 +1104,14 @@ export async function runIssueTracker(
     throw new Error(
       `${failures.length} of ${changes.length} issue changes failed: ${failures.slice(0, 5).join("; ")}`
     );
+  // Only a completed sweep can clear the last reported failure.
+  if (healthError != null)
+    return {
+      ...summary,
+      $automation_health: { status: "blocked", reason: healthError },
+    };
+  if (healthScope)
+    return { ...summary, $automation_health: { status: "healthy" } };
   return summary;
 }
 
