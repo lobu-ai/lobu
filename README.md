@@ -44,6 +44,12 @@ Open `http://localhost:8787` to see what was saved and to connect more sources. 
 
 [Lobu Cloud](https://lobu.ai) is free during the preview. Run `npx @lobu/cli@latest connect claude-code`, or add `https://lobu.ai/mcp` to any MCP client and sign in. There are guides for [Claude Code](https://lobu.ai/connect-from/claude-code/), [ChatGPT](https://lobu.ai/connect-from/chatgpt/), [Codex](https://lobu.ai/connect-from/codex/), [Grok](https://lobu.ai/connect-from/grok/) and [other clients](https://lobu.ai/mcp/).
 
+## See it in ChatGPT
+
+ChatGPT finds information through Lobu and uses connected tools without leaving the conversation (86 seconds, no sound).
+
+https://github.com/user-attachments/assets/26e6329a-1bc6-4480-8e57-e9388e38dde9
+
 ## What you can do with it
 
 - **Give every agent the same background.** [Connect](https://lobu.ai/connectors/) work apps, databases, webhooks, your browser and your Mac. Agents you allow can search all of it, with the source and time of each record.
