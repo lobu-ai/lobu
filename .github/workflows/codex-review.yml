@@ -12,7 +12,7 @@ name: Codex Review
 #   secret   LOBU_INFERENCE_TOKEN  a token with only `inference:run`
 #   secret   LOBU_CODEX_BASE_URL   .../lobu/api/proxy/openai-codex/a/<agent>/o/<org>/u/<user>/codex
 #                                  (secret, so this public log masks the ids)
-#   variable CODEX_REVIEW_MODEL    a model that agent lists
+# That agent must list the newest Astra model, which is the one reviews use.
 on:
   # Runs main's copy of this file. GitHub's default policy for public
   # repositories blocks pull_request_target, so a label cannot start it.
@@ -113,7 +113,8 @@ jobs:
       - name: Install Codex
         run: |
           set -euo pipefail
-          npm install --global --no-audit --no-fund @openai/codex@0.180.0
+          # Not pinned: the release decides which Astra models Codex knows.
+          npm install --global --no-audit --no-fund @openai/codex@latest
           # Ubuntu 24.04 blocks the user namespaces Codex's sandbox is built on.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
@@ -127,7 +128,6 @@ jobs:
           HEAD_REF: ${{ needs.request.outputs.head_ref }}
           REVIEW_PR: ${{ github.event.issue.number }}
           REVIEWER_CLI: codex
-          CODEX_REVIEW_MODEL: ${{ vars.CODEX_REVIEW_MODEL }}
           CODEX_REVIEW_EFFORT: xhigh
           REVIEW_MAX_AUTOFIX_PASSES: "0"
           # Fully qualified, so a PR branch named origin/main cannot become the base.

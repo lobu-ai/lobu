@@ -80,9 +80,7 @@ elif git show-ref --verify --quiet refs/remotes/origin/main; then
 else
   BASE_BRANCH="main"
 fi
-CLAUDE_REVIEW_MODEL="${CLAUDE_REVIEW_MODEL:-}"
 CLAUDE_REVIEW_EFFORT="${CLAUDE_REVIEW_EFFORT:-high}"
-CODEX_REVIEW_MODEL="${CODEX_REVIEW_MODEL:-}"
 CODEX_REVIEW_EFFORT="${CODEX_REVIEW_EFFORT:-xhigh}"
 REVIEWER_CLI="${REVIEWER_CLI:-auto}"
 # light (default): skip the independent reviewer for small safe-class diffs
@@ -129,6 +127,7 @@ case "$REVIEW_MAX_AUTOFIX_PASSES" in
   *) echo "REVIEW_MAX_AUTOFIX_PASSES must be 0, 1, or 2" >&2; exit 2 ;;
 esac
 REVIEWER_CLI_SELECTED="$(review_select_reviewer "$REVIEWER_CLI")"
+review_resolve_model "$REVIEWER_CLI_SELECTED"
 
 # Only the actual review run needs the reviewer CLI. A skip-eligible diff
 # (REVIEWER_MODE=light) or a cached verdict reuses the gate without one, so the

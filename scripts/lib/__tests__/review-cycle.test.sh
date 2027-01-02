@@ -45,6 +45,9 @@ CLI
 cat > "$tmp/bin/codex" <<'CLI'
 #!/usr/bin/env bash
 set -euo pipefail
+if [ "$*" = 'debug models' ]; then
+  echo '{"models":[{"slug":"gpt-6-astra","visibility":"list"},{"slug":"gpt-6.3-astra","visibility":"list"}]}'; exit
+fi
 mode='' out='' schema='' model=''
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -56,7 +59,7 @@ while [ $# -gt 0 ]; do
     *) prompt="$1"; shift ;;
   esac
 done
-[ "$model" = "${EXPECTED_REVIEW_MODEL:-gpt-6.1-sol}" ]
+[ "$model" = gpt-6.3-astra ]
 case "$schema" in
   *ui-review-agent*) [[ "$prompt" == *'end of fixture context'* ]] || exit 9
     printf '%s\n' '{"has_ui_surface":false,"reasoning":"fixture","verification_summary":"checked fixture"}' > "$out"; exit ;;
@@ -105,7 +108,7 @@ esac
 CLI
 chmod +x "$tmp/bin/gh" "$tmp/bin/codex"
 export TEST_STATE="$tmp/state" PATH="$tmp/bin:$PATH"
-unset BB_THREAD_ID BB_ENVIRONMENT_ID CLAUDE_REVIEW_MODEL CODEX_REVIEW_MODEL REVIEWER_CLI REVIEW_MAX_AUTOFIX_PASSES
+unset BB_THREAD_ID BB_ENVIRONMENT_ID REVIEWER_CLI REVIEW_MAX_AUTOFIX_PASSES
 export REVIEW_CACHE_ROOT_FOR_TESTS="$tmp/cache" REVIEW_LOCK_ROOT_FOR_TESTS="$tmp/locks"
 export REVIEWER_MODE=full
 cd "$tmp/repo"
@@ -122,8 +125,8 @@ printf 'broken\n' > app.txt
 git add -- app.txt
 git commit -qm broken
 head="$(git rev-parse HEAD)"
-printf 'CLAUDE_REVIEW_MODEL=opus\nCODEX_REVIEW_MODEL=old\n' > .env
-printf 'CODEX_REVIEW_MODEL=gpt-6.1-sol\nREVIEWER_CLI=codex\n' > .env.local
+# An old pin left in a copied .env must not reach the reviewer.
+printf 'CODEX_REVIEW_MODEL=gpt-6.1-sol\nREVIEWER_CLI=codex\n' > .env
 
 run_case() {
   export SCENARIO="$1"
@@ -144,13 +147,11 @@ handoff() {
   # Remove only this fixture run's persisted transcripts.
   rm -rf "$(dirname "$file")"
 }
-# The UI entrypoint uses the same env-file loading and exported override rules.
+# The UI entrypoint resolves the same model.
 # A pointer range's patches can exceed the 128 KiB Linux allows one argument.
 { head -c 200000 /dev/zero | tr '\0' x; printf '\nend of fixture context\n'; } > "$tmp/context"
-bash scripts/ui-review-agent.sh "$tmp/context" "$tmp/ui.json" > "$tmp/output" 2>&1 || fail 'UI reviewer env-file model did not load'
+bash scripts/ui-review-agent.sh "$tmp/context" "$tmp/ui.json" > "$tmp/output" 2>&1 || fail 'UI reviewer did not run on the newest Astra'
 jq -e '.reviewer == "codex" and .has_ui_surface == false' "$tmp/ui.json" >/dev/null || fail 'UI reviewer did not return a verdict'
-EXPECTED_REVIEW_MODEL=exported-sol CODEX_REVIEW_MODEL=exported-sol \
-  bash scripts/ui-review-agent.sh "$tmp/context" "$tmp/ui.json" > "$tmp/output" 2>&1 || fail 'UI reviewer exported model was overridden'
 # A login that can read GitHub but not write statuses stops before the model.
 TEST_READ_ONLY=true run_case clean
 [ "$rc" = 2 ] && [ "$(count reads)" = 0 ] || fail 'a review that cannot be published must not run the model'
