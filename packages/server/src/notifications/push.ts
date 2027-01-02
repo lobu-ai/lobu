@@ -23,6 +23,7 @@ interface PushRow {
 	address: string;
 	sso_provider: string | null;
 	signed_in_at: Date | string;
+	approval_run_id: number | null;
 	draft_run_id: number | null;
 	draft_expires_at: Date | string | null;
 	site: string | null;
@@ -51,10 +52,12 @@ function buildAlert(eventId: number, row: PushRow): PushAlert {
 		: row.type === "connection_permission_request" || row.type === "browser_auth_expired" ? ["Sign-in needed", "access"]
 		: row.type === "invitation_received" ? ["Workspace invitation", "invitation"]
 		: ["New message", "message"];
-	// Apple carries this, so an address that the sender of a message wrote stays out: its own page shows it.
-	const page = kind !== "draft" && kind !== "message" && row.resource_url?.startsWith("/") && !row.resource_url.startsWith("//")
+	// Apple carries this. Messages and questions keep sender-supplied URLs on their own pages.
+	const page = (kind === "access" || kind === "invitation") && row.resource_url?.startsWith("/") && !row.resource_url.startsWith("//")
 		? row.resource_url
-		: buildResourcePermalink(row.slug, { kind: "event", eventId }) ?? `/${row.slug}/events`;
+		: buildResourcePermalink(row.slug, kind === "approval" && row.approval_run_id !== null
+			? { kind: "run", runId: row.approval_run_id }
+			: { kind: "event", eventId }) ?? `/${row.slug}/events`;
 	return {
 		title,
 		body: row.workspace,
@@ -95,6 +98,7 @@ export async function pushNotificationTask(
 			e.metadata->>'resource_url' AS resource_url,
 			o.slug, o.name AS workspace, o."ssoRequiredAt" IS NOT NULL AS sso_required,
 			m.role, s."pushAddress" AS address, s."ssoProviderId" AS sso_provider, s."createdAt" AS signed_in_at,
+			ar.id AS approval_run_id,
 			draft.id AS draft_run_id, draft.expires_at AS draft_expires_at,
 			COALESCE(draft.connector_key, e.connector_key) AS connector_key,
 			site.name AS site, site.favicon_domain,

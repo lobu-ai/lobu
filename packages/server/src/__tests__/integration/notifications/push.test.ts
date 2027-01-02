@@ -11,6 +11,7 @@ import type { PushTaskPayload } from "../../../notifications/push-queue";
 import { createNotificationForUsers, listNotifications, markAsRead } from "../../../notifications/service";
 import { PUSH_NOTIFICATION_TASK } from "../../../scheduled/task-definitions";
 import { type AuthContext, executeTool } from "../../../tools/execute";
+import { buildResourcePermalink } from "../../../utils/url-builder";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
@@ -230,7 +231,7 @@ describe("phone alerts", () => {
 			VALUES (${h.org.id}, ${run!.id}, 'push-approval', 'Send', 'operation', 'approval', 'pending', NOW()) RETURNING id`;
 		await createNotificationForUsers([h.user.id], {
 			organizationId: h.org.id, type: "action_approval_needed", title: "Private subject line",
-			resourceType: "event", resourceId: String(card!.id), resourceUrl: `/${h.org.slug}/events?run=${run!.id}`,
+			resourceType: "event", resourceId: String(card!.id), resourceUrl: `/${h.org.slug}/search?q=confidential-budget`,
 		});
 		const message = await createNotificationForUsers([h.user.id], {
 			organizationId: h.org.id, type: "agent_message", title: "Weekly numbers", resourceUrl: "/another/search?q=private-words",
@@ -238,8 +239,9 @@ describe("phone alerts", () => {
 		const [approvalTask, messageTask] = (await queued()) as [PushTaskPayload, PushTaskPayload];
 		expect(await deliver(approvalTask)).toBe("sent");
 		expect(await deliver(messageTask)).toBe("sent");
-		expect(apple.got[0]!.body).toMatchObject({ aps: { alert: { title: "Approval needed" }, sound: "default", "interruption-level": "active" }, lobu: { page: `/${h.org.slug}/events?run=${run!.id}` } });
+		expect(apple.got[0]!.body).toMatchObject({ aps: { alert: { title: "Approval needed" }, sound: "default", "interruption-level": "active" }, lobu: { page: buildResourcePermalink(h.org.slug, { kind: "run", runId: Number(run!.id) }) } });
 		expect(JSON.stringify(apple.got[0]!.body)).not.toContain("Private subject line");
+		expect(JSON.stringify(apple.got[0]!.body)).not.toContain("confidential-budget");
 		expect(apple.got[1]!.headers["apns-priority"]).toBe("5");
 		expect(apple.got[1]!.body.aps).not.toHaveProperty("sound");
 		expect(apple.got[1]!.body.lobu.page).toContain(`/${h.org.slug}/`);
@@ -249,6 +251,42 @@ describe("phone alerts", () => {
 		expect(await deliver(approvalTask)).toBe("skipped");
 		expect(await deliver(messageTask)).toBe("skipped");
 		expect(apple.got).toHaveLength(2);
+	});
+
+	it.each([
+		{},
+		{ type: "object", properties: { answer: { type: "string", title: "Answer" } }, required: ["answer"] },
+	])("keeps a question's supplied URL out of Apple with schema %j", async (inputSchema) => {
+		const h = await setup();
+		const caller: AuthContext = {
+			organizationId: h.org.id, tokenOrganizationId: h.org.id, userId: h.user.id, memberRole: "owner",
+			agentId: null, requestedAgentId: null, isAuthenticated: true, clientId: null,
+			scopes: ["mcp:read", "mcp:write", "mcp:admin"], tokenType: "session", requestUrl: "http://localhost/", baseUrl: "http://localhost",
+			scopedToOrg: true, allowCrossOrg: false, grantedOrganizationIds: null, directSearchFederation: false,
+		};
+		const privateUrl = `/${h.org.slug}/search?q=confidential-budget`;
+		const sent = await executeTool("notify", {
+			action: "send", title: "Private question", input_schema: inputSchema, resource_url: privateUrl,
+		}, createTestEnv() as Env, caller) as { event_id: number; run_id: number };
+		expect(sent.run_id).toBeGreaterThan(0);
+		const [notification] = await sql`SELECT metadata FROM events WHERE id = ${sent.event_id}`;
+		expect(notification!.metadata.resource_url).toBe(privateUrl);
+		const [task] = (await queued()) as [PushTaskPayload];
+		expect(await deliver(task)).toBe("sent");
+		expect(apple.got[0]!.body.lobu.page).toBe(buildResourcePermalink(h.org.slug, { kind: "run", runId: sent.run_id }));
+		expect(JSON.stringify(apple.got[0]!.body)).not.toContain("confidential-budget");
+	});
+
+	it("opens the notification event when an approval has no linked decision", async () => {
+		const h = await setup();
+		const notification = await createNotificationForUsers([h.user.id], {
+			organizationId: h.org.id, type: "action_approval_needed", title: "Private question",
+			resourceUrl: `/${h.org.slug}/search?q=confidential-budget`,
+		});
+		const [task] = (await queued()) as [PushTaskPayload];
+		expect(await deliver(task)).toBe("sent");
+		expect(apple.got[0]!.body.lobu.page).toBe(buildResourcePermalink(h.org.slug, { kind: "event", eventId: notification.eventId! }));
+		expect(JSON.stringify(apple.got[0]!.body)).not.toContain("confidential-budget");
 	});
 
 	it("forgets a phone Apple no longer knows, and retries when Apple is busy", async () => {
