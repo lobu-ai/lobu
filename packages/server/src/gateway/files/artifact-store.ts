@@ -11,8 +11,7 @@ import baseLogger from "../../utils/logger";
 const logger = baseLogger.child({ module: "artifact-store" });
 
 const DEFAULT_ARTIFACTS_DIR = path.join(os.tmpdir(), "lobu-artifacts");
-/** How long a download link lasts unless a publish says otherwise. */
-export const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 /** A copy of a file that still lives in its source is kept as long as its link. */
 export const SOURCE_COPY_RETAIN_MS = DEFAULT_TTL_MS;
 // Keep payload bytes separate from reserved metadata regardless of filename.
@@ -471,7 +470,7 @@ export class ArtifactStore {
     binding?: string;
     /**
      * Keep the artifact only this long, then delete it. Its download link
-     * lasts as long unless `ttlMs` is set. Absent: the artifact is kept.
+     * lasts exactly as long. Absent: the artifact is kept.
      */
     retainMs?: number;
   }): Promise<PublishArtifactResult> {
@@ -487,7 +486,7 @@ export class ArtifactStore {
     const checksum = sha256(params.buffer);
     const expiresAt =
       params.retainMs === undefined ? undefined : createdAt + params.retainMs;
-    const ttlMs = params.ttlMs ?? params.retainMs;
+    const ttlMs = params.retainMs ?? params.ttlMs;
     const metadata: StoredArtifactMetadata = {
       artifactId,
       filename,
@@ -657,6 +656,45 @@ export class ArtifactStore {
       deleted += 1;
     }
     if (deleted > 0) logger.info(`Deleted ${deleted} expired artifacts`);
+    return { deleted };
+  }
+
+  /**
+   * Delete the files runs returned before `before`, except those of the runs
+   * `findRuns` still finds. Only a run's own readers can open its files, so
+   * without the run nobody can. As safe to run concurrently as {@link sweepExpired}.
+   */
+  async sweepRunFiles(
+    before: number,
+    findRuns: (runIds: number[]) => Promise<Set<number>>,
+  ): Promise<{ deleted: number }> {
+    let names: string[];
+    try {
+      names = await fs.readdir(this.baseDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { deleted: 0 };
+      throw storageFailure("cleanup", error);
+    }
+    const runs = new Map<string, number>();
+    for (const name of names) {
+      const metadata = (await this.readMetadataRecord(name))?.metadata;
+      const runId = parseRunArtifactBinding(metadata?.binding);
+      if (!metadata || runId === undefined || metadata.createdAt >= before) continue;
+      runs.set(metadata.artifactId, runId);
+    }
+    if (runs.size === 0) return { deleted: 0 };
+    const found = await findRuns([...new Set(runs.values())]);
+    let deleted = 0;
+    for (const [artifactId, runId] of runs) {
+      if (found.has(runId)) continue;
+      try {
+        await this.quarantineAndDelete(artifactId);
+      } catch (error) {
+        throw storageFailure("cleanup", error);
+      }
+      deleted += 1;
+    }
+    if (deleted > 0) logger.info(`Deleted ${deleted} files of deleted runs`);
     return { deleted };
   }
 

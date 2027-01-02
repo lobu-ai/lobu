@@ -814,7 +814,7 @@ export async function checkStalledExecutions(_env: Env): Promise<void> {
   // prunes, so the other lanes keep 30 days. Delete in bounded batches to
   // avoid long-held locks.
   const retentionDays = Math.max(30, intervals.runsRetentionDays);
-  const failedRetentionDays = intervals.endedRunMaxRetentionDays;
+  const failedRetentionDays = Math.max(30, intervals.failedRunsRetentionDays);
   const deleted = await sql`
     DELETE FROM runs
     WHERE id IN (

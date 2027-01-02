@@ -460,10 +460,7 @@ describe('MCP media resources', () => {
         RETURNING id
       `.then((rows) => rows[0]),
     ]);
-    // The store's own folders, such as the one for expiry, start with a dot.
-    const storedArtifacts = async () =>
-      (await readdir(artifactsDir)).filter((name) => !name.startsWith('.')).sort();
-    const artifactsBefore = await storedArtifacts();
+    const artifactsBefore = (await readdir(artifactsDir)).sort();
     const rollback = mockWorkerCtx({
         run_id: Number(rollbackRun!.id),
         worker_id: 'worker-media-cleanup',
@@ -504,7 +501,7 @@ describe('MCP media resources', () => {
       body: { success: false, reason: 'already_finalized' },
     });
 
-    expect(await storedArtifacts()).toEqual(artifactsBefore);
+    expect((await readdir(artifactsDir)).sort()).toEqual(artifactsBefore);
     const [runAfterRollback] = await sql`
       SELECT status FROM runs WHERE id = ${Number(rollbackRun!.id)}
     `;

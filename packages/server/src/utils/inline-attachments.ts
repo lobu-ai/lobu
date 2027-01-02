@@ -20,14 +20,12 @@
  * `current_event_records` view exposes the transcribed text. Failures are
  * swallowed — the unsuperseded `[voice note]` placeholder remains usable.
  */
-import { intervals } from "../config/intervals";
 import { getDb } from "../db/client";
 import { getLobuCoreServices } from "../lobu/gateway";
 import { runInKnownOrg } from "../lobu/stores/org-context";
 import {
   runArtifactBinding,
   parseRunArtifactBinding,
-  DEFAULT_TTL_MS,
   SOURCE_COPY_RETAIN_MS,
   type ArtifactStore,
 } from "../gateway/files/artifact-store";
@@ -157,7 +155,7 @@ function publicGatewayUrl(): string {
 export async function materializeInlineAttachments<T extends StreamItemLike>(
   items: T[],
   bindingForItem?: (item: T) => string | undefined,
-  options?: { retainMs?: number; ttlMs?: number }
+  options?: { retainMs?: number }
 ): Promise<{
   items: T[];
   pendingTranscriptions: AudioTranscriptionCandidate[];
@@ -242,7 +240,6 @@ export async function materializeInlineAttachments<T extends StreamItemLike>(
           publicGatewayUrl: baseUrl,
           binding: bindingForItem?.(item),
           retainMs: options?.retainMs,
-          ttlMs: options?.ttlMs,
         });
         publishedArtifactIds.push(published.artifactId);
       } catch (error) {
@@ -279,8 +276,7 @@ export async function materializeInlineAttachments<T extends StreamItemLike>(
 }
 
 /**
- * Materialize connector-style attachments returned by a device action. They
- * are kept as long as the run's record, since nobody can open them without it.
+ * Materialize connector-style attachments returned by a device action.
  * `outputFiles: 'source-copy'` (the action's declaration) keeps the stored
  * copies only as long as their links, since the file still lives in its source.
  */
@@ -340,10 +336,7 @@ export async function materializeActionOutputAttachments(
       () => runArtifactBinding(runId),
       options?.outputFiles === "source-copy"
         ? { retainMs: SOURCE_COPY_RETAIN_MS }
-        : {
-            retainMs: intervals.endedRunMaxRetentionDays * 24 * 60 * 60 * 1000,
-            ttlMs: DEFAULT_TTL_MS,
-          }
+        : undefined
     );
   return {
     output: {

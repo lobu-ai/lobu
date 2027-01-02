@@ -38,6 +38,7 @@ import { runAutomationPreparationTask } from '../automations/preparation-task';
 import { runAutomationScriptTask } from '../automations/script-task';
 import { runSourceFeedListener, type SourceFeedListenerTask } from '../runs/source-feed-listener';
 import { checkStalledExecutions } from './check-stalled-executions';
+import { sweepRunFiles } from './sweep-run-files';
 import { runConnectorHealthCheck } from '../connectors/connector-health';
 import { retryPendingFeedAutoPausedSignals } from '../automations/platform-events';
 import { refreshConnectorDefinitions } from './refresh-connector-definitions';
@@ -282,6 +283,14 @@ function registerMaintenanceTasks(
       await coreServices.getArtifactStore().sweepExpired();
     },
     { cron: '17 * * * *' },
+  );
+
+  scheduler.register(
+    'sweep-run-files',
+    async () => {
+      await sweepRunFiles(coreServices.getArtifactStore());
+    },
+    { cron: '47 3 * * *' },
   );
 
   scheduler.register(

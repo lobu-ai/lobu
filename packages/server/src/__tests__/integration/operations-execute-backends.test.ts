@@ -811,11 +811,10 @@ describe("operations.execute backend lifecycle", () => {
 		}
 	});
 
-	it("keeps a run's file as long as its record, and a source copy only as long as its link", async () => {
+	it("keeps a source-copy action's file only as long as its link", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "lobu-source-copy-test-"));
 		const store = new ArtifactStore(directory);
 		const services = vi.spyOn(gateway, "getLobuCoreServices").mockReturnValue({ getArtifactStore: () => store });
-		vi.stubEnv("FAILED_RUNS_RETENTION_DAYS", "45");
 		try {
 			const execute = async (operation_key: string) => {
 				const result = (await manageOperations({
@@ -832,12 +831,7 @@ describe("operations.execute backend lifecycle", () => {
 			const copyMetadata = await store.inspect(copy.artifactId);
 			expect(copyMetadata?.expiresAt).toBeGreaterThanOrEqual(before + 24 * 60 * 60 * 1000);
 			expect(copyMetadata?.expiresAt).toBeLessThanOrEqual(Date.now() + 24 * 60 * 60 * 1000);
-			// Failed runs are kept the longest, so no record outlives its files.
-			const keptUntil = (await store.inspect(kept.artifactId))!.expiresAt!;
-			expect(keptUntil).toBeGreaterThanOrEqual(before + 45 * 24 * 60 * 60 * 1000);
-			expect(keptUntil).toBeLessThanOrEqual(Date.now() + 45 * 24 * 60 * 60 * 1000);
-			const keptToken = new URL(String(kept.attachment.download_url)).searchParams.get("token")!;
-			expect(store.validateDownloadToken(keptToken, kept.artifactId).valid).toBe(true);
+			expect((await store.inspect(kept.artifactId))?.expiresAt).toBeUndefined();
 			const expiresAt = copyMetadata!.expiresAt!;
 			const token = new URL(String(copy.attachment.download_url)).searchParams.get("token")!;
 			expect(store.validateDownloadToken(token, copy.artifactId).valid).toBe(true);
@@ -845,9 +839,6 @@ describe("operations.execute backend lifecycle", () => {
 			// Past expiry the copy reads as missing even before any sweep runs.
 			const clock = vi.spyOn(Date, "now").mockReturnValue(expiresAt);
 			expect(await store.read(copy.artifactId)).toBeNull();
-			expect(await store.read(kept.artifactId)).not.toBeNull();
-			clock.mockReturnValue(before + 25 * 60 * 60 * 1000);
-			expect(store.validateDownloadToken(keptToken, kept.artifactId).valid).toBe(false);
 			clock.mockRestore();
 
 			expect(await store.sweepExpired(expiresAt - 1)).toEqual({ deleted: 0 });
@@ -855,8 +846,6 @@ describe("operations.execute backend lifecycle", () => {
 			expect(await store.sweepExpired(expiresAt)).toEqual({ deleted: 0 });
 			expect(await readdir(directory)).not.toContain(copy.artifactId);
 			expect((await store.read(kept.artifactId))?.bytes).toEqual(INLINE_FILE_BYTES);
-			expect(await store.sweepExpired(keptUntil)).toEqual({ deleted: 1 });
-			expect(await store.read(kept.artifactId)).toBeNull();
 
 			// The run still describes the file it returned.
 			const [run] = await getTestDb()`SELECT action_output FROM runs WHERE id = ${copy.runId}`;
@@ -869,7 +858,6 @@ describe("operations.execute backend lifecycle", () => {
 			});
 		} finally {
 			services.mockRestore();
-			vi.unstubAllEnvs();
 			await rm(directory, { recursive: true, force: true });
 		}
 	});

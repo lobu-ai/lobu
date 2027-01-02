@@ -203,12 +203,6 @@ export const intervals = {
     return Math.max(completed, parseEnvInt('FAILED_RUNS_RETENTION_DAYS', completed));
   },
 
-  /** The longest an ended run outside the queue lanes is kept, and so how long
-   *  the files it returned are: only the run's own readers can open them. */
-  get endedRunMaxRetentionDays(): number {
-    return Math.max(30, intervals.failedRunsRetentionDays);
-  },
-
   /** Recheck cadence inside a HELD worker claim, deliberately coarser than
    *  `runsPollIntervalMs`. That 200ms is sized for ONE in-process queue loop
    *  per replica; a held claim applies its cadence per in-flight HTTP request,
