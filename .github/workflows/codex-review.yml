@@ -56,6 +56,7 @@ jobs:
           REPO: ${{ github.repository }}
           REQUESTED_PR: ${{ inputs.pr }}
           READY_PR: ${{ github.event.pull_request.number }}
+          CI_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
           EVENT_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
@@ -63,9 +64,10 @@ jobs:
           pr="${REQUESTED_PR:-$READY_PR}"
           if [ -z "$pr" ]; then
             pr="$(gh api "repos/$REPO/commits/$EVENT_SHA/pulls?per_page=100" \
-              | jq -r --arg sha "$EVENT_SHA" --arg repo "$REPO" \
+              | jq -r --arg sha "$EVENT_SHA" --arg repo "$REPO" --arg ci_pr "$CI_PR" \
                 '[.[] | select(.state == "open" and .base.ref == "main" and (.draft | not)
-                  and .head.sha == $sha and .head.repo.full_name == $repo)][0].number // empty')"
+                  and .head.sha == $sha and .head.repo.full_name == $repo).number]
+                  | (.[] | select(tostring == $ci_pr)), .[] | tostring' | head -n1)"
             [ -n "$pr" ] || skip 'No ready same-repository PR to main has this commit as its head.'
           fi
           metadata="$(gh api "repos/$REPO/pulls/$pr")"
@@ -84,8 +86,8 @@ jobs:
                 --jq .total_count)"
               [ "$green" != 0 ] || skip 'CI is not green yet; its completion starts the review.'
             fi
-            # An error is an unfinished review, not a verdict. The driver links
-            # the PR only once a review ends, so a linked pending status is a
+            # An error is an unfinished review, not a verdict. The driver adds a
+            # link only once a review ends, so a linked pending status is a
             # finished review that was waiting for CI.
             state="$(gh api "repos/$REPO/commits/$head_sha/status?per_page=100" \
               --jq '[.statuses[] | select(.context == "pi-review")][0]
@@ -170,7 +172,7 @@ jobs:
           BASE_URL: ${{ vars.LOBU_CODEX_BASE_URL }}
           HEAD_SHA: ${{ needs.select.outputs.head_sha }}
           HEAD_REF: ${{ needs.select.outputs.head_ref }}
-          REQUESTED_PR: ${{ inputs.pr }}
+          REVIEW_YIELD: ${{ inputs.pr && '0' || '1' }}
           REVIEW_PR: ${{ needs.select.outputs.pr }}
           REVIEWER_CLI: codex
           CODEX_REVIEW_MODEL: ${{ vars.CODEX_REVIEW_MODEL }}
@@ -195,12 +197,4 @@ jobs:
           # The driver finds the PR through the branch name and its upstream.
           git checkout -q -B "$HEAD_REF" --track "origin/$HEAD_REF"
           [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ] || { echo 'Superseded by a newer commit.'; exit 0; }
-          # Setup took a while: leave a verdict or a running review posted since alone.
-          if [ -z "$REQUESTED_PR" ]; then
-            taken="$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/status?per_page=100" \
-              --jq '[.statuses[] | select(.context == "pi-review")][0]
-                | select(.state == "success" or .state == "failure"
-                  or (.state == "pending" and (.target_url // "") == "")) | .state')"
-            [ -z "$taken" ] || { echo "pi-review is already $taken."; exit 0; }
-          fi
           bash ../trusted/scripts/review.sh

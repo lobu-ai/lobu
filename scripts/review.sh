@@ -193,9 +193,25 @@ post_review_status() {
     || { echo ">> could not post '$PI_REVIEW_STATUS_CONTEXT' (${reason//$'\n'/ })" >&2; return 1; }
 }
 
+# REVIEW_YIELD=1 (the Codex Review workflow) never replaces a verdict that
+# another machine published on this commit; the commit lock is per machine.
+review_yields_to_verdict() {
+  [ "${REVIEW_YIELD:-}" = 1 ] && [ "$GH_AVAILABLE" = 1 ] || return 1
+  gh api "repos/{owner}/{repo}/commits/$HEAD_SHA/status?per_page=100" \
+    | jq -e --arg context "$PI_REVIEW_STATUS_CONTEXT" \
+      'any(.statuses[]; .context == $context and IN(.state; "success", "failure"))' >/dev/null || return 1
+  echo ">> '$PI_REVIEW_STATUS_CONTEXT' already has a verdict from another run; leaving it"
+}
+
 REVIEW_STATUS_STARTED=0
 REVIEW_STATUS_FINALIZED=0
+# A finalized status always links somewhere, even while it waits for CI; the
+# running status never does. The Codex Review workflow tells them apart by that.
 finalize_review_status() {
+  if review_yields_to_verdict; then
+    REVIEW_STATUS_FINALIZED=1
+    exit 0
+  fi
   # The upstream can move during the reviewer run. Do not finalize a verdict
   # on a commit that is no longer the PR head.
   if [ "$GH_AVAILABLE" = "1" ] &&
@@ -210,7 +226,7 @@ finalize_review_status() {
     REVIEW_STATUS_FINALIZED=1
     return 2
   fi
-  post_review_status "$1" "$2" "${3:-}" || {
+  post_review_status "$1" "$2" "${3:-https://github.com/lobu-ai/lobu/commit/$HEAD_SHA}" || {
     echo ">> rerun to publish the saved verdict" >&2
     return 1
   }
@@ -348,7 +364,8 @@ review_exit_cleanup() {
   review_bb_cancel_owned
   review_process_abort_inline
   if [ "$ec" -ne 0 ] && \
-     [ "$REVIEW_STATUS_STARTED" = "1" ] && [ "$REVIEW_STATUS_FINALIZED" != "1" ]; then
+     [ "$REVIEW_STATUS_STARTED" = "1" ] && [ "$REVIEW_STATUS_FINALIZED" != "1" ] && \
+     ! review_yields_to_verdict; then
     post_failure_status=1
   fi
   if [ "$post_failure_status" = "1" ]; then
@@ -500,6 +517,7 @@ while :; do
     else
       review_require_reviewer
     fi
+    if review_yields_to_verdict; then exit 0; fi
     # The pending post also proves that this login can publish the verdict.
     # Cloud agent sessions can read GitHub but may not write commit statuses.
     post_review_status pending "$REVIEWER_CLI_SELECTED review running" || {
