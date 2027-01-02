@@ -14,5 +14,5 @@ CREATE UNIQUE INDEX IF NOT EXISTS "session_pushAddress_key"
 
 -- migrate:down
 
-DROP INDEX IF EXISTS public."session_pushAddress_key";
+-- Postgres drops the column's index with it.
 ALTER TABLE public.session DROP COLUMN IF EXISTS "pushAddress";
