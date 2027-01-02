@@ -33,7 +33,7 @@ import { runsWithoutHold } from '../authz/connector-policy';
 import { resolveActingPrincipal, resolveConnectorPolicy } from '../authz/entity-policy';
 import { DEVICE_FEED_READ_ACTION_KEY } from './device-feed-read-protocol';
 import type { AuthzScope, SourceReadScope } from '../authz/scope';
-import { getDb } from '../db/client';
+import { getDb, parsePgNumberArray } from '../db/client';
 import { dbEgressConfig, isCloudMode } from '../utils/cloud-mode';
 import { ToolUserError, toolErrorHttpStatus } from '../utils/errors';
 import { findBundledConnectorFile } from '../utils/connector-catalog';
@@ -398,6 +398,8 @@ export interface ReadSourceFeedResult {
   hasMore?: boolean;
   window?: FeedReadWindowCoverage;
   sourceRevision?: string;
+  /** What the feed and its connection were linked to when this read was allowed. */
+  linkedEntityIds?: number[];
 }
 
 function remainingReadMs(p: ReadSourceFeedParams): number {
@@ -546,6 +548,7 @@ interface SourceFeedRow {
   device_worker_id: string | null;
   device_owner_user_id: string | null;
   connection_config: Record<string, unknown>;
+  linked_entity_ids: unknown;
   mcp_config: Record<string, unknown> | null;
   runtime: Record<string, unknown> | null;
   required_capability: string | null;
@@ -579,6 +582,7 @@ async function readSourceFeedWithinDeadline(
             c.device_worker_id,
             COALESCE(pinned_dw.user_id, (o.metadata::jsonb)->>'personal_org_for_user_id') AS device_owner_user_id,
             COALESCE(c.config, '{}'::jsonb) AS connection_config,
+            COALESCE(f.entity_ids, '{}'::bigint[]) || COALESCE(c.entity_ids, '{}'::bigint[]) AS linked_entity_ids,
             cd.version AS definition_version, cd.feed_operations, cd.read_window_axis, cd.match_paths,
             cd.mcp_config, cd.runtime, cd.required_capability,
             cd.has_compiled_code, cd.selected_artifact_hash
@@ -696,7 +700,7 @@ async function readSourceFeedWithinDeadline(
   }
   const finish = (result: ReadSourceFeedResult): ReadSourceFeedResult => {
     assertFeedReadWindow(result, p.window, readWindowAxis);
-    return { ...result, sourceRevision };
+    return { ...result, sourceRevision, linkedEntityIds: parsePgNumberArray(feed.linked_entity_ids) };
   };
   if (!feedOperations.includes('read')) {
     throw new ToolError(
