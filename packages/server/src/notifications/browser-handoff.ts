@@ -6,7 +6,7 @@ import { runClearedHold, runsWithoutHold } from "../authz/connector-policy";
 import { resolveRunConnectorPolicy } from "../authz/operation-run-policy";
 import { getOperationForConnection } from "../operations/connector-operations";
 import { validateOperationInput } from "../operations/input-validation";
-import { DEFAULT_PAGE_ACTIVATION_SECONDS } from "../runs/page-activation";
+import { DEFAULT_PAGE_ACTIVATION_SECONDS, normalizePageActivationUrl } from "../runs/page-activation";
 import { createConnectorOperationRun } from "../runs/queue-service";
 import { supersedeActionEvent } from "../tools/admin/approval-events";
 import { ToolUserError } from "../utils/errors";
@@ -139,6 +139,74 @@ export async function withdrawUnopenedDraft(
 		null,
 		tx,
 	);
+}
+
+/**
+ * Record a draft its owner's own browser filled without claiming the run, as
+ * Safari on an iPhone does. It ends like a run Chrome filled: prepared, never
+ * submitted, but with no activating device. A draft no longer waiting for this
+ * exact page is left alone.
+ */
+export async function completeFilledHandoff(
+	organizationId: string,
+	userId: string,
+	eventId: number,
+	filled: { runId: number; url: string },
+): Promise<"completed" | "unavailable"> {
+	const source = await loadHandoffSource(organizationId, userId, eventId).catch((error) => {
+		if (error instanceof ToolUserError && error.httpStatus === 404) return null;
+		throw error;
+	});
+	if (!source || Number(source.browser_run_id) !== filled.runId || !isReady(source)) return "unavailable";
+	const output = { prepared: true, submitted: false, page_url: filled.url };
+	const completed = await getDb().begin(async (tx) => {
+		const rows = await tx<{ approval_status: string }>`
+			UPDATE runs
+			SET status = 'completed', completed_at = current_timestamp,
+				action_output = ${tx.json(output)},
+				run_metadata = jsonb_set(run_metadata, '{page_activation_url}', to_jsonb(${filled.url}::text))
+			WHERE id = ${filled.runId}
+				AND organization_id = ${organizationId}
+				AND created_by_user_id = ${userId}
+				AND run_type = 'action'
+				AND activation_kind = 'page_visit'
+				AND run_metadata->>'page_activation_identity' = 'exact'
+				AND activated_at IS NULL
+				AND status = 'pending'
+				AND approval_status IN ('auto', 'approved')
+				AND expires_at > current_timestamp
+				AND ${filled.url} = ANY(activation_target_urls)
+			RETURNING approval_status
+		`;
+		if (rows.length === 0) return false;
+		const card = await supersedeActionEvent(
+			filled.runId,
+			organizationId,
+			"completed",
+			(operation) => `${operation} — completed`,
+			(operation) => `Action completed: ${operation}`,
+			{ action_output: output },
+			null,
+			tx,
+		);
+		if (card === undefined && rows[0]?.approval_status === "approved") {
+			throw new Error(`Cannot complete approval run ${filled.runId}: its approval card is missing`);
+		}
+		return true;
+	});
+	if (!completed) return "unavailable";
+	emit(organizationId, { keys: ["notifications", "notifications-unread-count"] });
+	return "completed";
+}
+
+/** The page a browser reports, in the form activation targets are stored in. */
+export function filledPageUrl(value: unknown): string | null {
+	if (typeof value !== "string") return null;
+	try {
+		return normalizePageActivationUrl(value);
+	} catch {
+		return null;
+	}
 }
 
 /**

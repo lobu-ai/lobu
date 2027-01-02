@@ -3,7 +3,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { Env } from '../index';
 import { ToolUserError, parsePositiveIntegerId } from '../utils/errors';
 import { requireOrgUser } from '../utils/require-org-user';
-import { recreateBrowserHandoff } from './browser-handoff';
+import { completeFilledHandoff, filledPageUrl, recreateBrowserHandoff } from './browser-handoff';
 import {
   deleteNotification,
   getUnreadCount,
@@ -64,6 +64,18 @@ export async function restMarkAsRead(c: Context<{ Bindings: Env }>) {
   const id = Number(c.req.param('id'));
   if (!Number.isFinite(id)) {
     return c.json({ error: 'Invalid notification ID' }, 400);
+  }
+  // The owner's own browser may say that it read this notice by filling its draft.
+  const body = (await c.req.json().catch(() => null)) as { filled?: { run_id?: unknown; url?: unknown } | null } | null;
+  if (body?.filled != null) {
+    const { run_id: runId, url: rawUrl } = body.filled;
+    const url = filledPageUrl(rawUrl);
+    if (typeof runId !== 'number' || !Number.isSafeInteger(runId) || runId < 1 || !url) {
+      return c.json({ error: 'filled needs a run_id and a url' }, 400);
+    }
+    const draft = await completeFilledHandoff(auth.organizationId, auth.userId, id, { runId, url });
+    if (draft === 'completed') await markAsRead(auth.organizationId, auth.userId, id);
+    return c.json({ success: draft === 'completed', draft });
   }
   const updated = await markAsRead(auth.organizationId, auth.userId, id);
   if (!updated) {
