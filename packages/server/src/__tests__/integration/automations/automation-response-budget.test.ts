@@ -156,8 +156,14 @@ describe('Automation response byte budget', () => {
     await sql`UPDATE events SET connection_id = ${privateConnection.id} WHERE id = ${omittedId}`;
     try {
       const created = await automation('response-budget-read-tracking');
+      await api.automations.createVersion({
+        automation_id: created.automation_id, prompt: 'Review all source rows. '.repeat(3_000),
+      });
       const claimed = await api.automations.claimNextWindow({ automation_id: created.automation_id, limit: 500 });
       if (claimed.status !== 'claimed') throw new Error('Expected a paged window claim');
+      // The pinned prompt travels with the rows, so it counts against the cap too.
+      expect(claimed.context.instructions?.prompt.length).toBeGreaterThan(70_000);
+      expect(Buffer.byteLength(JSON.stringify(claimed), 'utf8')).toBeLessThanOrEqual(1_048_576);
       const admittedIds = claimed.context.content.map(row => Number((row as { id: number }).id));
       expect(admittedIds.length).toBeGreaterThan(0);
       expect(admittedIds.length).toBeLessThan(ROW_COUNT);

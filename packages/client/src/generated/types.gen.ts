@@ -6648,6 +6648,7 @@ export type ManageAutomationsResponses = {
               content: string;
             }>;
           };
+          window_guidance?: string;
         };
       }
     | {
@@ -6702,6 +6703,7 @@ export type ManageAutomationsResponses = {
                   };
                 };
                 then: "automations.completeWindow";
+                guidance: string;
               };
             }
           | {

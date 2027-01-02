@@ -526,6 +526,11 @@ export async function handleClaimNextWindow(
     }
   }
 
+  const windowBrief = {
+    ...(firstPage ? { window_guidance: CLAIMED_WINDOW_GUIDANCE } : {}),
+    ...(instructions ? { instructions } : {}),
+  };
+
   try {
     const context = await handleAutomationMode(
       {
@@ -555,6 +560,8 @@ export async function handleClaimNextWindow(
           windowEnd: claimedWindow.windowEnd.toISOString(),
           leaseExpiresAt: claimedWindow.leaseExpiresAt.toISOString(),
           templateVersionId: claimedWindow.templateVersionId,
+          // Plus the claim's own fields around the context.
+          reservedBytes: Buffer.byteLength(JSON.stringify(windowBrief), 'utf8') + 512,
         },
         throwOnSourceError: true,
       }
@@ -564,12 +571,11 @@ export async function handleClaimNextWindow(
     }
     const claimContext: AutomationClaimNextWindowContext = {
       // First, so a client that reads a long window in pieces still sees it.
-      ...(firstPage ? { window_guidance: CLAIMED_WINDOW_GUIDANCE } : {}),
+      ...windowBrief,
       ...context,
       window_token: context.window_token,
       window_start: context.window_start,
       window_end: context.window_end,
-      ...(instructions ? { instructions } : {}),
     };
     return {
       action: 'claim_next_window',

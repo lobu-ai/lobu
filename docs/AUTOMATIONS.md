@@ -276,8 +276,8 @@ workspace after `client.org(slug)`.
 The guidance is the same for every Automation and comes from the server, so it is
 current even for a run pinned to an old version. Keep it out of prompts: a prompt
 says what the job is, what counts as a result, and when a partial read is enough.
-A triggered run has no lease, and carries its version of the text in
-`execution.next_action.guidance`.
+When `trigger` returns `next_action.kind: "complete_window"`, the run has no lease
+and `next_action.guidance` carries its version of the text.
 
 Claiming and completing a window write to the workspace, so only callers with
 workspace write access (owners, admins, and Automation or agent tokens) see due

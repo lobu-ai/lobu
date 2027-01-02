@@ -779,6 +779,8 @@ export async function handleAutomationMode(
       windowEnd: string;
       leaseExpiresAt?: string;
       templateVersionId: number | null;
+      /** Bytes the claim adds to this response, kept free while choosing rows. */
+      reservedBytes?: number;
     };
     throwOnSourceError?: boolean;
   }
@@ -1315,10 +1317,13 @@ export async function handleAutomationMode(
 
   const serializedBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8');
   const initial = response();
-  if (serializedBytes(initial) <= AUTOMATION_READ_MAX_BYTES) {
+  const initialBytes = serializedBytes(initial);
+  const rowBudget = AUTOMATION_READ_MAX_BYTES - (context.claimedWindow?.reservedBytes ?? 0);
+  const returnInitial = async () => {
     await recordReads();
     return initial;
-  }
+  };
+  if (initialBytes <= rowBudget) return returnInitial();
 
   // Reserve the entire fixed envelope before admitting primary event rows.
   // Context sources have no cursor: never trim them to make a response fit.
@@ -1337,7 +1342,13 @@ export async function handleAutomationMode(
       'No source rows were skipped and the window was not completed.',
     422
   );
-  if (!contentPage) throw cannotFit();
+  // Rows are dropped to honor the reservation, but a response that fits without
+  // it is never refused: a script can still reduce it before returning.
+  const fitsUnreserved = initialBytes <= AUTOMATION_READ_MAX_BYTES;
+  if (!contentPage) {
+    if (fitsUnreserved) return returnInitial();
+    throw cannotFit();
+  }
 
   const normalizedBytes = new Map(initial.content.map((row) => {
     const record = row as Record<string, unknown>;
@@ -1359,9 +1370,12 @@ export async function handleAutomationMode(
     }
     // A primary row can replace a larger auxiliary representation of the same
     // event, so later prefixes may fit even if an earlier prefix did not.
-    if (usedBytes <= AUTOMATION_READ_MAX_BYTES) retained = index + 1;
+    if (usedBytes <= rowBudget) retained = index + 1;
   }
-  if (retained === 0 || retained === primaryRows.length) throw cannotFit();
+  if (retained === 0 || retained === primaryRows.length) {
+    if (fitsUnreserved) return returnInitial();
+    throw cannotFit();
+  }
 
   const keptRows = primaryRows.slice(0, retained);
   const last = keptRows[keptRows.length - 1] as Record<string, unknown>;
