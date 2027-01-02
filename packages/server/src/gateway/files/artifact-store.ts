@@ -334,15 +334,12 @@ function resolveArtifactsDir(baseDir: string | undefined): string {
 
 export class ArtifactStore {
   private readonly baseDir: string;
-  /** False in the default directory, which every local server on a machine shares. */
-  readonly ownsDirectory: boolean;
 
   constructor(
     baseDir?: string,
     private readonly defaultTtlMs = DEFAULT_TTL_MS,
   ) {
     this.baseDir = resolveArtifactsDir(baseDir);
-    this.ownsDirectory = this.baseDir !== DEFAULT_ARTIFACTS_DIR;
   }
 
   private artifactDir(artifactId: string): string {
@@ -659,45 +656,6 @@ export class ArtifactStore {
       deleted += 1;
     }
     if (deleted > 0) logger.info(`Deleted ${deleted} expired artifacts`);
-    return { deleted };
-  }
-
-  /**
-   * Delete the files runs returned before `before`, except those of the runs
-   * `findRuns` still finds. Only a run's own readers can open its files, so
-   * without the run nobody can. As safe to run concurrently as {@link sweepExpired}.
-   */
-  async sweepRunFiles(
-    before: number,
-    findRuns: (runIds: number[]) => Promise<Set<number>>,
-  ): Promise<{ deleted: number }> {
-    let names: string[];
-    try {
-      names = await fs.readdir(this.baseDir);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { deleted: 0 };
-      throw storageFailure("cleanup", error);
-    }
-    const runs = new Map<string, number>();
-    for (const name of names) {
-      const metadata = (await this.readMetadataRecord(name))?.metadata;
-      const runId = parseRunArtifactBinding(metadata?.binding);
-      if (!metadata || runId === undefined || metadata.createdAt >= before) continue;
-      runs.set(metadata.artifactId, runId);
-    }
-    if (runs.size === 0) return { deleted: 0 };
-    const found = await findRuns([...new Set(runs.values())]);
-    let deleted = 0;
-    for (const [artifactId, runId] of runs) {
-      if (found.has(runId)) continue;
-      try {
-        await this.quarantineAndDelete(artifactId);
-      } catch (error) {
-        throw storageFailure("cleanup", error);
-      }
-      deleted += 1;
-    }
-    if (deleted > 0) logger.info(`Deleted ${deleted} files of deleted runs`);
     return { deleted };
   }
 

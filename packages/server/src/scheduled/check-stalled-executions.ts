@@ -73,6 +73,7 @@ import {
 } from '../tools/admin/approval-events';
 import { approvedRunName } from '../tools/admin/manage_operations/handlers/approvals';
 import { expireStaleConnectTokens } from '../utils/connect-tokens';
+import { deleteRunFiles } from '../utils/inline-attachments';
 import logger from '../utils/logger';
 import { reconcileAutomationRuns, sweepStaleAutomationRuns } from '../automations/automation';
 import {
@@ -812,21 +813,29 @@ export async function checkStalledExecutions(_env: Env): Promise<void> {
   // Clean up old ended runs of every lane. A longer configured retention
   // applies; a shorter one is for the lobu-queue lanes, which their own sweep
   // prunes, so the other lanes keep 30 days. Delete in bounded batches to
-  // avoid long-held locks.
+  // avoid long-held locks. Only a run's own readers can open the files it
+  // returned, so they go with it; if one cannot be deleted, the runs stay and
+  // the next pass tries again.
   const retentionDays = Math.max(30, intervals.runsRetentionDays);
   const failedRetentionDays = Math.max(30, intervals.failedRunsRetentionDays);
-  const deleted = await sql`
-    DELETE FROM runs
-    WHERE id IN (
-      SELECT id FROM runs
-      WHERE status IN ('completed', 'failed', 'timeout', 'cancelled')
-        AND completed_at < current_timestamp - ${retentionDays}::int * interval '1 day'
-        AND (status <> 'failed'
-          OR completed_at < current_timestamp - ${failedRetentionDays}::int * interval '1 day')
-      LIMIT 1000
-    )
-  `;
-  if (deleted.count > 0) {
-    logger.info(`[StalledRuns] Cleaned up ${deleted.count} old runs (> ${retentionDays} days)`);
+  const deleted = await sql.begin(async (tx) => {
+    const runs = await tx<{ id: number | string; artifact_ids: unknown[] }>`
+      DELETE FROM runs
+      WHERE id IN (
+        SELECT id FROM runs
+        WHERE status IN ('completed', 'failed', 'timeout', 'cancelled')
+          AND completed_at < current_timestamp - ${retentionDays}::int * interval '1 day'
+          AND (status <> 'failed'
+            OR completed_at < current_timestamp - ${failedRetentionDays}::int * interval '1 day')
+        LIMIT 1000
+      )
+      RETURNING id,
+        COALESCE(jsonb_path_query_array(action_output, '$.attachments[*].artifact_id'), '[]') AS artifact_ids
+    `;
+    for (const run of runs) await deleteRunFiles(Number(run.id), run.artifact_ids);
+    return runs.length;
+  });
+  if (deleted > 0) {
+    logger.info(`[StalledRuns] Cleaned up ${deleted} old runs (> ${retentionDays} days)`);
   }
 }

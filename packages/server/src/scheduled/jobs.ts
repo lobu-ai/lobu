@@ -38,7 +38,6 @@ import { runAutomationPreparationTask } from '../automations/preparation-task';
 import { runAutomationScriptTask } from '../automations/script-task';
 import { runSourceFeedListener, type SourceFeedListenerTask } from '../runs/source-feed-listener';
 import { checkStalledExecutions } from './check-stalled-executions';
-import { sweepRunFiles } from './sweep-run-files';
 import { runConnectorHealthCheck } from '../connectors/connector-health';
 import { retryPendingFeedAutoPausedSignals } from '../automations/platform-events';
 import { refreshConnectorDefinitions } from './refresh-connector-definitions';
@@ -276,14 +275,11 @@ function registerMaintenanceTasks(
   );
 
   // Copies of source files (outputFiles: 'source-copy') expire with their
-  // links, and the files a run returned go once its record is gone. The artifact
-  // volume is shared by every replica, so one sweep covers it.
+  // links; the artifact volume is shared by every replica, so one sweep covers it.
   scheduler.register(
     'sweep-expired-artifacts',
     async () => {
-      const store = coreServices.getArtifactStore();
-      await store.sweepExpired();
-      await sweepRunFiles(store);
+      await coreServices.getArtifactStore().sweepExpired();
     },
     { cron: '17 * * * *' },
   );

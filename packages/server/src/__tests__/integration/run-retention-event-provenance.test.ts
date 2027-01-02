@@ -14,8 +14,8 @@ import {
   runArtifactBinding,
 } from '../../gateway/files/artifact-store';
 import type { Env } from '../../index';
+import * as gateway from '../../lobu/gateway';
 import { checkStalledExecutions } from '../../scheduled/check-stalled-executions';
-import { sweepRunFiles } from '../../scheduled/sweep-run-files';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import { createTestEvent, createTestOrganization } from '../setup/test-fixtures';
 
@@ -57,77 +57,62 @@ describe('run retention', () => {
     expect(after!.xmin).toBe(before!.xmin);
   });
 
-  describe('files', () => {
-    const DAY = 24 * 60 * 60 * 1000;
-    let directory: string;
-    let store: ArtifactStore;
-
-    beforeEach(async () => {
-      directory = await mkdtemp(join(tmpdir(), 'lobu-run-files-test-'));
-      store = new ArtifactStore(directory);
-    });
-    afterEach(async () => {
-      await rm(directory, { recursive: true, force: true });
-    });
-
-    const publish = async (binding: string | undefined, daysAgo: number, into = store) => {
-      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - daysAgo * DAY);
-      try {
-        const { artifactId } = await into.publish({
+  it('deletes the files of a deleted run and no other file', async () => {
+    const sql = getTestDb();
+    const directory = await mkdtemp(join(tmpdir(), 'lobu-run-files-test-'));
+    const store = new ArtifactStore(directory);
+    vi.spyOn(gateway, 'getLobuCoreServices').mockReturnValue({ getArtifactStore: () => store } as never);
+    const publish = async (binding: string) =>
+      (
+        await store.publish({
           buffer: Buffer.from('file'),
           filename: 'screenshot.png',
           publicGatewayUrl: 'https://lobu.example.com',
           binding,
-        });
-        return artifactId;
-      } finally {
-        clock.mockRestore();
-      }
+        })
+      ).artifactId;
+    const endedRun = async (daysAgo: number) => {
+      const [run] = await sql<{ id: number }>`
+        INSERT INTO runs (organization_id, run_type, status, completed_at)
+        VALUES (${orgId}, 'action', 'completed', NOW() - ${daysAgo}::int * INTERVAL '1 day')
+        RETURNING id
+      `;
+      return Number(run!.id);
     };
-
-    it('deletes the files of a deleted run and keeps every other file', async () => {
-      const sql = getTestDb();
-      const endedRun = async (daysAgo: number) => {
-        const [run] = await sql<{ id: number }>`
-          INSERT INTO runs (organization_id, run_type, status, completed_at)
-          VALUES (${orgId}, 'action', 'completed', NOW() - ${daysAgo}::int * INTERVAL '1 day')
-          RETURNING id
-        `;
-        return Number(run!.id);
-      };
+    const returnFiles = (runId: number, artifactIds: string[]) => sql`
+      UPDATE runs SET action_output = ${sql.json({
+        attachments: [{ filename: 'no-file.txt' }, ...artifactIds.map((id) => ({ artifact_id: id }))],
+      })} WHERE id = ${runId}
+    `;
+    try {
       const [oldRun, keptRun] = [await endedRun(31), await endedRun(29)];
       const old = [
-        await publish(runArtifactBinding(oldRun), 31),
-        await publish(runArtifactBinding(oldRun), 31),
+        await publish(runArtifactBinding(oldRun)),
+        await publish(runArtifactBinding(oldRun)),
       ];
-      const kept = [
-        // The run is still there, as it is when its retention is longer.
-        await publish(runArtifactBinding(keptRun), 31),
-        // The run is missing, but no clean-up deletes a run this soon.
-        await publish(runArtifactBinding(keptRun + 1_000), 29),
-        await publish(eventArtifactBinding({ organizationId: orgId, originId: 'message-1' }), 31),
-        await publish(undefined, 31),
-      ];
+      const kept = await publish(runArtifactBinding(keptRun));
+      const foreign = await publish(
+        eventArtifactBinding({ organizationId: orgId, originId: 'message-1' })
+      );
+      // An output can name a file that is not the run's own.
+      await returnFiles(oldRun, [...old, foreign]);
+      await returnFiles(keptRun, [kept]);
 
-      expect(await sweepRunFiles(store)).toEqual({ deleted: 0 });
+      // A file that cannot be deleted keeps its run for the next pass.
+      const broken = vi.spyOn(store, 'delete').mockRejectedValueOnce(new Error('disk failure'));
+      await expect(checkStalledExecutions({} as Env)).rejects.toThrow('disk failure');
+      broken.mockRestore();
+      expect(await sql`SELECT 1 FROM runs WHERE id = ${oldRun}`).toHaveLength(1);
+
       await checkStalledExecutions({} as Env);
-      expect(await sweepRunFiles(store)).toEqual({ deleted: 2 });
 
+      expect(await sql`SELECT 1 FROM runs WHERE id = ${oldRun}`).toHaveLength(0);
       for (const id of old) expect(await store.inspect(id)).toBeNull();
-      for (const id of kept) expect(await store.inspect(id)).not.toBeNull();
-      expect(await sweepRunFiles(store)).toEqual({ deleted: 0 });
-    });
-
-    it('leaves the default directory alone, which other local servers use too', async () => {
-      vi.stubEnv('LOBU_ARTIFACTS_DIR', '');
-      const shared = new ArtifactStore();
-      const id = await publish(runArtifactBinding(987_654_321), 31, shared);
-      try {
-        expect(await sweepRunFiles(shared)).toEqual({ deleted: 0 });
-        expect(await shared.inspect(id)).not.toBeNull();
-      } finally {
-        await shared.delete(id);
-      }
-    });
+      expect(await store.inspect(kept)).not.toBeNull();
+      expect(await store.inspect(foreign)).not.toBeNull();
+    } finally {
+      vi.restoreAllMocks();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

@@ -368,6 +368,20 @@ export async function deleteMaterializedArtifacts(artifactIds: string[]): Promis
   }
 }
 
+/**
+ * Delete the files a run returned, given the ids in its output. The output is
+ * written by a connector, so only files bound to this run are deleted.
+ */
+export async function deleteRunFiles(runId: number, artifactIds: unknown[]): Promise<void> {
+  const artifactStore = getLobuCoreServices()?.getArtifactStore?.();
+  if (!artifactStore) return;
+  for (const artifactId of artifactIds) {
+    if (typeof artifactId !== "string") continue;
+    const file = await artifactStore.inspect(artifactId, { binding: runArtifactBinding(runId) });
+    if (file) await artifactStore.delete(artifactId);
+  }
+}
+
 function inferKindFromMime(mime: string): string {
   if (mime.startsWith("audio/")) return "audio";
   if (mime.startsWith("image/")) return "image";
