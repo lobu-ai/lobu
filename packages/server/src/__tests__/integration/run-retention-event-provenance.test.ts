@@ -23,8 +23,14 @@ describe('run retention', () => {
   let orgId: string;
 
   beforeEach(async () => {
+    vi.stubEnv('RUNS_RETENTION_DAYS', '30');
+    vi.stubEnv('FAILED_RUNS_RETENTION_DAYS', '30');
     await cleanupTestDatabase();
     orgId = (await createTestOrganization({ name: 'Run Retention Org' })).id;
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('deletes a run completed over 30 days ago without rewriting its events', async () => {
@@ -61,14 +67,13 @@ describe('run retention', () => {
       store = new ArtifactStore(directory);
     });
     afterEach(async () => {
-      vi.restoreAllMocks();
       await rm(directory, { recursive: true, force: true });
     });
 
-    const publish = async (binding: string | undefined, daysAgo: number) => {
+    const publish = async (binding: string | undefined, daysAgo: number, into = store) => {
       const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - daysAgo * DAY);
       try {
-        const { artifactId } = await store.publish({
+        const { artifactId } = await into.publish({
           buffer: Buffer.from('file'),
           filename: 'screenshot.png',
           publicGatewayUrl: 'https://lobu.example.com',
@@ -111,6 +116,18 @@ describe('run retention', () => {
       for (const id of old) expect(await store.inspect(id)).toBeNull();
       for (const id of kept) expect(await store.inspect(id)).not.toBeNull();
       expect(await sweepRunFiles(store)).toEqual({ deleted: 0 });
+    });
+
+    it('leaves the default directory alone, which other local servers use too', async () => {
+      vi.stubEnv('LOBU_ARTIFACTS_DIR', '');
+      const shared = new ArtifactStore();
+      const id = await publish(runArtifactBinding(987_654_321), 31, shared);
+      try {
+        expect(await sweepRunFiles(shared)).toEqual({ deleted: 0 });
+        expect(await shared.inspect(id)).not.toBeNull();
+      } finally {
+        await shared.delete(id);
+      }
     });
   });
 });

@@ -334,12 +334,15 @@ function resolveArtifactsDir(baseDir: string | undefined): string {
 
 export class ArtifactStore {
   private readonly baseDir: string;
+  /** False in the default directory, which every local server on a machine shares. */
+  readonly ownsDirectory: boolean;
 
   constructor(
     baseDir?: string,
     private readonly defaultTtlMs = DEFAULT_TTL_MS,
   ) {
     this.baseDir = resolveArtifactsDir(baseDir);
+    this.ownsDirectory = this.baseDir !== DEFAULT_ARTIFACTS_DIR;
   }
 
   private artifactDir(artifactId: string): string {

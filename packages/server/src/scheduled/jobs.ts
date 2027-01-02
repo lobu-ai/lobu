@@ -276,21 +276,16 @@ function registerMaintenanceTasks(
   );
 
   // Copies of source files (outputFiles: 'source-copy') expire with their
-  // links; the artifact volume is shared by every replica, so one sweep covers it.
+  // links, and the files a run returned go once its record is gone. The artifact
+  // volume is shared by every replica, so one sweep covers it.
   scheduler.register(
     'sweep-expired-artifacts',
     async () => {
-      await coreServices.getArtifactStore().sweepExpired();
+      const store = coreServices.getArtifactStore();
+      await store.sweepExpired();
+      await sweepRunFiles(store);
     },
     { cron: '17 * * * *' },
-  );
-
-  scheduler.register(
-    'sweep-run-files',
-    async () => {
-      await sweepRunFiles(coreServices.getArtifactStore());
-    },
-    { cron: '47 3 * * *' },
   );
 
   scheduler.register(
