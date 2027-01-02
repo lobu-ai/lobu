@@ -14,7 +14,7 @@ with open(os.environ['REVIEW_ARGV_CAPTURE'], 'w') as handle:
 models=os.environ['REPLY_MODELS'].split()
 for model in models:
     print(json.dumps({'type':'assistant','message':{'model':model}}))
-print(json.dumps({'type':'result','result':'synthetic reviewer output'}))
+print(json.dumps({'type':'result','result':'Here is the verdict.','structured_output':{'decision':'pass'}}))
 STUB
 chmod +x "$scratch/bin/claude"
 # Extract just the real Claude command, keeping quoting/redirections intact.
@@ -44,7 +44,10 @@ printf '%s\n' '{"type":"object"}' > "$SCHEMA_FILE"
 run_review_child() { "$@"; }
 export REPLY_MODELS='claude-opus-5-6 claude-opus-5-6'
 . "$scratch/invoke.sh"
-[ "$(cat "$raw_file")" = 'synthetic reviewer output' ] || { echo 'the final answer was not kept' >&2; exit 1; }
+[ "$(jq -c . "$raw_file")" = '{"decision":"pass"}' ] || { echo 'the structured verdict was not kept' >&2; exit 1; }
+printf '%s\n' '{"type":"assistant","message":{"model":"claude-opus-5-6"}}' '{"type":"result","result":"plain text"}' > "$scratch/text"
+review_claude_result "$scratch/text"
+[ "$(cat "$scratch/text")" = 'plain text' ] || { echo 'a run without a schema lost its answer' >&2; exit 1; }
 # A run that another model answered, even in part, has no verdict.
 for REPLY_MODELS in '' 'claude-opus-5-6 claude-sonnet-5-6'; do
   if (. "$scratch/invoke.sh") 2>/dev/null || grep -q . "$raw_file"; then

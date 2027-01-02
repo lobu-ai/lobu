@@ -66,14 +66,15 @@ review_resolve_model() {
 }
 
 # review_claude_result <file>: replace a Claude run's stream-json output with its
-# final answer. The CLI can fall back to another model mid-run, so fail and keep
-# nothing unless CLAUDE_REVIEW_MODEL wrote every message.
+# final answer, which a run with a schema puts in structured_output. The CLI can
+# fall back to another model mid-run, so fail and keep nothing unless
+# CLAUDE_REVIEW_MODEL wrote every message.
 review_claude_result() {
   local answer='' status=0
   answer="$(jq -rs --arg model "$CLAUDE_REVIEW_MODEL" '
     ([.[] | select(.type == "assistant") | .message.model] | unique) as $used
     | if $used != [$model] then error("expected \($model), but \($used) answered") else . end
-    | [.[] | select(.type == "result")] | last | .result // error("no final answer")
+    | [.[] | select(.type == "result")] | last | .structured_output // .result // error("no final answer")
   ' "$1")" || { answer=''; status=1; }
   printf '%s\n' "$answer" > "$1"
   return "$status"

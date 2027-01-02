@@ -88,11 +88,13 @@ thread on retry. Quota/auth failures and blocked sessions return control instead
 of spawning repeated replacements. No silent model fallback occurs.
 
 Reviews always use the newest Astra (Codex) or Opus (Claude) model, and stop when
-it cannot be established. No setting changes that. BB's catalog decides inside
-BB, and the Codex CLI's outside it. A direct Claude run uses the newest Opus its
-installed CLI knows, so keep that CLI updated; it skips personal
-Claude settings and fails if another model answers any part. An administrator's
-managed settings still apply. Effort and
+it cannot be established. No review setting changes that. BB's catalog decides
+inside BB, and the Codex CLI's outside it. A direct Claude run uses the newest
+Opus its installed CLI knows, so keep that CLI updated. It skips personal Claude
+settings, so credentials must come from the Claude sign-in or the environment,
+and it fails if another model answers any part. Managed settings are the one
+accepted exception: an administrator who pins an older Opus there decides for
+that machine. Effort and
 reviewer selection come from the exported environment, then `.env.local`, then
 `.env`; dotenv is parsed as data, never executed.
 `REVIEWER_CLI=auto` selects the other harness; `claude|codex` is an explicit
