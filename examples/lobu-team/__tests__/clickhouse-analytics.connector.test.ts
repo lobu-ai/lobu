@@ -257,6 +257,7 @@ describe("ClickHouse query HTTP boundary", () => {
       );
       expect(error).toMatchObject({
         status: 404,
+        sourceCode: "47",
         message:
           "Analytics query failed: Unknown expression identifier `no_such_column` in scope SELECT no_such_column FROM telemetry. (UNKNOWN_IDENTIFIER)",
       });

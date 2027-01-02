@@ -318,6 +318,12 @@ realtime subscriptions merely by implementing an on-demand `read` handler.
   sign-in" notice only on these codes, never on the message. A failure a
   signed-in account can clear without signing in (a security check, a rate
   limit) throws without one and gets the ordinary "needs attention" notice.
+- **Pass on the source's own error code.** When a source names its failures, put
+  that name on the error:
+  `Object.assign(new Error(reason), { status: 400, sourceCode: '307' })`. It must
+  match `^[A-Z0-9_]{1,64}$` or it is dropped. Lobu uses it only to track unrelated
+  failures of a live query as separate issues; it changes no retry and no answer
+  to the caller. A PostgreSQL SQLSTATE in `code` already does this.
 
 ### Upgrade compatibility: fleet credential containment
 

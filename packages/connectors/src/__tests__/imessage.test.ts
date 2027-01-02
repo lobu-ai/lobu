@@ -869,8 +869,10 @@ describe('iMessage connector over the existing shell operation', () => {
     );
     expect(result.success).toBe(false);
     expect(result.error_code).toBe('ACTION_FAILED');
-    const failure = JSON.parse(String(result.error));
-    expect(failure).toMatchObject({
+    expect(result.error).toContain('error 22');
+    expect(result.error).not.toContain('synthetic failed');
+    expect(result.error).not.toContain('+15550001001');
+    expect(result.output).toMatchObject({
       status: 'failed',
       chat_id: 1,
       message: { rowid: 9, error: 22 },
