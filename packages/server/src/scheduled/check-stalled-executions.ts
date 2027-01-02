@@ -814,28 +814,32 @@ export async function checkStalledExecutions(_env: Env): Promise<void> {
   // applies; a shorter one is for the lobu-queue lanes, which their own sweep
   // prunes, so the other lanes keep 30 days. Delete in bounded batches to
   // avoid long-held locks. Only a run's own readers can open the files it
-  // returned, so they go with it; if one cannot be deleted, the runs stay and
-  // the next pass tries again.
+  // returned, so they go first; a run whose files cannot be deleted stays for
+  // the next pass.
   const retentionDays = Math.max(30, intervals.runsRetentionDays);
   const failedRetentionDays = Math.max(30, intervals.failedRunsRetentionDays);
-  const deleted = await sql.begin(async (tx) => {
-    const runs = await tx<{ id: number | string; artifact_ids: unknown[] }>`
-      DELETE FROM runs
-      WHERE id IN (
-        SELECT id FROM runs
-        WHERE status IN ('completed', 'failed', 'timeout', 'cancelled')
-          AND completed_at < current_timestamp - ${retentionDays}::int * interval '1 day'
-          AND (status <> 'failed'
-            OR completed_at < current_timestamp - ${failedRetentionDays}::int * interval '1 day')
-        LIMIT 1000
-      )
-      RETURNING id,
-        COALESCE(jsonb_path_query_array(action_output, '$.attachments[*].artifact_id'), '[]') AS artifact_ids
-    `;
-    for (const run of runs) await deleteRunFiles(Number(run.id), run.artifact_ids);
-    return runs.length;
-  });
-  if (deleted > 0) {
-    logger.info(`[StalledRuns] Cleaned up ${deleted} old runs (> ${retentionDays} days)`);
+  const ended = await sql<{ id: number | string; artifact_ids: unknown[] }>`
+    SELECT id,
+      COALESCE(jsonb_path_query_array(action_output, '$.attachments[*].artifact_id'), '[]') AS artifact_ids
+    FROM runs
+    WHERE status IN ('completed', 'failed', 'timeout', 'cancelled')
+      AND completed_at < current_timestamp - ${retentionDays}::int * interval '1 day'
+      AND (status <> 'failed'
+        OR completed_at < current_timestamp - ${failedRetentionDays}::int * interval '1 day')
+    LIMIT 1000
+  `;
+  const runIds: number[] = [];
+  for (const run of ended) {
+    try {
+      await deleteRunFiles(Number(run.id), run.artifact_ids);
+      runIds.push(Number(run.id));
+    } catch (error) {
+      logger.error({ error, run_id: run.id }, '[StalledRuns] Cannot delete the files of an old run');
+    }
+  }
+  if (runIds.length === 0) return;
+  const deleted = await sql`DELETE FROM runs WHERE id = ANY(${pgBigintArray(runIds)}::bigint[])`;
+  if (deleted.count > 0) {
+    logger.info(`[StalledRuns] Cleaned up ${deleted.count} old runs (> ${retentionDays} days)`);
   }
 }

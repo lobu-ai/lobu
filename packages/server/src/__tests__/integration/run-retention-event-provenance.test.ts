@@ -86,6 +86,7 @@ describe('run retention', () => {
     `;
     try {
       const [oldRun, keptRun] = [await endedRun(31), await endedRun(29)];
+      const runWithoutFiles = await endedRun(31);
       const old = [
         await publish(runArtifactBinding(oldRun)),
         await publish(runArtifactBinding(oldRun)),
@@ -98,11 +99,12 @@ describe('run retention', () => {
       await returnFiles(oldRun, [...old, foreign]);
       await returnFiles(keptRun, [kept]);
 
-      // A file that cannot be deleted keeps its run for the next pass.
+      // A file that cannot be deleted keeps its run, and only that one, for the next pass.
       const broken = vi.spyOn(store, 'delete').mockRejectedValueOnce(new Error('disk failure'));
-      await expect(checkStalledExecutions({} as Env)).rejects.toThrow('disk failure');
+      await checkStalledExecutions({} as Env);
       broken.mockRestore();
       expect(await sql`SELECT 1 FROM runs WHERE id = ${oldRun}`).toHaveLength(1);
+      expect(await sql`SELECT 1 FROM runs WHERE id = ${runWithoutFiles}`).toHaveLength(0);
 
       await checkStalledExecutions({} as Env);
 
