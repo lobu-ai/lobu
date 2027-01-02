@@ -39,7 +39,7 @@
         "marked-terminal": "^7.3.0",
         "open": "^10.1.0",
         "ora": "8.2.0",
-        "postgres": "^3.4.7",
+        "postgres": "^3.4.12",
         "proper-lockfile": "4.1.2",
         "tar": "^8.0.2",
         "tinyglobby": "0.2.16",
@@ -120,7 +120,7 @@
       "dependencies": {
         "@lobu/connector-sdk": "workspace:*",
         "ajv-formats": "^3.0.1",
-        "postgres": "^3.4.7",
+        "postgres": "^3.4.12",
         "turndown": "7.2.2",
       },
       "devDependencies": {
@@ -412,7 +412,7 @@
         "mdast-util-gfm": "^3.1.0",
         "mdast-util-to-markdown": "^2.1.2",
         "pino": "^10.1.0",
-        "postgres": "^3.4.7",
+        "postgres": "^3.4.12",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
         "tldts": "^7.0.29",
@@ -456,10 +456,10 @@
     },
   },
   "patchedDependencies": {
+    "postgres@3.4.12": "patches/postgres@3.4.12.patch",
     "ora@8.2.0": "patches/ora@8.2.0.patch",
     "@mariozechner/pi-ai@0.73.1": "patches/@mariozechner%2Fpi-ai@0.73.1.patch",
     "@better-auth/kysely-adapter@1.7.16": "patches/@better-auth%2Fkysely-adapter@1.7.16.patch",
-    "postgres@3.4.9": "patches/postgres@3.4.9.patch",
   },
   "overrides": {
     "brace-expansion": "^5.1.6",
@@ -2966,7 +2966,7 @@
 
     "postcss-value-parser": ["postcss-value-parser@4.2.0", "", {}, "sha512-1NNCs6uurfkVbeXG4S8JFT9t19m45ICnif8zWLd5oPSZ50QnwMfK+H3jv408d4jw/7Bttv5axS5IiHoLaVNHeQ=="],
 
-    "postgres": ["postgres@3.4.9", "", {}, "sha512-GD3qdB0x1z9xgFI6cdRD6xu2Sp2WCOEoe3mtnyB5Ee0XrrL5Pe+e4CCnJrRMnL1zYtRDZmQQVbvOttLnKDLnaw=="],
+    "postgres": ["postgres@3.4.12", "", {}, "sha512-IQukvvSRey4Lj1HgjK5cdqxMDdt+gmsWGTWudJn0wQc4C/RmokZZ0WouVlwbYCpXQadAPD1S16XTqWCGuDGWRg=="],
 
     "postgres-array": ["postgres-array@2.0.0", "", {}, "sha512-VpZrUqU5A69eQyW2c5CA1jtLecCsN2U/bD6VilrFDWq5+5UIEVO7nazS3TEcHf1zuPYO/sqGvUvW62g86RXZuA=="],
 

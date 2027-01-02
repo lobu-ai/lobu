@@ -66,7 +66,7 @@
 		"mdast-util-gfm": "^3.1.0",
 		"mdast-util-to-markdown": "^2.1.2",
 		"pino": "^10.1.0",
-		"postgres": "^3.4.7",
+		"postgres": "^3.4.12",
 		"react": "^19.2.5",
 		"react-dom": "^19.2.5",
 		"tldts": "^7.0.29",
