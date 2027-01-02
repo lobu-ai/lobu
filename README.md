@@ -70,7 +70,7 @@ Everything that comes in is added to a log that is never overwritten. Lobu links
 | --- | --- |
 | Server, connectors, MCP endpoint, Automations, CLI and SDKs | In this repository, Apache-2.0 |
 | Web UI | Private. Ships compiled with the CLI and the Docker image, free to use |
-| Lobu for Mac and the Chrome extension | Private. Free to use, and optional |
+| [Lobu for Mac](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg) and the [Chrome extension](https://chromewebstore.google.com/detail/lobu/jhgcecbdpnoehfnhpdfihlchjddapepi) | Private. Free to use, and optional |
 
 A local install keeps its records in Postgres on your machine. Data leaves it when an agent, model provider or connector you set up uses it. An installed server also sends one anonymous ping a day with its version and rough usage counts, and no content. Set `DO_NOT_TRACK=1` to turn it off. [See exactly what is sent](docs/DOCKER.md#anonymous-usage-telemetry).
 
