@@ -5,9 +5,15 @@
 # caller can never mistake a failed read for "nothing there".
 
 # Newest PR (JSON) in state $1 (open, all) for the current branch of this
-# repository; empty if none. A fork's branch is not found.
+# repository; empty if none. A fork's branch is not found. REVIEW_PR names the
+# PR instead, for a caller that already chose one of several on the branch.
 github_branch_pr() {
   local branch
+  if [ -n "${REVIEW_PR:-}" ]; then
+    gh api "repos/{owner}/{repo}/pulls/$REVIEW_PR" \
+      --jq "select(\"$1\" == \"all\" or .state == \"$1\")"
+    return
+  fi
   branch="$(git rev-parse --abbrev-ref HEAD | jq -Rr '@uri')" || return 1
   gh api "repos/{owner}/{repo}/pulls?head={owner}%3A$branch&state=$1&per_page=1" \
     --jq '.[0] // empty'
