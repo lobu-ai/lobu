@@ -204,13 +204,14 @@ describe('a repeated turn write runs once per input message', () => {
 
   it('a re-run that names a file by a fresh link adopts the first operation run', async () => {
     const files = new ArtifactStore();
-    const send = async () => callTool(org.slug, await turnFor(org.id, OWNER_PLATFORM_ID, 'm-1', { isDirect: true }),
-      'manage_operations', execute({
-        text: `Review ${files.buildDownloadUrl('https://gateway.test.invalid/lobu', '11111111-1111-4111-8111-111111111111')}`,
-      }));
-    const first = await send();
+    const signed = () => files.buildDownloadUrl('https://gateway.test.invalid/lobu', '11111111-1111-4111-8111-111111111111');
+    const send = async (link: string) => callTool(org.slug, await turnFor(org.id, OWNER_PLATFORM_ID, 'm-1', { isDirect: true }),
+      'manage_operations', execute({ text: `Review ${link}` }));
+    const first = await send(signed());
     expect(first.run_id).toEqual(expect.any(Number));
-    expect((await send()).run_id).toBe(first.run_id);
+    expect((await send(signed())).run_id).toBe(first.run_id);
+    // Without its token the link opens nothing, so that is another message.
+    expect((await send(signed().split('?')[0]!)).run_id).not.toBe(first.run_id);
   });
 
   it('different arguments in the same input message are two operations', async () => {
