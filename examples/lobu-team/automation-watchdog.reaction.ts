@@ -84,7 +84,10 @@ type WatchdogClient = Pick<
     }): Promise<{ windows?: AutomationWindow[] }>;
   };
   connections: {
-    list(input: object): Promise<{ connections?: WatchedConnection[] }>;
+    list(input: {
+      limit: number;
+      offset: number;
+    }): Promise<{ connections?: WatchedConnection[] }>;
   };
   feeds: {
     list(input: {
@@ -200,16 +203,22 @@ async function findLongHeldRuns(
   const names = new Map(
     automations.map((a) => [String(a.automation_id), a.name])
   );
-  const { runs } = await client.operations.listRuns({
-    status: "running",
-    limit: 100,
-  });
-  const list = (runs || []) as Array<{
+  const list: Array<{
     id: number;
     run_type: string;
     automation_id: number;
     created_at: string;
-  }>;
+  }> = [];
+  for (let offset = 0; ; offset += 100) {
+    const page = await client.operations.listRuns({
+      status: "running",
+      limit: 100,
+      offset,
+    });
+    const runs = page.runs || [];
+    list.push(...(runs as typeof list));
+    if (!page.has_more || runs.length === 0) break;
+  }
   return list
     .filter(
       (r) =>
@@ -241,8 +250,14 @@ async function findLongHeldRuns(
 async function findConnectionProblems(
   client: WatchdogClient
 ): Promise<Problem[]> {
-  const { connections } = await client.connections.list({});
-  return (connections || [])
+  const connections: WatchedConnection[] = [];
+  for (let offset = 0; ; offset += 50) {
+    const page = await client.connections.list({ limit: 50, offset });
+    const rows = page.connections || [];
+    connections.push(...rows);
+    if (rows.length < 50) break;
+  }
+  return connections
     .filter(
       (c) =>
         c.status === "active" &&
@@ -581,12 +596,35 @@ async function warnIfRunnerIsDown(
   ctx: ReactionContext,
   now: number
 ) {
-  const rows = await client.query(
+  const offered =
     "SELECT id, left(name,120) AS name, updated_at, metadata->>'status' AS status, metadata->>'home_claimed_by' AS claim, metadata->>'home_feedback' AS feedback, metadata->>'due_at' AS due_at, metadata->'work'->>'phase' AS phase, coalesce(metadata->>'home_result','') ~ '[^[:space:]]' AS has_result, concat_ws('',metadata->>'next_action',metadata->>'home_brief') ~ '[^[:space:]]' AS has_step FROM entities WHERE entity_type='task' AND deleted_at IS NULL AND metadata->>'home_target'='" +
-      TASK_RUNNER +
-      "' AND metadata->>'status' IN ('open','in_progress','blocked') ORDER BY updated_at LIMIT 200"
-  );
-  const stuck = findRunnerOutage(rows as OfferedTask[], now);
+    TASK_RUNNER +
+    "'";
+  const waitBefore = new Date(now - RUNNER_WAIT_MS).toISOString();
+  const [oldest, latestClaimed] = (await Promise.all([
+    // Apply readiness before the bound so blocked work and future retries
+    // cannot hide a task that has waited through two runner checks.
+    client.query(
+      `SELECT * FROM (${offered}) offered
+      WHERE coalesce(claim,'')='' AND has_step
+        AND feedback IS DISTINCT FROM 'not_relevant'
+        AND coalesce(phase,'') NOT IN ('accepted','stopped','needs_decision')
+        AND updated_at < '${waitBefore}'::timestamptz
+        AND ((status='open' AND feedback IS DISTINCT FROM 'later')
+          OR (status='blocked' AND feedback='later' AND has_result
+            AND jsonb_path_exists_tz(jsonb_build_object('due',due_at,'cutoff','${waitBefore}'),
+              '$ ? (@.due.datetime() < @.cutoff.datetime())', '{}'::jsonb, true)))
+      ORDER BY updated_at LIMIT 200`
+    ),
+    // The newest claimed task proves activity even when older tasks fill the
+    // bounded queue read. If it is silent, all older claimed work is silent too.
+    client.query(
+      offered +
+        " AND metadata->>'status'='in_progress' AND coalesce(metadata->>'home_claimed_by','')<>'' ORDER BY updated_at DESC LIMIT 1"
+    ),
+  ])) as OfferedTask[][];
+  const tasks = new Map([...oldest, ...latestClaimed].map((t) => [t.id, t]));
+  const stuck = findRunnerOutage([...tasks.values()], now);
   const [first] = stuck;
   if (!first) return [];
   const time =

@@ -14,6 +14,11 @@ WHERE t.entity_type='task' AND t.deleted_at IS NULL AND t.metadata->>'status'='o
   AND t.metadata->>'home_target' IS NULL AND t.metadata->>'home_claimed_by' IS NULL
   AND coalesce(t.metadata->>'home_feedback','') NOT IN ('not_relevant','later')
   AND coalesce(t.metadata->'work'->>'phase','') NOT IN ('accepted','stopped','needs_decision')
+  AND NOT EXISTS (SELECT 1 FROM entity_relationships r
+    JOIN entity_relationship_types k ON k.id=r.relationship_type_id
+    LEFT JOIN entities b ON b.id=r.from_entity_id AND b.entity_type='task' AND b.deleted_at IS NULL
+    WHERE r.to_entity_id=t.id AND r.deleted_at IS NULL AND k.deleted_at IS NULL
+      AND k.slug='blocks' AND coalesce(b.metadata->>'status','')<>'done')
   AND NOT EXISTS (SELECT 1 FROM entities q WHERE q.entity_type='task' AND q.deleted_at IS NULL
     AND q.metadata->>'home_target'='${TASK_RUNNER}' AND q.metadata->>'status'='open'
     AND q.metadata->>'home_claimed_by' IS NULL AND NOT (q.metadata ? 'home_cycle')

@@ -72,7 +72,11 @@ describe("task handoff", () => {
   });
 });
 
-async function watch(offered: Record<string, unknown>[]) {
+async function watch(
+  offered: Record<string, unknown>[],
+  connections: Record<string, unknown>[] = [],
+  runs: Record<string, unknown>[] = []
+) {
   const sent: string[] = [];
   const result = await watchAutomations(
     {
@@ -80,9 +84,36 @@ async function watch(offered: Record<string, unknown>[]) {
     } as unknown as WatchdogArgs[0],
     {
       automations: { list: async () => ({ automations: [] }) },
-      connections: { list: async () => ({ connections: [] }) },
+      connections: {
+        list: async ({
+          limit = 50,
+          offset = 0,
+        }: {
+          limit?: number;
+          offset?: number;
+        }) => ({
+          connections: connections.slice(offset, offset + limit),
+          total: connections.length,
+          limit,
+          offset,
+        }),
+      },
       feeds: { list: async () => ({ feeds: [] }) },
-      operations: { listRuns: async () => ({ runs: [] }) },
+      operations: {
+        listRuns: async ({
+          limit = 20,
+          offset = 0,
+        }: {
+          limit?: number;
+          offset?: number;
+        }) => ({
+          runs: runs.slice(offset, offset + limit),
+          has_more: offset + limit < runs.length,
+          total: runs.length,
+          limit,
+          offset,
+        }),
+      },
       query: async () => offered,
       notifications: {
         send: async ({ title }: { title: string }) => sent.push(title),
@@ -123,5 +154,33 @@ describe("task runner outage", () => {
     expect((await watch([running(200)])).runner).toEqual([
       { id: 2, state: "runner-silent" },
     ]);
+  });
+});
+
+describe("watchdog pagination", () => {
+  test("reports an older connection that needs authentication", async () => {
+    const connections = Array.from({ length: 101 }, (_, id) => ({
+      id: id + 1,
+      connector_key: "synthetic.collector",
+      status: "active",
+      attention: id === 100 ? "needs_auth" : "healthy",
+    }));
+    const result = await watch([], connections);
+    expect(result.problems).toEqual([
+      { id: 101, state: "connection:needs_auth" },
+    ]);
+    expect(result.sent).toHaveLength(1);
+  });
+
+  test("reports an older long-held Automation run", async () => {
+    const runs = Array.from({ length: 201 }, (_, id) => ({
+      id: id + 1,
+      run_type: "automation",
+      automation_id: 8,
+      created_at: minutesAgo(id === 200 ? 240 : 20),
+    }));
+    const result = await watch([], [], runs);
+    expect(result.problems).toEqual([{ id: 8, state: "held:201" }]);
+    expect(result.sent).toHaveLength(1);
   });
 });
