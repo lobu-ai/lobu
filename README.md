@@ -10,17 +10,25 @@ Your work is spread across apps, browser tabs and chats, and each AI agent sees 
 [![npm](https://img.shields.io/npm/v/@lobu/cli?label=%40lobu%2Fcli)](https://www.npmjs.com/package/@lobu/cli)
 
 <picture>
-  <source media="(max-width: 600px)" srcset=".github/assets/shared-context-phone.gif">
-  <img src=".github/assets/shared-context.gif" alt="A release tracker moves the Atlas launch from Tuesday to Thursday and sends the update to Lobu. Claude Code and Codex are asked separately, and both answer with the new date, the old date and the reason.">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/assets/how-lobu-works-phone-dark.webp">
+  <source media="(max-width: 600px)" srcset=".github/assets/how-lobu-works-phone-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/how-lobu-works-dark.webp">
+  <img src=".github/assets/how-lobu-works-light.webp" alt="A customer writes on WhatsApp in Chrome that they will renew if a login problem is fixed. Lobu's connectors bring in the chat, a Jira ticket and a Gmail contract, and link the person, company, ticket and renewal. Codex fixes the ticket, ChatGPT tells sales, and Claude drafts a reply that waits in the WhatsApp tab.">
 </picture>
 
-<sub>A test release tracker, with real answers from Claude Code and Codex on a local install. Waiting time is cut.</sub>
+An example: the [Chrome extension](https://chromewebstore.google.com/detail/lobu/jhgcecbdpnoehfnhpdfihlchjddapepi) lets Lobu read a chat in your signed-in tab. An Automation links it to the right person, company, ticket and renewal. Your agents work from those records, pick up where another one stopped, and leave the reply for you to send.
 
 ## Get started
 
 ### Quickest: the hosted version
 
-[Lobu Cloud](https://lobu.ai) is free during the preview, and there is nothing to install. Pick your agent, then sign in when it asks:
+[Lobu Cloud](https://lobu.ai) is free during the preview, and there is nothing to install. Paste this into your agent:
+
+```text
+Interview me about how I work and what I want to automate. Set up Lobu so my AI agents can share context, access my tools and work together. Follow https://lobu.ai/agents.md.
+```
+
+Or connect it yourself, then sign in when it asks:
 
 - **ChatGPT:** open the [Lobu app](https://chatgpt.com/plugins/plugin_asdk_app_6a73b856e4348191a97dc8e3a1e58a94) and connect it.
 - **Claude Code:** run `claude mcp add --transport http lobu https://lobu.ai/mcp`, then open `/mcp` to sign in.
