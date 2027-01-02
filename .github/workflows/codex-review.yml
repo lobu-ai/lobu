@@ -130,6 +130,8 @@ jobs:
           CODEX_REVIEW_MODEL: ${{ vars.CODEX_REVIEW_MODEL }}
           CODEX_REVIEW_EFFORT: xhigh
           REVIEW_MAX_AUTOFIX_PASSES: "0"
+          # Fully qualified, so a PR branch named origin/main cannot become the base.
+          BASE: refs/remotes/origin/main
         run: |
           set -euo pipefail
           export CODEX_HOME="$HOME/.codex-review"
