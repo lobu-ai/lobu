@@ -341,7 +341,7 @@ export async function materializeActionOutputAttachments(
       options?.outputFiles === "source-copy"
         ? { retainMs: SOURCE_COPY_RETAIN_MS }
         : {
-            retainMs: intervals.endedRunRetentionDays * 24 * 60 * 60 * 1000,
+            retainMs: intervals.endedRunMaxRetentionDays * 24 * 60 * 60 * 1000,
             ttlMs: DEFAULT_TTL_MS,
           }
     );

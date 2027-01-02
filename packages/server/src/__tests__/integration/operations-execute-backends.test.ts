@@ -815,6 +815,7 @@ describe("operations.execute backend lifecycle", () => {
 		const directory = await mkdtemp(join(tmpdir(), "lobu-source-copy-test-"));
 		const store = new ArtifactStore(directory);
 		const services = vi.spyOn(gateway, "getLobuCoreServices").mockReturnValue({ getArtifactStore: () => store });
+		vi.stubEnv("FAILED_RUNS_RETENTION_DAYS", "45");
 		try {
 			const execute = async (operation_key: string) => {
 				const result = (await manageOperations({
@@ -831,10 +832,10 @@ describe("operations.execute backend lifecycle", () => {
 			const copyMetadata = await store.inspect(copy.artifactId);
 			expect(copyMetadata?.expiresAt).toBeGreaterThanOrEqual(before + 24 * 60 * 60 * 1000);
 			expect(copyMetadata?.expiresAt).toBeLessThanOrEqual(Date.now() + 24 * 60 * 60 * 1000);
-			// The clean-up of ended runs deletes the record after 30 days.
+			// Failed runs are kept the longest, so no record outlives its files.
 			const keptUntil = (await store.inspect(kept.artifactId))!.expiresAt!;
-			expect(keptUntil).toBeGreaterThanOrEqual(before + 30 * 24 * 60 * 60 * 1000);
-			expect(keptUntil).toBeLessThanOrEqual(Date.now() + 30 * 24 * 60 * 60 * 1000);
+			expect(keptUntil).toBeGreaterThanOrEqual(before + 45 * 24 * 60 * 60 * 1000);
+			expect(keptUntil).toBeLessThanOrEqual(Date.now() + 45 * 24 * 60 * 60 * 1000);
 			const keptToken = new URL(String(kept.attachment.download_url)).searchParams.get("token")!;
 			expect(store.validateDownloadToken(keptToken, kept.artifactId).valid).toBe(true);
 			const expiresAt = copyMetadata!.expiresAt!;
@@ -868,6 +869,7 @@ describe("operations.execute backend lifecycle", () => {
 			});
 		} finally {
 			services.mockRestore();
+			vi.unstubAllEnvs();
 			await rm(directory, { recursive: true, force: true });
 		}
 	});
