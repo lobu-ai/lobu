@@ -15,6 +15,7 @@ import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { enqueueAgentTurn } from '../../../gateway/orchestration/agent-turn-producer';
 import type { AgentSettingsStore } from '../../../gateway/auth/settings/agent-settings-store';
 import type { ProviderCatalogService } from '../../../gateway/auth/provider-catalog';
+import { ArtifactStore } from '../../../gateway/files/artifact-store';
 import type { ModelProviderModule } from '../../../gateway/modules/module-system';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -201,6 +202,20 @@ describe('a repeated turn write runs once per input message', () => {
     expect(await actionRuns()).toHaveLength(1);
   });
 
+  it('a re-run that names a file by a fresh link adopts the first operation run', async () => {
+    const files = new ArtifactStore();
+    const signed = () => files.buildDownloadUrl('https://gateway.test.invalid/lobu', '11111111-1111-4111-8111-111111111111');
+    const send = async (link: string) => callTool(org.slug, await turnFor(org.id, OWNER_PLATFORM_ID, 'm-1', { isDirect: true }),
+      'manage_operations', execute({ text: `Review ${link}` }));
+    const first = await send(signed());
+    expect(first.run_id).toEqual(expect.any(Number));
+    expect((await send(signed())).run_id).toBe(first.run_id);
+    // Without its token the link opens nothing, so that is another message.
+    const bare = signed().split('?')[0]!;
+    expect((await send(bare)).run_id).not.toBe(first.run_id);
+    expect((await send(`${bare}?token=`)).run_id).not.toBe(first.run_id);
+  });
+
   it('different arguments in the same input message are two operations', async () => {
     const token = await turnFor(org.id, OWNER_PLATFORM_ID, 'm-1', { isDirect: true });
     const a = await callTool(org.slug, token, 'manage_operations', execute({ text: 'hi' }));
@@ -364,6 +379,24 @@ describe('a repeated turn write runs once per input message', () => {
       SELECT 1 FROM events WHERE organization_id = ${org.id} AND semantic_type = 'note'
     `;
     expect(stored).toHaveLength(2);
+  });
+
+  it('save_memory repeated with the same file stores one memory, though its link is signed afresh', async () => {
+    const files = new ArtifactStore();
+    const [lease, plan] = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'];
+    const save = async (link: string) => callTool(
+      org.slug, await turnFor(org.id, OWNER_PLATFORM_ID, 'm-file', { isDirect: true }), 'save_memory', {
+        content: `Review ${link}: confirm the amount.`, semantic_type: 'note',
+        attachments: [{ kind: 'file', artifact_id: new URL(link).pathname.split('/').at(-1), download_url: link }],
+      });
+    const ours = (file: string) => files.buildDownloadUrl('https://gateway.test.invalid/lobu', file);
+    const outside = (token: string) => `https://files.example.test/api/v1/files/${lease}?token=${token}`;
+    const first = await save(ours(lease));
+    expect((await save(ours(lease))).id).toBe(first.id);
+    // Another site's token can be what tells two files apart.
+    const saved = [first.id];
+    for (const link of [ours(plan), outside('abcd'), outside('1234')]) saved.push((await save(link)).id);
+    expect(new Set(saved).size).toBe(4);
   });
 
   it('notify repeated by a re-run delivers one notification; a new input message delivers another', async () => {

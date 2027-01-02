@@ -965,10 +965,13 @@ becomes private before dispatch, a shared channel cannot receive the digest.
 
 What a run or its reaction saves with `save_memory` follows the same rules. An
 external processor's save does too, while it holds the window lease and names the
-run in `automation_source`. Attachments follow their event: when a reader loses
-access to it, the download links they were given stop working. Take links from
-`knowledge.read`: the one stored in the `attachments` column does not open. A
-`context: true` source gets working links when its rows select the event's `id`.
+run in `automation_source`.
+
+An event stores which file it has, never a link to it, so the `attachments`
+column in SQL has none. `knowledge.read` and an Automation's sources give each
+reader links of their own, which last a day. A file stays with the event it was
+first saved on, also when a later memory reuses it: a link opens only while its
+reader can read that event.
 
 The run's event sources, triggering events and live feeds count, and so does a
 later page its reaction reads with the same `automation_id` and `run_id`. A live

@@ -3,9 +3,9 @@
 import { createLogger } from "@lobu/core";
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
-import { canStillReadEvent } from "../../../authz/event-attachment-reader.js";
+import { canReadEventFile } from "../../../authz/event-files.js";
 import { redactedFailure, routeFailure } from "../../../diagnostics.js";
-import type { ArtifactStore } from "../../files/artifact-store.js";
+import { type ArtifactStore, parseEventArtifactBinding } from "../../files/artifact-store.js";
 
 const logger = createLogger("public-files");
 
@@ -49,22 +49,15 @@ export function createPublicFileRoutes(artifactStore: ArtifactStore): Hono {
 
     let artifact: Awaited<ReturnType<ArtifactStore["read"]>>;
     try {
-      // An event link names the reader it was made for, up to a day ago. Losing
-      // access to the event since then ends it, with the answer a missing file
-      // gets. The link stored in the row itself names nobody and opens nothing.
+      // The single enforcement point for links. What the file was stored with
+      // decides, never the link: an event's file opens only for a named reader
+      // who may read that event now, and a link made for an event's reader
+      // opens nothing else. A refusal looks like a missing file.
+      const binding = (await artifactStore.inspect(artifactId))?.binding;
       const allowed = validation.reader
-        ? await canStillReadEvent(validation.reader)
-        : !validation.binding?.startsWith("event:");
-      if (!allowed) {
-        return c.json({ success: false, error: "File not found" }, 404);
-      }
-      // When the token names a binding, the artifact must still belong to that
-      // exact Lobu resource. This is the single enforcement point for bound
-      // links, so a re-signed event attachment cannot be pointed at another
-      // workspace's artifact by grafting its id into a readable row.
-      artifact = await artifactStore.read(artifactId, {
-        ...(validation.binding ? { binding: validation.binding } : {}),
-      });
+        ? await canReadEventFile(validation.reader, binding)
+        : !parseEventArtifactBinding(binding);
+      artifact = allowed ? await artifactStore.read(artifactId) : null;
     } catch (error) {
       throw routeFailure(c, c.json(
         { success: false, error: "File storage temporarily unavailable" },
