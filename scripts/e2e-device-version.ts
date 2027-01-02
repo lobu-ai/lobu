@@ -1,17 +1,24 @@
 // Two members, real `lobu daemon` processes, one team workspace: checks the
 // team device version rule and who may approve a run on a member's own device.
 //
-// Runs against a local dev server (not CI — it needs the stack and spawns
-// daemons):
-//   make dev-embedded
-//   pgrep -af postgres   # the embedded Postgres port (-p)
-//   E2E_BASE_URL=http://127.0.0.1:8787 E2E_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:<port>/postgres bun scripts/e2e-device-version.ts
+// This clears ALL rate limit counters before contacting the server. Use two
+// terminals in the same worktree and an unused Postgres port (55432 below).
+// Terminal 1 starts a fresh cluster even if .env points at an external DB.
+//   . ./.env.local && data=$(mktemp -d) && \
+//     DATABASE_URL="file://$data" LOBU_PG_PORT=55432 HOST=127.0.0.1 PORT="${PORT:?}" make dev-embedded
+// Wait for this instance to finish startup. Verify the new cluster path,
+// Postgres port 55432 and the HTTP port from .env.local before using terminal 2.
+//   . ./.env.local && \
+//     E2E_BASE_URL="http://127.0.0.1:${PORT:?}" \
+//     E2E_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/postgres \
+//     bun scripts/e2e-device-version.ts
+// Stop the server with Ctrl-C before removing the temporary directory ($data).
 //
 // A "newer" device is an overlay copy of the CLI whose generated os.shell
 // manifest is bumped to E2E_NEWER_VERSION; the stock checkout is the "older" one.
-// Use a disposable stack. Synthetic users and devices are removed before and
-// after a run; the team workspace is left for inspection. Child processes and
-// temporary files are cleaned up.
+// The script removes synthetic users and devices before and after each run.
+// It cleans up child processes and temporary files and leaves the team
+// workspace for inspection.
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
