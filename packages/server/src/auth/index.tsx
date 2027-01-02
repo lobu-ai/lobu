@@ -26,6 +26,7 @@ import {
 import { WelcomeEmail, welcomeSubject } from "../email/templates/welcome";
 import { signupAssistantFromCallback } from "../email/welcome-first-task";
 import type { Env } from "../index";
+import { pushAddressSchema } from "../notifications/apns";
 import { notifyInvitationReceived } from "../notifications/triggers";
 import { recordLifecycleEvent, recordWorkspaceChangeEvent } from "../utils/insert-event";
 import logger from "../utils/logger";
@@ -412,6 +413,10 @@ export async function createAuth(
 		session: {
 			expiresIn: SESSION_LIFETIME_SECONDS,
 			updateAge: 60 * 60 * 24, // Update session daily
+			additionalFields: {
+				// Where this sign-in gets its alerts; the app sets it with /update-session.
+				pushAddress: { type: "string", required: false, returned: false, validator: { input: pushAddressSchema } },
+			},
 		},
 
 		// Plugins
@@ -964,6 +969,18 @@ export async function createAuth(
 		],
 
 		databaseHooks: {
+			session: {
+				update: {
+					// One phone follows one sign-in: whoever used it before stops getting alerts there.
+					before: async (session, ctx) => {
+						const token = ctx?.context.session?.session.token;
+						if (session.pushAddress && token) {
+							await getDb()`UPDATE session SET "pushAddress" = NULL
+								WHERE "pushAddress" = ${session.pushAddress as string} AND token <> ${token}`;
+						}
+					},
+				},
+			},
 			verification: {
 				create: {
 					before: async (verification, context) => ({

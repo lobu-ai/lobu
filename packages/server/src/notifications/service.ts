@@ -41,6 +41,7 @@ import {
 import logger from "../utils/logger";
 import { isUniqueViolation } from "../utils/pg-errors";
 import { withdrawUnopenedDraft } from "./browser-handoff";
+import { enqueuePush } from "./push-queue";
 import { type ConversationAudience, conversationMayReadEvent } from "./event-audience";
 import { buildEventChatMessage } from "./event-card";
 import { CONNECTOR_OPERATION_APPROVAL_KIND } from "../utils/platform-notification-kinds";
@@ -1439,7 +1440,7 @@ async function runNoticeAccess(params: CreateNotificationParams, sql: DbClient) 
  * for access only (see `approvalNoticeExclusionSql`).
  */
 async function subjectNoticeAccess(
-	params: Pick<CreateNotificationParams, "organizationId" | "resourceType" | "resourceId">,
+	params: Pick<CreateNotificationParams, "organizationId" | "resourceType" | "resourceId" | "browserRunId">,
 	sql: DbClient,
 ): Promise<{ connectionId: number | null; entityIds: number[] }> {
 	const [card] = params.resourceType === "event" && params.resourceId
@@ -1451,9 +1452,27 @@ async function subjectNoticeAccess(
 			WHERE e.id = ${params.resourceId}::bigint AND e.organization_id = ${params.organizationId}
 		`
 		: [];
+	// A fallback draft notice has no subject event supplied by an agent. Its
+	// URL still repeats private data: retain the run's connection and both the
+	// stored operation card's links and the connection's current feed stamps.
+	const [draft] = params.browserRunId != null
+		? await sql<{ connection_id: number | null; entity_ids: unknown }>`
+			SELECT r.connection_id, ARRAY(
+				SELECT unnest(e.entity_ids) FROM events e
+				WHERE e.organization_id = r.organization_id AND e.run_id = r.id AND e.semantic_type = 'operation'
+				UNION ALL
+				SELECT unnest(f.entity_ids) FROM feeds f
+				WHERE f.organization_id = r.organization_id AND f.connection_id = r.connection_id AND f.deleted_at IS NULL
+			) AS entity_ids
+			FROM runs r
+			WHERE r.id = ${params.browserRunId} AND r.organization_id = ${params.organizationId}
+				AND r.run_type = 'action' AND r.activation_kind = 'page_visit'
+		`
+		: [];
 	return {
-		connectionId: card?.connection_id == null ? null : Number(card.connection_id),
-		entityIds: parsePgNumberArray(card?.entity_ids),
+		connectionId: card?.connection_id != null ? Number(card.connection_id)
+			: draft?.connection_id != null ? Number(draft.connection_id) : null,
+		entityIds: [...new Set([...parsePgNumberArray(card?.entity_ids), ...parsePgNumberArray(draft?.entity_ids)])],
 	};
 }
 
@@ -1588,6 +1607,7 @@ export async function createNotificationForUsers(
           parentRunId: params.runId ?? undefined,
         },
       }]);
+			await enqueuePush(tx, params.organizationId, event.id, userIds);
 			return event.id;
 		};
 		eventId = transaction ? await transaction.savepoint(persist) : await sql.begin(persist);
@@ -1746,7 +1766,7 @@ function reachableNotificationSql(sql: DbClient, userId: string, { organizationI
 	const access = connectionFkVisibilitySql("e", organization, principal)
 		+ resourceVisibilitySql("e", organization, principal, "NULL::text");
 	return sql`${sql.unsafe(inlineSqlParams(readable, params))}
-	AND (e.automation_id IS NULL OR e.metadata->>'notification_type' NOT IN ('generic', 'agent_message')
+	AND ((e.automation_id IS NULL AND t.browser_run_id IS NULL) OR e.metadata->>'notification_type' NOT IN ('generic', 'agent_message')
 		OR (TRUE ${sql.unsafe(access)})) AND (
 		EXISTS (
 			SELECT 1 FROM public."member" reader

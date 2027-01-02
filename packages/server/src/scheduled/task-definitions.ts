@@ -12,6 +12,10 @@ export const INTERACTIVE_EVENT_CARD_REFRESH_TASK =
 export const NOTIFICATION_DELIVERY_TASK = 'deliver-notification';
 export const NOTIFICATION_DELIVERY_TASK_QUEUE =
   `task:${NOTIFICATION_DELIVERY_TASK}`;
+/** One alert to one signed-in phone. */
+export const PUSH_NOTIFICATION_TASK = 'push-notification';
+/** Minute sweep that announces browser drafts no agent announced. */
+export const ANNOUNCE_DRAFTS_TASK = 'announce-drafts';
 export const AUTOMATION_REACTION_TASK = 'automation-reaction';
 export const AUTOMATION_DIGEST_TASK = 'automation-digest';
 export const ENTITY_APPROVAL_TASK = 'entity-approval';
@@ -63,6 +67,8 @@ const OWN_LANE_TASKS = new Set([
   ENTITY_APPROVAL_TASK,
   SOURCE_FEED_LISTENER_TASK,
   NOTIFICATION_DELIVERY_TASK,
+  PUSH_NOTIFICATION_TASK,
+  ANNOUNCE_DRAFTS_TASK,
   AUTOMATION_SCRIPT_TASK,
   AUTOMATION_DIGEST_TASK,
   WORKSPACE_PURGE_TASK,
@@ -84,6 +90,7 @@ export function isTransactionalTaskName(name: string): boolean {
     name === AUTOMATION_REACTION_TASK ||
     name === AUTOMATION_DIGEST_TASK ||
     name === NOTIFICATION_DELIVERY_TASK ||
+    name === PUSH_NOTIFICATION_TASK ||
     name === AUTOMATION_SCRIPT_TASK ||
     name === AUTOMATION_PREPARATION_TASK ||
     name === SOURCE_FEED_LISTENER_TASK ||

@@ -23,6 +23,8 @@ const ORGANIZATION_LIST_PATH = '/organization/list';
 /** What a company sign-in may use besides its own workspace's endpoints. */
 const OPEN_PATHS = new Set([
   '/sign-out',
+  // Only declared session input fields, such as this sign-in's push address.
+  '/update-session',
   // Signing in as somebody else, or in another way.
   '/magic-link/verify',
   '/passkey/generate-authenticate-options',
