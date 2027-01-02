@@ -2,9 +2,9 @@ name: Codex Review
 
 # Runs the `make review` driver for a PR whose author session cannot. A PR
 # comment that starts with `/codex-review`, once CI is green, asks for one
-# review. Nothing runs without it. Like two machines running `make review`, a
-# later review of the same commit replaces an earlier one: ask for it instead of
-# a local review, not alongside one.
+# review. Nothing runs without it. GitHub keeps only the latest pi-review status
+# of a commit, so as with `make review` on two machines, the review that ends
+# last decides: ask for this one instead of a local review, not alongside one.
 # Codex reaches the model through Lobu's proxy with an `inference:run` token, so
 # the ChatGPT sign-in itself stays in Lobu (docs/SECURITY.md, Credentials).
 #
@@ -64,6 +64,7 @@ jobs:
     needs: request
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    cache-mode: write
     environment: codex-review
     # pi-review belongs to the commit, so two requests for one commit take turns.
     concurrency:
@@ -77,28 +78,24 @@ jobs:
       pull-requests: write
       statuses: write
     steps:
-      # The driver, its prompt and its schema come from main. The PR tree is the
-      # thing under review: nothing in it is executed outside Codex's sandbox.
+      # The driver, its prompt and its schema come from main. The PR is fetched as
+      # Git data, as in Review Policy: nothing in it is executed outside Codex's
+      # sandbox.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
           path: trusted
           persist-credentials: false
 
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.request.outputs.head_sha }}
-          fetch-depth: 0
-          path: pr
-          persist-credentials: false
-
-      # The driver saves its verdict here, so a run that could not publish it can
-      # be rerun without asking the model again.
+      # The driver saves its verdicts here, per PR: a rerun publishes a saved
+      # verdict without asking the model again, and the review after a fix starts
+      # from the earlier findings. No PR code runs in this job to poison it.
       - uses: actions/cache/restore@v6
         with:
-          path: pr/.git/lobu-review-cache
-          key: codex-review-${{ needs.request.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: codex-review-${{ needs.request.outputs.head_sha }}-
+          path: trusted/.git/lobu-review-cache
+          key: codex-review-pr-${{ github.event.issue.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: codex-review-pr-${{ github.event.issue.number }}-
 
       - uses: actions/setup-node@v7
         with:
@@ -112,7 +109,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Review
-        working-directory: pr
+        working-directory: trusted
         env:
           GH_TOKEN: ${{ github.token }}
           LOBU_INFERENCE_TOKEN: ${{ secrets.LOBU_INFERENCE_TOKEN }}
@@ -141,12 +138,13 @@ jobs:
             || { echo '::error::The Codex sandbox is unavailable or exposes a token.'; exit 1; }
 
           # The driver finds the PR through the branch name and its upstream.
-          git checkout -q -B "$HEAD_REF" --track "origin/$HEAD_REF"
+          git -c core.hooksPath=/dev/null worktree add -q --track -B "$HEAD_REF" ../pr "origin/$HEAD_REF"
+          cd ../pr
           [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ] || { echo '::error::Superseded by a newer commit.'; exit 1; }
           bash ../trusted/scripts/review.sh
 
       - uses: actions/cache/save@v6
         if: always()
         with:
-          path: pr/.git/lobu-review-cache
-          key: codex-review-${{ needs.request.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: trusted/.git/lobu-review-cache
+          key: codex-review-pr-${{ github.event.issue.number }}-${{ github.run_id }}-${{ github.run_attempt }}
