@@ -27,7 +27,7 @@ import {
 } from '../../interactions/template-action-capability';
 import { withFileLinks } from '../../authz/event-files';
 import { eventReadScopeFromToolContext, eventReadSqlLiteral } from '../../authz/event-read-scope';
-import { recordSourceReads } from '../../authz/private-reads';
+import { recordSourceReads, type RunReader } from '../../authz/private-reads';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { ToolUserError } from '../../utils/errors';
 import { readSourceRecordActivity } from '../../utils/source-record-reads';
@@ -261,10 +261,12 @@ export const getContent = withValidatedArgs('read_knowledge', GetContentSchema, 
   return result;
 });
 
-async function getContentImpl(
+/** `reader` is null for a caller that shows only part of an item, and records that itself. */
+export async function getContentImpl(
   args: GetContentArgs,
   env: Env,
-  ctx: ToolContext
+  ctx: ToolContext,
+  reader: RunReader | null = ctx
 ): Promise<GetContentResult> {
   // SDK delegates (`client.knowledge.get`/`read`) skip `checkToolAccess`, so
   // re-enforce the mcp:read scope here — but only for MCP token callers
@@ -971,7 +973,7 @@ async function getContentImpl(
       sql,
       rawContent,
       read: eventRead,
-      reader: ctx,
+      reader,
       ownerSlug,
       baseUrl,
       includePrivateAttribution: ctx.memberRole != null,

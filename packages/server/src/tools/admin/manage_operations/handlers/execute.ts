@@ -28,7 +28,7 @@ import { isPersonInWebApp } from "../../../../auth/direct-user-context";
 import { POLICY_PERSON_ID_METADATA_KEY, resolvePolicyPerson } from "../../../../authz/policy-person";
 import { latestPolicyCodeResults, POLICY_CODE_METADATA_KEY, type PolicyCodeLookup } from "../../../../authz/policy-code";
 import { POLICY_CONVERSATION_METADATA_KEY, type PolicyConversationRef, readPolicyConversation, resolvePolicyConversation } from "../../../../authz/policy-conversation";
-import { OPERATION_CLIENT_KEY, OPERATION_KIND_KEY, recordSourceReads } from "../../../../authz/private-reads";
+import { OPERATION_KIND_KEY, OPERATION_READER_KEY, recordSourceReads, type RunReader, storedReader } from "../../../../authz/private-reads";
 import { authzScopeFromToolContext } from "../../../../authz/scope";
 import { type DbClient, getDb, parsePgNumberArray } from "../../../../db/client";
 import { chatAccessOfToolContext, DEVICE_ACCESS_REFUSED, decideDeviceAccess } from "../../../../authz/device-access";
@@ -1100,6 +1100,8 @@ export async function handleExecute(
 		person: string | null;
 		/** The conversation stamped on the parent run, which its connector's calls are made in. */
 		conversation: PolicyConversationRef | null;
+		/** Who asked for the parent run, for the list of what an Automation run read. */
+		reader: Partial<RunReader>;
 		assertActive: (sql: DbClient) => Promise<void>;
 	},
 	/**
@@ -1111,6 +1113,9 @@ export async function handleExecute(
   synchronousQuery = false,
 ): Promise<ManageOperationsResult> {
 	const sql = getDb();
+	const reader: RunReader = delegation
+		? { organizationId: ctx.organizationId, userId: null, agentId: null, sourceContext: null, ...delegation.reader }
+		: ctx;
 	const browserContext = deriveBrowserActionContext(ctx);
 	const sdkBrowserContext = browserContext
 		? undefined
@@ -1388,7 +1393,7 @@ export async function handleExecute(
 		...(requestTitle ? { [REQUEST_TITLE_METADATA_KEY]: requestTitle } : {}),
 		...policyMetadata(classify, code),
 		[OPERATION_KIND_KEY]: operation.kind,
-		...(ctx.clientId ? { [OPERATION_CLIENT_KEY]: ctx.clientId } : {}),
+		[OPERATION_READER_KEY]: storedReader(reader),
 		approval_notification: notificationContext,
 		...(turnOrigin ? { turn_origin: turnOrigin } : {}),
 	};
@@ -1545,7 +1550,7 @@ export async function handleExecute(
 				createdByUserId: ctx.userId,
 				automationId: ctx.actingAutomationId,
 				parentRunId: ctx.actingRunId,
-				runMetadata: policyMetadata(pictureClassify, pictureCode),
+				runMetadata: { ...policyMetadata(pictureClassify, pictureCode), [OPERATION_KIND_KEY]: pictureOperation.kind },
 			}, ctx.abortSignal)
 			: null;
 		const { ownerSlug: orgSlug, baseUrl } = await getOrgUrlContext(ctx);
@@ -1638,7 +1643,7 @@ export async function handleExecute(
 		});
 		if (!claim.created) {
 			await trackOperationReaction(claim.runId);
-			return recordOperationRead(ctx, claim.runId, () =>
+			return recordOperationRead(reader, claim.runId, () =>
 				replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery));
 		}
 		if (eventId == null) {
@@ -1669,7 +1674,7 @@ export async function handleExecute(
 			return createRun(tx, "check");
 		});
 		await trackOperationReaction(claim.runId);
-		if (!claim.created) return recordOperationRead(ctx, claim.runId, () =>
+		if (!claim.created) return recordOperationRead(reader, claim.runId, () =>
 				replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery));
 		return pendingCheckResult(claim.runId, operation.name, ctx, policyExplanation);
 	}
@@ -1702,10 +1707,10 @@ export async function handleExecute(
 	});
 	if (!claim.created) {
 		await trackOperationReaction(claim.runId);
-		return recordOperationRead(ctx, claim.runId, () =>
+		return recordOperationRead(reader, claim.runId, () =>
 				replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery));
 	}
-	return recordOperationRead(ctx, claim.runId, () => dispatchAdmittedRun({
+	return recordOperationRead(reader, claim.runId, () => dispatchAdmittedRun({
 		claim, ctx, connection, operation, input, visibilityUserId, runMetadata,
 		device: approvalMode === "device",
 		activation: activation !== undefined,
@@ -1718,17 +1723,21 @@ export async function handleExecute(
  * Answer an operation call, and list a read operation's connection on the
  * Automation run that made it. That is checked on the operation run once there
  * is an answer, or the caller gave up waiting for one: an operation that was
- * held or refused, or that failed with nothing to show, read nothing.
+ * held or refused, or that failed with nothing to show, read nothing. Nor did
+ * one that answers empty, such as a repeated device query whose rows are gone.
  */
 export async function recordOperationRead(
-	ctx: ToolContext,
+	reader: RunReader,
 	runId: number,
 	answer: () => Promise<ManageOperationsResult>,
 ): Promise<ManageOperationsResult> {
+	let empty = false;
 	try {
-		return await answer();
+		const result = await answer();
+		empty = "output" in result && Object.keys(result.output ?? {}).length === 0;
+		return result;
 	} finally {
-		await recordSourceReads(ctx, "operation", { operationIds: [runId] });
+		if (!empty) await recordSourceReads(reader, "operation", { operationIds: [runId] });
 	}
 }
 

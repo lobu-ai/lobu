@@ -22,15 +22,23 @@ import { runReadsSql, withReads } from './event-inheritance';
 import { chatConnectionSql, neverGraphedSql, SOURCE_CONNECTIONS } from './resource-visibility';
 import type { AuthzScope } from './scope';
 
-/** Kept on an operation run: whether it reads or writes, and the app that asked, for a connector's inner calls. */
+/** Kept on an operation run: whether it reads or writes, and who asked, for the calls its connector makes. */
 export const OPERATION_KIND_KEY = 'operation_kind';
-export const OPERATION_CLIENT_KEY = 'operation_client_id';
+export const OPERATION_READER_KEY = 'operation_reader';
 
 /** Who is reading: enough to find the Automation run behind a call. */
 export type RunReader = Pick<
   ToolContext,
   'organizationId' | 'userId' | 'agentId' | 'clientId' | 'actingAutomationId' | 'actingRunId' | 'sourceContext'
 >;
+
+/** What an operation run keeps of its caller: enough for `runsOfReader` to find the same Automation run. */
+export function storedReader(reader: RunReader): Partial<RunReader> {
+  const session = trustedSessionAutomation(reader);
+  return session
+    ? { actingAutomationId: session.automationId, actingRunId: session.runId }
+    : { userId: reader.userId, agentId: reader.agentId, clientId: reader.clientId };
+}
 
 /** How a run reached a private connection, for the log line only. */
 type ReadVia = 'operation' | 'live_read' | 'stored_items' | 'sql_query';
@@ -56,22 +64,12 @@ async function runsOfReader(sql: DbClient, reader: RunReader): Promise<number[]>
   const session = trustedSessionAutomation(reader);
   if (session) {
     if (session.runId == null) return [];
-    // A connector's inner call carries the operation that made it. That names
-    // its run, or only its Automation, which runs one window at a time.
     const rows = await sql<{ id: number }>`
-      SELECT id FROM runs WHERE run_type = 'automation' AND automation_id = ${session.automationId} AND id = (
-        SELECT CASE WHEN r.run_type = 'automation' THEN r.id ELSE COALESCE(r.parent_run_id, (
-          SELECT w.id FROM runs w WHERE w.automation_id = ${session.automationId}
-            AND w.run_type = 'automation' AND w.status = 'running')) END
-        FROM runs r WHERE r.id = ${session.runId})`;
+      SELECT id FROM runs WHERE id = ${session.runId} AND run_type = 'automation' AND automation_id = ${session.automationId}`;
     return rows.map((row) => Number(row.id));
   }
   if (!reader.userId && !reader.agentId && !reader.clientId) return [];
-  // A connector's inner call for an app names no app, only the operation the app made.
-  const [parent] = reader.actingRunId == null || reader.clientId ? [] : await sql<{ client_id: string | null }>`
-    SELECT run_metadata ->> ${OPERATION_CLIENT_KEY}::text AS client_id FROM runs
-    WHERE id = ${reader.actingRunId} AND organization_id = ${reader.organizationId} AND run_type = 'action'`;
-  const claimedBy = encodeExternalAutomationClaimOwner({ ...reader, clientId: reader.clientId ?? parent?.client_id });
+  const claimedBy = encodeExternalAutomationClaimOwner(reader);
   const rows = await sql<{ id: number }>`
     SELECT id FROM runs WHERE organization_id = ${reader.organizationId}
       AND run_type = 'automation' AND automation_id IS NOT NULL AND status = 'running'

@@ -59,6 +59,11 @@ export async function handleListActivity(
 		agentId: args.agent_id,
 		caller: ctx,
 	});
+	// A card quotes what a failed operation answered, and nothing of one that completed.
+	await recordSourceReads(ctx, "operation", {
+		operationIds: result.items.flatMap((item) =>
+			item.run_id != null && ["failed", "timeout", "cancelled"].includes(item.status ?? "") ? [Number(item.run_id)] : []),
+	});
 	return {
 		action: "list_activity",
 		items: result.items,

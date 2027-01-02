@@ -4,6 +4,7 @@ import { resolveStoredActingPrincipal } from '../authz/entity-policy';
 import { resolveRunConnectorPolicy, storedPolicyPatPrincipal } from '../authz/operation-run-policy';
 import { storedPolicyConversation } from '../authz/policy-conversation';
 import { storedPolicyPerson } from '../authz/policy-person';
+import { OPERATION_READER_KEY, type RunReader } from '../authz/private-reads';
 import { intervals } from '../config/intervals';
 import { getDb, type DbClient } from '../db/client';
 import type { Env } from '../index';
@@ -65,7 +66,8 @@ export async function executeConnectorOperation(params: Delegation, execute: typ
     ...params.request, action: 'execute',
     idempotency_key: `connector:${params.parentRunId}:${params.request.idempotency_key}`,
   }, ctx, {} as Env, {actor, person: storedPolicyPerson(parent.run_metadata),
-    conversation: storedPolicyConversation(parent.run_metadata), assertActive: async (tx) => { await loadParent(tx, true); }});
+    conversation: storedPolicyConversation(parent.run_metadata),
+    reader: (parent.run_metadata?.[OPERATION_READER_KEY] ?? {}) as Partial<RunReader>, assertActive: async (tx) => { await loadParent(tx, true); }});
   if ('error' in result) return result;
   if ('action' in result && result.action === 'execute') {
     if (result.status !== 'failed') return result;

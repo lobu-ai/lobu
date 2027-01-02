@@ -6,6 +6,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeExternalAutomationClaimOwner } from "../../automations/external-claim-owner";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import { POLICY_PAT_PRINCIPAL_METADATA_KEY } from "../../authz/operation-run-policy";
+import { OPERATION_READER_KEY, type RunReader, storedReader } from "../../authz/private-reads";
+import { AUTOMATION_RUN_SOURCE } from "../../gateway/automation-run-session";
+import { buildAutomationRunConversationId } from "../../gateway/permissions/automation-run-intent";
 import { executeConnectorOperation } from "../../worker-api/execute-operation";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
 import {
@@ -136,7 +139,7 @@ describe("connector delegation through the public operation lifecycle", () => {
       })
     ).rejects.toThrow(/idempotency/i);
   });
-  it.each(["a script", "an app"])("lists a private device account on the Automation run of %s behind the connector", async (caller) => {
+  it.each(["a script", "a hosted turn", "an app"] as const)("lists a private device account on the Automation run of %s behind the connector", async (caller) => {
     const readable = structuredClone(shellManifest);
     readable.actions_schema!.run.kind = "read";
     const { params, org, user } = await fixture(readable);
@@ -144,15 +147,18 @@ describe("connector delegation through the public operation lifecycle", () => {
     await sql`UPDATE connections SET visibility='private' WHERE id=${params.request.connection_id}`;
     const [automation] = await sql`INSERT INTO automations(id,automation_group_id,organization_id,created_by,name,slug)
       VALUES(1,1,${org.id},${user.id},'Delegating','delegating') RETURNING id`;
-    const lease = caller === "an app" ? encodeExternalAutomationClaimOwner({ userId: user.id, agentId: null, clientId: "pat_7" }) : null;
+    const app = { userId: user.id, agentId: null, clientId: "pat_7" };
+    const lease = caller === "an app" ? encodeExternalAutomationClaimOwner(app) : null;
     const [run] = await sql`INSERT INTO runs(organization_id,run_type,automation_id,status,claimed_by,expires_at)
       VALUES(${org.id},'automation',${automation.id},'running',${lease},now()+interval '10 minutes') RETURNING id`;
-    if (lease) {
-      await sql`UPDATE runs SET policy_principal_kind='user', policy_principal_id=${user.id} WHERE id=${params.parentRunId}`;
-      await sql`UPDATE runs SET run_metadata=${sql.json({ operation_client_id: "pat_7" })} WHERE id=${params.parentRunId}`;
-    } else {
-      await sql`UPDATE runs SET automation_id=${automation.id} WHERE id=${params.parentRunId}`;
-    }
+    const readers: Record<typeof caller, Partial<RunReader>> = {
+      "a script": { actingAutomationId: automation.id, actingRunId: run.id },
+      "a hosted turn": { clientId: "lobu-worker", sourceContext: {
+        source: AUTOMATION_RUN_SOURCE, conversationId: buildAutomationRunConversationId("agent", automation.id, run.id) } as never },
+      "an app": app,
+    };
+    const reader = { organizationId: org.id, userId: user.id, agentId: null, sourceContext: null, ...readers[caller] };
+    await sql`UPDATE runs SET run_metadata=${sql.json({ [OPERATION_READER_KEY]: storedReader(reader) } as never)} WHERE id=${params.parentRunId}`;
     expect(await executeConnectorOperation(params)).toMatchObject({ status: "in_progress" });
     const [listed] = await sql`SELECT run_metadata->'read_sources'->'connection_ids' AS ids FROM runs WHERE id=${run.id}`;
     expect(listed.ids).toEqual([params.request.connection_id]);

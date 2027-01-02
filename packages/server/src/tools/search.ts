@@ -71,7 +71,7 @@ import { withAccessRemedy } from './access-fix';
 import { recordWorkspaceActivity } from '../sandbox/workspace-activity';
 import { resolveCrossOrgToolContext } from '../sandbox/client-sdk';
 import { enforceInboundPreToolGuardrails } from './inbound-guardrails';
-import { getContent } from './get_content';
+import { getContentImpl } from './get_content/handler';
 import type { AccountToolContext, ToolContext } from './registry';
 import { markAcceptedInternalFields, withValidatedArgs } from './validate-args';
 import { describeError, errorReportLogFields, getErrorMessage } from '@lobu/core';
@@ -1537,7 +1537,7 @@ async function recallExactContentId(
   ctx: ToolContext,
   workspaceSlug: string
 ): Promise<UnifiedSearchResult | null> {
-  const exact = await getContent({ content_ids: [contentId], limit: 50 }, env, ctx);
+  const exact = await getContentImpl({ content_ids: [contentId], limit: 50 }, env, ctx, null);
   const exactItems = (Array.isArray(exact.content) ? exact.content : []) as unknown[] as ContentItem[];
   const content = exactItems
     .filter((item) => Number(item.id) === contentId)
