@@ -370,9 +370,11 @@ export async function deleteMaterializedArtifacts(artifactIds: string[]): Promis
 
 /**
  * Delete the files a run returned, given the ids in its output. The output is
- * written by a connector, so only files bound to this run are deleted.
+ * written by a connector, so only files bound to this run are deleted. Outside
+ * production a copy of this database may use the same directory, so they stay.
  */
 export async function deleteRunFiles(runId: number, artifactIds: unknown[]): Promise<void> {
+  if (process.env.ENVIRONMENT !== "production") return;
   const artifactStore = getLobuCoreServices()?.getArtifactStore?.();
   if (!artifactStore) return;
   for (const artifactId of artifactIds) {

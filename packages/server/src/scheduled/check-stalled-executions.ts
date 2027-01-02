@@ -776,6 +776,9 @@ function stopStaleRunReaper(): void {
   }
 }
 
+/** Recurring jobs wait behind this task, so a slow disk may not hold it longer. */
+const RUN_FILE_CLEANUP_MS = 15_000;
+
 /**
  * Periodic housekeeping run by the 5-minute `check-stalled-executions`
  * TaskScheduler cron: automation reconcile + stale automation sweep + connect-token
@@ -814,22 +817,28 @@ export async function checkStalledExecutions(_env: Env): Promise<void> {
   // applies; a shorter one is for the lobu-queue lanes, which their own sweep
   // prunes, so the other lanes keep 30 days. Delete in bounded batches to
   // avoid long-held locks. Only a run's own readers can open the files it
-  // returned, so they go first; a run whose files cannot be deleted stays for
-  // the next pass.
+  // returned, so they go first. A run whose files cannot be deleted stays for a
+  // later pass, and the random order keeps such runs from filling every batch.
   const retentionDays = Math.max(30, intervals.runsRetentionDays);
   const failedRetentionDays = Math.max(30, intervals.failedRunsRetentionDays);
   const ended = await sql<{ id: number | string; artifact_ids: unknown[] }>`
     SELECT id,
       COALESCE(jsonb_path_query_array(action_output, '$.attachments[*].artifact_id'), '[]') AS artifact_ids
     FROM runs
-    WHERE status IN ('completed', 'failed', 'timeout', 'cancelled')
-      AND completed_at < current_timestamp - ${retentionDays}::int * interval '1 day'
-      AND (status <> 'failed'
-        OR completed_at < current_timestamp - ${failedRetentionDays}::int * interval '1 day')
-    LIMIT 1000
+    WHERE id IN (
+      SELECT id FROM runs
+      WHERE status IN ('completed', 'failed', 'timeout', 'cancelled')
+        AND completed_at < current_timestamp - ${retentionDays}::int * interval '1 day'
+        AND (status <> 'failed'
+          OR completed_at < current_timestamp - ${failedRetentionDays}::int * interval '1 day')
+      ORDER BY random()
+      LIMIT 1000
+    )
   `;
   const runIds: number[] = [];
+  const stopAt = Date.now() + RUN_FILE_CLEANUP_MS;
   for (const run of ended) {
+    if (Date.now() >= stopAt) break;
     try {
       await deleteRunFiles(Number(run.id), run.artifact_ids);
       runIds.push(Number(run.id));

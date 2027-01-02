@@ -61,6 +61,7 @@ describe('run retention', () => {
     const sql = getTestDb();
     const directory = await mkdtemp(join(tmpdir(), 'lobu-run-files-test-'));
     const store = new ArtifactStore(directory);
+    vi.stubEnv('ENVIRONMENT', 'production');
     vi.spyOn(gateway, 'getLobuCoreServices').mockReturnValue({ getArtifactStore: () => store } as never);
     const publish = async (binding: string) =>
       (
@@ -112,6 +113,13 @@ describe('run retention', () => {
       for (const id of old) expect(await store.inspect(id)).toBeNull();
       expect(await store.inspect(kept)).not.toBeNull();
       expect(await store.inspect(foreign)).not.toBeNull();
+
+      // Outside production another database may still have the run.
+      vi.stubEnv('ENVIRONMENT', 'development');
+      await sql`UPDATE runs SET completed_at = NOW() - INTERVAL '31 days' WHERE id = ${keptRun}`;
+      await checkStalledExecutions({} as Env);
+      expect(await sql`SELECT 1 FROM runs WHERE id = ${keptRun}`).toHaveLength(0);
+      expect(await store.inspect(kept)).not.toBeNull();
     } finally {
       vi.restoreAllMocks();
       await rm(directory, { recursive: true, force: true });
