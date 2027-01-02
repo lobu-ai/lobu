@@ -263,11 +263,10 @@ echo "merged. squash commit: $merge_sha"
 
 # Merging is the only event that retires a task worktree, and nothing is wired
 # to it: `task-clean` exists but only ever runs when someone types it, so a
-# merged branch leaves a multi-GB worktree and a Daytona sandbox that keeps
-# billing for disk against the org ceiling until the next `make sandbox` fails
-# on quota. Deliberately a hint and not an action — the worktree is often still
-# needed after the merge to verify the rollout, and this may be running from
-# inside the very directory it would remove.
+# merged branch leaves a multi-GB worktree. Deliberately a hint and not an
+# action — the worktree is often still needed after the merge to verify the
+# rollout, and this may be running from inside the very directory it would
+# remove.
 report_cleanup() {
   local head worktree slug
   head="$(gh api "repos/{owner}/{repo}/pulls/$PR" --jq .head.ref 2>/dev/null)" || return 0
@@ -286,7 +285,7 @@ report_cleanup() {
   esac
   slug="$(basename "$worktree")"
   echo
-  echo "Cleanup: this merge does not retire the worktree or its dev sandbox."
+  echo "Cleanup: this merge does not retire the worktree."
   echo "Once you no longer need it for verification:"
   echo "  make task-clean NAME=$slug"
 }

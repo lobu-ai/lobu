@@ -374,6 +374,10 @@
     }
   },
   "devDependencies": {
+    "@opentelemetry/exporter-trace-otlp-grpc": "^0.221.0",
+    "@opentelemetry/resources": "^2.10.0",
+    "@opentelemetry/sdk-trace-node": "^2.10.0",
+    "@opentelemetry/semantic-conventions": "^1.28.0",
     "@types/bun": "1.2.11",
     "@types/node": "^20.0.0",
     "typescript": "^5.8.3"

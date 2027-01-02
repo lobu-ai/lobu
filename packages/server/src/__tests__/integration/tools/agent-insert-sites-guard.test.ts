@@ -42,8 +42,8 @@ const SANCTIONED_INSERT_SITES = [
 
 function findAgentInsertSites(): string[] {
 	// `git grep` keeps this honest against the real tree (respects .gitignore,
-	// no stale build output) and is fast enough to run inline. Daytona's exact
-	// staged-tree runner intentionally omits `.git`, so fall back to walking the
+	// no stale build output) and is fast enough to run inline. The remote CI
+	// runner's staged tree intentionally omits `.git`, so fall back to walking the
 	// source directory there rather than silently reporting zero insert sites.
 	const res = spawnSync(
 		"git",

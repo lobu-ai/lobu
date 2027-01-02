@@ -251,7 +251,7 @@ jobs:
           mv coverage/lcov.info coverage/views.lcov.info
 
       # Repo tooling guards (merge integrity, release ordering, migration
-      # checks, naming gates, the sandbox credential reader). These live in
+      # checks, naming gates). These live in
       # scripts/__tests__ and matched no `bun test` path above, so the whole
       # tree ran only on a developer's machine — green locally and unverified
       # here. `scripts/` is already in the paths filter, so this step runs

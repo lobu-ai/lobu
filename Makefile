@@ -1,6 +1,6 @@
 # Development Makefile for Lobu
 
-.PHONY: help setup build test clean ctx land sandbox sandbox-sync sandbox-url sandbox-logs sandbox-run sandbox-stop sandbox-ls dev dev-db dev-embedded build-packages ensure-submodule clean-workers clean-test-pg test-unit test-integration test-e2e-sdk test-e2e-agent-turn test-e2e-cli test-providers-live typecheck task-setup task-clean dev-recover clean-merged e2e-browser bump review ui-review pre-pr pr-fast pr-full owletto-mac owletto-mac-e2e
+.PHONY: help setup build test clean ctx land dev dev-db dev-embedded build-packages ensure-submodule clean-workers clean-test-pg test-unit test-integration test-e2e-sdk test-e2e-agent-turn test-e2e-cli test-providers-live typecheck task-setup task-clean dev-recover clean-merged e2e-browser bump review ui-review pre-pr pr-fast pr-full owletto-mac owletto-mac-e2e
 
 # Default target
 help:
@@ -27,15 +27,9 @@ help:
 	@echo "  make bump SUBMODULE=<path> [TARGET=<ref>] [ARTIFACT=<url>] - Lightweight pointer PR + required statuses (skips bun install, .env, ports)"
 	@echo "  make review [BASE=<branch>]                - Review, safely fix, and independently verify; RESUME=<handoff.json> INSTRUCTIONS=<file> continues after a decision"
 	@echo "  make ui-review [ARTIFACT=<https-url>]       - Record Owletto UI proof; complete forward pointer diffs touching no hosted surface pass as not applicable; OPEN=1 opens the merged PR"
-	@echo "  make sandbox                                - Boot/refresh this worktree's remote Daytona dev stack (server + its own Postgres) and print the preview URL (incremental by default; FRESH=1 forces full sync, install, boot)"
-	@echo "  make sandbox-sync                           - Push the working tree to the sandbox; keep a healthy app running, recover it otherwise"
-	@echo "  make sandbox-run CMD='<cmd>'                - Run a command (build, test suite) inside the sandbox instead of on this Mac"
-	@echo "  make sandbox-logs / sandbox-url             - Tail the sandbox app log / print its preview URL"
-	@echo "  make sandbox-stop                           - Stop the sandbox (frees the running-memory quota; disk and database survive)"
-	@echo "  make sandbox-ls                             - List every lobu sandbox with its state and the quota headroom"
 	@echo "  make pre-pr                                 - Local fast gates before push, minus what the commit hook already runs (GitHub CI is the canonical gate)"
-	@echo "  make pr-fast                                - Optional: broad Linux merge jobs (Daytona sandbox, else local)"
-	@echo "  make pr-full [REMOTE_JOBS='unit …']        - Optional: full Linux CI (Daytona sandbox, else local)"
+	@echo "  make pr-fast                                - Optional: broad Linux merge jobs (Boat VM, else local)"
+	@echo "  make pr-full [REMOTE_JOBS='unit …']        - Optional: full Linux CI (Boat VM, else local)"
 	@echo "  make owletto-mac [INSTALL=1] [OPEN=1]      - Build Lobu.app with the Developer ID identity (TCC grants match the notarized release); INSTALL=1 replaces /Applications/Lobu.app, OPEN=1 launches it"
 	@echo "  make owletto-mac-e2e ORG=<slug> CONN_ID=<id> [SKIP_BUILD=1] - Build/install the signed Lobu.app then probe prod computer_use (permissions + list_windows) via the paired device connection"
 
@@ -303,37 +297,6 @@ review:
 ui-review:
 	@bun scripts/ui-review.ts
 
-# Per-worktree remote dev stack on Daytona: the full server + embedded Postgres
-# running in a sandbox named after this worktree, reachable on a preview URL.
-# Isolation is the point — the sandbox never sees the Mac's Postgres, ports, or
-# DATABASE_URL, so separate worktrees do not collide.
-sandbox:
-	@bun scripts/sandbox.ts up
-
-sandbox-sync:
-	@bun scripts/sandbox.ts sync
-
-sandbox-url:
-	@bun scripts/sandbox.ts url
-
-sandbox-logs:
-	@bun scripts/sandbox.ts logs
-
-# Offload a build or suite to the sandbox instead of the Mac. CMD reaches
-# sandbox.ts through the environment: splicing it into this recipe line let the
-# local shell split `cd x && y` and run `y` on the Mac.
-sandbox-run:
-	@: $${CMD?Usage: make sandbox-run CMD='bun test <path>'}
-	@bun scripts/sandbox.ts run
-
-# Stop frees the org-wide running-memory quota; disk and the database survive,
-# so `make sandbox` afterwards restarts without rebuilding the image.
-sandbox-stop:
-	@bun scripts/sandbox.ts stop
-
-sandbox-ls:
-	@bun scripts/sandbox.ts ls
-
 # One call instead of the git status / diff / log / gh pr view / gh pr checks
 # family. Every tool call re-reads the agent's whole context, so collapsing the
 # family into one call is worth more than speeding up any command in it.
@@ -387,9 +350,9 @@ pre-pr:
 	@echo "✅ pre-pr gates clean. NOTE: confirm your fix is in 'git show HEAD:<file>',"
 	@echo "   not just the working tree — a fix that isn't committed won't reach CI."
 
-# OPTIONAL full-gate runner (GitHub CI is canonical). Auto prefers Daytona,
-# then Boat, then local when CLIs are absent; installed faulty CLIs fail closed.
-# REMOTE_CI_PROVIDER=boat|daytona|local forces a provider; REMOTE_JOBS narrows
+# OPTIONAL full-gate runner (GitHub CI is canonical). Auto prefers Boat,
+# then local when its CLI is absent; an installed but faulty Boat fails closed.
+# REMOTE_CI_PROVIDER=boat|local forces a provider; REMOTE_JOBS narrows
 # the job list. Stage intended files first: remote runs use the exact index.
 # Boat: authenticated CLI; BOAT_TYPE=default, optional BOAT_SNAPSHOT=<name>.
 # REMOTE_CI_TIMEOUT_SECONDS=2700 bounds Boat's command runtime.

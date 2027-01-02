@@ -3,7 +3,7 @@
  *
  * `server.fs.allow` defaults to the workspace root, so anything inside the repo
  * is fetchable over `/@fs/<abs path>` by whoever can reach the dev server —
- * which now includes a public Daytona preview. Three trees hold live state:
+ * including anyone a port is forwarded or tunnelled to. Three trees hold live state:
  * `.lobu-dev` is the embedded Postgres cluster (a local `make dev` keeps it in
  * the repo root), `.lobu` is the agent scratch dir holding session transcripts,
  * and `workspaces` is the per-agent worker tree.
