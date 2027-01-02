@@ -16,6 +16,7 @@ import { reapStaleRuns } from "../../scheduled/check-stalled-executions";
 import { listOrgActivity } from "../../tools/admin/manage_operations/activity-feed";
 import { notify } from "../../tools/admin/notify";
 import type { ToolContext } from "../../tools/registry";
+import { DEVICE_MOVED_TOMBSTONE } from "../../utils/device-pin-tombstones";
 import { dispatchChromeActionToExtension } from "../../worker-api/dispatch-chrome-action";
 import { activatePageRun } from "../../worker-api/page-activation";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
@@ -87,7 +88,7 @@ async function seed() {
 	return { user, org, workers, connection, run };
 }
 
-function appFor(userId: string, orgId: string, boundWorkerId?: string) {
+function appFor(userId: string, orgId: string, boundWorkerId?: string, sessionId?: string) {
 	const app = new Hono<{ Bindings: Env }>();
 	app.use("*", async (c, next) => {
 		c.set("workerAuthMode", "user");
@@ -96,6 +97,10 @@ function appFor(userId: string, orgId: string, boundWorkerId?: string) {
 		c.set("workerOrgIds", [orgId]);
 		c.set("organizationId", orgId);
 		c.set("user", { id: userId } as never);
+		if (sessionId) {
+			c.set("authSource", "session");
+			c.set("session", { id: sessionId, userId } as never);
+		}
 		await next();
 	});
 	app.post("/activate", activatePageRun);
@@ -342,7 +347,7 @@ describe("page-activated operation runs", () => {
 		expect(await draft()).toMatchObject({ status: "pending", completed_at: null });
 	});
 
-	it.each(["auto", "approved"] as const)("completes an %s draft its owner's own browser filled, once and only for its exact page", async (approvalStatus) => {
+	async function ownBrowserDraft(approvalStatus: "auto" | "approved" = "auto") {
 		const seeded = await seed();
 		const page = "https://x.com/ada/status/123";
 		const card = await createTestEvent({
@@ -354,37 +359,77 @@ describe("page-activated operation runs", () => {
 			organizationId: seeded.org.id, type: "agent_message", title: "Prepare a draft",
 			browserUrl: page, browserRunId: seeded.run.id,
 		})).eventId;
-		const app = appFor(seeded.user.id, seeded.org.id);
-		const filled = (on: typeof app, id: number | null, body: object) => on.request(`/notifications/${id}/read`, {
-			method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ filled: body }),
-		});
-		const draft = async () => (await sql`SELECT status, activated_at, action_output FROM runs WHERE id = ${seeded.run.id}`)[0];
 		const own = await notice(seeded.user.id);
+		const phone = appFor(seeded.user.id, seeded.org.id, undefined, "phone");
+		const send = (body: object, app = phone, id = own) => app.request(`/notifications/${id}/read`, {
+			method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ draft: body }),
+		});
+		const say = async (state: string, app = phone, change: object = {}) =>
+			(await (await send({ run_id: seeded.run.id, url: page, state, ...change }, app)).json() as { success: boolean }).success;
+		const run = async () => (await sql`SELECT status, approval_status, claimed_by, activated_at, action_output FROM runs WHERE id = ${seeded.run.id}`)[0];
+		const handoff = async () => (await listNotifications({ organizationId: seeded.org.id, userId: seeded.user.id })).notifications[0]?.browser_handoff;
+		const chrome = async () => (await (await request(phone, "chrome-mini", seeded.run.id, page)).json() as { status: string }).status;
+		return { ...seeded, runId: seeded.run.id, page, own, phone, notice, send, say, run, handoff, chrome };
+	}
 
-		for (const body of [{}, { run_id: seeded.run.id }, { run_id: "1", url: page }, { run_id: seeded.run.id, url: "javascript:1" }]) {
-			expect((await filled(app, own, body)).status).toBe(400);
+	it.each(["auto", "approved"] as const)("lets its owner's own browser claim, give back and finish an %s draft", async (approvalStatus) => {
+		const d = await ownBrowserDraft(approvalStatus);
+		expect(await d.say("filling")).toBe(true);
+		expect(await d.handoff()).toMatchObject({ state: "preparing" });
+		// Nobody else fills it meanwhile: not Chrome, another tab, or another sign-in.
+		const laptop = appFor(d.user.id, d.org.id, undefined, "laptop");
+		expect(await d.chrome()).toBe("unavailable");
+		for (const state of ["filling", "filled", "failed"]) expect(await d.say(state, laptop)).toBe(false);
+		expect(await d.say("filling")).toBe(false);
+
+		expect(await d.say("failed")).toBe(true);
+		expect(await d.run()).toMatchObject({ status: "pending", claimed_by: null });
+		expect(await d.handoff()).toMatchObject({ state: "ready" });
+		expect(await d.say("filled")).toBe(false);
+
+		expect(await d.say("filling")).toBe(true);
+		expect(await d.say("filled")).toBe(true);
+		expect(await d.run()).toMatchObject({ status: "completed", action_output: { prepared: true, submitted: false } });
+		expect(await d.handoff()).toMatchObject({ state: "completed" });
+		expect(await getUnreadCount(d.org.id, d.user.id)).toBe(0);
+		// Taking it off the list keeps what happened.
+		for (const state of ["filling", "filled", "failed"]) expect(await d.say(state)).toBe(false);
+		expect((await d.phone.request(`/notifications/${d.own}`, { method: "DELETE" })).status).toBe(200);
+		expect(await d.run()).toMatchObject({ status: "completed" });
+	});
+
+	it("lets only the owner's signed-in browser claim a draft, for its exact page and while it waits", async () => {
+		const d = await ownBrowserDraft();
+		const body = { run_id: d.runId, url: d.page, state: "filling" };
+		for (const wrong of [{}, { ...body, url: undefined }, { ...body, run_id: "1" }, { ...body, url: "javascript:1" }, { ...body, state: "sent" }]) {
+			expect((await d.send(wrong)).status).toBe(400);
 		}
+		// A token has no browser of its own.
+		expect((await d.send(body, appFor(d.user.id, d.org.id))).status).toBe(403);
 		const other = await createTestUser({ email: `page-filled-${Date.now()}@test.com` });
-		const copy = await notice(other.id);
-		for (const answer of [
-			await filled(app, own, { run_id: seeded.run.id, url: `${page}?s=20` }),
-			await filled(app, own, { run_id: seeded.run.id + 1, url: page }),
-			await filled(appFor(other.id, seeded.org.id), copy, { run_id: seeded.run.id, url: page }),
-		]) expect(await answer.json()).toEqual({ success: false, draft: "unavailable" });
-		await sql`UPDATE runs SET expires_at = NOW() - interval '1 minute' WHERE id = ${seeded.run.id}`;
-		expect(await (await filled(app, own, { run_id: seeded.run.id, url: page })).json()).toEqual({ success: false, draft: "unavailable" });
-		await sql`UPDATE runs SET expires_at = NOW() + interval '1 hour' WHERE id = ${seeded.run.id}`;
-		expect(await draft()).toMatchObject({ status: "pending", activated_at: null });
+		const copy = await d.notice(other.id);
+		expect(await (await d.send(body, appFor(other.id, d.org.id, undefined, "other"), copy)).json()).toEqual({ success: false });
+		expect(await d.say("filling", d.phone, { url: `${d.page}?s=20` })).toBe(false);
+		expect(await d.say("filling", d.phone, { run_id: d.runId + 1 })).toBe(false);
+		await sql`UPDATE runs SET expires_at = NOW() - interval '1 minute' WHERE id = ${d.runId}`;
+		expect(await d.say("filling")).toBe(false);
+		await sql`UPDATE runs SET expires_at = NOW() + interval '1 hour' WHERE id = ${d.runId}`;
+		await sql`UPDATE connections SET error_message = ${DEVICE_MOVED_TOMBSTONE} WHERE id = ${d.connection.id}`;
+		expect(await d.say("filling")).toBe(false);
+		await sql`UPDATE connections SET error_message = NULL WHERE id = ${d.connection.id}`;
+		expect(await d.chrome()).toBe("activated");
+		expect(await d.say("filling")).toBe(false);
+		expect(await d.run()).toMatchObject({ status: "pending", claimed_by: null });
+	});
 
-		expect(await (await filled(app, own, { run_id: seeded.run.id, url: page })).json()).toEqual({ success: true, draft: "completed" });
-		expect(await draft()).toMatchObject({ status: "completed", action_output: { prepared: true, submitted: false } });
-		expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(0);
-		expect((await listNotifications({ organizationId: seeded.org.id, userId: seeded.user.id })).notifications[0]?.browser_handoff).toMatchObject({ state: "completed" });
-		// Neither a second report nor Chrome can fill it again, and taking it off the list keeps what happened.
-		expect(await (await filled(app, own, { run_id: seeded.run.id, url: page })).json()).toEqual({ success: false, draft: "unavailable" });
-		expect(await (await request(app, "chrome-mini", seeded.run.id, page)).json()).toEqual({ status: "unavailable" });
-		expect((await app.request(`/notifications/${own}`, { method: "DELETE" })).status).toBe(200);
-		expect(await draft()).toMatchObject({ status: "completed" });
+	it.each([
+		{ effect: "deny", status: "cancelled", approval_status: "rejected" },
+		{ effect: "approval", status: "pending", approval_status: "pending" },
+	] as const)("applies the current $effect policy before an own browser fills", async ({ effect, ...left }) => {
+		const d = await ownBrowserDraft();
+		await upsertEntityApprovalPolicy(d.org.id, { resourceClass: "connector_action", connectorKey: "x", effects: { execute: effect } });
+		expect(await d.say("filling")).toBe(false);
+		expect(await d.run()).toMatchObject({ ...left, claimed_by: null });
 	});
 
 	it("runs the real Chrome activation entry through the server handler with exact query identity", async () => {

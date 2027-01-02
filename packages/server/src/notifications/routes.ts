@@ -3,7 +3,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { Env } from '../index';
 import { ToolUserError, parsePositiveIntegerId } from '../utils/errors';
 import { requireOrgUser } from '../utils/require-org-user';
-import { completeFilledHandoff, filledPageUrl, recreateBrowserHandoff } from './browser-handoff';
+import { draftPageUrl, recreateBrowserHandoff, settleOwnBrowserDraft } from './browser-handoff';
 import {
   deleteNotification,
   getUnreadCount,
@@ -65,17 +65,22 @@ export async function restMarkAsRead(c: Context<{ Bindings: Env }>) {
   if (!Number.isFinite(id)) {
     return c.json({ error: 'Invalid notification ID' }, 400);
   }
-  // The owner's own browser may say that it read this notice by filling its draft.
-  const body = (await c.req.json().catch(() => null)) as { filled?: { run_id?: unknown; url?: unknown } | null } | null;
-  if (body?.filled != null) {
-    const { run_id: runId, url: rawUrl } = body.filled;
-    const url = filledPageUrl(rawUrl);
-    if (typeof runId !== 'number' || !Number.isSafeInteger(runId) || runId < 1 || !url) {
-      return c.json({ error: 'filled needs a run_id and a url' }, 400);
+  // The owner's own browser says what it does with the draft of this notice.
+  const body = (await c.req.json().catch(() => null)) as { draft?: { run_id?: unknown; url?: unknown; state?: unknown } | null } | null;
+  if (body?.draft != null) {
+    const sessionId = c.var.session?.id;
+    if (c.var.authSource !== 'session' || !sessionId) {
+      return c.json({ error: 'Only a signed-in browser can fill a draft' }, 403);
     }
-    const draft = await completeFilledHandoff(auth.organizationId, auth.userId, id, { runId, url });
-    if (draft === 'completed') await markAsRead(auth.organizationId, auth.userId, id);
-    return c.json({ success: draft === 'completed', draft });
+    const { run_id: runId, url: rawUrl, state } = body.draft;
+    const url = draftPageUrl(rawUrl);
+    if (typeof runId !== 'number' || !Number.isSafeInteger(runId) || runId < 1 || !url ||
+      (state !== 'filling' && state !== 'filled' && state !== 'failed')) {
+      return c.json({ error: 'draft needs a run_id, a url, and a state: filling, filled or failed' }, 400);
+    }
+    const success = await settleOwnBrowserDraft(auth.organizationId, auth.userId, id, { runId, url, state, sessionId });
+    if (success && state === 'filled') await markAsRead(auth.organizationId, auth.userId, id);
+    return c.json({ success });
   }
   const updated = await markAsRead(auth.organizationId, auth.userId, id);
   if (!updated) {

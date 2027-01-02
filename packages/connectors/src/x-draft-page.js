@@ -30,15 +30,26 @@ export async function fillXReply(input, kit) {
       .join("\n");
   const hasThisDraft = (box) => kit.textMatches(body, read(box));
 
+  /**
+   * Whether the article is this post. Its own link holds its time. A post that
+   * quotes this one has such a link too, inside a card that is itself a link.
+   */
+  const isThisPost = (article) =>
+    [...article.querySelectorAll("a[href]")].some(
+      (link) =>
+        link.querySelector("time") &&
+        !link.parentElement.closest('[role="link"]') &&
+        link.pathname.split("/").includes(postId)
+    );
   /** The icon under this very post that opens X's reply screen, if usable. */
-  const opener = () =>
-    [...document.querySelectorAll("article")]
-      .find((post) =>
-        [...post.querySelectorAll("a[href]")].some((link) =>
-          link.pathname.split("/").includes(postId)
+  const opener = () => {
+    const posts = [...document.querySelectorAll("article")].filter(isThisPost);
+    return posts.length === 1
+      ? posts[0].querySelector(
+          '[data-testid="reply"]:not([aria-disabled="true"], :disabled)'
         )
-      )
-      ?.querySelector('[data-testid="reply"]:not([aria-disabled="true"], :disabled)');
+      : null;
+  };
   const replyScreen = new URL("/compose/post", location.href);
   let opened = false;
 

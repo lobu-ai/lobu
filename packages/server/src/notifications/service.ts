@@ -1819,7 +1819,8 @@ export async function listNotifications(opts: {
 		AND browser_run.approval_status IN ('auto', 'approved')
 		AND browser_run.activation_kind = 'page_visit'
 		AND (
-			(browser_run.status IN ('pending', 'running') AND browser_run.activated_at IS NOT NULL)
+			browser_run.status = 'running'
+			OR (browser_run.status = 'pending' AND browser_run.activated_at IS NOT NULL)
 			OR (browser_run.status = 'pending' AND browser_run.activated_at IS NULL
 				AND browser_run.run_metadata->>'page_activation_identity' = 'exact'
 				AND browser_run.expires_at > current_timestamp)
@@ -1892,8 +1893,8 @@ export async function listNotifications(opts: {
             'expires_at', browser_run.expires_at,
             'error_message', NULL
           )
-        WHEN browser_run.activated_at IS NOT NULL
-          AND browser_run.status IN ('pending', 'running') THEN
+        WHEN browser_run.status = 'running'
+          OR (browser_run.status = 'pending' AND browser_run.activated_at IS NOT NULL) THEN
           jsonb_build_object(
             'run_id', browser_run.id,
             'state', 'preparing',

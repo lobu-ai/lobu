@@ -3015,8 +3015,9 @@ test("the browser bundle stops when X navigates while restoring a reply", async 
 /** X on a phone: no box under the post, and its reply icon opens a screen of its own. */
 function phonePage(limited = false) {
 	const page = postPage(
-		`<article><a href="/other/status/1">Earlier post</a><button data-testid="reply">Reply to earlier</button></article>
-		<article><a href="/someone/status/${POST_ID}">Post</a><button data-testid="reply" ${limited ? 'aria-disabled="true"' : ""}>Open reply</button></article>`,
+		`<article><a href="/other/status/1"><time>earlier</time></a><a href="/someone/status/${POST_ID}">a link to the post</a>
+			<div role="link"><a role="link" href="/someone/status/${POST_ID}"><time>quoted</time></a></div><button data-testid="reply">Reply to earlier</button></article>
+		<article><a role="link" href="/someone/status/${POST_ID}"><time>now</time></a><button data-testid="reply" ${limited ? 'aria-disabled="true"' : ""}>Open reply</button></article>`,
 	);
 	const { document } = page;
 	const window = document.defaultView!;

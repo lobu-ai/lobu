@@ -149,11 +149,13 @@ test("opens the comment composer, fills it, and never clicks Post", async () => 
   }
 });
 
-test("never clicks Comment while a box it cannot use is already open", async () => {
+test.each([
+  '<form><div contenteditable="true">An unsent comment</div><button>Comment</button></form>',
+  "<textarea>An unsent comment</textarea><button>Comment</button>",
+  '<form><input value="An unsent comment"><button>Comment</button></form>',
+])("never clicks Comment while a box it cannot use is already open: %s", async (open) => {
   // LinkedIn labels the box's own submit button "Comment" too.
-  const { dom, commands, clicks, prepare } = commentPage(
-    '<form><div contenteditable="true">An unsent comment</div><button>Comment</button></form>'
-  );
+  const { dom, commands, clicks, prepare } = commentPage(open);
   try {
     await expect(prepare("Great insight, thanks")).rejects.toThrow();
     expect(clicks).toEqual([]);

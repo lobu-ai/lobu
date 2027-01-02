@@ -217,11 +217,16 @@ export async function fillLinkedInComment(input, kit) {
   function findOpener() {
     // SAFETY: an open comment box labels its submit button "Comment" as well,
     // so while any text box exists, even one not recognized, nothing is clicked.
-    const boxes = [...document.querySelectorAll('[contenteditable="true"]')];
+    const boxes = [
+      ...document.querySelectorAll('[contenteditable="true"]'),
+      ...[...document.querySelectorAll("textarea")].filter(visible),
+    ];
     if (boxes.some((el) => !inMessaging(el))) return undefined;
     return [...document.querySelectorAll('button, [role="button"]')].find(
       (el) =>
         visible(el) &&
+        // A button that would submit a form is never an opener.
+        !(el.form && el.type === "submit") &&
         isOpenLabel(
           el.getAttribute("aria-label") || el.innerText || el.textContent
         )
