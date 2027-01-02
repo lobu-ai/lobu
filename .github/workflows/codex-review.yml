@@ -9,7 +9,8 @@ name: Codex Review
 # The `codex-review` environment holds the configuration. Limit it to `main`, so
 # a workflow edited on a branch cannot read the token:
 #   secret   LOBU_INFERENCE_TOKEN  a token with only `inference:run`
-#   variable LOBU_CODEX_BASE_URL   .../lobu/api/proxy/openai-codex/a/<agent>/o/<org>/u/<user>/codex
+#   secret   LOBU_CODEX_BASE_URL   .../lobu/api/proxy/openai-codex/a/<agent>/o/<org>/u/<user>/codex
+#                                  (secret, so this public log masks the ids)
 #   variable CODEX_REVIEW_MODEL    a model that agent lists
 on:
   workflow_run:
@@ -121,7 +122,7 @@ jobs:
         id: config
         env:
           TOKEN_SET: ${{ secrets.LOBU_INFERENCE_TOKEN != '' }}
-          BASE_URL: ${{ vars.LOBU_CODEX_BASE_URL }}
+          BASE_URL: ${{ secrets.LOBU_CODEX_BASE_URL }}
           MODEL: ${{ vars.CODEX_REVIEW_MODEL }}
         run: |
           if [ "$TOKEN_SET" = true ] && [ -n "$BASE_URL" ] && [ -n "$MODEL" ]; then
@@ -169,7 +170,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           LOBU_INFERENCE_TOKEN: ${{ secrets.LOBU_INFERENCE_TOKEN }}
-          BASE_URL: ${{ vars.LOBU_CODEX_BASE_URL }}
+          BASE_URL: ${{ secrets.LOBU_CODEX_BASE_URL }}
           HEAD_SHA: ${{ needs.select.outputs.head_sha }}
           HEAD_REF: ${{ needs.select.outputs.head_ref }}
           REVIEW_YIELD: ${{ inputs.pr && '0' || '1' }}
