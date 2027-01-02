@@ -1,67 +1,57 @@
 # Lobu
 
-**Open-source context layer and ontology for AI agents.** Connect your company's tools and data, define entities, relationships, segments, and metrics once, and every agent reads them the same way.
+**Shared context for all your AI agents.**
 
-[Website](https://lobu.ai) · [Docs](https://lobu.ai/getting-started/) · [MCP endpoint](https://lobu.ai/mcp/) · [Benchmarks](https://github.com/lobu-ai/agent-memory-benchmark) · [Blog](https://lobu.ai/blog/)
+Your work is spread across apps, browser tabs and chats, and each AI agent sees only part of it. Lobu brings it together, so Claude, ChatGPT, Codex and your own agents can work from the same facts and remember what changed. You decide what each agent can read, and which actions need your approval.
+
+[Website](https://lobu.ai) · [Docs](https://lobu.ai/getting-started/) · [Connectors](https://lobu.ai/connectors/) · [Benchmarks](https://github.com/lobu-ai/agent-memory-benchmark) · [Discussions](https://github.com/lobu-ai/lobu/discussions)
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![npm](https://img.shields.io/npm/v/@lobu/cli?label=%40lobu%2Fcli)](https://www.npmjs.com/package/@lobu/cli)
 
-The work stays; your agents can change.
+![Claude Code saves that a launch moved from Tuesday to Thursday. Codex then finds the new date, the old date and the reason through Lobu.](.github/assets/two-agents.gif)
 
-Jira says Tuesday. Slack says Thursday. [Watch how Lobu helps two agents agree on a launch date](https://youtu.be/0L3WC-KIVnY) (90 seconds).
+<sub>Real answers from Claude Code and Codex on a local install. Waiting time is cut.</sub>
 
-## Quickstart
+## Try it on your machine
 
-Connect Lobu to the agent you already use:
-
-```bash
-npx @lobu/cli@latest connect claude-code
-```
-
-Codex, OpenCode, and any MCP client work the same way; the hosted endpoint is `https://lobu.ai/mcp` (OAuth). Complete sign-in, connect the sources you want to share, then ask from Claude Code, Codex, or ChatGPT:
-
-> What did we decide about enterprise onboarding, and what changed since the last release?
-
-No Lobu agent runtime or `lobu.config.ts` is required for this path. Setup guides: [Claude Code](https://lobu.ai/connect-from/claude-code/) · [ChatGPT](https://lobu.ai/connect-from/chatgpt/) · [Codex](https://lobu.ai/connect-from/codex/) · [Grok](https://lobu.ai/connect-from/grok/) · [all clients](https://lobu.ai/mcp/).
-
-Building a Lobu project? Install the starter [skill](https://lobu.ai/getting-started/skills/) into your coding agent:
+You need [Node.js 26](https://nodejs.org/). You don't need a Lobu account or a model API key: your own agents do the thinking, and Lobu runs with its own Postgres.
 
 ```bash
-npx skills add lobu-ai/lobu --skill lobu
-```
-
-It teaches Claude Code, Cursor, Codex, OpenCode, or OpenClaw the project layout, config API, connectors, memory, Automations, and evals.
-
-To self-host locally with embedded Postgres (web UI on `:8787`):
-
-```bash
-# Terminal 1: start the local stack
-npx @lobu/cli@latest init my-specialist
-cd my-specialist
+npx @lobu/cli@latest init my-lobu --yes
+cd my-lobu
 npx @lobu/cli@latest run
 ```
 
+Leave that running. In a second terminal, connect the agents you use. Each one opens your browser once, so you can approve its access.
+
 ```bash
-# Terminal 2: chat with the local workspace
-npx @lobu/cli@latest chat -c local "hello"
+npx @lobu/cli@latest connect claude-code --url http://localhost:8787/mcp
+npx @lobu/cli@latest connect codex --url http://localhost:8787/mcp
 ```
 
-## See it in ChatGPT
+Tell one agent something:
 
-The 86-second muted demo shows ChatGPT using Lobu over MCP to pull connected context and call governed tools without leaving the conversation.
+> We moved the Atlas launch to Thursday because the security review needs two more days. Save that to Lobu.
 
-https://github.com/user-attachments/assets/26e6329a-1bc6-4480-8e57-e9388e38dde9
+Then ask the other one:
 
-## What Lobu does
+> Check Lobu: when does Atlas launch, and did the date change?
 
-- **[Connectors](https://lobu.ai/connectors/) — connect anything.** OAuth apps, SQL/REST APIs, webhooks, devices, and agent-written connectors feed one append-only log with source and time.
-- **[Governance](https://lobu.ai/guides/policies/) — choose what runs, waits, or stops.** Set each action to Auto, Log only, Check, Ask first, or Block per workspace, app, or agent; permissions and audit stay server-side.
-- **[Ontology](https://lobu.ai/ontology-for-ai-agents/) — define how records fit together.** Declare entities, relationships, event kinds, segments, metrics, and dimensions once in `lobu.config.ts`; corrections keep history and provenance.
-- **[Automations](https://lobu.ai/getting-started/automations/) — run work that survives a crash.** Schedules, webhooks, or connector events start a run; checkpoints and leases resume without repeating work.
-- **[Apps](https://lobu.ai/developers/#architecture-node-apps-views) — build React views on shared records.** Agents create workspace, record, and event views in the sidebar, each using the viewer's permissions.
+Open `http://localhost:8787` to see what was saved and to connect more sources. Apps that use a browser sign-in, such as Gmail, get it [through a Lobu Cloud account](docs/managed-auth.md), while their data stays in your local install.
 
-Authorized MCP clients — ChatGPT, Claude, Codex, or your own runtime — read and write the same state according to their grants.
+### Use the hosted version
+
+[Lobu Cloud](https://lobu.ai) is free during the preview. Run `npx @lobu/cli@latest connect claude-code`, or add `https://lobu.ai/mcp` to any MCP client and sign in. There are guides for [Claude Code](https://lobu.ai/connect-from/claude-code/), [ChatGPT](https://lobu.ai/connect-from/chatgpt/), [Codex](https://lobu.ai/connect-from/codex/), [Grok](https://lobu.ai/connect-from/grok/) and [other clients](https://lobu.ai/mcp/).
+
+## What you can do with it
+
+- **Give every agent the same background.** [Connect](https://lobu.ai/connectors/) work apps, databases, webhooks, your browser and your Mac. Agents you allow can search all of it, with the source and time of each record.
+- **Settle conflicting facts.** Jira says Tuesday and Slack says Thursday. Lobu keeps both, and a correction replaces the old value without erasing it. [Watch two agents agree on a launch date](https://youtu.be/0L3WC-KIVnY) (90 seconds).
+- **Let agents act, within limits.** For each action, [choose](https://lobu.ai/guides/policies/) whether it runs, waits for your approval or is blocked.
+- **Run work on a schedule or when something happens.** [Automations](https://lobu.ai/getting-started/automations/) can start from a time, a webhook or a new record, and continue after a restart.
+
+## How it works
 
 ```mermaid
 flowchart TD
@@ -72,132 +62,36 @@ flowchart TD
     Actions -->|"action events"| Log
 ```
 
-## Define your company's ontology in code
+Everything that comes in is added to a log that is never overwritten. Lobu links those records to the people, companies and projects they mention. If your company needs its own definitions, such as what counts as a customer or how revenue is measured, you can write that [ontology](https://lobu.ai/ontology-for-ai-agents/) in `lobu.config.ts`, and every agent you allow gets the same definitions. See the [config reference](https://lobu.ai/reference/lobu-config/) and the [examples](examples).
 
-Entity types, relationship types, segments, and metrics are declared in `lobu.config.ts`, then reconciled with `lobu apply`. Any authorized agent reads the same definitions over MCP instead of each prompt carrying its own version.
+## What is open source, and what leaves your machine
 
-```ts
-// lobu.config.ts (trimmed example; see the config reference for every field)
-import { defineConfig, defineEntityType, defineRelationshipType } from "@lobu/cli/config";
+| Part | Source |
+| --- | --- |
+| Server, connectors, MCP endpoint, Automations, CLI and SDKs | In this repository, Apache-2.0 |
+| Web UI | Private. Ships compiled with the CLI and the Docker image, free to use |
+| Lobu for Mac and the Chrome extension | Private. Free to use, and optional |
 
-const company = defineEntityType({
-  key: "company",
-  name: "Company",
-  properties: {
-    name: { type: "string" },
-    aliases: { type: "array" },
-  },
-  eventSets: {
-    invoices: {
-      by: "alias",
-      field: "metadata->>'account'",
-      against: "aliases",
-      where: "semantic_type='invoice'",
-      dedupeKey: ["metadata->>'invoice_id'"],
-    },
-  },
-  segments: {
-    paid: {
-      description: "Paid invoices.",
-      where: "metadata->>'status'='paid'",
-      on: "event",
-      appliedBefore: "dedupe",
-    },
-  },
-  measures: {
-    paidRevenue: {
-      eventSet: "invoices",
-      agg: "sum",
-      expr: "(metadata->>'amount')::numeric",
-      segments: ["paid"],
-      description: "Total paid invoice revenue.",
-    },
-  },
-});
+A local install keeps its records in Postgres on your machine. Data leaves it when an agent, model provider or connector you set up uses it. An installed server also sends one anonymous ping a day with its version and rough usage counts, and no content. Set `DO_NOT_TRACK=1` to turn it off. [See exactly what is sent](docs/DOCKER.md#anonymous-usage-telemetry).
 
-const project = defineEntityType({ key: "project", name: "Project" });
-const owns = defineRelationshipType({
-  key: "owns",
-  name: "Owns",
-  description: "A company owns a project.",
-  rules: [{ source: company, target: project }],
-});
+For apps you sign in to, connector code gets a temporary placeholder instead of your access token. Other settings, and connectors that run on your own device, [work differently](docs/SECURITY.md#credentials). Read the [security guide](https://lobu.ai/guides/security/) before you connect anything sensitive.
 
-export default defineConfig({
-  entities: [company, project],
-  relationships: [owns],
-});
-```
+## Benchmarks
 
-Apply it with `npx @lobu/cli@latest apply`. A correction to `Company:Acme` supersedes the old value but keeps the earlier event, source, and time as evidence. See the [config reference](https://lobu.ai/reference/lobu-config/) and [ontology conformance suite](https://github.com/lobu-ai/agent-memory-benchmark#native-ontology-conformance); authorized agents query the same definitions over MCP or the SDK.
+In our own single runs, Lobu scored 77.0% on LoCoMo, against 75.2% for plain SQLite full-text search and 64.1% for the next memory product. On LongMemEval Oracle, SQLite was slightly ahead, 87.4% to 87.2%. Lobu also sent more text to the model than some of the others. These tests measure finding facts in past conversations, not connecting sources, permissions or approvals. The [reports, code and caveats](https://github.com/lobu-ai/agent-memory-benchmark) are public.
 
-## Benchmarks and evals
+## When something simpler is enough
 
-We publish the [benchmark harness](https://github.com/lobu-ai/agent-memory-benchmark), raw reports, methodology, and caveats. Each system is reached only through its public client, and every system gets the same sessions, questions, top-8 retrieval budget, reader model (DeepSeek V4.1 Flash), and judge (GPT-6.2 Sol). Runs are self-run and single-run, not official leaderboard results.
+If one app needs to remember its own chats, use a memory library or SQLite. If you only need to give an agent some tools, use an MCP gateway. Lobu is for when several agents or people need the same, current information. See the [comparisons](https://lobu.ai/getting-started/comparison/).
 
-- **LoCoMo 1,540** ([report](https://github.com/lobu-ai/agent-memory-benchmark/blob/main/docs/locomo-1540.md)): Lobu 28.0.0 **77.0%** (7,348 context tokens/question) vs SQLite FTS5 control 75.2% (7,404), Hindsight 1.3.1 64.1% (860), Letta 0.16.8 60.9% (5,801), Mem0 OSS 2.2.1 53.1% (614), Supermemory Local 0.0.9 32.7% (7,060).
-- **LongMemEval Oracle 500** ([report](https://github.com/lobu-ai/agent-memory-benchmark/blob/main/docs/longmemeval-oracle-500.md)): Lobu 28.0.0 87.2% (6,750 context tokens/question) vs SQLite FTS5 control 87.4% (6,750), Letta 0.16.8 81.0% (5,719), Supermemory Local 0.0.9 80.8% (6,072), Hindsight 1.3.1 70.4% (1,865), Mem0 OSS 2.2.1 45.4% (120).
+## Build on it
 
-Returned context sizes differ, as shown; LongMemEval Oracle supplies only evidence-bearing sessions, so the lexical SQLite FTS5 control effectively ties Lobu there. [DolphinBench agent runs](https://github.com/lobu-ai/agent-memory-benchmark/blob/main/docs/dolphinbench-agent-runs.md) (up to 510/600 tests passed), BEAM 100K–1M runs, and the [native ontology conformance suite](https://github.com/lobu-ai/agent-memory-benchmark#native-ontology-conformance) are in the same repository. We publish where Lobu loses too.
+- [Teach your coding agent to build with Lobu](https://lobu.ai/getting-started/skills/): `npx skills add lobu-ai/lobu --skill lobu`
+- [CLI](https://lobu.ai/reference/cli/) and [API](https://lobu.ai/reference/api-reference/) reference
+- [Write a connector](https://lobu.ai/guides/author-a-connector/)
+- [Chat with agents](https://lobu.ai/connectors/chat/) in Slack, Telegram, WhatsApp, Discord, Teams or Google Chat
+- [Self-host with Docker](https://lobu.ai/deployment/docker/)
 
-## How Lobu differs
+## Questions and contributing
 
-- **Memory products** usually optimize recall over stored text or profiles. Lobu combines a declared ontology, append-only source evidence, permission-aware shared state, and governed actions in one workspace.
-- **MCP gateways** expose tools and credentials. Lobu continuously builds durable, cross-source company context that every authorized agent can reuse.
-- **Agent frameworks** help you run an agent loop. Lobu does not replace your loop: keep Claude Code, ChatGPT, Codex, or your own runtime and add Lobu where shared context or delegation is useful.
-
-For one app that only needs a memory API, a memory library may be simpler. For teams where several agents, people, and Automations need the same company definitions and history, see the [comparisons](https://lobu.ai/getting-started/comparison/).
-
-## Build with the CLI and TypeScript SDK
-
-The same governed data and operations are available without an agent:
-
-```bash
-npx @lobu/cli@latest memory run search_memory '{"query":"onboarding"}'
-npx @lobu/cli@latest call run_sdk --arg title='List recent entities' \
-  --arg script='export default async (_ctx, client) => client.entities.list({ limit: 5 })'
-```
-
-```ts
-import { client, searchMemory } from "@lobu/client";
-
-client.setConfig({
-  baseUrl: "https://lobu.ai",
-  headers: { Authorization: `Bearer ${process.env.LOBU_TOKEN}` },
-});
-
-const hits = await searchMemory({
-  path: { orgSlug: "my-org" },
-  body: { query: "onboarding" },
-});
-```
-
-MCP tools and typed SDK operations share the server-side tool registry and access rules. See the [CLI reference](https://lobu.ai/reference/cli/) and [API reference](https://lobu.ai/reference/api-reference/).
-
-## More of what ships
-
-- **[Channels](https://lobu.ai/connectors/chat/):** Slack, Telegram, WhatsApp, Discord, Teams, Google Chat, the Lobu web app, and a REST API. Conversations stay separate while reading the same authorized context.
-- **[Optional execution](https://lobu.ai/getting-started/architecture/):** Run agents with a lightweight shell (`just-bash`) or connect remote sandbox providers such as Vercel Sandbox. MCP context and delegation do not require Lobu to execute code for the calling agent.
-- **Optional device connections:** [Lobu for Mac](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg) and Chrome connect device and browser sources. They are free to use but not open source; the Lobu engine is Apache-2.0.
-
-## Self-host or use Lobu Cloud
-
-The Apache-2.0 engine includes the gateway, connector SDK, MCP endpoint, Automations, and event storage. Use the embedded runtime locally, or self-host with Postgres, Docker, or Kubernetes.
-
-Start with [Getting started](https://lobu.ai/getting-started/), [Architecture and concepts](https://lobu.ai/getting-started/architecture/), [Memory](https://lobu.ai/getting-started/memory/), [Policies](https://lobu.ai/guides/policies/), [Security](https://lobu.ai/guides/security/), or [Docker deployment](https://lobu.ai/deployment/docker/).
-
-## Security and privacy
-
-Permissions, credentials, approvals, and audit stay on Lobu's gateway. Workers receive scoped placeholders or short-lived, provider-derived access, never durable stored credentials, and connector actions follow organization approval policies.
-
-The embedded `just-bash` mode is a convenience boundary, not a VM for hostile code — use a remote sandbox for that. Read the [security guide](https://lobu.ai/guides/security/) and [threat model](docs/SECURITY.md).
-
-## Contributing
-
-Lobu is open source under the [Apache License 2.0](LICENSE). Contributions are welcome — open an issue, start a discussion, or send a pull request.
-
-- [Docs](https://lobu.ai/getting-started/)
-- [Architecture](https://lobu.ai/getting-started/architecture/)
-- [Comparisons](https://lobu.ai/getting-started/comparison/)
-- [Discussions](https://github.com/lobu-ai/lobu/discussions)
-- [Releases](https://github.com/lobu-ai/lobu/releases)
+Ask anything in [Discussions](https://github.com/lobu-ai/lobu/discussions), or open an [issue](https://github.com/lobu-ai/lobu/issues) if something breaks. Pull requests are welcome.
