@@ -1711,7 +1711,7 @@ function draftSettledSql(
 			AND draft.organization_id = e.organization_id
 			AND (draft.status = 'completed' OR (
 				draft.activation_kind = 'page_visit'
-				AND draft.activated_at IS NULL
+				AND draft.activated_at IS NULL AND draft.claimed_by IS NULL
 				AND (draft.status IN ('timeout', 'cancelled')
 					OR (draft.status = 'pending' AND draft.expires_at <= current_timestamp))
 			))
@@ -1893,7 +1893,9 @@ export async function listNotifications(opts: {
             'run_id', browser_run.id,
             'state', 'expired',
             'expires_at', browser_run.expires_at,
-            'error_message', ${UNOPENED_DRAFT_EXPIRED}::text
+            -- Claimed without a device: its owner's own browser opened it.
+            'error_message', CASE WHEN browser_run.claimed_by IS NULL THEN ${UNOPENED_DRAFT_EXPIRED}::text
+              ELSE 'The browser draft could not be populated. Recreate it to try again.' END
           )
         WHEN browser_run.status IN ('failed', 'timeout', 'cancelled')
           OR browser_run.approval_status NOT IN ('auto', 'approved') THEN

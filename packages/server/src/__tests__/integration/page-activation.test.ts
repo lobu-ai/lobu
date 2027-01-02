@@ -376,6 +376,7 @@ describe("page-activated operation runs", () => {
 		const d = await ownBrowserDraft(approvalStatus);
 		expect(await d.say("filling")).toBe(true);
 		expect(await d.handoff()).toMatchObject({ state: "preparing" });
+		expect((await d.phone.request(`/notifications/${d.own}/browser-handoff/recreate`, { method: "POST" })).status).toBe(409);
 		// Nobody else fills it meanwhile: not Chrome, another tab, or another sign-in.
 		const laptop = appFor(d.user.id, d.org.id, undefined, "laptop");
 		expect(await d.chrome()).toBe("unavailable");
@@ -396,6 +397,37 @@ describe("page-activated operation runs", () => {
 		for (const state of ["filling", "filled", "failed"]) expect(await d.say(state)).toBe(false);
 		expect((await d.phone.request(`/notifications/${d.own}`, { method: "DELETE" })).status).toBe(200);
 		expect(await d.run()).toMatchObject({ status: "completed" });
+	});
+
+	it.each(["filled", "failed"] as const)("lets only the claiming browser report %s after the notice is dismissed", async (state) => {
+		const d = await ownBrowserDraft("approved");
+		expect(await d.say("filling")).toBe(true);
+		expect((await d.phone.request(`/notifications/${d.own}`, { method: "DELETE" })).status).toBe(200);
+		expect(await d.run()).toMatchObject({ status: "running" });
+		const other = await createTestUser({ email: `page-dismissed-${Date.now()}@test.com` });
+		const elsewhere = await createTestOrganization({ name: "Other browser workspace" });
+		for (const app of [
+			appFor(d.user.id, d.org.id, undefined, "laptop"),
+			appFor(other.id, d.org.id, undefined, "phone"),
+			appFor(d.user.id, elsewhere.id, undefined, "phone"),
+		]) expect(await d.say(state, app)).toBe(false);
+		expect(await d.say(state, d.phone, { url: `${d.page}?other` })).toBe(false);
+		expect(await d.say(state)).toBe(true);
+		// Given back, it is withdrawn: its owner no longer wants it offered.
+		expect(await d.run()).toMatchObject({ status: state === "filled" ? "completed" : "cancelled" });
+		expect(await d.say(state)).toBe(false);
+		expect(await d.say("filling")).toBe(false);
+	});
+
+	it("keeps a draft its owner's own browser opened but never finished", async () => {
+		const d = await ownBrowserDraft();
+		expect(await d.say("filling")).toBe(true);
+		await sql`UPDATE runs SET claimed_at = NOW() - interval '1 day', last_heartbeat_at = NOW() - interval '1 day' WHERE id = ${d.runId}`;
+		await reapStaleRuns();
+		expect(await d.run()).toMatchObject({ status: "timeout" });
+		expect(await d.handoff()).toMatchObject({ state: "expired", error_message: expect.stringContaining("could not be populated") });
+		await sql`UPDATE notification_targets SET read_at = NULL WHERE event_id = ${d.own}`;
+		expect(await getUnreadCount(d.org.id, d.user.id)).toBe(1);
 	});
 
 	it("lets only the owner's signed-in browser claim a draft, for its exact page and while it waits", async () => {

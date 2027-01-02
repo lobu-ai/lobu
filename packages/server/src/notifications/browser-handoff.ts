@@ -159,17 +159,21 @@ export async function settleOwnBrowserDraft(
 	eventId: number,
 	draft: { runId: number; url: string; state: OwnBrowserDraftState; sessionId: string },
 ): Promise<boolean> {
-	const source = await loadHandoffSource(organizationId, userId, eventId).catch((error) => {
-		if (error instanceof ToolUserError && error.httpStatus === 404) return null;
-		throw error;
-	});
-	if (!source || Number(source.browser_run_id) !== draft.runId) return false;
+	// Only the claim needs the notice. Dismissing it meanwhile leaves the run with
+	// the browser that holds it, which must still be able to end it.
+	if (draft.state === "filling") {
+		const source = await loadHandoffSource(organizationId, userId, eventId).catch((error) => {
+			if (error instanceof ToolUserError && error.httpStatus === 404) return null;
+			throw error;
+		});
+		if (!source || Number(source.browser_run_id) !== draft.runId) return false;
+	}
 	const owner = `${OWN_BROWSER_CLAIM_PREFIX}${draft.sessionId}`;
 	const settled = draft.state === "filling"
 		? await claimOwnBrowserDraft(organizationId, userId, draft.runId, draft.url, owner)
 		: await getDb().begin((tx) => draft.state === "filled"
-			? completeOwnBrowserDraft(tx, organizationId, draft.runId, draft.url, owner)
-			: releaseOwnBrowserDraft(tx, organizationId, draft.runId, draft.url, owner));
+			? completeOwnBrowserDraft(tx, organizationId, userId, draft.runId, draft.url, owner)
+			: releaseOwnBrowserDraft(tx, organizationId, userId, draft.runId, draft.url, owner));
 	if (settled) emit(organizationId, { keys: ["notifications", "notifications-unread-count", "activity-feed"] });
 	return settled;
 }
@@ -228,6 +232,7 @@ async function claimOwnBrowserDraft(
 async function completeOwnBrowserDraft(
 	tx: DbClient,
 	organizationId: string,
+	userId: string,
 	runId: number,
 	url: string,
 	owner: string,
@@ -237,6 +242,7 @@ async function completeOwnBrowserDraft(
 		UPDATE runs
 		SET status = 'completed', completed_at = current_timestamp, action_output = ${tx.json(output)}
 		WHERE id = ${runId} AND organization_id = ${organizationId}
+			AND created_by_user_id = ${userId}
 			AND status = 'running' AND claimed_by = ${owner}
 			AND run_metadata->>'page_activation_url' = ${url}
 		RETURNING approval_status
@@ -261,6 +267,7 @@ async function completeOwnBrowserDraft(
 async function releaseOwnBrowserDraft(
 	tx: DbClient,
 	organizationId: string,
+	userId: string,
 	runId: number,
 	url: string,
 	owner: string,
@@ -270,11 +277,16 @@ async function releaseOwnBrowserDraft(
 		SET status = 'pending', claimed_at = NULL, last_heartbeat_at = NULL, claimed_by = NULL,
 			run_metadata = run_metadata - 'page_activation_url'
 		WHERE id = ${runId} AND organization_id = ${organizationId}
+			AND created_by_user_id = ${userId}
 			AND status = 'running' AND claimed_by = ${owner}
 			AND run_metadata->>'page_activation_url' = ${url}
 		RETURNING id
 	`;
-	return released.length === 1;
+	if (released.length === 0) return false;
+	// Dismissed while it was being filled: the owner no longer wants it offered.
+	const offered = await tx`SELECT 1 FROM notification_targets WHERE browser_run_id = ${runId} LIMIT 1`;
+	if (offered.length === 0) await withdrawUnopenedDraft(tx, organizationId, userId, runId);
+	return true;
 }
 
 /** The page a browser reports, in the form activation targets are stored in. */
@@ -328,7 +340,7 @@ export async function recreateBrowserHandoff(
 	}
 	if (
 		!isFailedOrCancelled(source) &&
-		(source.status === "completed" || source.activated_at != null)
+		(source.status === "running" || source.status === "completed" || source.activated_at != null)
 	) {
 		throw new ToolUserError(
 			"This draft handoff was already activated. Open the existing browser tab or dismiss the card.",
