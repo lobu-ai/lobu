@@ -74,6 +74,8 @@ export interface AutomationHealthInput {
   latestRunCreatedAt?: string | Date | null;
   /** Latest run `error_message`, surfaced as `last_scheduling_error`. */
   latestRunError?: string | null;
+  /** Unresolved work failure, independent of the latest execution attempt. */
+  reportedError?: string | null;
   /**
    * Latest run `runs.outcome` (infra_error/agent_error/scoreable), stamped at
    * write time by the terminal-status writers. Separates "the platform broke"
@@ -149,6 +151,8 @@ export function computeAutomationHealth(
   }
 
   const runInFlight = IN_FLIGHT_RUN_STATUSES.has(input.latestRunStatus ?? '');
+
+  if (input.reportedError) reasons.push(input.reportedError);
 
   if (input.scheduleAutoPausedAt != null) {
     const failures = Math.max(0, Number(input.consecutiveScheduledFailures ?? 0));

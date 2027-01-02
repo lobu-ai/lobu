@@ -166,6 +166,46 @@ Project evaluations belong in `examples/<project>/evals/` and drive real SDK
 handlers against disposable Postgres. Model-driven evaluations use the existing
 Agent API and `packages/promptfoo-provider`.
 
+## Reporting a block and recovery
+
+A script can include an optional top-level `$automation_health` in its return
+value. A window processor can include it in `automations.completeWindow`
+`extracted_data` alongside the actual work. Use this shape for the signal:
+
+```ts
+type AutomationHealthReport =
+  | { status: "blocked"; reason: string }
+  | { status: "healthy" };
+```
+
+For example, a script can finish processing records but lose access to a
+supplementary source. Report both the result and the state of that check.
+
+```ts
+return {
+  records,
+  $automation_health: sourceError
+    ? { status: "blocked", reason: sourceError.message }
+    : { status: "healthy" },
+};
+```
+
+Send a healthy report only after verifying recovery. Omit the field if the
+check did not run. The highest completed run ID with either recognized status
+wins, even if an older run finishes later. Other results, failed retries and
+unrecognized signals leave that report in place. Ordinary output fields such
+as `status`, `reason` and `health_error` have no platform meaning. Historical
+outputs without the signal are not reinterpreted.
+
+A block adds a reason to Automation health for readers of the reporting run.
+Use a short, non-sensitive reason. The display uses up to 500 characters and
+shows `Blocked` for a missing, blank or non-string reason. Recovery clears
+only this signal. A schedule pause or other execution error can still apply.
+
+The signal does not change scheduling, retry policy or the window completion
+rules. An external client must still explain an empty result with `note`.
+If it could not process the window, use `automations.releaseWindow` instead.
+
 ## Scheduling and admission
 
 Feeds and scheduled Automations share cron parsing, due-item materialization,

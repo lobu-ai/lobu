@@ -146,6 +146,10 @@ interface QueueAutomationRunResult {
 /**
  * The Automation's latest run, for its health and status. The error text can
  * quote what the run read, so it is null unless the caller may open the run.
+ * A retry can fail before doing any work. Independently select the newest
+ * completed report with a definite outcome, even across a long retry streak.
+ * Check visibility after selecting it so a hidden success cannot resurrect
+ * an older visible block. Never project the whole output into the list.
  */
 export function buildLatestAutomationRunJoinSql(
 	read: Pick<EventReadScope, "scope" | "restrictions">,
@@ -166,6 +170,23 @@ export function buildLatestAutomationRunJoinSql(
         r.created_at DESC
       LIMIT 1
     ) ${runAlias} ON true
+    LEFT JOIN LATERAL (
+      SELECT CASE WHEN report.action_output #>> '{$automation_health,status}' = 'blocked'
+        ${compileRunConnectionVisibility(read.scope, "report", read.restrictions)}
+      THEN CASE
+        WHEN jsonb_typeof(report.action_output #> '{$automation_health,reason}') = 'string'
+          THEN coalesce(nullif(left(btrim(report.action_output #>> '{$automation_health,reason}', E' \\t\\n\\r'), 500), ''), 'Blocked')
+        ELSE 'Blocked'
+      END END AS reported_error
+      FROM runs report
+      WHERE report.automation_id = ${automationAlias}.id
+        -- Match idx_runs_automation_work_result. A late completion of an
+        -- older run must not reverse a newer explicit health report.
+        AND report.run_type = 'automation' AND report.status = 'completed'
+        AND report.action_output #>> '{$automation_health,status}' IN ('blocked', 'healthy')
+      ORDER BY report.id DESC
+      LIMIT 1
+    ) work_result ON true
   `.trim();
 }
 

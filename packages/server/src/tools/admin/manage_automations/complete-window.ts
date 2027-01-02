@@ -452,7 +452,9 @@ export async function handleCompleteWindow(
   // An external client that did nothing and one that found nothing submit the
   // same empty result, and completing either marks the window handled. Make the
   // client say which it was. A replay of a completed run stays a receipt.
-  if (manualOpenRun && !note && runRows[0].status !== 'completed' && isEmptyResult(extractedData)) {
+  // The reserved health report describes the run. It is not evidence of work.
+  if (manualOpenRun && !note && runRows[0].status !== 'completed' &&
+      Object.entries(extractedData).every(([key, value]) => key === '$automation_health' || isEmptyResult(value))) {
     throw new ToolUserError(
       'This result is empty. If you did the work and found nothing, add `note` saying what you checked. ' +
         'If you could not do the work, call `automations.releaseWindow`.',
