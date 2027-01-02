@@ -1,3 +1,4 @@
+import { CLAIMED_WINDOW_GUIDANCE } from '../../../automations/external-window-guidance';
 import { encodeExternalAutomationClaimOwner } from '../../../automations/external-claim-owner';
 import { assertNotReleasedByOwner } from '../../../automations/external-activity';
 import type {
@@ -506,9 +507,10 @@ export async function handleClaimNextWindow(
 
   // Instructions belong to the window, not each page: only the first page
   // carries them, so a long continuation loop does not re-ship the prompt.
+  const firstPage = !args.source_cursor && !hasBeforeOccurredAt;
   const versionId = claimedWindow.templateVersionId;
   let instructions: PinnedInstructions | undefined;
-  if (versionId != null && !args.source_cursor && !hasBeforeOccurredAt) {
+  if (versionId != null && firstPage) {
     try {
       instructions = await readPinnedInstructions(sql, ctx.organizationId, automationId, versionId);
     } catch (error) {
@@ -561,6 +563,8 @@ export async function handleClaimNextWindow(
       throw new Error('Claimed Automation context is missing its signed window bounds.');
     }
     const claimContext: AutomationClaimNextWindowContext = {
+      // First, so a client that reads a long window in pieces still sees it.
+      ...(firstPage ? { window_guidance: CLAIMED_WINDOW_GUIDANCE } : {}),
       ...context,
       window_token: context.window_token,
       window_start: context.window_start,

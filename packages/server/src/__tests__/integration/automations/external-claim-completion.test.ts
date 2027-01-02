@@ -1,4 +1,7 @@
-import type { AutomationClaimNextWindowResult } from '@lobu/core/contracts/tools/manage-automations';
+import {
+  type AutomationClaimNextWindowResult,
+  ManageAutomationsSchema,
+} from '@lobu/core/contracts/tools/manage-automations';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DbClient } from '../../../db/client';
 import { initWorkspaceProvider } from '../../../workspace';
@@ -256,6 +259,22 @@ describe('external MCP claim then completion', () => {
       automation_id: String(automationId), run_id: claimed.run_id, lease_seconds: 1800,
     });
     expect(renewed.context.instructions).toEqual(claimed.context.instructions);
+    expect(renewed.context.window_guidance).toBe(claimed.context.window_guidance);
+  });
+
+  it('sends how to finish with the work, naming only arguments the calls accept', async () => {
+    const triggered = await api.automations.trigger({ automation_id: String(automationId) });
+    const claimed = await api.automations.claimNextWindow({ automation_id: String(automationId) });
+    const texts = [claimed.context.window_guidance, triggered.execution.next_action.guidance] as string[];
+    for (const text of texts) {
+      const named = [...text.matchAll(/(?:automations\.(\w+)|or )\(\{ ([^}]+) \}\)/g)];
+      expect(named.map(([, method]) => method)).toEqual(expect.arrayContaining(['completeWindow', 'releaseWindow']));
+      for (const [, , args] of named) {
+        for (const arg of args.split(', ')) expect(ManageAutomationsSchema.properties).toHaveProperty(arg);
+      }
+    }
+    // A run its caller never leased has nothing to renew.
+    expect(texts[1]).not.toContain('claimNextWindow');
   });
 
   it('keeps a paginated external claim completable until its explicit lease expires', async () => {
@@ -278,6 +297,7 @@ describe('external MCP claim then completion', () => {
     expect(second.context.page.has_more).toBe(false);
     // Instructions belong to the window, not each page: continuations omit them.
     expect(second.context).not.toHaveProperty('instructions');
+    expect(second.context).not.toHaveProperty('window_guidance');
     // The continuation advances the heartbeat past the claim. A processor can
     // then legitimately spend more than three minutes investigating this window.
     await sql`

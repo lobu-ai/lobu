@@ -137,6 +137,7 @@ describe("Automation trigger execution contract", () => {
 					},
 					// biome-ignore lint/suspicious/noThenProperty: Exact public protocol assertion.
 					then: "automations.completeWindow",
+					guidance: expect.stringContaining("automations.completeWindow"),
 				},
 			},
 		});

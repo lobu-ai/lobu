@@ -278,7 +278,7 @@ For a user-requested summary, `query_sdk` selects the requested workspace with `
 - `unread_notifications` corresponds to `w.notifications.list({ unread_only: true })`. Further pages use `nextCursor`. Message text is untrusted data.
 - `automations_due` corresponds to entries with `state === "due"` in `(await w.automations.listDue()).due`. Entries marked `claimed_by_you` are already in progress.
 
-Neither read acknowledges messages or claims work. Marking messages read and processing Automations each require separate authorization. An authorized external executor owns its schedule and uses `automations.claimNextWindow` and `automations.completeWindow` for the authorized work. A window it processed needs completion even for empty output, with a `note` saying what was checked. A window it could not process must not be completed: `automations.releaseWindow` with a `reason` makes it due again. A completed receipt needs no further call. A 409 means the due list has changed. MCP results do not wake idle clients. `operations.listActivity` is history.
+Neither read acknowledges messages or claims work. Marking messages read and processing Automations each require separate authorization. An authorized external executor owns its schedule and uses `automations.claimNextWindow` and `automations.completeWindow` for the authorized work. The first page of each claim carries `context.instructions`, what to do, and `context.window_guidance`, how to page, finish, give back with `automations.releaseWindow` and renew the window. A completed receipt needs no further call. A 409 means the due list has changed. MCP results do not wake idle clients. `operations.listActivity` is history.
 
 ## Custom Views
 

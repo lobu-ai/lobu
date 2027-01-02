@@ -6455,7 +6455,7 @@ export type ManageAutomationsData = {
      */
     window_token?: string;
     /**
-     * [complete_window] Every signed page token for the same Automation window. Content IDs are unioned and linked atomically; incomplete page chains are rejected.
+     * [complete_window] Every signed page token for the same Automation window. Content IDs are unioned and linked atomically. Unread pages are marked handled too.
      */
     window_tokens?: Array<string>;
     /**
