@@ -74,6 +74,10 @@ codex() {
   [ "$*" = 'debug models' ] || return 1
   echo '{"models":[{"slug":"gpt-6.2-astra","visibility":"list"},{"slug":"gpt-6.3-astra","visibility":"list"},{"slug":"gpt-6.4-astra","visibility":"hide"},{"slug":"gpt-7-sol","visibility":"list"}]}'
 }
+claude() {
+  [ -z "${ANTHROPIC_DEFAULT_OPUS_MODEL+x}" ] || fail "the Opus alias can still be redirected"
+  echo '{"modelUsage":{"claude-haiku-9":{},"claude-opus-5-6[1m]":{}}}'
+}
 cat > "$config_dir/.env" <<'ENV'
 CLAUDE_REVIEW_MODEL=fable
 CODEX_REVIEW_MODEL=old-model
@@ -94,8 +98,7 @@ ENV
   review_resolve_model codex
   [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = gpt-6.3-astra/ ] || fail "the newest listed Astra was not used alone"
   review_resolve_model claude
-  [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = /opus ] || fail "the Opus alias was not used alone"
-  [ -z "${ANTHROPIC_DEFAULT_OPUS_MODEL+x}" ] || fail "the Opus alias can still be redirected"
+  [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = /claude-opus-5-6 ] || fail "the Opus behind the alias was not used alone"
   [ "$CLAUDE_REVIEW_EFFORT" = high ] || fail "local effort did not win"
   [ "$REVIEWER_CLI" = codex ] || fail "reviewer selection did not load"
   [ -z "${UNRELATED_REVIEW_SECRET+x}" ] || fail "unrelated secrets must not load"
@@ -103,11 +106,19 @@ ENV
   review_load_config "$config_dir"
   [ -z "$CODEX_REVIEW_EFFORT" ] || fail "explicit empty effort was overridden"
   [ "$CLAUDE_REVIEW_EFFORT" = max ] || fail "exported effort was overridden"
-  codex() { return 1; }
-  review_resolve_model codex
-  review_require_model codex >/dev/null 2>&1 && fail "a Codex review without an Astra model must fail closed"
+  # A failed or malformed catalog counts as none, even after printing a model.
+  for reply in 'return 1' 'echo "{\"models\":[{\"slug\":\"gpt-6-astra\",\"visibility\":\"list\"},1]}"' \
+    'echo "{\"models\":[{\"slug\":\"gpt-6-astra\",\"visibility\":\"list\"}]}"; return 1'; do
+    eval "codex() { $reply; }"
+    review_resolve_model codex
+    review_require_model codex >/dev/null 2>&1 && fail "a broken Codex catalog must fail closed: $reply"
+  done
   review_resolve_model claude
   review_require_model claude || fail "a Claude review must not need the Codex catalog"
+  claude() { return 1; }
+  review_resolve_model claude
+  review_require_model claude >/dev/null 2>&1 && fail "an unknown Opus version must fail closed"
+  true
 )
 printf 'CODEX_REVIEW_EFFORT=$(touch %s/executed)\n' "$config_dir" > "$config_dir/.env.local"
 (
@@ -115,7 +126,7 @@ printf 'CODEX_REVIEW_EFFORT=$(touch %s/executed)\n' "$config_dir" > "$config_dir
   review_load_config "$config_dir"
   [ ! -e "$config_dir/executed" ] || fail "dotenv must not execute shell code"
 )
-unset -f codex
+unset -f codex claude
 rm -rf "$config_dir"
 trap - EXIT
 
