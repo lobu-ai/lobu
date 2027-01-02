@@ -167,7 +167,7 @@ export function ownFileId(attachment: unknown): string | undefined {
   }
 }
 
-const FILE_LINK = /(\/api\/v1\/files\/([0-9a-f-]{36}))\?token=([0-9a-f:%]+)/gi;
+const FILE_LINK = /(\/api\/v1\/files\/([0-9a-f-]{36}))\?token=([0-9a-f]+(?:(?::|%3a)[0-9a-f]+){2})/gi;
 
 /** A text with the token taken off each link this deployment made, so it names the same file every time. */
 export function withoutFileLinkTokens(text: string): string {

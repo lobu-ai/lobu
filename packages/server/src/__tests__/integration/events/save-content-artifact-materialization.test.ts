@@ -140,7 +140,7 @@ describe('saveContent > inline attachment materialization', () => {
   });
 
   describe('links', () => {
-    type File = { artifact_id: string; download_url: string };
+    type File = { artifact_id: string; download_url: string; url?: string };
     const save = async (args: Record<string, unknown>, by = ctx()) => await saveContent(
       { entity_ids: [entityId], content: 'a photo', semantic_type: 'note', ...args } as never, {} as never, by
     ) as unknown as { id: number; attachments: File[] };

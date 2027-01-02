@@ -372,7 +372,7 @@ describe('a repeated turn write runs once per input message', () => {
     const [lease, plan] = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'];
     const save = async (link: string) => callTool(
       org.slug, await turnFor(org.id, OWNER_PLATFORM_ID, 'm-file', { isDirect: true }), 'save_memory', {
-        content: 'The signed lease.', semantic_type: 'note',
+        content: `Review ${link}: confirm the amount.`, semantic_type: 'note',
         attachments: [{ kind: 'file', artifact_id: new URL(link).pathname.split('/').at(-1), download_url: link }],
       });
     const ours = (file: string) => files.buildDownloadUrl('https://gateway.test.invalid/lobu', file);
