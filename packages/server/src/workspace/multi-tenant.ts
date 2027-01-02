@@ -23,6 +23,7 @@ import {
   CHAT_SENDER_NOT_LINKED,
   chatTurnAccessOf,
   chatTurnReachesSenderWorkspaces,
+  webTurnMemberOf,
 } from '../gateway/orchestration/chat-turn-actor';
 import { resolveRestToolGetRoute } from '../http/rest-tool-routes';
 import { agentTurnIdentityFromClaims } from '../tools/turn-write-idempotency';
@@ -418,6 +419,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
         );
       }
       const chatAccess = isAdminToolsTurn ? null : chatTurnAccessOf(tokenData);
+      const webMemberUserId = webTurnMemberOf(tokenData);
       if (chatAccess === 'reply_only') {
         return c.json(
           { error: 'insufficient_scope', error_description: CHAT_SENDER_NOT_LINKED },
@@ -496,6 +498,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
             connectionId: tokenData.connectionId || undefined,
             userId: tokenData.userId || undefined,
             ...(userless && tokenData.actorUserId ? { memberUserId: tokenData.actorUserId } : {}),
+            ...(webMemberUserId ? { webMemberUserId } : {}),
             source: tokenData.source || undefined,
             ...(chatAccess ? { chatAccess } : {}),
             ...(tokenData.runId ? { turnRunId: tokenData.runId } : {}),

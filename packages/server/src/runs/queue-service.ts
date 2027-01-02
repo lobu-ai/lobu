@@ -1184,6 +1184,38 @@ export async function createAutomationRun(
   return createAutomationRunInternal(params, db, false);
 }
 
+/** Marks a pending run that carries on work an external client released; names the released run. */
+export const REQUEUED_FROM_RUN_KEY = 'requeued_from_run_id';
+
+/**
+ * Offer a released external run's work again. A due schedule already offers its
+ * arrival window to the next client. Nothing else would bring back a run started
+ * by hand or by an event, so that one is queued again with its frozen input. A
+ * paused Automation queues nothing: a person's Run now starts it afresh. The
+ * caller holds the Automation row lock.
+ */
+export async function requeueReleasedAutomationRun(tx: DbClient, runId: number): Promise<void> {
+  const requeued = await tx`
+    INSERT INTO runs (
+      organization_id, run_type, automation_id, approval_status, status,
+      approved_input, idempotency_key, run_metadata, created_at
+    )
+    SELECT r.organization_id, r.run_type, r.automation_id, 'auto', 'pending',
+           jsonb_build_object('executor', jsonb_build_object('kind', 'external')) || r.approved_input,
+           r.idempotency_key, jsonb_build_object(${REQUEUED_FROM_RUN_KEY}::text, r.id), current_timestamp
+    FROM runs r
+    JOIN automations a ON a.id = r.automation_id
+    WHERE r.id = ${runId}
+      AND a.status = 'active'
+      AND a.schedule_auto_paused_at IS NULL
+      AND (r.approved_input->>'dispatch_source' = 'event'
+           OR a.schedule IS NULL OR a.next_run_at IS NULL OR a.next_run_at > current_timestamp)
+    ON CONFLICT DO NOTHING
+    RETURNING id
+  `;
+  if (requeued.length > 0) await notifyWorkerWork(tx);
+}
+
 /** Create inside a caller-owned transaction without poisoning it on a unique race. */
 export async function createAutomationRunInTransaction(
   params: CreateAutomationRunParams,
@@ -1606,6 +1638,8 @@ export async function createConnectorOperationRun(params: {
    * not failed reads as both recorded and started.
    */
   failure: { issueRecorded: boolean; notStarted: boolean };
+  /** A keyed timeout replay must not use the device's current health. */
+  offlineRefusal?: true;
   claimedBy: string | null;
 }> {
   const sql = params.db ?? getDb();
@@ -1894,6 +1928,8 @@ export async function createConnectorOperationRun(params: {
       errorMessage: prior.error_message,
       errorCode: prior.status === 'failed' ? toToolErrorCode(prior.run_metadata?.error_code) ?? null : null,
       failure: readOperationFailureMarkers(prior.run_metadata),
+      ...(prior.status === 'timeout' && prior.run_metadata?.offline_refusal === true
+        ? { offlineRefusal: true as const } : {}),
       claimedBy: prior.claimed_by,
     };
   }

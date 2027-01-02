@@ -11,6 +11,7 @@
  * - list_due: List external Automation work due for the caller (read-only)
  * - claim_next_window: Atomically lease expected work and return bounded context
  * - complete_window: Complete a window using window_token from read_knowledge
+ * - release_window: Give back a claimed window the client could not process
  * - trigger: Manually trigger an automation run
  * - delete: Remove automation
  * - set_reaction_script: Attach automated TypeScript reaction
@@ -69,6 +70,7 @@ import {
   handleGetVersionDetails,
 } from './manage_automations/version-actions';
 import { handleCompleteWindow } from './manage_automations/complete-window';
+import { handleReleaseWindow } from './manage_automations/release-window';
 import { handleClaimNextWindow } from './manage_automations/claim-next-window';
 import { handleListDue } from './manage_automations/list-due';
 import { handleTrigger, handleSetReactionScript } from './manage_automations/trigger';
@@ -160,6 +162,8 @@ async function manageAutomationsImpl(
   } else if (args.action === 'trigger' && args.automation_id) {
     await requireAutomationAccess(pgSql, [args.automation_id], ctx, 'write');
   } else if (args.action === 'claim_next_window' && args.automation_id) {
+    await requireAutomationAccess(pgSql, [args.automation_id], ctx, 'write');
+  } else if (args.action === 'release_window' && args.automation_id) {
     await requireAutomationAccess(pgSql, [args.automation_id], ctx, 'write');
   } else if (args.action === 'delete' && args.automation_ids && args.automation_ids.length > 0) {
     // delete alone allows missing ids to fall through to its per-id aggregate
@@ -976,6 +980,7 @@ const runManageAutomations = defineFlatActionTool<ManageAutomationsArgs, ManageA
     update: flatAction((args, ctx, env) => handleUpdate(args, env, ctx)),
     create_version: flatAction((args, ctx, env) => handleCreateVersion(args, env, ctx)),
     complete_window: flatAction((args, ctx, env) => handleCompleteWindow(args, env, ctx)),
+    release_window: flatAction((args, ctx, env) => handleReleaseWindow(args, env, ctx)),
     claim_next_window: flatAction((args, ctx, env) => handleClaimNextWindow(args, env, ctx)),
     trigger: flatAction((args, ctx, env) => handleTrigger(args, env, ctx)),
     delete: flatAction((args, ctx) => handleDelete(args, ctx)),

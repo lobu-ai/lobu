@@ -8,7 +8,7 @@ import { transform } from "esbuild";
 import { getDb, type DbClient } from "../../../db/client";
 import type { Env } from "../../../index";
 import { isLobuGatewayRunning } from "../../../lobu/gateway";
-import { planBoundedExternalWindow } from "../../../runs/queue-service";
+import { planBoundedExternalWindow, REQUEUED_FROM_RUN_KEY } from "../../../runs/queue-service";
 import { ToolUserError } from "../../../utils/errors";
 import logger from "../../../utils/logger";
 import { stableJson } from "../../../utils/insert-event";
@@ -256,6 +256,11 @@ export async function handleTrigger(
       tx,
       boundedWindow,
     );
+    // Asking for released work again makes it anyone's, its releaser included.
+    await tx`
+      UPDATE runs SET run_metadata = run_metadata - ${REQUEUED_FROM_RUN_KEY}::text
+      WHERE id = ${run.runId} AND status = 'pending' AND run_metadata ? ${REQUEUED_FROM_RUN_KEY}
+    `;
     const loaded = await loadTriggerExecution(
       tx,
       run.runId,

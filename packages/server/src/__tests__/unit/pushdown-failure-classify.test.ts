@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, it } from 'bun:test';
-import { isRetryable, ToolError, BrowserInterruptionError } from '@lobu/core';
+import { describeError, isRetryable, ToolError, BrowserInterruptionError } from '@lobu/core';
 import { classifyPushdownFailure, isCompletePushdownResult, pushdownFailureError } from '../../lib/connector-pushdown';
 import { ToolUserError } from '../../utils/errors';
 
@@ -117,6 +117,32 @@ describe('pushdownFailureError', () => {
   it('reports a source failure while its caller is still waiting', () => {
     const failure = pushdownFailureError(new Error('feed exploded'), 'synthetic-source', 'query', new AbortController().signal);
     expect(failure).toMatchObject({ code: 'UPSTREAM_5XX', httpStatus: 500 });
+  });
+});
+
+describe('failed source queries as tracked issues', () => {
+  const grouping = (fields: object, message = 'm', slug = 'synthetic-source') =>
+    describeError(pushdownFailureError(Object.assign(new Error(message), fields), slug, 'query'), { scope: 's' }).grouping;
+
+  it('groups by the most specific code the source gave, not by message or connection', () => {
+    const tooManyBytes = grouping({ httpStatus: 400, sourceCode: '307' });
+    expect(tooManyBytes).toBe('v1|ToolUserError|VALIDATION|key:source-query>no-connector>source:307');
+    expect(grouping({ httpStatus: 400, sourceCode: '307' }, 'other text', 'other-source')).toBe(tooManyBytes);
+    const others = [
+      grouping({ httpStatus: 400, sourceCode: '184' }),
+      grouping({ httpStatus: 400, pgCode: '42703' }),
+      grouping({ httpStatus: 400 }),
+      grouping({}),
+    ];
+    expect(new Set([tooManyBytes, ...others]).size).toBe(5);
+  });
+
+  it('keeps the source code out of what the caller is told', () => {
+    const failure = pushdownFailureError(
+      Object.assign(new Error('read limit'), { httpStatus: 400, sourceCode: '307' }), 'synthetic-source', 'query',
+    ) as ToolUserError;
+    expect(failure.message).not.toContain('307');
+    expect(failure.details).toBeUndefined();
   });
 });
 

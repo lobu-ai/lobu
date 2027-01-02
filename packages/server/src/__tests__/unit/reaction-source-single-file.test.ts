@@ -10,7 +10,7 @@ const project = fileURLToPath(
 
 /** The server compiles one source file, so `lobu apply` merges local imports. */
 describe("example reaction sources", () => {
-  test.each(["issue-tracker.reaction.ts", "issue-triage.reaction.ts", "work-reconciler.reaction.ts"])(
+  test.each(["issue-tracker.reaction.ts", "issue-grouping-check.reaction.ts", "issue-triage.reaction.ts", "work-reconciler.reaction.ts"])(
     "%s compiles as `lobu apply` ships it",
     async (name) => {
       const entry = `${project}${name}`;

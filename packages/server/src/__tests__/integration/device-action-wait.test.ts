@@ -244,6 +244,104 @@ describe('waitForDeviceActionRun', () => {
     await cleanupTestDatabase();
   });
 
+  it('settles an unclaimed run before the SDK deadline even with a renewed horizon', async () => {
+    const org = await createTestOrganization();
+    await insertChromeConnector(org.id);
+    const connId = await insertChromeConnection(org.id);
+    const runId = await insertPendingActionRun(org.id, connId, {});
+    const db = getTestDb();
+    await db`UPDATE runs SET expires_at = now() + interval '1 minute' WHERE id = ${runId}`;
+    let now = Date.now();
+    const deadline = now + 120;
+    const out = await waitForDeviceActionRunWithOptions(runId, org.id, {
+      queueMs: 60_000, pollMs: 500, postClaimMs: 95_000, claimByMs: deadline,
+      now: () => now,
+      sleep: workerTurn(async () => { now = deadline; }),
+    });
+    expect(out).toMatchObject({ status: 'timeout', claimed: false });
+    expect(out.error_message).toContain('never claimed');
+    expect(out.error_message).not.toContain('60000ms');
+    await claim(runId, WORKER_ID);
+    const [row] = await db`SELECT status, claimed_at FROM runs WHERE id = ${runId}`;
+    expect(row).toMatchObject({ status: 'timeout', claimed_at: null });
+  });
+
+  it('returns to the pickup deadline when a dropped poll releases its undelivered claim', async () => {
+    const org = await createTestOrganization();
+    await insertChromeConnector(org.id);
+    const connId = await insertChromeConnection(org.id);
+    const runId = await insertPendingActionRun(org.id, connId, {});
+    let now = Date.now();
+    const phases: boolean[] = [];
+    await claim(runId, WORKER_ID, now);
+    const out = await waitForDeviceActionRunWithOptions(runId, org.id, {
+      ...FAST_BUDGETS,
+      claimByMs: now + 100,
+      now: () => now,
+      onClaimChange: (claimed) => phases.push(claimed),
+      sleep: workerTurn(async () => {
+        await getTestDb()`
+          UPDATE runs SET status = 'pending', claimed_at = NULL, claimed_by = NULL
+          WHERE id = ${runId}
+        `;
+        now += 150;
+      }),
+    });
+    expect(phases).toEqual([true, false]);
+    expect(out).toMatchObject({ status: 'timeout', claimed: false });
+  });
+
+  it('does not time out a device claim that wins the SDK pickup race', async () => {
+    const org = await createTestOrganization();
+    await insertChromeConnector(org.id);
+    const connId = await insertChromeConnection(org.id);
+    const runId = await insertPendingActionRun(org.id, connId, {});
+    const db = getTestDb();
+    const ready = deferred<number>();
+    const release = deferred<void>();
+    const claiming = db.begin(async (tx) => {
+      const [row] = await tx`
+        UPDATE runs SET status = 'running', claimed_at = now(), claimed_by = ${WORKER_ID}
+        WHERE id = ${runId} RETURNING pg_backend_pid()::int AS pid
+      `;
+      ready.resolve(row.pid);
+      await release.promise;
+    });
+    try {
+      const pid = await ready.promise;
+      const waiting = waitForDeviceActionRunWithOptions(runId, org.id, {
+        ...FAST_BUDGETS,
+        postClaimMs: 30_000,
+        claimByMs: Date.now(),
+        sleep: workerTurn(async () => {
+          await workerCompleteAction(runId, WORKER_ID, 'success', { ok: true });
+        }),
+      });
+      await waitForBackendBlockedBy(pid);
+      release.resolve();
+      await claiming;
+      expect(await waiting).toMatchObject({ status: 'completed', output: { ok: true } });
+    } finally {
+      release.resolve();
+      await claiming.catch(() => {});
+    }
+  }, 30_000);
+
+  it('the reserved SDK claim deadline never shortens a claimed operation', async () => {
+    const org = await createTestOrganization();
+    await insertChromeConnector(org.id);
+    const connId = await insertChromeConnection(org.id);
+    const runId = await insertPendingActionRun(org.id, connId, {});
+    const start = Date.now();
+    await claim(runId, WORKER_ID, start);
+    const out = await waitForDeviceActionRunWithOptions(runId, org.id, {
+      queueMs: 60_000, pollMs: 500, postClaimMs: 95_000, claimByMs: start + 100,
+      now: () => start + 200,
+      sleep: workerTurn(async () => { await workerCompleteAction(runId, WORKER_ID, 'success', { ok: true }); }),
+    });
+    expect(out).toMatchObject({ status: 'completed', output: { ok: true } });
+  });
+
   it('returns completed + output on worker success', async () => {
     const org = await createTestOrganization();
     await insertChromeConnector(org.id);
@@ -279,7 +377,7 @@ describe('waitForDeviceActionRun', () => {
 
     const out = await waitForDeviceActionRunWithOptions(runId, org.id, {
       ...FAST_BUDGETS,
-      onClaimed: () => {
+      onClaimChange: () => {
         claimedReports += 1;
       },
       sleep: async () => {
@@ -1349,6 +1447,38 @@ describe('device action queued behind a busy device', () => {
     };
   }
 
+  it('stops an SDK wait when the pinned Mac goes offline even if its claim window is open', async () => {
+    const runId = await queue();
+    const db = getTestDb();
+    const out = await waitForDeviceActionRunWithOptions(runId, organizationId, {
+      ...FAST_BUDGETS,
+      claimByMs: Date.now() + 55_000,
+      sleep: workerTurn(async () => {
+        await db`UPDATE device_workers SET last_seen_at = now() - interval '3 minutes' WHERE id = ${deviceId}::uuid`;
+      }),
+    });
+    expect(out).toMatchObject({ status: 'timeout', claimed: false });
+    expect(out.error_message).toContain('last polled 3m ago');
+    expect(await runRow(runId)).toMatchObject({ status: 'timeout' });
+    expect(await poll(1)).not.toHaveProperty('run_id');
+  });
+
+  it('preserves an SDK wait while the worker is actively executing despite a stale poll timestamp', async () => {
+    const busyId = await occupySlot(10);
+    const runId = await queue();
+    const db = getTestDb();
+    await db`UPDATE device_workers SET last_seen_at = now() - interval '3 minutes' WHERE id = ${deviceId}::uuid`;
+    const out = await waitForDeviceActionRunWithOptions(runId, organizationId, {
+      ...FAST_BUDGETS, claimByMs: Date.now() + 55_000,
+      sleep: workerTurn(async () => {
+        await workerCompleteAction(busyId, DEVICE_WORKER, 'success');
+        expect((await poll(1)).run_id).toBe(runId);
+        await workerCompleteAction(runId, DEVICE_WORKER, 'success', { ok: true });
+      }),
+    });
+    expect(out).toMatchObject({ status: 'completed', output: { ok: true } });
+  });
+
   it('a run queued behind a busy slot for longer than the queue budget is claimed and completes', async () => {
     const busyRunId = await occupySlot(80);
     const queuedRunId = await queue();
@@ -1644,7 +1774,7 @@ describe('device action completion wake hints', () => {
       queueMs: 60_000,
       postClaimMs: 95_000,
       pollMs: SLOW_FALLBACK_MS,
-      onClaimed: () => claimed.resolve(),
+      onClaimChange: () => claimed.resolve(),
     });
     await claimed.promise;
     expect(await workerCompleteAction(runId, WORKER_ID, 'success', { hint: true })).toBe(true);
@@ -1676,7 +1806,7 @@ describe('device action completion wake hints', () => {
       queueMs: 60_000,
       postClaimMs: 95_000,
       pollMs: 500,
-      onClaimed: () => claimed.resolve(),
+      onClaimChange: () => claimed.resolve(),
     });
     await claimed.promise;
     expect(await workerCompleteAction(runId, WORKER_ID, 'success', { lost: true })).toBe(true);
@@ -1728,7 +1858,7 @@ describe('device action completion wake hints', () => {
         queueMs: 60_000,
         postClaimMs: 95_000,
         pollMs: 500,
-        onClaimed: () => claimed.resolve(),
+        onClaimChange: () => claimed.resolve(),
       });
       await claimed.promise;
       expect(await workerCompleteAction(runId, WORKER_ID, 'success', { committed: true })).toBe(true);

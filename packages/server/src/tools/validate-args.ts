@@ -17,10 +17,11 @@
  * class a non-issue instead of a per-tool audit.
  */
 
+import type { ToolErrorCode } from '@lobu/core';
 import type { TSchema } from '@sinclair/typebox';
 import { FormatRegistry } from '@sinclair/typebox';
 import { TypeCompiler, type TypeCheck } from '@sinclair/typebox/compiler';
-import { Value } from '@sinclair/typebox/value';
+import { Value, ValueErrorType } from '@sinclair/typebox/value';
 import { ToolUserError } from '../utils/errors';
 import { toPgText } from '../utils/pg-text';
 
@@ -229,6 +230,43 @@ function subschemaAtPath(schema: TSchema, path: string): unknown {
 }
 
 /**
+ * A failing path with everything the schema does not declare (array positions,
+ * the caller's own record keys) replaced by `*`, so it names the argument and
+ * never carries caller data.
+ */
+function declaredPath(schema: TSchema, path: string): string {
+  let current: unknown = schema;
+  const segments = path.split('/').filter(Boolean).map((seg) => {
+    const node = current as { properties?: Record<string, unknown>; items?: unknown } | undefined;
+    if (node?.properties && Object.hasOwn(node.properties, seg)) {
+      current = node.properties[seg];
+      return seg;
+    }
+    current = node?.items;
+    return '*';
+  });
+  return `/${segments.join('/')}`;
+}
+
+/**
+ * Every argument failure of every tool is thrown from this module, so the stack
+ * cannot tell them apart: they group by the tool and the rules broken instead.
+ */
+export function invalidArgumentsError(
+  toolName: string,
+  detail: string,
+  broken: Iterable<string>,
+  code?: ToolErrorCode
+): ToolUserError {
+  const error = new ToolUserError(`Invalid arguments for ${toolName}: ${detail}`, 400, code);
+  error.groupingKey = ['tool-args', toolName, ...[...new Set(broken)].sort()];
+  return error;
+}
+
+/** The broken rule for keys the schema does not declare; the keys are the caller's. */
+const UNKNOWN_ARGUMENT = 'unknown-argument';
+
+/**
  * Find top-level keys the schema does not declare, so they can be reported
  * ALONGSIDE any missing/typed-wrong fields (a caller who passes `{ id }` for a
  * `{ feed_id }` schema must learn both that `feed_id` is missing AND that `id`
@@ -271,8 +309,10 @@ function checkAgainst(toolName: string, schema: TSchema, args: unknown): unknown
   if (checkPassed) {
     if (unknown && unknown.length > 0) {
       const valid = advertisedArgNames(schema);
-      throw new ToolUserError(
-        `Invalid arguments for ${toolName}: unknown argument(s): ${unknown.join(', ')} — valid arguments${scope} are: ${valid.join(', ')}`
+      throw invalidArgumentsError(
+        toolName,
+        `unknown argument(s): ${unknown.join(', ')} — valid arguments${scope} are: ${valid.join(', ')}`,
+        [UNKNOWN_ARGUMENT]
       );
     }
     return coerced;
@@ -285,6 +325,7 @@ function checkAgainst(toolName: string, schema: TSchema, args: unknown): unknown
   const unknownSet = new Set(unknown ?? []);
   const seen = new Set<string>();
   const errs: string[] = [];
+  const broken: string[] = [];
   for (const e of validator.Errors(coerced)) {
     const path = e.path || '/';
     if (seen.has(path)) continue;
@@ -300,6 +341,7 @@ function checkAgainst(toolName: string, schema: TSchema, args: unknown): unknown
       ? `Expected one of: ${literals.map((l) => JSON.stringify(l)).join(', ')}`
       : (unionDescription(subschema) ?? e.message);
     errs.push(`${path}: ${message}`);
+    broken.push(`${declaredPath(schema, path)}:${ValueErrorType[e.type]}`);
     if (errs.length >= 3) break;
   }
 
@@ -311,8 +353,9 @@ function checkAgainst(toolName: string, schema: TSchema, args: unknown): unknown
     errs.push(
       `unknown argument(s): ${unknown.join(', ')} — valid arguments${scope} are: ${valid.join(', ')}`
     );
+    broken.push(UNKNOWN_ARGUMENT);
   }
-  throw new ToolUserError(`Invalid arguments for ${toolName}: ${errs.join('; ')}`);
+  throw invalidArgumentsError(toolName, errs.join('; '), broken);
 }
 
 /**
@@ -328,8 +371,10 @@ export function validateToolArgs(toolName: string, schema: TSchema, args: unknow
     const variant = variants.find((v) => actionOf(v) === action);
     if (!variant) {
       const actions = variants.map(actionOf).join(', ');
-      throw new ToolUserError(
-        `Invalid arguments for ${toolName}: action must be one of: ${actions} (got ${JSON.stringify(action)})`
+      throw invalidArgumentsError(
+        toolName,
+        `action must be one of: ${actions} (got ${JSON.stringify(action)})`,
+        [`/action:${ValueErrorType[ValueErrorType.Union]}`]
       );
     }
     return checkAgainst(toolName, variant, args);

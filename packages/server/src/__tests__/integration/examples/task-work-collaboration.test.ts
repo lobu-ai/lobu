@@ -551,6 +551,7 @@ describe("assistants building on each other's task work (real Postgres e2e)", ()
         run_id: claim.run_id,
         window_token: claim.context.window_token,
         extracted_data: {},
+        note: "Checked the listed tasks and saved what they needed.",
       });
     };
     const ids = (rows: Row[]) => rows.map((row) => Number(row.id));

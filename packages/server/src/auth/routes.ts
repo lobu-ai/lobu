@@ -32,6 +32,7 @@ import {
   CONNECTED_APP_PAT_SCOPES,
   DEFAULT_SCOPES,
   DEFAULT_SCOPES_STRING,
+  INFERENCE_RUN_SCOPE,
   isTokenDerivedSession,
   patPrincipalFromSession,
   patPrincipalOfBearer,
@@ -117,6 +118,7 @@ credentialRoutes.get('/agents', requireWorkspaceAuth, async (c) => {
 const AVAILABLE_PAT_SCOPE_SET = new Set<string>(AVAILABLE_PAT_SCOPES);
 const DEFAULT_PAT_SCOPE = DEFAULT_SCOPES_STRING;
 const MAX_PAT_EXPIRY_DAYS = 3650;
+const MAX_INFERENCE_PAT_EXPIRY_DAYS = 90;
 
 function authorizeTokenCreation(c: Context<{ Bindings: Env }>) {
   const user = c.get('user');
@@ -202,6 +204,19 @@ function normalizeExpiryDays(value: unknown): number | undefined {
   return days;
 }
 
+/** An `inference:run` token spends a person's subscription, so it stands alone and expires. */
+function assertInferencePatBounds(scopes: readonly string[], expiresInDays: number | undefined): void {
+  if (!scopes.includes(INFERENCE_RUN_SCOPE)) return;
+  if (scopes.length > 1) {
+    throw new Error(`${INFERENCE_RUN_SCOPE} cannot be combined with other scopes`);
+  }
+  if (expiresInDays === undefined || expiresInDays > MAX_INFERENCE_PAT_EXPIRY_DAYS) {
+    throw new Error(
+      `${INFERENCE_RUN_SCOPE} requires expiresInDays between 1 and ${MAX_INFERENCE_PAT_EXPIRY_DAYS}`
+    );
+  }
+}
+
 /**
  * Create an org-scoped Personal Access Token for servers/CI.
  * Requires an owner/admin web session or OAuth bearer with mcp:admin scope.
@@ -252,10 +267,12 @@ credentialRoutes.post('/:orgSlug/tokens', mcpAuth, async (c) => {
         );
       }
     }
+    const expiresInDays = normalizeExpiryDays(body.expiresInDays);
+    assertInferencePatBounds(scope?.split(' ') ?? [], expiresInDays);
     const token = await patService.create(authorized.user.id, authorized.organizationId, name, {
       ...(description ? { description } : {}),
       scope,
-      expiresInDays: normalizeExpiryDays(body.expiresInDays),
+      expiresInDays,
     });
     recordAccessTokenEvent(
       'created',

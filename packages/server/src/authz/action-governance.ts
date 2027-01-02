@@ -138,6 +138,7 @@ export const ACTION_GOVERNANCE: Readonly<Record<string, Readonly<Record<string, 
 		trigger: "not_a_change",
 		claim_next_window: "not_a_change",
 		complete_window: "not_a_change",
+		release_window: "not_a_change",
 		submit_feedback: "not_a_change",
 	},
 	manage_operations: {

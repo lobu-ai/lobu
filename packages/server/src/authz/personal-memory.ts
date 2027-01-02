@@ -9,7 +9,7 @@ import { MANUAL_RELATIONSHIP_CLAIM_KEY, RELATIONSHIP_CLAIMS_METADATA_KEY } from 
 import { ensureResourceEntityType } from './acl-resource-type';
 import { unvalidatedEntityRowInsert } from './entity-row-validation';
 
-const DENIED = 'A verified personal-memory audience is required for this direct-message save.';
+const DENIED = 'A verified personal-memory audience is required for this save.';
 
 /** Trusted DM writer only. A revoked/retired audience is never silently recreated. */
 export async function resolvePersonalMemoryResource(db: DbClient, ctx: Pick<ToolContext,
@@ -18,6 +18,13 @@ export async function resolvePersonalMemoryResource(db: DbClient, ctx: Pick<Tool
   if (!owner || owner !== ctx.userId || ctx.sourceContext?.chatAccess !== 'member' || ctx.actingAutomationId != null) {
     throw new ToolUserError(DENIED, 403, 'PERMISSION');
   }
+  return resolveOwnerMemoryResource(db, ctx, owner);
+}
+
+/** Call only after verifying the human owner. Never take either ID from client input. */
+export async function resolveOwnerMemoryResource(
+  db: DbClient, ctx: { organizationId: string }, owner: string,
+): Promise<number> {
   return withEntityWriteTransaction(db, async (tx) => {
     // Reuse the identity writer's organization lock and live unique index; no
     // replica-local authority cache or check-then-create race.

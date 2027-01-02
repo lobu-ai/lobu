@@ -111,6 +111,8 @@ export interface ToolSourceContext {
   userId?: string;
   /** The linked member behind a userless chat turn: attribution only. */
   memberUserId?: string;
+  /** The signed-in member who wrote a web turn's message: whose private memory it belongs to, never who the call acts as. */
+  webMemberUserId?: string;
   source?: string;
   /** The chat turn's signed tier (see `chatTurnAccessOf`); absent for non-chat calls. */
   chatAccess?: ChatTurnAccess;
@@ -174,7 +176,7 @@ export interface ToolContext {
    * heading for it, empty when it gave none; `nonce` groups the call's browser
    * operations under one owner.
    */
-  sdkInvocation?: { nonce: string; title: string };
+  sdkInvocation?: { nonce: string; title: string; deviceClaimByMs?: number };
   /** Persistent MCP session id driving this call; null off the MCP transport. */
   mcpSessionId?: string | null;
   /**

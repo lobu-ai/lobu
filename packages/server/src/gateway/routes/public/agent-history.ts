@@ -31,6 +31,7 @@ import { getMembershipRole } from "../../../workspace/multi-tenant.js";
 import { buildApiConversationId } from "../../services/api-conversation-id.js";
 import { mapApprovalInteractionRow } from "../../services/approval-interaction.js";
 import { getConversation } from "../../services/conversations-store.js";
+import { readableDirectConversations } from "../../services/direct-conversation-access.js";
 import { readAutomationRunThreads } from "../../services/automation-run-thread.js";
 import {
 	createOwnershipResolver,
@@ -701,14 +702,21 @@ export function createAgentHistoryRoutes(deps: {
 		} else {
 			let bypassChannelFence = false;
 			if (row?.isDirect === true) {
-				// Same DM rule the listing applies: explicit admin access can open
-				// an unbound DM. A non-admin still takes the normal channel fence so
-				// explicitly bound DMs (for example Preview `/link`) remain readable.
-				bypassChannelFence =
-					scope.isAdmin ||
-					isAdminOrOwnerRole(
-						await getMembershipRole(scope.organizationId, scope.userId),
-					);
+				// Same DM rule the listing applies. Anyone it does not admit still
+				// takes the normal channel fence, so explicitly bound DMs (for
+				// example Preview `/link`) remain readable.
+				const readable = await readableDirectConversations({
+					organizationId: scope.organizationId,
+					agentId: scope.agentId,
+					userId: scope.userId,
+					isAdmin:
+						scope.isAdmin ||
+						isAdminOrOwnerRole(
+							await getMembershipRole(scope.organizationId, scope.userId),
+						),
+					conversations: [row],
+				});
+				bypassChannelFence = readable.has(row.conversationId);
 			}
 			if (!bypassChannelFence) {
 				// Platform conversations stay behind the per-agent fence ∩ per-user

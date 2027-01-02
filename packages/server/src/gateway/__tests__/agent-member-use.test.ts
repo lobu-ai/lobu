@@ -240,12 +240,17 @@ describe("POST /api/v1/agents — org member using an agent they don't own", () 
     expectedUser: string | null;
     setup?: (request: AdmissionRequest) => unknown;
     repeatAs?: string;
+    /** The conversation belongs to the caller rather than carrying a routing-only id. */
+    ownConversation?: boolean;
   };
   const workerAuthorization = (session: ThreadSession) => `Bearer ${generateWorkerToken(AGENT_ID, session.conversationId, "initiator-deployment", {
     channelId: "api", agentId: AGENT_ID, organizationId: AGENT_ORG, platform: "api",
   })}`;
   const admissionCases: AdmissionCase[] = [
     { caller: "member", auth: () => sessionFor(MEMBER_ID), expectedStatus: 200, expectedUser: MEMBER_ID },
+    { caller: "member in their own conversation", auth: () => sessionFor(MEMBER_ID), expectedStatus: 200, expectedUser: MEMBER_ID, ownConversation: true },
+    { caller: "admin in a member's conversation", auth: () => sessionFor(ADMIN_ID), expectedStatus: 200, expectedUser: ADMIN_ID,
+      setup: ({ session }) => { session.userId = MEMBER_ID; } },
     { caller: "admin", auth: () => sessionFor(ADMIN_ID), expectedStatus: 200, expectedUser: ADMIN_ID, repeatAs: AGENT_OWNER_ID },
     { caller: "owner", auth: () => sessionFor(AGENT_OWNER_ID), expectedStatus: 200, expectedUser: AGENT_OWNER_ID },
     { caller: "unmapped owner", auth: () => sessionFor("legacy-provider-subject"), expectedStatus: 200, expectedUser: null,
@@ -274,7 +279,7 @@ describe("POST /api/v1/agents — org member using an agent they don't own", () 
           makeSessionManager(), producer as never,
           { getSettings: async () => ({ models: ["test-provider/test-model"] }) } as never,
         );
-        expect((await postCreate(app, { thread: "initiator", userId: "routing-only" }, { "x-lobu-org": AGENT_ORG })).status).toBe(201);
+        expect((await postCreate(app, { thread: "initiator", ...(caller.ownConversation ? {} : { userId: "routing-only" }) }, { "x-lobu-org": AGENT_ORG })).status).toBe(201);
         const session = sessions.getStored();
         if (!session) throw new Error("Missing initiator session");
         const request = {
@@ -286,7 +291,7 @@ describe("POST /api/v1/agents — org member using an agent they don't own", () 
         await caller.setup?.(request);
         const send = () => app.request(request.url, {
           method: "POST", headers: request.headers,
-          body: JSON.stringify({ content: "hello", messageId: "frozen-actor", actorUserId: MEMBER_ID }),
+          body: JSON.stringify({ content: "hello", messageId: "frozen-actor", actorUserId: MEMBER_ID, webMemberUserId: MEMBER_ID }),
         });
         const sent = await send();
         expect(sent.status).toBe(caller.expectedStatus);
@@ -296,12 +301,15 @@ describe("POST /api/v1/agents — org member using an agent they don't own", () 
         }
         const expectedUser = caller.expectedUser;
         const sql = getDb();
-        const read = () => sql`SELECT id, initiator_kind, initiator_ref, created_by_user_id FROM runs
+        const read = () => sql`SELECT id, initiator_kind, initiator_ref, created_by_user_id,
+            action_input->'platformMetadata'->>'webMemberUserId' AS web_member FROM runs
           WHERE organization_id = ${AGENT_ORG} AND queue_name = 'messages' AND action_input->>'messageId' = 'frozen-actor'`;
         const [admitted] = await read();
         expect(admitted).toMatchObject(expectedUser ? {
           initiator_kind: "user", initiator_ref: { user_id: expectedUser }, created_by_user_id: expectedUser,
-        } : { initiator_kind: null, initiator_ref: null, created_by_user_id: null });
+          // Whose private memory the question belongs to: only the author of their own conversation.
+          web_member: caller.ownConversation ? expectedUser : null,
+        } : { initiator_kind: null, initiator_ref: null, created_by_user_id: null, web_member: null });
         const repeatAs = caller.repeatAs;
         if (repeatAs) {
           // A later duplicate from another authorized person cannot retag the first admission.

@@ -130,8 +130,10 @@ function rewriteInternalToolName(
 	if (rewritten === err.message) return err;
 	// ClientSdkActionError carries extra fields — but it is raised by THIS module
 	// from a result value, never by the arg validator, so a match here is always
-	// a plain ToolUserError. Preserve the httpStatus.
-	return new ToolUserError(rewritten, err.httpStatus);
+	// a plain ToolUserError. Preserve the httpStatus and what groups it.
+	const renamed = new ToolUserError(rewritten, err.httpStatus);
+	renamed.groupingKey = err.groupingKey;
+	return renamed;
 }
 
 export function createActionCaller(

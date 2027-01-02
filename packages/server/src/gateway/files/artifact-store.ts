@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { decrypt, encrypt } from "@lobu/core";
+import type { EventAttachmentReader } from "../../authz/event-attachment-reader";
 import baseLogger from "../../utils/logger";
 
 const logger = baseLogger.child({ module: "artifact-store" });
@@ -592,17 +593,22 @@ export class ArtifactStore {
    * ids come from a transcript the caller is already authorized to read, and
    * there is no per-ref binding to carry. Unbound stays exactly as permissive
    * as it is today; bound is strictly tighter.
+   *
+   * `reader` names the caller an event attachment link was made for, so the
+   * route can check that they may still read the event.
    */
   createDownloadToken(
     artifactId: string,
     ttlMs = this.defaultTtlMs,
     binding?: string,
+    reader?: EventAttachmentReader,
   ): string {
     return encrypt(
       JSON.stringify({
         artifactId,
         exp: Date.now() + ttlMs,
         ...(binding ? { binding } : {}),
+        ...(reader ? { reader } : {}),
       }),
     );
   }
@@ -614,6 +620,7 @@ export class ArtifactStore {
     valid: boolean;
     error?: string;
     binding?: string;
+    reader?: EventAttachmentReader;
   } {
     if (
       token.length === 0 ||
@@ -627,6 +634,7 @@ export class ArtifactStore {
         artifactId?: string;
         exp?: number;
         binding?: unknown;
+        reader?: EventAttachmentReader;
       };
       if (payload.artifactId !== artifactId) {
         return { valid: false, error: "artifact_mismatch" };
@@ -638,7 +646,11 @@ export class ArtifactStore {
         typeof payload.binding === "string" && payload.binding.length > 0
           ? payload.binding
           : undefined;
-      return { valid: true, ...(binding ? { binding } : {}) };
+      return {
+        valid: true,
+        ...(binding ? { binding } : {}),
+        ...(payload.reader ? { reader: payload.reader } : {}),
+      };
     } catch {
       return { valid: false, error: "malformed" };
     }
@@ -649,6 +661,7 @@ export class ArtifactStore {
     artifactId: string,
     ttlMs = this.defaultTtlMs,
     binding?: string,
+    reader?: EventAttachmentReader,
   ): string {
     const baseUrl = normalizeBaseUrl(publicGatewayUrl);
     // Concatenate onto the base rather than `new URL("/api/v1/...", baseUrl)`:
@@ -660,7 +673,7 @@ export class ArtifactStore {
     );
     url.searchParams.set(
       "token",
-      this.createDownloadToken(artifactId, ttlMs, binding),
+      this.createDownloadToken(artifactId, ttlMs, binding, reader),
     );
     return url.toString();
   }

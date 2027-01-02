@@ -8,11 +8,23 @@
  * the same gate `save_memory` uses, and a bad id fails the completion with a
  * typed 403 instead of being dropped.
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { type DbClient, parsePgNumberArray } from '../../../db/client';
 import { AUTOMATION_CATALOG_TEMPLATES } from '../../../catalog/automation-templates';
+import { ArtifactStore, eventArtifactBinding } from '../../../gateway/files/artifact-store';
+import { createPublicFileRoutes } from '../../../gateway/routes/public/files';
+import type { Env } from '../../../index';
+import * as lobuGateway from '../../../lobu/gateway';
+import { readMcpAttachmentResource } from '../../../mcp-media-resources';
 import { createAutomationRun } from '../../../runs/queue-service';
+import { SCOPE_CHECK_NOT_APPLICABLE } from '../../../auth/tool-access';
+import type { AuthContext } from '../../../tools/execute';
 import type { ToolContext } from '../../../tools/registry';
+import { saveContent } from '../../../tools/save_content';
+import { withAclEdgeWrite } from '../../../utils/relationship-validation';
 import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { computePendingWindow } from '../../../utils/window-utils';
@@ -92,7 +104,7 @@ async function setup(
 async function completeRun(
   h: Harness,
   extracted: Record<string, unknown>,
-  options: { client?: TestApiClient; beforeComplete?: () => Promise<void> } = {}
+  options: { client?: TestApiClient; beforeComplete?: (runId: number) => Promise<void> } = {}
 ) {
   const client = options.client ?? h.api;
   await h.sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '10 minutes' WHERE id = ${h.automationId}`;
@@ -110,11 +122,13 @@ async function completeRun(
     UPDATE runs SET status = 'running', claimed_at = NOW(), claimed_by = ${`lobu:${h.agentId}`}
     WHERE id = ${queued.runId}
   `;
-  const knowledge = (await client.knowledge.read({
+  const knowledge = (await client.withAuth({
+    actingAutomationId: h.automationId, actingRunId: queued.runId,
+  }).knowledge.read({
     automation_id: h.automationId,
     run_id: queued.runId,
   })) as { window_token: string };
-  await options.beforeComplete?.();
+  await options.beforeComplete?.(Number(queued.runId));
   await client.automations.completeWindow({
     automation_id: String(h.automationId),
     window_token: knowledge.window_token,
@@ -509,6 +523,212 @@ describe('Automation event output entity_ids', () => {
       expect(await canRead(workspace.member, id)).toBe(false);
       await grant(member.id, groups[1].id);
       expect(await canRead(workspace.member, id)).toBe(true);
+    });
+
+    it('keeps a coworker preview out of the executing run source requirements', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      await addSource(h, 'private');
+      const coworkerConnection = await createTestConnection({
+        organization_id: h.workspace.org.id, connector_key: 'fixture.documents',
+        created_by: h.workspace.users.admin.id, visibility: 'private',
+      });
+      const coworkerEvent = await addEvent(h, Number(coworkerConnection.id));
+      await completeRun(h, { risks: [] }, { beforeComplete: async (runId) => {
+        const preview = await h.workspace.admin.knowledge.read({
+          automation_id: h.automationId, run_id: runId,
+        }) as { content: Array<{ id: number }> };
+        expect(preview.content.map(row => Number(row.id))).toContain(Number(coworkerEvent.id));
+        const [run] = await h.sql`SELECT run_metadata->'read_sources' AS reads FROM runs WHERE id = ${runId}`;
+        expect(run.reads.event_ids.map(Number)).not.toContain(Number(coworkerEvent.id));
+        const saved = await h.api.withAuth({ actingAutomationId: h.automationId, actingRunId: runId })
+          .knowledge.save({ content: 'Digest author private report', semantic_type: 'note' }) as { id: number };
+        expect(await canRead(h.workspace.owner, Number(saved.id))).toBe(true);
+        expect(await canRead(h.workspace.admin, Number(saved.id))).toBe(false);
+      } });
+    });
+
+    it.each(['while it runs', 'from its reaction'] as const)(
+      'gives a report a run saves %s, and its attachment, the limits of both groups it read',
+      async (when) => {
+        const artifactsDir = mkdtempSync(join(tmpdir(), 'lobu-envelope-'));
+        const store = new ArtifactStore(artifactsDir);
+        const core = vi.spyOn(lobuGateway, 'getLobuCoreServices').mockReturnValue({ getArtifactStore: () => store });
+        try {
+          const h = await setup({ risks: { event: 'observation' } });
+          const { workspace } = h;
+          const { owner, admin, member } = workspace.users;
+          const group = (name: string) => createTestEntity({
+            name, entity_type: '$resource', organization_id: workspace.org.id, created_by: owner.id,
+          });
+          const [finance, hr] = [await group('Finance'), await group('HR')];
+          const grant = (userId: string, resourceId: number) =>
+            grantTestResource({ organizationId: workspace.org.id, userId, resourceId });
+          // The owner and the member hold both groups, the admin Finance only.
+          for (const { id } of [finance, hr]) {
+            await grant(owner.id, id);
+            await grant(member.id, id);
+            await addSource(h, 'org', [id]);
+          }
+          await grant(admin.id, finance.id);
+
+          let saved: { id: number } | undefined;
+          const save = async (runId: number) => {
+            saved = await saveContent({
+              content: 'Digest of Finance and HR', semantic_type: 'note',
+              attachments: [{ kind: 'file', filename: 'report.csv', mime_type: 'text/csv', data: Buffer.from('synthetic').toString('base64') }],
+            } as never, {} as Env, {
+              organizationId: workspace.org.id, userId: null, memberRole: null, isAuthenticated: true,
+              tokenType: 'session', scopes: [...SCOPE_CHECK_NOT_APPLICABLE], scopedToOrg: true, allowCrossOrg: false,
+              actingAutomationId: h.automationId, actingRunId: runId, automationReadPrincipalId: owner.id,
+              sourceContext: { source: 'automation-run' },
+            } as ToolContext);
+          };
+          await h.sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
+          const runId = await completeRun(h, { risks: [] }, when === 'while it runs' ? { beforeComplete: save } : {});
+          if (when === 'from its reaction') await save(Number(runId));
+          const id = Number(saved!.id);
+
+          const authFor = (userId: string, memberRole: string) => ({
+            organizationId: workspace.org.id, userId, memberRole, isAuthenticated: true, tokenType: 'oauth',
+            scopes: ['mcp:read'], scopedToOrg: true, allowCrossOrg: false, requestUrl: 'http://localhost/mcp',
+          }) as unknown as AuthContext;
+          const canOpenAttachment = (auth: AuthContext) =>
+            readMcpAttachmentResource(`lobu://event/${id}/attachment/0`, {} as Env, auth).then(
+              (resource) => Buffer.from(resource!.contents[0].blob, 'base64').toString() === 'synthetic',
+              (error) => {
+                expect(String(error)).toContain('Unknown resource');
+                return false;
+              });
+          const link = async (client: TestApiClient) => {
+            const read = await client.knowledge.read({ content_ids: [id] }) as { content: { attachments?: { download_url: string }[] }[] };
+            return read.content[0]?.attachments?.[0]?.download_url;
+          };
+          const download = async (url: string) => {
+            const { pathname, search } = new URL(url);
+            return (await createPublicFileRoutes(store).request(pathname.replace(/^\/lobu/, '') + search)).status;
+          };
+
+          expect(await canRead(workspace.admin, id)).toBe(false);
+          expect(await canOpenAttachment(authFor(admin.id, 'admin'))).toBe(false);
+          expect(await canRead(workspace.member, id)).toBe(true);
+          expect(await canOpenAttachment(authFor(member.id, 'member'))).toBe(true);
+          const memberLink = (await link(workspace.member))!;
+          const ownerLink = (await link(workspace.owner))!;
+          expect(await download(memberLink)).toBe(200);
+          const consumer = await workspace.owner.automations.create({
+            slug: 'attachment-consumer', prompt: 'Read the report.',
+            sources: [
+              { name: 'content', query: `SELECT * FROM events WHERE id = ${id}` },
+              { name: 'background', context: true, query: `SELECT id, attachments FROM events WHERE id = ${id}` },
+            ],
+          }) as { automation_id: string };
+          type AttachmentRows = Array<{ attachments: Array<{ download_url: string }> }>;
+          type AttachmentRead = { content: AttachmentRows; sources: { content: AttachmentRows; background: AttachmentRows } };
+          await arrivalsSettled();
+          const preview = await workspace.member.knowledge.read({
+            automation_id: Number(consumer.automation_id), since: 'today', until: 'today',
+          }) as AttachmentRead;
+          const claimed = await workspace.owner.automations.claimNextWindow({ automation_id: consumer.automation_id });
+          if (claimed.status !== 'claimed') throw new Error('Expected an attachment window claim');
+          const links = [preview, claimed.context as AttachmentRead].flatMap(read => [
+            read.content[0].attachments[0].download_url,
+            read.sources.content[0].attachments[0].download_url,
+            read.sources.background[0].attachments[0].download_url,
+          ]);
+          for (const url of links) expect(await download(url)).toBe(200);
+          // The stored link names no reader, so copying it out with SQL gives nothing.
+          const [stored] = await h.sql`SELECT attachments->0->>'download_url' AS url FROM events WHERE id = ${id}`;
+          expect(await download(String(stored.url))).toBe(404);
+
+          await withAclEdgeWrite(h.sql, (tx) => tx`
+            UPDATE entity_relationships SET deleted_at = NOW()
+            WHERE organization_id = ${workspace.org.id} AND to_entity_id = ${hr.id} AND from_entity_id = (
+              SELECT entity_id FROM entity_identities WHERE organization_id = ${workspace.org.id}
+                AND namespace = 'auth_user_id' AND identifier = ${member.id} AND deleted_at IS NULL)
+          `.then(() => undefined));
+          expect(await canRead(workspace.member, id)).toBe(false);
+          expect(await canOpenAttachment(authFor(member.id, 'member'))).toBe(false);
+          // A link handed out before the revocation stops working with it.
+          expect(await download(memberLink)).toBe(404);
+          for (const url of links.slice(0, 3)) expect(await download(url)).toBe(404);
+          for (const url of links.slice(3)) expect(await download(url)).toBe(200);
+          // Someone who still holds both groups keeps everything.
+          expect(await canRead(workspace.owner, id)).toBe(true);
+          expect(await download(ownerLink)).toBe(200);
+        } finally {
+          core.mockRestore();
+          rmSync(artifactsDir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it.each(['connection', 'feed'] as const)('refreshes %s-bound attachments from partial event projections', async (scope) => {
+      const artifactsDir = mkdtempSync(join(tmpdir(), 'lobu-projected-attachments-'));
+      const store = new ArtifactStore(artifactsDir);
+      const core = vi.spyOn(lobuGateway, 'getLobuCoreServices').mockReturnValue({ getArtifactStore: () => store });
+      try {
+        const h = await setup({ risks: { event: 'observation' } });
+        const connection = await createTestConnection({
+          organization_id: h.workspace.org.id, connector_key: 'fixture.documents',
+          visibility: 'org', created_by: h.workspace.users.owner.id,
+        });
+        const [feed] = await h.sql`SELECT id FROM feeds WHERE connection_id = ${connection.id}`;
+        const connectionId = scope === 'connection' ? connection.id : undefined;
+        const event = await createTestEvent({
+          organization_id: h.workspace.org.id, connection_id: connectionId,
+          feed_id: Number(feed.id), content: 'Report with an attachment',
+        });
+        const artifact = await store.publish({
+          buffer: Buffer.from('projected report'), filename: 'report.txt', contentType: 'text/plain',
+          publicGatewayUrl: 'http://localhost/lobu',
+          binding: eventArtifactBinding({
+            organizationId: h.workspace.org.id, connectionId, feedId: Number(feed.id), originId: event.origin_id,
+          }),
+        });
+        await h.sql`UPDATE events SET attachments = ${h.sql.json([
+          { artifact_id: artifact.artifactId, download_url: artifact.downloadUrl },
+        ])} WHERE id = ${event.id}`;
+        const other = await createTestEvent({
+          organization_id: h.workspace.org.id, connection_id: connectionId, feed_id: Number(feed.id), content: 'Unrelated',
+        });
+        await arrivalsSettled();
+
+        for (const [index, projection] of ['id, occurred_at, attachments', 'id, occurred_at, origin_id, attachments'].entries()) {
+          const consumer = await h.workspace.owner.automations.create({
+            slug: `projected-attachment-${scope}-${index}`, prompt: 'Read the report.',
+            sources: [
+              { name: 'content', query: `SELECT ${projection} FROM events WHERE id = ${event.id}` },
+              { name: 'background', context: true, query: `SELECT id, attachments FROM events WHERE id = ${event.id}` },
+              // A context row's id need not be its event's, so it may name another one.
+              { name: 'mismatched', context: true, query: `SELECT ${other.id} AS id, attachments || 'null'::jsonb AS attachments FROM events WHERE id = ${event.id}` },
+            ],
+          }) as { automation_id: string };
+          type AttachmentRows = Array<{ attachments: Array<{ download_url: string }> }>;
+          type AttachmentRead = {
+            content: AttachmentRows;
+            sources: { content: AttachmentRows; background: AttachmentRows; mismatched: AttachmentRows };
+          };
+          const preview = await h.workspace.member.knowledge.read({
+            automation_id: Number(consumer.automation_id), since: 'today', until: 'today',
+          }) as AttachmentRead;
+          const claimed = await h.workspace.owner.automations.claimNextWindow({ automation_id: consumer.automation_id });
+          if (claimed.status !== 'claimed') throw new Error('Expected an attachment window claim');
+          for (const read of [preview, claimed.context as AttachmentRead]) {
+            expect(read.sources.content[0]).not.toHaveProperty('connection_id');
+            expect(read.sources.content[0]).not.toHaveProperty('feed_id');
+            expect(read.sources.mismatched[0].attachments[0].download_url).toBe(artifact.downloadUrl);
+            for (const [{ attachments: [{ download_url: url }] }] of [read.content, read.sources.content, read.sources.background]) {
+              const { pathname, search } = new URL(url);
+              const response = await createPublicFileRoutes(store).request(pathname.replace(/^\/lobu/, '') + search);
+              expect(response.status).toBe(200);
+              expect(await response.text()).toBe('projected report');
+            }
+          }
+        }
+      } finally {
+        core.mockRestore();
+        rmSync(artifactsDir, { recursive: true, force: true });
+      }
     });
 
     it('tightens a keyed output when a private source joins, and keeps it tight', async () => {

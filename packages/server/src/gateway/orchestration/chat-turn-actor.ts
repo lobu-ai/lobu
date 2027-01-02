@@ -85,6 +85,46 @@ export const CHAT_TURN_EVIDENCE_KEYS = {
   senderVouched: "senderVouched",
 } as const;
 
+/**
+ * `platformMetadata` key naming the signed-in member who wrote a web message
+ * in their own conversation. Stamped only by the server routes that
+ * authenticated them, never copied from a request.
+ */
+export const WEB_MEMBER_KEY = "webMemberUserId";
+
+/**
+ * The member behind a web turn, re-checked against current membership, or
+ * undefined when the turn is not a web turn or names nobody. The mint signs
+ * the answer as `actorUserId`; {@link webTurnMemberOf} reads it back.
+ */
+export async function resolveWebTurnMember(args: {
+  organizationId: string | undefined;
+  platform: string | undefined;
+  platformMetadata: Record<string, unknown> | undefined;
+}): Promise<string | undefined> {
+  const userId = args.platformMetadata?.[WEB_MEMBER_KEY];
+  if (args.platform !== "api" || !args.organizationId || typeof userId !== "string" || !userId) return undefined;
+  const [member] = await getDb()<{ userId: string }>`
+    SELECT "userId" FROM "member"
+    WHERE "organizationId" = ${args.organizationId} AND "userId" = ${userId}
+    LIMIT 1
+  `;
+  return member?.userId;
+}
+
+/**
+ * The member who wrote a web turn's message, off its verified claims. This
+ * says whose private memory the question belongs to. It does not change who
+ * the turn's tools act as.
+ */
+export function webTurnMemberOf(claims: {
+  platform?: string;
+  actorUserId?: string;
+  adminTools?: string[];
+}): string | undefined {
+  return claims.platform === "api" && !claims.adminTools?.length ? claims.actorUserId : undefined;
+}
+
 export interface ChatTurnEvidence {
   isDirectMessage: boolean;
   senderVouched: boolean;

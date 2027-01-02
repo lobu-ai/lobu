@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { describeError } from "@lobu/core";
 import { ManageOperationsSchema } from "@lobu/core/contracts/tools/manage-operations";
 import { Type } from "@sinclair/typebox";
 import { getAllTools, getMcpTools, getTool } from "../../tools/registry";
@@ -500,5 +501,55 @@ describe("accepted-but-unadvertised arg annotation", () => {
     expect(Object.keys(schema)).not.toContain("x-lobu-accepted-internal-fields");
     // Spread/clone paths must drop it too, for the same reason.
     expect(JSON.stringify({ ...schema })).not.toContain("x-lobu-accepted-internal-fields");
+  });
+});
+
+describe("argument failures as tracked issues", () => {
+  const args = {
+    script: Type.String({ minLength: 1, maxLength: 5 }),
+    ids: Type.Optional(Type.Array(Type.Number())),
+    labels: Type.Optional(Type.Record(Type.String(), Type.Number())),
+    nested: Type.Optional(Type.Object({ mode: Type.Union([Type.Literal("a"), Type.Literal("b")]) })),
+  };
+  const schema = Type.Object(args, { additionalProperties: false });
+
+  function grouping(input: unknown, tool = "run_x", against = schema as Parameters<typeof validateToolArgs>[1]) {
+    try {
+      validateToolArgs(tool, against, input);
+    } catch (error) {
+      return describeError(error, { scope: "s" }).grouping;
+    }
+    throw new Error("expected the arguments to be rejected");
+  }
+
+  it("separates unrelated failures by tool, argument and broken rule", () => {
+    const groups = [
+      grouping({}),
+      grouping({ script: "" }),
+      grouping({ script: "too long" }),
+      grouping({ script: "x", ids: ["q"] }),
+      grouping({ script: "x", extra: 1 }),
+      grouping({ extra: 1 }),
+      grouping({}, "query_x"),
+      grouping({ script: "x", nested: { mode: "c" } }),
+    ];
+    expect(new Set(groups).size).toBe(groups.length);
+    expect(groups[2]).toBe("v1|ToolUserError||key:tool-args>run_x>/script:StringMaxLength");
+  });
+
+  it("keeps one failure together across callers, positions and schema growth", () => {
+    expect(grouping({ script: "x", mine: 1 })).toBe(grouping({ script: "x", yours: 1, theirs: 2 }));
+    expect(grouping({ script: "x", ids: ["q"] })).toBe(grouping({ script: "x", ids: [1, 2, "q"] }));
+    const grown = Type.Object({ ...args, added: Type.Optional(Type.String()) }, { additionalProperties: false });
+    expect(grouping({ script: "x", mine: 1 })).toBe(grouping({ script: "x", mine: 1 }, "run_x", grown));
+  });
+
+  it("never records a caller's own key or value", () => {
+    const groups = [
+      grouping({ script: "x", labels: { private_label: "private_value" } }),
+      grouping({ script: "x", private_label: "private_value" }),
+    ];
+    expect(groups.join()).not.toContain("private");
+    expect(groups[0]).toContain("/labels/*:");
   });
 });

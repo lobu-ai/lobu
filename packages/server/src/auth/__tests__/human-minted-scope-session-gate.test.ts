@@ -86,10 +86,15 @@ describe('admin and human-minted PAT scopes require an interactive web session',
     return { token: body.session_token ?? '' };
   }
 
-  function mintPat(owner: Owner, auth: { token: string } | { cookie: string }, scope: string) {
+  function mintPat(
+    owner: Owner,
+    auth: { token: string } | { cookie: string },
+    scope: string,
+    expiresInDays: number | null = 30
+  ) {
     return post(`/api/${owner.slug}/tokens`, {
       ...auth,
-      body: { name: `synthetic ${scope}`, scope },
+      body: { name: `synthetic ${scope}`, scope, expiresInDays },
     });
   }
 
@@ -115,8 +120,19 @@ describe('admin and human-minted PAT scopes require an interactive web session',
 
   it('keeps admin and human-minted scopes out of what a connected app may mint', () => {
     expect(WEB_SESSION_ONLY_PAT_SCOPES).toEqual(
-      expect.arrayContaining(['mcp:admin', 'policies:write', 'entities:manual_edit'])
+      expect.arrayContaining(['mcp:admin', 'policies:write', 'entities:manual_edit', 'inference:run'])
     );
+  });
+
+  it('mints inference:run only on its own and with an expiry of at most 90 days', async () => {
+    const owner = await seedOwner('hm-inference');
+    const auth = { cookie: (await createTestSession(owner.userId)).cookieHeader };
+    expect((await mintPat(owner, auth, 'inference:run', null)).status).toBe(400);
+    expect((await mintPat(owner, auth, 'inference:run', 91)).status).toBe(400);
+    expect((await mintPat(owner, auth, 'inference:run mcp:read', 30)).status).toBe(400);
+    expect((await mintPat(owner, auth, 'inference:run', 90)).status).toBe(201);
+    // Every other scope keeps its optional expiry.
+    expect((await mintPat(owner, auth, 'mcp:read', null)).status).toBe(201);
   });
 
   describe.each(WEB_SESSION_ONLY_PAT_SCOPES.map((scope) => [scope]))('%s', (scope) => {

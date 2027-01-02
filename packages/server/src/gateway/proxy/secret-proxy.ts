@@ -13,6 +13,7 @@ import {
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
+import { extractPatBearer } from "../../auth/pat-auth.js";
 import { getDb } from "../../db/client.js";
 import { resolveUrlInvariant } from "../auth/inference-invariant.js";
 import { extractJwtAccountId } from "../auth/oauth/client.js";
@@ -36,7 +37,9 @@ import {
   markTurnProviderFailed,
 } from "../orchestration/turn-liveness.js";
 import type { SecretStore } from "../secrets/index.js";
+import { recordInferenceTokenUse } from "../../utils/insert-event.js";
 import { getClientIP } from "../../utils/rate-limiter.js";
+import { authorizeInferenceToken } from "./inference-token.js";
 import {
   classifyProviderAvailabilityStatus,
   classifyProviderHealthStatus,
@@ -56,6 +59,10 @@ type AgentOrgResolver = (agentId: string) => Promise<string | null>;
 
 const logger = createLogger("secret-proxy");
 
+const CHATGPT_AUTH_CLAIM = "https://api.openai.com/auth";
+const NO_CHATGPT_ACCOUNT =
+  "The stored ChatGPT credential carries no account identity. Sign in again to reconnect the subscription.";
+
 function noProviderCredentials(c: Context): Response {
   return c.json(
     {
@@ -68,6 +75,50 @@ function noProviderCredentials(c: Context): Response {
     },
     401
   );
+}
+
+function forwardableRequestHeaders(c: Context): Record<string, string> {
+  const headers: Record<string, string> = {};
+  // Forward provider headers, excluding ingress routing and inbound auth.
+  // We always set our own Authorization below, so the caller's Authorization
+  // (which carries an opaque placeholder) must never reach the upstream.
+  const skip = new Set([
+    "host",
+    "connection",
+    "transfer-encoding",
+    // Never forward the inbound content-length: fetch recomputes it from the
+    // body we pass. Forwarding it breaks when a foreign undici global
+    // dispatcher is installed (pi-ai's http-proxy side-effect) and the
+    // dispatching undici is >= 7.27 — it throws
+    // `InvalidArgumentError: invalid content-length header` before any
+    // network I/O, turning EVERY LLM call into a 500 (#1176).
+    "content-length",
+    // Hop-by-hop headers undici hard-rejects on egress.
+    "expect",
+    "keep-alive",
+    "upgrade",
+    "authorization",
+    "x-api-key",
+    "x-lobu-worker-token",
+    // Ingress routing metadata (these, plus the `cf-*` / `x-forwarded-*`
+    // prefixes matched in `shouldSkipHeader`). They describe the hop INTO
+    // Lobu, not our request to the provider: ChatGPT answers an egress
+    // request that relays Cloudflare ingress metadata with an HTML 403,
+    // before it ever reaches the Codex API.
+    "forwarded",
+    "x-real-ip",
+    "true-client-ip",
+    "via",
+    "cdn-loop",
+  ]);
+  const shouldSkipHeader = (name: string): boolean =>
+    skip.has(name) || name.startsWith("cf-") || name.startsWith("x-forwarded-");
+  for (const [key, val] of Object.entries(c.req.header())) {
+    if (val && !shouldSkipHeader(key.toLowerCase())) {
+      headers[key] = val;
+    }
+  }
+  return headers;
 }
 
 function captureInferencePath(api: AgentTurnInput["provider"]["api"]): string {
@@ -753,6 +804,60 @@ export class SecretProxy {
     return value;
   }
 
+  /**
+   * A model call from outside Lobu, authenticated by an `inference:run` token.
+   * It spends only the token owner's own sign-in at the provider's catalog URL:
+   * no agent-owner, workspace or system credential, and no workspace upstream.
+   */
+  private async forwardForToken(
+    c: Context,
+    pat: string,
+    path: string,
+    search: string
+  ): Promise<Response> {
+    const refuse = (status: 400 | 401 | 403, code: string, message: string) =>
+      c.json({ error: { message, type: "authentication_error", code } }, status);
+
+    const grant = await authorizeInferenceToken(pat, {
+      path,
+      search,
+      method: c.req.method,
+      readBody: () => c.req.text(),
+      providerIdOf: (slug) => this.slugToProviderId.get(slug),
+    });
+    if (!grant.ok) return refuse(grant.status, grant.code, grant.message);
+
+    const { organizationId, userId, agentId, slug, providerId, model } = grant;
+    const upstreamBaseUrl = this.slugMap.get(slug);
+    const credential = await this.authProfilesManager?.getOwnCredential(
+      organizationId, agentId, providerId, userId
+    );
+    if (!credential || !upstreamBaseUrl) {
+      return refuse(401, "no_credentials",
+        "You have no active sign-in for this provider in this workspace. Connect it in Lobu, then retry.");
+    }
+    const headers = forwardableRequestHeaders(c);
+    this.applyCredentialHeader(headers, slug, credential, "oauth");
+    if (providerId === "chatgpt") {
+      const accountId = extractJwtAccountId(credential, CHATGPT_AUTH_CLAIM);
+      if (!accountId) return refuse(401, "no_account_identity", NO_CHATGPT_ACCOUNT);
+      headers["chatgpt-account-id"] = accountId;
+    }
+
+    let status: number | null = null;
+    try {
+      const response = await fetch(`${upstreamBaseUrl}${grant.forwardPath}`, {
+        method: "POST", headers, body: grant.body,
+      });
+      status = response.status;
+      return await this.relayUpstream(c, response, "POST", slug);
+    } finally {
+      recordInferenceTokenUse({
+        organizationId, userId, tokenId: grant.tokenId, provider: slug, agentId, model, status,
+      });
+    }
+  }
+
   private async forward(c: Context): Promise<Response> {
     // Build upstream URL — strip the proxy mount prefix and resolve provider slug.
     // Handles the case where the gateway is mounted as a sub-app under a prefix
@@ -764,6 +869,9 @@ export class SecretProxy {
       proxyIdx >= 0
         ? url.pathname.slice(proxyIdx + "/api/proxy".length)
         : url.pathname;
+
+    const pat = extractPatBearer(c.req.header("authorization"));
+    if (pat) return this.forwardForToken(c, pat, rawPath, url.search);
 
     const capture = this.verifiedWorkerClaims(c).find((claims) => claims.executionMode === "capture");
     if (capture && capture.automationRunId === undefined) {
@@ -984,47 +1092,7 @@ export class SecretProxy {
     }
 
     // Build headers, swapping placeholder secrets in auth headers
-    const headers: Record<string, string> = {};
-
-    // Forward provider headers, excluding ingress routing and inbound auth.
-    // We always set our own Authorization below, so the caller's Authorization
-    // (which carries an opaque placeholder) must never reach the upstream.
-    const skip = new Set([
-      "host",
-      "connection",
-      "transfer-encoding",
-      // Never forward the inbound content-length: fetch recomputes it from the
-      // body we pass. Forwarding it breaks when a foreign undici global
-      // dispatcher is installed (pi-ai's http-proxy side-effect) and the
-      // dispatching undici is >= 7.27 — it throws
-      // `InvalidArgumentError: invalid content-length header` before any
-      // network I/O, turning EVERY LLM call into a 500 (#1176).
-      "content-length",
-      // Hop-by-hop headers undici hard-rejects on egress.
-      "expect",
-      "keep-alive",
-      "upgrade",
-      "authorization",
-      "x-api-key",
-      "x-lobu-worker-token",
-      // Ingress routing metadata (these, plus the `cf-*` / `x-forwarded-*`
-      // prefixes matched in `shouldSkipHeader`). They describe the hop INTO
-      // Lobu, not our request to the provider: ChatGPT answers an egress
-      // request that relays Cloudflare ingress metadata with an HTML 403,
-      // before it ever reaches the Codex API.
-      "forwarded",
-      "x-real-ip",
-      "true-client-ip",
-      "via",
-      "cdn-loop",
-    ]);
-    const shouldSkipHeader = (name: string): boolean =>
-      skip.has(name) || name.startsWith("cf-") || name.startsWith("x-forwarded-");
-    for (const [key, val] of Object.entries(c.req.header())) {
-      if (val && !shouldSkipHeader(key.toLowerCase())) {
-        headers[key] = val;
-      }
-    }
+    const headers = forwardableRequestHeaders(c);
 
     // Resolve credentials: prefer URL-based agentId (no header parsing needed),
     // fall back to marker/placeholder swap for backward compatibility.
@@ -1147,7 +1215,7 @@ export class SecretProxy {
             // header or the adapter's non-secret account placeholder.
             const accountId = extractJwtAccountId(
               resolvedCredential.value,
-              "https://api.openai.com/auth"
+              CHATGPT_AUTH_CLAIM
             );
             // Same envelope as the no-credentials refusal below: pi-ai reads
             // `error.message` off the body, so a bare string would surface to
@@ -1156,8 +1224,7 @@ export class SecretProxy {
               return c.json(
                 {
                   error: {
-                    message:
-                      "The stored ChatGPT credential carries no account identity. Sign in again to reconnect the subscription.",
+                    message: NO_CHATGPT_ACCOUNT,
                     type: "authentication_error",
                     code: "no_account_identity",
                   },
@@ -1279,6 +1346,16 @@ export class SecretProxy {
       method === "POST"
     );
 
+    return this.relayUpstream(c, response, method, resolvedSlug);
+  }
+
+  /** Hand the provider's answer back to the caller, streaming when it streams. */
+  private async relayUpstream(
+    c: Context,
+    response: Response,
+    method: string,
+    resolvedSlug: string | undefined
+  ): Promise<Response> {
     // Build response headers (skip hop-by-hop)
     const responseHeaders = new Headers();
     response.headers.forEach((value, key) => {

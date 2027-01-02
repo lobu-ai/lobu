@@ -211,7 +211,7 @@ describe('Automation window claim and recovery', () => {
     expect((await verifyWindowToken(first.context.window_token, ENV)).content_ids).toHaveLength(2);
     const complete = (tokens: string[]) => api.automations.completeWindow({
       automation_id: String(automationId), run_id: first.run_id,
-      window_tokens: tokens, extracted_data: { signals: [] },
+      window_tokens: tokens, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     });
     const local = await claim({ run_id: first.run_id, limit: 2,
       before_occurred_at: first.context.page.next_cursor?.occurred_at,
@@ -244,7 +244,7 @@ describe('Automation window claim and recovery', () => {
     expect(first.context.sources_page?.['İşler 🌍'].has_more).toBe(true);
     await expect(api.automations.completeWindow({
       automation_id: String(automationId), run_id: first.run_id,
-      window_token: first.context.window_token, extracted_data: { signals: [] },
+      window_token: first.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     })).resolves.toMatchObject({ completed_now: true, content_linked: 0 });
     const [row] = await sql`SELECT a.next_window_start, r.run_metadata FROM automations a
       JOIN runs r ON r.id = ${first.run_id} WHERE a.id = ${automationId}`;
@@ -313,7 +313,7 @@ describe('Automation window claim and recovery', () => {
     const token = await generateWindowToken({ automation_id: automationId, window_start: run.windowStart,
       window_end: run.windowEnd, content_count: 0, content_ids: [] }, ENV);
     await expect(api.automations.completeWindow({ automation_id: String(automationId), run_id: run.runId,
-      window_token: token, extracted_data: { signals: [] } })).rejects.toThrow(/run-bound|source/i);
+      window_token: token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' })).rejects.toThrow(/run-bound|source/i);
     const [after] = await sql`SELECT next_window_start FROM automations WHERE id = ${automationId}`;
     expect(new Date(after.next_window_start).toISOString()).toBe(run.windowStart);
   }, 30_000);
@@ -358,7 +358,7 @@ describe('Automation window claim and recovery', () => {
     expect(retry.run_id).not.toBe(first.run_id);
     expect(retry.context.window_start).toBe(first.context.window_start);
     await expect(api.automations.completeWindow({ automation_id: String(automationId), run_id: retry.run_id,
-      window_token: retry.context.window_token, extracted_data: { signals: [] } })).resolves.toMatchObject({ completed_now: true, content_linked: 0 });
+      window_token: retry.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.' })).resolves.toMatchObject({ completed_now: true, content_linked: 0 });
     const fingerprint = await fingerprintAutomationSources({ sql, automationId,
       windowStart: retry.context.window_start, windowEnd: retry.context.window_end });
     expect(fingerprint).toEqual({ fingerprint: undefined, empty: false });
@@ -748,14 +748,14 @@ describe('Automation window claim and recovery', () => {
     expect(claimed.context.extraction_schema?.properties).toHaveProperty('signals');
     expect(claimed.context.extraction_schema?.properties).not.toHaveProperty('findings');
     await expect(api.automations.completeWindow({ automation_id: String(automationId), run_id: claimed.run_id,
-      template_version_id: Number(edited.current_version_id), window_token: claimed.context.window_token, extracted_data: { signals: [] }
+      template_version_id: Number(edited.current_version_id), window_token: claimed.context.window_token, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.'
     })).rejects.toThrow(/version pinned/);
     await expect(
       api.automations.completeWindow({
         automation_id: String(automationId),
         run_id: claimed.run_id,
         window_token: claimed.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true });
   });
@@ -784,7 +784,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: String(automationId),
         run_id: claimed.run_id,
         window_token: claimed.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true });
 
@@ -814,7 +814,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: String(automationId),
         run_id: stale.run_id,
         window_token: stale.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).rejects.toMatchObject({ httpStatus: 409 });
     const [unchanged] = await sql`SELECT status, claimed_by FROM runs WHERE id = ${current.run_id}`;
@@ -825,7 +825,7 @@ describe('Automation window claim and recovery', () => {
       automation_id: String(automationId),
       run_id: current.run_id,
       window_token: current.context.window_token,
-      extracted_data: { signals: [] },
+      extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     };
     const completed = (await api.automations.completeWindow(input)) as {
       run_id: number;
@@ -860,7 +860,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: String(automationId),
         run_id: first.run_id,
         window_token: first.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true, content_linked: 2 });
     const [afterPartialRead] = await sql`
@@ -898,7 +898,7 @@ describe('Automation window claim and recovery', () => {
     }
     const input = {
       automation_id: String(automationId), run_id: claimed.run_id,
-      window_tokens: windowTokens, extracted_data: { signals: [] },
+      window_tokens: windowTokens, extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     };
     await expect(api.automations.completeWindow(input)).resolves.toMatchObject({
       completed_now: true, content_linked: eventCount,
@@ -958,7 +958,7 @@ describe('Automation window claim and recovery', () => {
       automation_id: String(automationId),
       run_id: claimed.run_id,
       window_token: claimed.context.window_token,
-      extracted_data: { signals: [] },
+      extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
     });
   }
 
@@ -1174,7 +1174,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: String(automationId),
         run_id: first.run_id,
         window_tokens: [first.context.window_token, second.context.window_token],
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).rejects.toThrow('window_token does not own the current Automation lease.');
 
@@ -1183,7 +1183,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: String(automationId),
         run_id: first.run_id,
         window_tokens: [first.context.window_token, refreshedSecond.context.window_token],
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true, content_linked: 3 });
   });
@@ -1232,7 +1232,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: created.automation_id,
         run_id: truncated.run_id,
         window_token: truncated.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true });
 
@@ -1288,7 +1288,7 @@ describe('Automation window claim and recovery', () => {
         automation_id: created.automation_id,
         run_id: truncated.run_id,
         window_token: truncated.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: 'Read the whole window; it held nothing to report.',
       })
     ).resolves.toMatchObject({ completed_now: true });
   });

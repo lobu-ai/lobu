@@ -44,7 +44,7 @@ import { accessRemedyOf } from './access-fix';
 import { markMcpScopeDenial } from './mcp-result-meta';
 import { getAccountContent } from './get_content';
 import { enforceInboundPreToolGuardrails } from './inbound-guardrails';
-import { getArgsValidator } from './validate-args';
+import { getArgsValidator, invalidArgumentsError } from './validate-args';
 import {
   getTool,
   isAuthorizationReadOnly,
@@ -168,6 +168,13 @@ export function isSoftErrorResult(result: unknown): boolean {
   return typeof candidate.error === 'string' && candidate.error.length > 0;
 }
 
+/** The script outcome belongs in Activity even though MCP delivered its result successfully.
+ * Only inspect the sandbox envelope. A script can return arbitrary caller-owned data. */
+function isFailedSdkScript(toolName: string, result: unknown): result is { success: false; error?: unknown } {
+  return (toolName === 'query_sdk' || toolName === 'run_sdk') &&
+    result !== null && typeof result === 'object' && 'success' in result && result.success === false;
+}
+
 /** REST route that reads the caller's own MCP audit rows without a workspace. */
 const ACCOUNT_CONTENT_PATH = '/api/me/read_knowledge';
 
@@ -190,9 +197,11 @@ export function extractAuthContext(c: Context<{ Bindings: Env }>): AuthContext {
     organizationId: requestPath === ACCOUNT_CONTENT_PATH ? null : c.var.organizationId,
     tokenOrganizationId,
     userId: mcpAuthInfo?.userId || c.var.session?.userId || null,
-    // Worker source context is signed; only a verified member DM carries a human reader.
+    // Worker source context is signed. A human reader is a verified member's DM,
+    // or a web turn whose author is the user the turn already acts as.
     personalMemoryPrincipal: mcpAuthInfo?.sourceContext != null
-      ? mcpAuthInfo.sourceContext.chatAccess === 'member' ? mcpAuthInfo.userId : null
+      ? mcpAuthInfo.sourceContext.chatAccess === 'member' || mcpAuthInfo.sourceContext.webMemberUserId === mcpAuthInfo.userId
+        ? mcpAuthInfo.userId : null
       : mcpAuthInfo?.scopes?.includes('device_worker:run') ? null
         : mcpAuthInfo?.userId ?? c.var.session?.userId ?? null,
     memberRole: c.var.memberRole,
@@ -380,9 +389,10 @@ function normalizeMcpWorkspaceArgs(toolName: string, args: Record<string, unknow
       continue;
     }
     if (currentValue != null && currentValue !== value) {
-      throw new ToolUserError(
-        `Invalid arguments for ${toolName}: ${retired} and ${name} conflict. Pass only ${name}.`,
-        400,
+      throw invalidArgumentsError(
+        toolName,
+        `${retired} and ${name} conflict. Pass only ${name}.`,
+        [`/${name}:retired-conflict`],
         'VALIDATION'
       );
     }
@@ -458,10 +468,7 @@ export async function executeTool(
           { scope, kind: structuredCode ? classifyErrorKind(structuredCode, null) : 'user' }
         );
       } else if (
-        (toolName === 'query_sdk' || toolName === 'run_sdk') &&
-        result !== null && typeof result === 'object' &&
-        'success' in result && result.success === false &&
-        'error' in result && result.error !== null && typeof result.error === 'object'
+        isFailedSdkScript(toolName, result) && result.error !== null && typeof result.error === 'object'
       ) {
         // SDK tools report script failures as data. Record the trusted sandbox
         // classification without changing MCP isError or retrying side effects.
@@ -669,7 +676,7 @@ async function executeToolInSpan(
     // A device/connector run that ended without a result reports it as
     // `status: 'failed' | 'timeout'` with an `error_message`, not a top-level
     // `error` string, so `isSoftErrorResult` alone counts it a success.
-    const failed = isSoftErrorResult(result) || isFailedOperationStatus(result);
+    const failed = isSoftErrorResult(result) || isFailedOperationStatus(result) || isFailedSdkScript(toolName, result);
     await recordWorkspaceActivityAudit({ ctx: toolContext, toolName, failed });
     await recordMcpConversationActivity({ ctx: toolContext, toolName, failed });
     for (const [organizationId, agentId] of workspacesActedIn(toolContext)) {

@@ -570,6 +570,7 @@ test("external live-source migration preserves its executor and commits product 
         log_progress: [],
         product_progress: items,
       },
+      note: "Read the window; no product change to report.",
     };
     await workspace.owner.automations.completeWindow(completion);
     await workspace.owner.automations.completeWindow(completion);
@@ -699,6 +700,7 @@ test("external live-source migration preserves its executor and commits product 
       run_id: claim.run_id,
       window_token: claim.context.window_token,
       extracted_data,
+      note: "Read every topic in the window and compared it with the last digest.",
     });
     const context = {
       window: {

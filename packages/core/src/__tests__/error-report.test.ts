@@ -174,6 +174,41 @@ describe("describeError grouping", () => {
     expect(otherCaller.fingerprint).not.toBe(first.fingerprint);
   });
 
+  test("a grouping key replaces the shared stack, whichever boundary records it", () => {
+    const at = stack("ToolUserError: x", [`validate (${bundle}:10:1)`]);
+    const failure = (groupingKey?: unknown) => ({
+      name: "ToolUserError",
+      message: "x",
+      stack: at,
+      groupingKey,
+    });
+    const group = (groupingKey?: unknown, scope = "s") =>
+      describeError(failure(groupingKey), { scope }).grouping;
+    expect(group(["args", "query_sql", "/sql:Missing"])).toBe(
+      "v1|ToolUserError||key:args>query_sql>/sql:Missing"
+    );
+    expect(group(["args", "a"])).not.toBe(group(["args", "b"]));
+    const logged: Record<string, unknown> = {
+      level: "error",
+      service: "svc",
+      err: failure(["args", "a"]),
+    };
+    annotateErrorLogRecord(logged);
+    expect(logged.error_grouping).toBe(group(["args", "a"], "tool a"));
+    // An error without a usable key keeps its exact v1 identity: prose, a
+    // non-string or an oversized key must not half-apply.
+    const unkeyed = "v1|ToolUserError||frames:validate";
+    for (const invalid of [
+      undefined,
+      [],
+      "args",
+      ["args", "someone@example.test sent this"],
+      ["args", 7],
+      Array(13).fill("a"),
+    ])
+      expect(group(invalid)).toBe(unkeyed);
+  });
+
   test("without a stack, scope and parameterized message group the failure", () => {
     const one = describeError(
       { name: "ToolResultError", message: "Entity 4817 not found" },

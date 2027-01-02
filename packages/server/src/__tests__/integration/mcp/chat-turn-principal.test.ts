@@ -675,4 +675,75 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
       error_description: 'Chat sender is not a linked member of this organization',
     });
   });
+
+  describe('a question a signed-in member asks in web chat', () => {
+    const webMessage = (author: string) => ({
+      userId: author, conversationId: `${AGENT_ID}_${author}_${org.id}_web`, messageId: `web-${author}`,
+      channelId: `api_${author}`, teamId: 'api', agentId: AGENT_ID, organizationId: org.id, botId: 'lobu-api',
+      platform: 'api', messageText: 'synthetic web message', agentOptions: {},
+      platformMetadata: { source: 'direct-api', webMemberUserId: author },
+    }) as Parameters<typeof chatTurnGatewayToken>[0];
+
+    async function webTurn(author: string) {
+      const message = webMessage(author);
+      const token = await chatTurnGatewayToken(message);
+      const session = await openTurnSession(org.slug, token);
+      expect(session.status).toBe(200);
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const body = await (await callTool(org.slug, token, session.sessionId as string, name, args)).json();
+        expect(body.result?.isError, JSON.stringify(body)).not.toBe(true);
+        return body.result.structuredContent ?? JSON.parse(body.result.content[0].text);
+      };
+      return {
+        call,
+        // Exactly what the memory plugin sends when a turn ends.
+        capture: (question: string) => call('save_memory', {
+          content: `User (verbatim): "${question}"`, semantic_type: 'observation',
+          payload_data: { agent_id: message.agentId, conversation_id: message.conversationId },
+        }),
+      };
+    }
+
+    const recall = { query: 'Zephyr medical certificate', include_content: true, include_connections: false, include_public_catalogs: false };
+    const ids = (result: { content?: { id: number }[] }) => (result.content ?? []).map((row) => Number(row.id));
+    const readAs = async (userId: string) => {
+      const pat = await createTestPAT(userId, org.id, { scope: 'mcp:read mcp:write mcp:admin' });
+      return ids(await mcpToolsCall<any>('search_memory', recall, { token: pat.token, orgSlug: org.slug }));
+    };
+
+    it('is saved as theirs and hidden from the owner, other members and their web chats', async () => {
+      const bob = await createTestUser({ email: 'web-memory-bob@example.test' });
+      await addUserToOrganization(bob.id, org.id, 'member');
+      const saved = await (await webTurn(linkedMember.id)).capture('Can I upload a Zephyr medical certificate?');
+      const id = Number(saved.id);
+      const [row] = await getTestDb()<{ created_by: string }>`SELECT created_by FROM events WHERE id = ${id}`;
+      expect(row.created_by).toBe(linkedMember.id);
+      expect(await readAs(linkedMember.id)).toContain(id);
+      expect(await readAs(owner.id)).not.toContain(id);
+      expect(await readAs(bob.id)).not.toContain(id);
+      expect(ids(await (await webTurn(bob.id)).call('search_memory', recall))).not.toContain(id);
+      expect(ids(await (await webTurn(owner.id)).call('search_memory', recall))).not.toContain(id);
+    });
+
+    it("comes back in the agent owner's own later web chats", async () => {
+      await linkChatIdentityInGraph({ organizationId: org.id, userId: owner.id, platform: 'slack', teamId: TEAM_ID, platformUserId: 'U0OWNER' });
+      const turn = await webTurn(owner.id);
+      const id = Number((await turn.capture('Where is the Zephyr medical certificate form?')).id);
+      expect(ids(await (await webTurn(owner.id)).call('search_memory', recall))).toContain(id);
+      expect(await readAs(linkedMember.id)).not.toContain(id);
+    });
+
+    it('leaves a note they ask the agent to save as workspace knowledge', async () => {
+      const saved = await (await webTurn(linkedMember.id)).call('save_memory', {
+        content: 'Zephyr medical certificate forms live in the front office.', semantic_type: 'observation',
+      });
+      expect(await readAs(owner.id)).toContain(Number(saved.id));
+    });
+
+    it('names nobody once the author has left the workspace', async () => {
+      await getTestDb()`DELETE FROM member WHERE "organizationId" = ${org.id} AND "userId" = ${linkedMember.id}`;
+      const claims = verifyWorkerToken(await mintTurnToken(webMessage(linkedMember.id), 1));
+      expect(claims?.actorUserId).toBeUndefined();
+    });
+  });
 });

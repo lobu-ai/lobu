@@ -9,7 +9,7 @@
 import type { DbClient } from '../db/client';
 import { deriveAppPrincipalId } from './app-principal';
 import type { AuthInfo, PATCreateResponse, PATListItem, StoredPAT } from './oauth/types';
-import { AVAILABLE_SCOPES, HUMAN_MINTED_PAT_SCOPES } from './oauth/scopes';
+import { AVAILABLE_SCOPES, HUMAN_MINTED_PAT_SCOPES, INFERENCE_RUN_SCOPE } from './oauth/scopes';
 import { calculateExpiry, generatePAT, getPATPrefix, hashToken, parseScopes } from './oauth/utils';
 import { recordLifecycleEvent } from '../utils/insert-event';
 import { assertMayGrantWorkspaces } from './sso/access';
@@ -130,9 +130,13 @@ export class PersonalAccessTokenService {
   }
 
   /**
-   * Verify a PAT and return auth info
+   * Verify a PAT and return auth info. An `inference:run` token verifies only
+   * for the model proxy, which opts in; everywhere else it is no credential.
    */
-  async verify(token: string): Promise<AuthInfo | null> {
+  async verify(
+    token: string,
+    options?: { acceptInference?: boolean }
+  ): Promise<AuthInfo | null> {
     // Check if it looks like a PAT
     if (!token.startsWith('owl_pat_')) {
       return null;
@@ -153,6 +157,8 @@ export class PersonalAccessTokenService {
     if (result.length === 0) return null;
 
     const pat = result[0] as StoredPAT & { email: string; user_name: string };
+    const scopes = parseScopes(pat.scope, [...AVAILABLE_SCOPES, ...HUMAN_MINTED_PAT_SCOPES]);
+    if (scopes.includes(INFERENCE_RUN_SCOPE) && !options?.acceptInference) return null;
 
     // Update last_used_at (async, don't wait)
     this.updateLastUsed(pat.id).catch((err) => {
@@ -165,7 +171,7 @@ export class PersonalAccessTokenService {
       grantedOrganizationIds: null,
       clientId: `pat_${pat.id}`,
       appPrincipalId: deriveAppPrincipalId({ kind: 'pat', patId: pat.id }),
-      scopes: parseScopes(pat.scope, [...AVAILABLE_SCOPES, ...HUMAN_MINTED_PAT_SCOPES]),
+      scopes,
       expiresAt: pat.expires_at
         ? Math.floor(new Date(pat.expires_at).getTime() / 1000)
         : Number.MAX_SAFE_INTEGER,

@@ -19,10 +19,10 @@ import {
 } from '@lobu/core/contracts/tools/save-memory';
 import { isReservedMetadataKey } from '@lobu/core/reserved';
 import { type Static, Type } from '@sinclair/typebox';
-import { resolveAutomationAttribution } from '../automations/automation-source';
+import { leasedAutomationId, resolveAutomationAttribution, trustedSessionAutomation } from '../automations/automation-source';
 import { hasRequiredMcpScope } from '../auth/tool-access';
-import { resolvePersonalMemoryResource } from '../authz/personal-memory';
-import { inheritEventAccess, requireReadableEvent } from '../authz/event-inheritance';
+import { resolveOwnerMemoryResource, resolvePersonalMemoryResource } from '../authz/personal-memory';
+import { inheritEventAccess, loadAutomationRunAccess, requireReadableEvent } from '../authz/event-inheritance';
 import { eventReadScopeFromToolContext } from '../authz/event-read-scope';
 import { resolveChannelEntityId } from '../authz/channel-entity';
 import { type DbClient, getDb, parsePgNumberArray, pgBigintArray } from '../db/client';
@@ -32,7 +32,10 @@ import { enqueueTasksInTransaction } from '../scheduled/task-scheduler';
 import { ToolUserError } from '../utils/errors';
 import { validateSaveContentSemanticType } from '../utils/event-kind-validation';
 import { getConfiguredEmbeddingModel, indexingStatusSql } from '../utils/embeddings';
-import { eventArtifactBinding } from '../gateway/files/artifact-store';
+import { ArtifactStore, eventArtifactBinding } from '../gateway/files/artifact-store';
+import { getLobuCoreServices } from '../lobu/gateway';
+import { resolvePublicGatewayUrl } from '../utils/public-origin';
+import { refreshEventArtifactDownloadUrls } from './get_content/render';
 import {
   deleteMaterializedArtifacts,
   materializeInlineAttachments,
@@ -198,6 +201,22 @@ function unlinkedFromMetadata(metadata: Record<string, unknown>): UnlinkedEntity
 
 export const saveContent = withValidatedArgs('save_memory', SaveContentSchema, saveContentImpl);
 
+/**
+ * The member whose web question this save is the automatic copy of, or null.
+ *
+ * The memory plugin captures each question as an `observation` whose payload
+ * names the turn's own agent and conversation. That copy is private to the
+ * person who asked. A note someone asks the agent to save carries no such
+ * payload and stays workspace knowledge.
+ */
+function capturedWebQuestionAuthor(args: SaveContentArgs, semanticType: string, ctx: ToolContext): string | null {
+  const author = ctx.sourceContext?.webMemberUserId;
+  const turn = ctx.agentTurn;
+  if (!author || !turn || semanticType !== 'observation') return null;
+  const payload = args.payload_data;
+  return payload?.agent_id === turn.agentId && payload.conversation_id === turn.conversationId ? author : null;
+}
+
 async function saveContentImpl(
   input: SaveContentArgs,
   _env: Env,
@@ -322,8 +341,12 @@ async function saveContentImpl(
   //      1) auth_user_id namespace (already linked in a prior call)
   //      2) email namespace (user has a member entity claimed by some connector); claim auth_user_id
   const finalEntityIds = [...entityIds];
-  if (ctx.userId) {
-    const authId = normalizeAuthUserId(ctx.userId);
+  // A web turn's tools act as the agent owner, so its captured question names
+  // the member who asked it instead.
+  const webQuestionAuthor = capturedWebQuestionAuthor(args, semanticType, ctx);
+  const authorUserId = webQuestionAuthor ?? ctx.userId;
+  if (authorUserId) {
+    const authId = normalizeAuthUserId(authorUserId);
     let memberRows: Array<{ id: number | string }> = [];
 
     if (authId) {
@@ -344,7 +367,7 @@ async function saveContentImpl(
     }
 
     if (memberRows.length === 0 && authId) {
-      const userRows = await sql`SELECT email FROM "user" WHERE id = ${ctx.userId} LIMIT 1`;
+      const userRows = await sql`SELECT email FROM "user" WHERE id = ${authorUserId} LIMIT 1`;
       const userEmail =
         userRows.length > 0 ? normalizeEmail(userRows[0].email as string | null) : null;
       if (userEmail) {
@@ -420,7 +443,10 @@ async function saveContentImpl(
     finalEntityIds.push(channelEntityId);
   }
 
-  if (ctx.sourceContext?.chatAccess === 'member') {
+  if (webQuestionAuthor) {
+    const personalId = await resolveOwnerMemoryResource(sql, ctx, webQuestionAuthor);
+    if (!finalEntityIds.includes(personalId)) finalEntityIds.push(personalId);
+  } else if (ctx.sourceContext?.chatAccess === 'member') {
     const personalId = await resolvePersonalMemoryResource(sql, ctx);
     if (!finalEntityIds.includes(personalId)) finalEntityIds.push(personalId);
   } else if (ctx.sourceContext?.chatAccess && channelEntityId === null) {
@@ -471,7 +497,18 @@ async function saveContentImpl(
   if (parent && !parent.origin_id) {
     throw new ToolUserError(`Cannot reply to event ${args.parent_event_id}: source has no origin id`, 422);
   }
-  const access = await inheritEventAccess(sql, ctx.organizationId, finalEntityIds, parent, predecessor);
+  // An Automation run's save is made from what the run read, like its declared
+  // outputs, whether or not it names a source.
+  const session = trustedSessionAutomation(ctx);
+  const leased = session || !args.automation_source ? null
+    : await leasedAutomationId(sql, ctx, args.automation_source);
+  const run = session ?? { automationId: leased, runId: args.automation_source?.run_id ?? null };
+  const runAccess = run.automationId != null && run.runId != null
+    ? await loadAutomationRunAccess(sql, ctx.organizationId, { automationId: run.automationId, runId: run.runId })
+    : null;
+  const access = await inheritEventAccess(
+    sql, ctx.organizationId, finalEntityIds, parent, predecessor, runAccess?.sources, false
+  );
 
   // Guidance is injected workspace-wide without a per-reader gate. A parent,
   // replacement, or explicit link must not turn restricted inputs into it.
@@ -646,7 +683,7 @@ async function saveContentImpl(
         semanticType,
         metadata: eventMetadata,
         parentOriginId: parent?.origin_id,
-        createdBy: ctx.userId,
+        createdBy: authorUserId,
         clientId: eventClientId(ctx),
         supersedesEventId: args.supersedes_event_id ?? null,
       }, insertOptions);
@@ -769,6 +806,7 @@ async function saveContentImpl(
       CASE WHEN ${shouldReadInlinePayload} THEN e.payload_data END AS payload_data,
       CASE WHEN ${shouldReadInlinePayload} THEN e.payload_template END AS payload_template,
       CASE WHEN ${shouldReadInlinePayload} THEN e.attachments END AS attachments,
+      e.origin_id, e.connection_id, e.feed_id,
       CASE WHEN ${shouldReadInlinePayload} THEN e.source_url END AS source_url,
       ${sql.unsafe(
         indexingStatusSql('e', getConfiguredEmbeddingModel(), { superseded: false })
@@ -782,6 +820,18 @@ async function saveContentImpl(
     ? (savedEvent.indexing_status as SaveContentResult['indexing_status'])
     : 'pending';
   const searchable = indexingStatus === 'completed';
+  if (Array.isArray(savedEvent?.attachments) && savedEvent.attachments.length > 0) {
+    const item = {
+      id: savedId, attachments: savedEvent.attachments, origin_id: savedEvent.origin_id as string,
+      connection_id: savedEvent.connection_id == null ? undefined : Number(savedEvent.connection_id),
+      feed_id: savedEvent.feed_id == null ? undefined : Number(savedEvent.feed_id),
+    };
+    refreshEventArtifactDownloadUrls({
+      items: [item], ctx, publicGatewayUrl: resolvePublicGatewayUrl(),
+      artifactStore: getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore(),
+    });
+    savedEvent.attachments = item.attachments;
+  }
 
   const inlinePayload =
     shouldReadInlinePayload && savedEvent

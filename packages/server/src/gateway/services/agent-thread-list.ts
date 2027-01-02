@@ -6,6 +6,7 @@ import {
 } from "../channels/bound-channels.js";
 import { buildApiConversationId } from "./api-conversation-id.js";
 import { listConversations } from "./conversations-store.js";
+import { readableDirectConversations } from "./direct-conversation-access.js";
 import { paginateSessionMessages } from "./session-message-page.js";
 import { readSnapshotJsonl } from "./transcript-snapshot.js";
 
@@ -132,7 +133,7 @@ export async function listAgentThreads(args: {
 	scope?: "user" | "all";
 	/**
 	 * Does the requester have admin access to this agent/org? Only consulted for
-	 * DM conversations that the normal channel-membership path cannot admit.
+	 * DMs from outside contacts, which the channel-membership path cannot admit.
 	 * Defaults to false so a caller that forgets to pass it fails closed.
 	 */
 	isAdmin?: boolean;
@@ -168,7 +169,15 @@ export async function listAgentThreads(args: {
 	// listed if its channel is in the agent's bound channels AND the requester
 	// has fresh channel membership or owns the ungraphed connection.
 	let channelVis: ChannelVisibility | null = null;
+	let readableDirect = new Set<string>();
 	if (scope === "all") {
+		readableDirect = await readableDirectConversations({
+			organizationId,
+			agentId,
+			userId,
+			isAdmin,
+			conversations: rows,
+		});
 		channelVis = await resolveChannelVisibility(getDb(), {
 			organizationId,
 			agentId,
@@ -208,12 +217,11 @@ export async function listAgentThreads(args: {
 			// handled by isConversationVisible failing closed on team ambiguity.
 			if (byKey.has(row.conversationId)) continue;
 			// Some DMs are explicitly bound (for example Preview `/link`) and must
-			// keep the existing channel-fence path. Admin access is the safe bypass
-			// for an unbound DM, whose correspondent cannot be mapped portably to a
-			// Lobu user. `isDirect` null (unknown) also keeps the channel fence and
-			// stays fail-closed.
+			// keep the existing channel-fence path. `readableDirectConversations`
+			// decides the unbound ones. `isDirect` null (unknown) also keeps the
+			// channel fence and stays fail-closed.
 			if (
-				!(row.isDirect === true && isAdmin) &&
+				!readableDirect.has(row.conversationId) &&
 				channelVis &&
 				!isConversationVisible(row.conversationId, channelVis)
 			) {

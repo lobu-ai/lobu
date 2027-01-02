@@ -49,6 +49,7 @@ interface QueuedFrame {
 }
 
 export class NativeBridgeClient {
+  onWake?: () => void;
   private readonly decoder = new NativeBridgeFrameDecoder();
   private readonly writer: NativeBridgeFrameWriter;
   private readonly pending = new Map<string, PendingRun>();
@@ -204,6 +205,16 @@ export class NativeBridgeClient {
     });
   }
 
+  async reportPollCompleted(completedAt: number): Promise<void> {
+    if (!this.handshakeComplete || this.failure) return;
+    await this.send({
+      version: NATIVE_BRIDGE_PROTOCOL_VERSION,
+      kind: 'diagnostic',
+      request_id: randomUUID(),
+      payload: { poll_completed_ms: completedAt },
+    });
+  }
+
   async shutdown(): Promise<void> {
     if (!this.handshakeComplete || this.failure) return;
     await this.send({
@@ -317,7 +328,11 @@ export class NativeBridgeClient {
       });
       return;
     }
-    if (frame.kind === 'diagnostic' || frame.kind === 'hello_ack') return;
+    if (frame.kind === 'diagnostic') {
+      if (frame.payload.wake === true) this.onWake?.();
+      return;
+    }
+    if (frame.kind === 'hello_ack') return;
 
     const pending = this.pending.get(frame.request_id);
     if (!pending) {
