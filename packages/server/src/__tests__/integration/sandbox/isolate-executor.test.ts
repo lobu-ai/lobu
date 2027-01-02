@@ -70,6 +70,7 @@ interface LaneError extends Error {
 	httpStatus?: number;
 	outputTail?: string;
 	pgCode?: string;
+	sourceCode?: string;
 	code?: string;
 }
 
@@ -1338,6 +1339,28 @@ describe("isolate lane: fixture connector", () => {
 		const failure = await failViaRuntime(compiledCode, syncJob({ code }));
 		expect(failure.message).toBe("fixture sign-in failure");
 		expect(failure.code).toBe(expected);
+	});
+
+	it.each([
+		["307", "307"],
+		["TOO_MANY_BYTES", "TOO_MANY_BYTES"],
+		// Anything that is not shaped like a code could be prose or a credential.
+		["read limit for someone@example.test", undefined],
+		["ghp_fixtureSecret", undefined],
+		["A".repeat(65), undefined],
+		[307, undefined],
+		[undefined, undefined],
+	])("carries the source's own error code %s for grouping only", async (sourceCode, expected) => {
+		const compiledCode = `module.exports = { default: class {
+  async execute() {}
+  async sync(ctx) {
+    throw Object.assign(new Error('fixture source failure'), { status: 400, sourceCode: ctx.config.sourceCode });
+  }
+}};`;
+		const failure = await failViaRuntime(compiledCode, syncJob({ sourceCode }));
+		expect(failure.sourceCode).toBe(expected);
+		expect(failure.code).toBeUndefined();
+		expect(classifyPushdownFailure(failure)).toBe("VALIDATION");
 	});
 
 	it("forwards console output through the redactor", async () => {

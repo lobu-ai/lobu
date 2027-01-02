@@ -141,6 +141,9 @@ export function resolvePushdownTimeoutMs(deadlineAt?: number): number {
   return Math.min(PUSHDOWN_QUERY_TIMEOUT_MS, remaining);
 }
 
+/** The connector behind each failed query, for `pushdownFailureError` to group by. */
+const failedConnectors = new WeakMap<object, string>();
+
 export async function runConnectorQuery(p: ConnectorQueryParams): Promise<ConnectorQueryResult> {
   // Resolved before any work so an already-expired deadline costs nothing.
   const deadlineAt = Date.now() + resolvePushdownTimeoutMs(p.deadlineAt);
@@ -173,6 +176,19 @@ export async function runConnectorQuery(p: ConnectorQueryParams): Promise<Connec
     );
   }
   const conn = connRows[0] as QueryConnection;
+  try {
+    return await queryConnection(p, conn, deadlineAt);
+  } catch (error) {
+    if (typeof error === 'object' && error !== null) failedConnectors.set(error, conn.connector_key);
+    throw error;
+  }
+}
+
+function queryConnection(
+  p: ConnectorQueryParams,
+  conn: QueryConnection,
+  deadlineAt: number,
+): Promise<ConnectorQueryResult> {
   const queryAction = deviceQueryAction(conn.device_query_options);
   if (queryAction) return runDeviceQuery(p, Number(conn.id), queryAction, deadlineAt);
 
@@ -426,10 +442,31 @@ export function pushdownFailureError(
     toolErrorHttpStatus(code),
     code,
   );
+  failure.groupingKey = ['source-query', ...sourceFailureKey(err)];
   // An admission refusal knows when the source will have room again.
   const retryAfterSeconds = (err as { retryAfterSeconds?: unknown } | null)?.retryAfterSeconds;
   if (typeof retryAfterSeconds === 'number') failure.retryAfterSeconds = retryAfterSeconds;
   return failure;
+}
+
+/**
+ * Every failed source query is thrown from here, so its stack says nothing: it
+ * groups by the connector and the most specific code the source gave. The
+ * connection is left out, so one connector's fault is one issue for everyone.
+ */
+function sourceFailureKey(err: unknown): [connector: string, failure: string] {
+  const { sourceCode, pgCode, httpStatus } = (err ?? {}) as {
+    sourceCode?: unknown;
+    pgCode?: unknown;
+    httpStatus?: unknown;
+  };
+  const connector = typeof err === 'object' && err !== null ? failedConnectors.get(err) : undefined;
+  const failure =
+    typeof sourceCode === 'string' ? `source:${sourceCode}`
+    : typeof pgCode === 'string' ? `sqlstate:${pgCode}`
+    : typeof httpStatus === 'number' ? `http:${httpStatus}`
+    : 'unknown';
+  return [connector ?? 'no-connector', failure];
 }
 
 /** Classify a thrown connector/source failure using structured diagnostics first. */

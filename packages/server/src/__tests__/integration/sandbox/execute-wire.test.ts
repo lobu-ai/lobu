@@ -13,7 +13,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { initTracing, shutdownTracing, SpanStatusCode } from '@lobu/core';
+import { describeError, initTracing, shutdownTracing, SpanStatusCode } from '@lobu/core';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-node';
 import {
   addUserToOrganization,
@@ -24,7 +24,8 @@ import {
   createTestUser,
 } from '../../setup/test-fixtures';
 import { TestApiClient, TestMcpClient } from '../../setup/test-mcp-client';
-import { cleanupTestDatabase } from '../../setup/test-db';
+import { createAuthProfile } from '../../../utils/auth-profiles';
+import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 
 function isolatedVmAvailable(): boolean {
   // isolated-vm 7 ships an abi147 (Node 26) prebuild. We can't actually try
@@ -53,6 +54,20 @@ describe('sandbox run (wire)', () => {
 
     orgSlug = org.slug;
     token = oauthResult.token;
+
+    const profile = await createAuthProfile({
+      organizationId: org.id,
+      connectorKey: 'postgres',
+      displayName: 'Wire DB',
+      profileKind: 'env',
+      authData: { DATABASE_URL: process.env.DATABASE_URL as string },
+    });
+    await getTestDb()`
+      INSERT INTO connections
+        (organization_id, connector_key, slug, display_name, status, auth_profile_id, visibility, created_by, created_at, updated_at)
+      VALUES
+        (${org.id}, 'postgres', 'wire-db', 'Wire DB', 'active', ${profile.id}, 'org', ${user.id}, NOW(), NOW())
+    `;
 
     const seedClient = await TestApiClient.for({
       organizationId: org.id,
@@ -272,6 +287,53 @@ describe('sandbox run (wire)', () => {
       await shutdownTracing();
     }
   });
+
+  it.skipIf(!isolatedAvailable).each(['query_sdk', 'run_sdk'])('tracks unrelated failed calls in a %s script as separate issues, without showing the script or caller why', async (tool) => {
+    const exporter = new InMemorySpanExporter();
+    await shutdownTracing();
+    initTracing({ serviceName: 'sdk-wire-telemetry-test', spanProcessors: [new SimpleSpanProcessor(exporter)] });
+    const client = new TestMcpClient({ token, orgSlug });
+    const run = async (body: string) => {
+      exporter.reset();
+      const response = await client.raw<{ structuredContent: Record<string, unknown> }>('tools/call', {
+        name: tool,
+        arguments: { title: 'Synthetic failure', script: `export default async (_ctx, client) => { ${body} };` },
+      });
+      const [span] = exporter.getFinishedSpans().filter((entry) => entry.name === `tool ${tool}`);
+      return { response, fingerprint: span?.attributes['error.fingerprint'] };
+    };
+    const query = (sql: string) => `return client.query(${JSON.stringify(sql)}, { connection: 'wire-db' });`;
+    const issue = (...groupingKey: string[]) =>
+      describeError({ name: 'ValidationError', code: 'VALIDATION', groupingKey }, { scope: 'any' }).fingerprint;
+    try {
+      const failures = [
+        [query('SELECT absent_column'), issue('source-query', 'postgres', 'sqlstate:42703')],
+        [query('SELECT 1 / 0 AS value'), issue('source-query', 'postgres', 'sqlstate:22012')],
+        ['return client.entities.get({ synthetic_argument: 1 });', expect.any(String)],
+      ] as const;
+      const seen = new Set<unknown>();
+      for (const [body, expected] of failures) {
+        const { response, fingerprint } = await run(body);
+        expect(response.result.structuredContent).toMatchObject({ success: false, error: { name: 'ValidationError', code: 'VALIDATION' } });
+        expect(fingerprint).toEqual(expected);
+        expect(JSON.stringify(response)).not.toMatch(/groupingKey|source-query|sqlstate|tool-args/);
+        seen.add(fingerprint);
+      }
+      // A script can neither read the key nor name an issue for its own throw.
+      const caught = await run(`try { ${query('SELECT absent_column').replace('return', 'await')} } catch (error) {
+        return { names: Reflect.ownKeys(error).map(String), text: JSON.stringify({ ...error }) };
+      }`);
+      expect(caught.response.result.structuredContent).toMatchObject({ success: true });
+      expect(JSON.stringify(caught.response)).not.toMatch(/groupingKey|source-query|sqlstate/);
+      const own = await run(`throw new Error('synthetic');`);
+      const forged = await run(`throw Object.assign(new Error('synthetic'), { groupingKey: ['source-query', 'postgres', 'sqlstate:42703'] });`);
+      expect(forged.fingerprint).toBe(own.fingerprint);
+      seen.add(own.fingerprint);
+      expect(seen.size).toBe(4);
+    } finally {
+      await shutdownTracing();
+    }
+  }, 60_000);
 
   it('reports a caught timeout as a terminal failure through MCP', async (testCtx) => {
     if (!isolatedAvailable) return testCtx.skip();

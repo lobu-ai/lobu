@@ -352,6 +352,9 @@ var exports = module.exports;
       // E-prefixed errnos stay opaque.
       if (Object.prototype.hasOwnProperty.call(error, 'code') && (error.code === 'withheld' || error.code === 'AUTH_MISSING' || error.code === 'AUTH_INVALID')) desc.code = error.code;
       if (Object.prototype.hasOwnProperty.call(error, 'code') && typeof error.code === 'string' && /^[0-9A-Z]{5}$/.test(error.code) && error.code.charAt(0) !== 'E') desc.pgCode = error.code;
+      // The source's own name for the failure (ClickHouse's 307, say). It groups
+      // failures in telemetry and decides nothing.
+      if (Object.prototype.hasOwnProperty.call(error, 'sourceCode') && typeof error.sourceCode === 'string') desc.sourceCode = error.sourceCode;
       if (hostFailureCodes.has(error)) desc.hostCode = hostFailureCodes.get(error);
       return desc;
     }
