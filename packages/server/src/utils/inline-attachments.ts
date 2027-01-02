@@ -370,18 +370,26 @@ export async function deleteMaterializedArtifacts(artifactIds: string[]): Promis
 
 /**
  * Delete the files a run returned, given the ids in its output. The output is
- * written by a connector, so only files bound to this run are deleted. Outside
- * production a copy of this database may use the same directory, so they stay.
+ * written by a connector, so only files bound to this run are deleted. In
+ * production the directory belongs to one database; elsewhere a copy of the
+ * database may use the same one, so the files stay. Returns false when `stopAt`
+ * passed before all files were handled: call again to delete the rest.
  */
-export async function deleteRunFiles(runId: number, artifactIds: unknown[]): Promise<void> {
-  if (process.env.ENVIRONMENT !== "production") return;
+export async function deleteRunFiles(
+  runId: number,
+  artifactIds: unknown[],
+  stopAt: number
+): Promise<boolean> {
+  if (process.env.ENVIRONMENT !== "production") return true;
   const artifactStore = getLobuCoreServices()?.getArtifactStore?.();
-  if (!artifactStore) return;
+  if (!artifactStore) return true;
   for (const artifactId of artifactIds) {
+    if (Date.now() >= stopAt) return false;
     if (typeof artifactId !== "string") continue;
     const file = await artifactStore.inspect(artifactId, { binding: runArtifactBinding(runId) });
     if (file) await artifactStore.delete(artifactId);
   }
+  return true;
 }
 
 function inferKindFromMime(mime: string): string {

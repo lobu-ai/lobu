@@ -107,6 +107,20 @@ describe('run retention', () => {
       expect(await sql`SELECT 1 FROM runs WHERE id = ${oldRun}`).toHaveLength(1);
       expect(await sql`SELECT 1 FROM runs WHERE id = ${runWithoutFiles}`).toHaveLength(0);
 
+      // Out of time after one file: the run stays until its other file is gone too.
+      const deleteFile = store.delete.bind(store);
+      const slow = vi.spyOn(store, 'delete').mockImplementationOnce(async (id) => {
+        await deleteFile(id);
+        const later = Date.now() + 60_000;
+        vi.spyOn(Date, 'now').mockReturnValue(later);
+      });
+      await checkStalledExecutions({} as Env);
+      slow.mockRestore();
+      vi.mocked(Date.now).mockRestore();
+      expect(await sql`SELECT 1 FROM runs WHERE id = ${oldRun}`).toHaveLength(1);
+      const left = await Promise.all(old.map((id) => store.inspect(id)));
+      expect(left.filter(Boolean)).toHaveLength(1);
+
       await checkStalledExecutions({} as Env);
 
       expect(await sql`SELECT 1 FROM runs WHERE id = ${oldRun}`).toHaveLength(0);

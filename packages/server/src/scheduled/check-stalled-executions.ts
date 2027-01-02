@@ -818,7 +818,7 @@ export async function checkStalledExecutions(_env: Env): Promise<void> {
   // prunes, so the other lanes keep 30 days. Delete in bounded batches to
   // avoid long-held locks. Only a run's own readers can open the files it
   // returned, so they go first. A run whose files cannot be deleted stays for a
-  // later pass, and the random order keeps such runs from filling every batch.
+  // later pass, and the random order keeps such runs from using up every pass.
   const retentionDays = Math.max(30, intervals.runsRetentionDays);
   const failedRetentionDays = Math.max(30, intervals.failedRunsRetentionDays);
   const ended = await sql<{ id: number | string; artifact_ids: unknown[] }>`
@@ -834,14 +834,16 @@ export async function checkStalledExecutions(_env: Env): Promise<void> {
       ORDER BY random()
       LIMIT 1000
     )
+    ORDER BY random()
   `;
   const runIds: number[] = [];
   const stopAt = Date.now() + RUN_FILE_CLEANUP_MS;
   for (const run of ended) {
     if (Date.now() >= stopAt) break;
     try {
-      await deleteRunFiles(Number(run.id), run.artifact_ids);
-      runIds.push(Number(run.id));
+      if (await deleteRunFiles(Number(run.id), run.artifact_ids, stopAt)) {
+        runIds.push(Number(run.id));
+      }
     } catch (error) {
       logger.error({ error, run_id: run.id }, '[StalledRuns] Cannot delete the files of an old run');
     }
