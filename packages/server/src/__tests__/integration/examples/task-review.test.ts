@@ -9,6 +9,10 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import teamConfig, {
   issueTriage,
 } from "../../../../../../examples/lobu-team/lobu.config";
+import watchAutomations from "../../../../../../examples/lobu-team/automation-watchdog.reaction";
+import handOffTask from "../../../../../../examples/lobu-team/task-handoff.reaction";
+import { TASK_HANDOFF_SQL } from "../../../../../../examples/lobu-team/task-handoff.sql";
+import { TASK_RUNNER } from "../../../../../../examples/lobu-team/task-runner";
 import { TASK_REVIEW_STAMPS } from "../../../../../../examples/lobu-team/task-review.schema";
 import { mergeSourceImports } from "../../../../../cli/src/commands/_lib/source-bundler";
 import { runAutomationReactionTask } from "../../../automations/reaction-task";
@@ -51,6 +55,132 @@ beforeAll(async () => {
     project
   ))!;
   viewSource = await readFile(`${project}views/action-list.tsx`, "utf8");
+});
+
+describe("task handoff readiness and runner activity", () => {
+  it("excludes unfinished blockers from sources and the final handoff check", async () => {
+    const f = await setup();
+    const taskId = await f.createTask("Synthetic dependent task");
+    const blockerId = await f.createTask("Synthetic prerequisite", { status: "blocked" });
+    const candidates = async () =>
+      (await f.sdk.query(TASK_HANDOFF_SQL.candidates)).map((row) => Number(row.task_id));
+    expect(await candidates()).toContain(taskId);
+    await f.sdk.entities.link({
+      from_entity_id: blockerId,
+      to_entity_id: taskId,
+      relationship_type_slug: "blocks",
+    });
+    const handoff = () => handOffTask({
+      extracted_data: { handoff: {
+        task_id: taskId,
+        next_action: "Check the synthetic import evidence.",
+        acceptance: "Record the cause with a passing reproduction.",
+      } },
+      window: { automation_id: f.automationId, run_id: 9, window_end: new Date().toISOString() },
+    } as unknown as Parameters<typeof handOffTask>[0], f.sdk);
+
+    for (const status of ["blocked", "open", "in_progress", "review", "deferred"]) {
+      await f.sdk.entities.update({ entity_id: blockerId, metadata: { status } });
+      expect(await candidates()).not.toContain(taskId);
+      expect(await handoff()).toMatchObject({ state: "not_eligible" });
+      expect((await f.task(taskId)).metadata.home_target).toBeUndefined();
+    }
+    await f.sdk.entities.update({ entity_id: blockerId, metadata: { status: "done" } });
+    expect(await candidates()).toContain(taskId);
+  });
+
+  it("keeps recent claimed work visible beyond the oldest 200 offered tasks", async () => {
+    const f = await setup();
+    const waiting = await f.createTask("Synthetic waiting task", {
+      home_target: TASK_RUNNER,
+    });
+    const running = await f.createTask("Synthetic running task", {
+      status: "in_progress",
+      home_target: TASK_RUNNER,
+      home_claimed_by: "synthetic-runner:run",
+    });
+    const [source] = await f.sql`SELECT organization_id, entity_type_id, created_by FROM entities WHERE id = ${waiting}`;
+    await f.sql`INSERT INTO entities (organization_id, entity_type_id, created_by, slug, name, metadata, updated_at)
+      SELECT ${source.organization_id}, ${source.entity_type_id}, ${source.created_by}, 'synthetic-waiting-' || n, 'Synthetic waiting task',
+        jsonb_build_object('status', 'open', 'home_target', ${TASK_RUNNER}::text, 'next_action', 'Check the import.'), now() - interval '5 hours'
+      FROM generate_series(1, 199) n`;
+    await f.sql`UPDATE entities SET updated_at = now() - interval '130 minutes' WHERE id = ${waiting}`;
+    await f.sql`UPDATE entities SET updated_at = now() - interval '20 minutes' WHERE id = ${running}`;
+    const sent: string[] = [];
+    const result = await watchAutomations({
+      window: { automation_id: f.automationId, run_id: 9 },
+    } as unknown as Parameters<typeof watchAutomations>[0], {
+      ...f.sdk,
+      notifications: {
+        ...f.sdk.notifications,
+        send: async ({ title }: { title: string }) => {
+          sent.push(title);
+          return { event_id: 1 };
+        },
+      },
+    } as unknown as Parameters<typeof watchAutomations>[1]);
+    expect(result.runner).toEqual([]);
+    expect(result.problems).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
+  it.each([
+    ["open", "timestamp"],
+    ["blocked", "timestamp"],
+    ["blocked", "date"],
+    ["blocked", "offset"],
+  ])("finds ready %s work with %s dates beyond older ineligible offers", async (status, dateFormat) => {
+    const f = await setup();
+    const due_at = new Date(Date.now() - 130 * 60_000).toISOString();
+    const retryAt = dateFormat === "date" ? "2000-01-01"
+      : dateFormat === "offset" ? new Date(Date.parse(due_at) + 5 * 60 * 60_000).toISOString().replace("Z", "+05:00")
+      : due_at;
+    const waiting = await f.createTask("Synthetic ready task", {
+      home_target: TASK_RUNNER,
+      status,
+      ...(status === "blocked" ? { home_feedback: "later", due_at: retryAt, home_result: "Retry the import." } : {}),
+    });
+    const deferred = { status: "blocked", home_feedback: "later", home_result: "Retry the import.", due_at };
+    const ineligible = [
+      { status: "blocked" },
+      { status: "in_progress" },
+      { next_action: " \n", home_brief: "\t" },
+      { home_claimed_by: "synthetic-runner:reserved" },
+      { home_feedback: "not_relevant" },
+      { home_feedback: "later" },
+      ...["accepted", "stopped", "needs_decision"].map((phase) => ({ work: { phase } })),
+      { ...deferred, home_result: " \n" },
+      { ...deferred, due_at: null },
+      { ...deferred, due_at: "invalid" },
+      { ...deferred, due_at: new Date(Date.now() + 60_000).toISOString() },
+      { ...deferred, due_at: new Date(Date.now() - 20 * 60_000).toISOString() },
+    ];
+    const [source] = await f.sql`SELECT organization_id, entity_type_id, created_by FROM entities WHERE id = ${waiting}`;
+    await f.sql`INSERT INTO entities (organization_id, entity_type_id, created_by, slug, name, metadata, updated_at)
+      SELECT ${source.organization_id}, ${source.entity_type_id}, ${source.created_by},
+        'synthetic-ineligible-' || variant || '-' || n, 'Synthetic ineligible task',
+        jsonb_build_object('status', 'open', 'home_target', ${TASK_RUNNER}::text, 'next_action', 'Check the import.') || item,
+        now() - interval '5 hours'
+      FROM jsonb_array_elements(${f.sql.json(ineligible)}::jsonb) WITH ORDINALITY AS offers(item, variant)
+      CROSS JOIN generate_series(1, 200) n`;
+    await f.sql`UPDATE entities SET updated_at = now() - interval '130 minutes' WHERE id = ${waiting}`;
+    const sent: string[] = [];
+    const result = await watchAutomations({
+      window: { automation_id: f.automationId, run_id: 9 },
+    } as unknown as Parameters<typeof watchAutomations>[0], {
+      ...f.sdk,
+      notifications: {
+        ...f.sdk.notifications,
+        send: async ({ title }: { title: string }) => {
+          sent.push(title);
+          return { event_id: 1 };
+        },
+      },
+    } as unknown as Parameters<typeof watchAutomations>[1]);
+    expect(result.runner).toEqual([{ id: waiting, state: "runner-waiting" }]);
+    expect(result.problems).toEqual([]);
+    expect(sent).toHaveLength(1);
+  });
 });
 beforeEach(cleanupTestDatabase);
 

@@ -13,6 +13,7 @@ import {
   Type,
   viewFromFile,
 } from "@lobu/cli/config";
+import type watchAutomations from "./automation-watchdog.reaction.ts";
 import type ClickHouseAnalyticsConnector from "./clickhouse-analytics.connector.ts";
 import type DataForSeoConnector from "./dataforseo.connector.ts";
 import type GoogleAdsConnector from "./google-ads.connector.ts";
@@ -28,6 +29,9 @@ import type IssueTrackerReaction from "./issue-tracker.reaction.ts";
 import { productUsers } from "./product-users.ts";
 import type IssueTriageReaction from "./issue-triage.reaction.ts";
 import { issueTriagePrompt } from "./issue-triage.prompt.ts";
+import { taskHandoffPrompt } from "./task-handoff.prompt.ts";
+import type handOffTask from "./task-handoff.reaction.ts";
+import { TASK_HANDOFF_SQL } from "./task-handoff.sql.ts";
 import {
   taskReviewEventKinds,
   taskReviewFields,
@@ -663,6 +667,42 @@ export const taskWorkQueue = defineAutomation({
   prompt: taskWorkQueuePrompt,
 });
 
+// Hands at most one ready task an hour to the runner named in task-runner.ts.
+// No agent or device: a signed-in assistant claims the due run and picks the
+// task; the runner then does the work.
+export const taskHandoff = defineAutomation({
+  // The slug is the stored identity of the live Automation, so it keeps the
+  // name of the first runner.
+  slug: "hand-tasks-to-bb",
+  name: "Hand tasks to an agent",
+  description:
+    "Hourly. Picks the next team task that is ready and offers it to the Claude project.",
+  triggers: [every("0 * * * *")],
+  sources: Object.fromEntries(
+    Object.entries(TASK_HANDOFF_SQL).map(([name, query]) => [
+      name,
+      context(query),
+    ])
+  ),
+  prompt: taskHandoffPrompt,
+  reaction: reactionFromFile<typeof handOffTask>("./task-handoff.reaction.ts"),
+});
+
+const automationWatchdog = defineAutomation({
+  agent: productOps,
+  slug: "automation-liveness-watchdog",
+  name: "Automation liveness watchdog",
+  description:
+    "Hourly: tells admins about active Automations, connections and always-on devices that stopped working, and about handed-over tasks the runner does not pick up. Code only; no agent turn.",
+  triggers: [
+    every("15 * * * *", { timezone: "UTC", skip_if_unchanged: false }),
+  ],
+  sources: { clock: context("SELECT CURRENT_TIMESTAMP AS observed_at") },
+  reaction: reactionFromFile<typeof watchAutomations>(
+    "./automation-watchdog.reaction.ts"
+  ),
+});
+
 const notes = (maxItems: number) => ({
   type: "array",
   maxItems,
@@ -884,6 +924,8 @@ export default defineConfig({
     issueTriage,
     taskWorkReconciler,
     taskWorkQueue,
+    taskHandoff,
+    automationWatchdog,
   ],
   views: [
     viewFromFile("./views/task-work.tsx"),
