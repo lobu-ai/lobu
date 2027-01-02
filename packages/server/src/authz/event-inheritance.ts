@@ -125,6 +125,17 @@ export interface LiveReads {
 /** Server-owned `runs.run_metadata` key: what a run has read so far. */
 export const RUN_READ_SOURCES_KEY = 'read_sources';
 
+/** A run's metadata with more reads on its list. Nothing is ever taken off. */
+function withReads(sql: DbClient, read: { event_ids: number[]; feed_ids: number[]; group_ids: number[] }) {
+  const merged = (key: keyof typeof read) => sql`(
+    SELECT COALESCE(jsonb_agg(DISTINCT item), '[]'::jsonb) FROM jsonb_array_elements(
+      COALESCE(run_metadata #> ARRAY[${RUN_READ_SOURCES_KEY}, ${key}]::text[], '[]'::jsonb) || ${sql.json(read[key])}::jsonb
+    ) item)`;
+  return sql`COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object(
+    ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object('event_ids', ${merged('event_ids')},
+      'feed_ids', ${merged('feed_ids')}, 'group_ids', ${merged('group_ids')}))`;
+}
+
 /**
  * Remember what an Automation run was given, before it is given it. Its event
  * links are only written at completion, but it can save earlier, and its
@@ -166,14 +177,8 @@ export async function recordRunReads(
   }
   const read = { event_ids: [...events.values()], feed_ids: [...new Set(live.feedIds)], group_ids: [...groups] };
   if (read.event_ids.length === 0 && read.feed_ids.length === 0) return;
-  const merged = (key: keyof typeof read) => sql`(
-    SELECT COALESCE(jsonb_agg(DISTINCT item), '[]'::jsonb) FROM jsonb_array_elements(
-      COALESCE(run_metadata #> ARRAY[${RUN_READ_SOURCES_KEY}, ${key}]::text[], '[]'::jsonb) || ${sql.json(read[key])}::jsonb
-    ) item)`;
   await sql`
-    UPDATE runs SET run_metadata = COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object(
-      ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object('event_ids', ${merged('event_ids')},
-        'feed_ids', ${merged('feed_ids')}, 'group_ids', ${merged('group_ids')}))
+    UPDATE runs SET run_metadata = ${withReads(sql, read)}
     WHERE id = ${runId} AND organization_id = ${organizationId} AND run_type = 'automation'
       AND automation_id = ${automationId}
       ${ownsSession ? sql`` : sql`AND status = 'running' AND claimed_by = ${externalOwner} AND expires_at > current_timestamp`}
@@ -182,14 +187,20 @@ export async function recordRunReads(
 }
 
 /**
- * The combined limits of everything the server recorded an Automation run
- * reading or producing, and of `feedIds` it has not recorded yet.
+ * Add the live feeds that a completed window's signed pages name. A person can
+ * read and complete a run without claiming it, so those pages may not be listed.
  */
+export async function recordCompletedReads(tx: DbClient, runId: number, feedIds: number[]): Promise<void> {
+  const read = { event_ids: [], feed_ids: [...new Set(feedIds)], group_ids: [] };
+  await tx`UPDATE runs SET run_metadata = ${withReads(tx, read)} WHERE id = ${runId}`;
+}
+
+/** The combined limits of everything the server recorded an Automation run reading or producing. */
 export async function loadAutomationRunAccess(
-  sql: DbClient, organizationId: string, run: { automationId: number; runId: number }, feedIds: number[] = [],
+  sql: DbClient, organizationId: string, run: { automationId: number; runId: number },
 ) {
   const [row] = await sql<{
-    status: string; event_ids: unknown; coverage: Array<{ feed_id: number; axis: string | null }> | null;
+    status: string; event_ids: unknown; coverage: Array<{ feed_id: number }> | null;
     read: { event_ids: number[]; feed_ids: number[]; group_ids?: number[] } | null;
   }>`
     SELECT r.status, ARRAY(
@@ -204,13 +215,12 @@ export async function loadAutomationRunAccess(
       AND r.run_type = 'automation'
   `;
   if (!row) return null;
-  // Coverage lists every pinned feed; one the run never read has no axis.
-  const readFeeds = (row.coverage ?? []).filter((source) => source.axis != null).map((source) => source.feed_id);
+  // A run that completed before the list existed has only its coverage.
+  const read = row.read ?? { event_ids: [], feed_ids: (row.coverage ?? []).map((source) => source.feed_id) };
   return {
     completed: row.status === 'completed',
     sources: await loadRunSourceAccess(sql, organizationId,
-      [...parsePgNumberArray(row.event_ids), ...(row.read?.event_ids ?? [])],
-      [...feedIds, ...readFeeds, ...(row.read?.feed_ids ?? [])], row.read?.group_ids),
+      [...parsePgNumberArray(row.event_ids), ...read.event_ids], read.feed_ids, read.group_ids),
   };
 }
 
