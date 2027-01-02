@@ -1095,6 +1095,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
   async function queueAskConnectorWrite(options: {
     sessionToken: string;
     advertiseMcpApps: boolean;
+    note?: string;
   }) {
     const connectorKey = `fixture.ask-write-${++askConnectorCount}`;
     await createTestConnectorDefinition({
@@ -1117,6 +1118,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       resourceClass: 'connector_action',
       connectionId: connection.id,
       effects: { execute: 'approval' },
+      ...(options.note ? { note: options.note } : {}),
     });
 
     const sessionId = await initSession(`/mcp/${org.slug}`, {
@@ -1158,6 +1160,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
     const { call, runId, readRun } = await queueAskConnectorWrite({
       sessionToken: token,
       advertiseMcpApps: true,
+      note: 'Ask before changing the fixture.',
     });
 
     const view = await call('hosted-get', 'get_approval', { run_id: runId });
@@ -1169,6 +1172,13 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       expect.objectContaining({ id: 'reject', tool: 'resolve_approval' }),
       expect.objectContaining({ id: 'review', variant: 'outline' }),
     ]);
+    const ruleLine = {
+      type: 'text',
+      label: 'Rule',
+      value: 'Ask before changing the fixture.',
+      muted: true,
+    };
+    expect(view?.structuredContent?.blocks).toContainEqual(ruleLine);
 
     const decision = await call('hosted-approve', 'resolve_approval', {
       run_id: runId,
@@ -1176,10 +1186,74 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       _meta: { 'lobu/approval-capability': capability },
     });
     expect(decision?.isError).not.toBe(true);
+    expect(decision?.structuredContent?.blocks).not.toContainEqual(ruleLine);
     expect(await readRun()).toMatchObject({
       approval_status: 'approved',
       action_input: { command: 'requested' },
     });
+  });
+
+  it.each([
+    [{ reason: 'guardrail', rules: [{ id: 1, kind: 'guardrail' }] }, 'An organization guardrail requires approval.'],
+    [{ reason: 'allowlist', rules: [] }, "This caller's allowed actions list requires approval."],
+    // The owner's hold carries the Auto grants that allowed the run; their notes don't explain it.
+    [
+      { reason: 'device_owner', rules: [{ id: 1, kind: 'grant', note: 'Runs on its own.' }] },
+      "The device's owner must approve this.",
+    ],
+    // The requester reads this card: a rule's condition and its error stay with approvers.
+    [
+      {
+        reason: 'matched_rule',
+        rules: [
+          {
+            id: 1,
+            kind: 'grant',
+            note: 'Ask first.',
+            when: [{ field: '/to', op: 'eq', value: 'private condition' }],
+            error: 'private condition',
+          },
+        ],
+      },
+      'Ask first.',
+    ],
+    // Unreadable stored rules never break the card.
+    [
+      { reason: 'guardrail', rules: [null, { id: 1, kind: 'guardrail', note: 123 }] },
+      'An organization guardrail requires approval.',
+    ],
+    [{ reason: 'constructor', rules: [] }, null],
+    // No note and nothing else to say: no line.
+    [{ reason: 'matched_rule', rules: [{ id: 1, kind: 'grant', error: 'private condition' }] }, null],
+    [undefined, null],
+  ])('says on the card why %j held the request', async (policy, expected) => {
+    const [run] = await getDb()<{ id: number }>`
+      INSERT INTO runs (organization_id, run_type, status, approval_status, action_key)
+      VALUES (${org.id}, 'action', 'pending', 'pending', 'run')
+      RETURNING id
+    `;
+    const runId = Number(run.id);
+    await insertEvent({
+      entityIds: [],
+      organizationId: org.id,
+      originId: `mcp_app_hold_reason_${runId}`,
+      title: 'Run — pending approval',
+      content: 'Review this action.',
+      semanticType: 'operation',
+      runId,
+      interactionType: 'approval',
+      interactionStatus: 'pending',
+      metadata: {
+        approval_context: { kind: 'connector', impact: { level: 'normal' } },
+        ...(policy ? { policy } : {}),
+      },
+    });
+
+    const view = (await getApproval(runId)).result?.structuredContent;
+    expect(
+      view.blocks.filter((block: { label?: string }) => block.label === 'Rule')
+    ).toEqual(expected ? [{ type: 'text', label: 'Rule', value: expected, muted: true }] : []);
+    expect(JSON.stringify(view)).not.toContain('private condition');
   });
 
   it.each([

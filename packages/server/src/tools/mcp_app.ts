@@ -4,6 +4,7 @@ import {
   REDACTED_SENTINEL,
 } from '@lobu/core';
 import { type Static, Type } from '@sinclair/typebox';
+import { type ConnectorPolicyExplanation, connectorPolicyNote } from '../authz/connector-policy';
 import { getScopedConnectorDefinition } from '../catalog/connector-definitions';
 import { getDb } from '../db/client';
 import type { Env } from '../index';
@@ -56,6 +57,15 @@ const APPROVAL_CAPABILITY_TTL_MS = 10 * 60 * 1_000;
 const APPROVAL_IMPACT_REASON_MAX_LENGTH = 500;
 const APPROVAL_IMPACT_CONSEQUENCE_MAX_LENGTH = 500;
 const APPROVAL_IMPACT_CONSEQUENCE_MAX_ITEMS = 5;
+/** What held a request whose deciding rules carry no note. */
+const HOLD_REASON_TEXT: ReadonlyMap<unknown, string> = new Map<
+  ConnectorPolicyExplanation['reason'],
+  string
+>([
+  ['guardrail', 'An organization guardrail requires approval.'],
+  ['allowlist', "This caller's allowed actions list requires approval."],
+  ['device_owner', "The device's owner must approve this."],
+]);
 const CONNECTOR_KEY_MAX_LENGTH = 200;
 const CONNECTOR_NAME_MAX_LENGTH = 200;
 const CONNECTOR_FAVICON_DOMAIN_MAX_LENGTH = 253;
@@ -705,6 +715,30 @@ function approvalOriginBlock(origin: ActionOrigin): LobuViewBlock {
   };
 }
 
+/**
+ * Why a pending request was held: the deciding rule's note, else what held it.
+ * The requester can read this card, so a rule's condition and its evaluation
+ * error stay off it.
+ */
+function approvalRuleBlock(row: ApprovalContentItem, status: string): LobuViewBlock | null {
+  const policy = row.metadata?.policy;
+  if (status !== 'pending' || !isRecord(policy) || !Array.isArray(policy.rules)) return null;
+  // Stored data: an unreadable rule loses its line, never the whole card.
+  const rules = (policy.rules as unknown[]).filter(
+    (rule): rule is ConnectorPolicyExplanation['rules'][number] =>
+      isRecord(rule) && typeof rule.note === 'string'
+  );
+  const reason = policy.reason as ConnectorPolicyExplanation['reason'];
+  const value = connectorPolicyNote({ reason, rules }) || HOLD_REASON_TEXT.get(reason);
+  if (!value) return null;
+  return {
+    type: 'text',
+    label: 'Rule',
+    value: displayValue(value, TEXT_VALUE_MAX_LENGTH),
+    muted: true,
+  };
+}
+
 function isApprovalContentItem(value: unknown, runId: number): value is ApprovalContentItem {
   if (!isRecord(value)) return false;
   return value.run_id === runId && value.interaction_type === 'approval';
@@ -834,6 +868,7 @@ async function buildApprovalView(runId: number, env: Env, ctx: ToolContext): Pro
     })),
     approvalConnectorIdentity(row, approvalContext.kind, ctx).catch(() => null),
   ]);
+  const ruleBlock = approvalRuleBlock(row, status);
   const decisionBlock = approvalDecisionBlock(row, status);
   const baseTitle = displayValue(row.title ?? `Approval run ${runId}`, TITLE_MAX_LENGTH).replace(
     /\s+—\s+(?:pending approval|approved|rejected|completed|failed|cancelled)$/i,
@@ -901,6 +936,7 @@ async function buildApprovalView(runId: number, env: Env, ctx: ToolContext): Pro
         interaction_output: row.interaction_output,
         metadata: row.metadata,
       }),
+      ...(ruleBlock ? [ruleBlock] : []),
       approvalOriginBlock(origin),
       ...(decisionBlock ? [decisionBlock] : []),
     ],
