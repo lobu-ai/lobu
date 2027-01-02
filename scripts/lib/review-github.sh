@@ -7,12 +7,14 @@
 # Newest PR (JSON) in state $1 (open, all) for the current branch of this
 # repository; empty if none. A fork's branch is not found. REVIEW_PR names the
 # PR instead, for a caller that already chose one of several on the branch; it is
-# empty once that PR's head is no longer the checked-out commit.
+# empty once that PR has another head than the checked-out commit, or another
+# base than the default branch.
 github_branch_pr() {
   local branch
   if [ -n "${REVIEW_PR:-}" ]; then
     gh api "repos/{owner}/{repo}/pulls/$REVIEW_PR" \
-      --jq "select((\"$1\" == \"all\" or .state == \"$1\") and .head.sha == \"$(git rev-parse HEAD)\")"
+      --jq "select((\"$1\" == \"all\" or .state == \"$1\") and .head.sha == \"$(git rev-parse HEAD)\"
+        and .base.ref == .base.repo.default_branch)"
     return
   fi
   branch="$(git rev-parse --abbrev-ref HEAD | jq -Rr '@uri')" || return 1

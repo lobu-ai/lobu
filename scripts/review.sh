@@ -195,12 +195,27 @@ post_review_status() {
 
 # REVIEW_YIELD=1 (the Codex Review workflow) never replaces a verdict that
 # another machine published on this commit; the commit lock is per machine.
+# With "start" it also leaves another machine's running review alone. A status
+# that cannot be read stops the run: nothing may be published over it.
 review_yields_to_verdict() {
   [ "${REVIEW_YIELD:-}" = 1 ] && [ "$GH_AVAILABLE" = 1 ] || return 1
-  gh api "repos/{owner}/{repo}/commits/$HEAD_SHA/status?per_page=100" \
-    | jq -e --arg context "$PI_REVIEW_STATUS_CONTEXT" \
-      'any(.statuses[]; .context == $context and IN(.state; "success", "failure"))' >/dev/null || return 1
-  echo ">> '$PI_REVIEW_STATUS_CONTEXT' already has a verdict from another run; leaving it"
+  local attempt taken=""
+  for attempt in 1 2 3; do
+    if taken="$(gh api "repos/{owner}/{repo}/commits/$HEAD_SHA/status?per_page=100" \
+        | jq -er --arg context "$PI_REVIEW_STATUS_CONTEXT" --arg at "${1:-}" \
+          '[.statuses[] | select(.context == $context)
+            | select(IN(.state; "success", "failure")
+              or ($at == "start" and .state == "pending" and (.target_url // "") == ""))]
+            | length')"; then
+      [ "$taken" != 0 ] || return 1
+      echo ">> another run owns '$PI_REVIEW_STATUS_CONTEXT' on this commit; leaving it"
+      return 0
+    fi
+    sleep "$((attempt * 2))"
+  done
+  echo "!! could not read '$PI_REVIEW_STATUS_CONTEXT'; publishing nothing" >&2
+  REVIEW_STATUS_FINALIZED=1
+  exit 2
 }
 
 REVIEW_STATUS_STARTED=0
@@ -208,10 +223,6 @@ REVIEW_STATUS_FINALIZED=0
 # A finalized status always links somewhere, even while it waits for CI; the
 # running status never does. The Codex Review workflow tells them apart by that.
 finalize_review_status() {
-  if review_yields_to_verdict; then
-    REVIEW_STATUS_FINALIZED=1
-    exit 0
-  fi
   # The upstream can move during the reviewer run. Do not finalize a verdict
   # on a commit that is no longer the PR head.
   if [ "$GH_AVAILABLE" = "1" ] &&
@@ -219,6 +230,10 @@ finalize_review_status() {
     # Suppress the EXIT trap's fallback error status on the same stale commit.
     REVIEW_STATUS_FINALIZED=1
     return 2
+  fi
+  if review_yields_to_verdict; then
+    REVIEW_STATUS_FINALIZED=1
+    exit 0
   fi
   if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ] ||
      { [ "$1" = success ] && [ -n "$(git status --porcelain)" ]; }; then
@@ -517,7 +532,7 @@ while :; do
     else
       review_require_reviewer
     fi
-    if review_yields_to_verdict; then exit 0; fi
+    if review_yields_to_verdict start; then exit 0; fi
     # The pending post also proves that this login can publish the verdict.
     # Cloud agent sessions can read GitHub but may not write commit statuses.
     post_review_status pending "$REVIEWER_CLI_SELECTED review running" || {
