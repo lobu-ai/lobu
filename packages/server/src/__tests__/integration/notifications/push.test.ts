@@ -41,6 +41,7 @@ beforeAll(async () => {
 	vi.stubEnv("APNS_KEY", privateKey.export({ type: "pkcs8", format: "pem" }).toString().replaceAll("\n", "\\n"));
 	vi.stubEnv("APNS_KEY_ID", "TESTKEY123");
 	vi.stubEnv("APNS_TEAM_ID", "TESTTEAM12");
+	vi.stubEnv("APNS_APP_IDS", "app.example.mac, app.example.ios");
 	apple.server = createServer((request, response) => {
 		let body = "";
 		request.on("data", (chunk) => { body += chunk; });
@@ -169,6 +170,24 @@ describe("phone alerts", () => {
 		expect((await read(other.id, "member")).content).toEqual([]);
 		expect(JSON.stringify((await read(h.user.id, "owner")).content)).toContain(POST_URL);
 		expect(await deliver(task)).toBe("sent");
+		// Access that ended after the notice was written ends the alert and the notice.
+		if (restriction === "private") {
+			await sql`UPDATE connections SET created_by = ${other.id} WHERE id = ${run!.connection_id}`;
+			expect(await deliver(task)).toBe("skipped");
+			expect((await listNotifications({ organizationId: h.org.id, userId: h.user.id })).notifications).toEqual([]);
+		}
+	});
+
+	it("says nothing of a draft whose connection was paused", async () => {
+		const h = await setup();
+		await draft(h);
+		await sql`UPDATE connections SET status = 'paused' WHERE organization_id = ${h.org.id}`;
+		expect(await announceDrafts()).toBe(0);
+		await sql`UPDATE connections SET status = 'active' WHERE organization_id = ${h.org.id}`;
+		expect(await announceDrafts()).toBe(1);
+		const [task] = (await queued()) as [PushTaskPayload];
+		await sql`UPDATE connections SET status = 'paused' WHERE organization_id = ${h.org.id}`;
+		expect(await deliver(task)).toBe("skipped");
 	});
 
 	it.each([
@@ -214,7 +233,7 @@ describe("phone alerts", () => {
 			resourceType: "event", resourceId: String(card!.id), resourceUrl: `/${h.org.slug}/events?run=${run!.id}`,
 		});
 		const message = await createNotificationForUsers([h.user.id], {
-			organizationId: h.org.id, type: "agent_message", title: "Weekly numbers", resourceUrl: "https://elsewhere.example/",
+			organizationId: h.org.id, type: "agent_message", title: "Weekly numbers", resourceUrl: "/another/search?q=private-words",
 		});
 		const [approvalTask, messageTask] = (await queued()) as [PushTaskPayload, PushTaskPayload];
 		expect(await deliver(approvalTask)).toBe("sent");
@@ -318,6 +337,9 @@ describe("a phone's address on its sign-in", () => {
 
 		expect((await update(second.cookieHeader, { pushAddress: "https://elsewhere.example" })).status).toBe(400);
 		expect((await update("", { pushAddress: ADDRESS })).status).toBe(401);
+		// Apple's key signs for every app of its team; this server alerts only its own.
+		expect((await update(second.cookieHeader, { pushAddress: ADDRESS.replace("app.example.ios", "app.example.other") })).status).toBe(400);
+		expect(await stored(second.sessionId)).toBe(ADDRESS);
 		expect((await update(second.cookieHeader, { pushAddress: null })).status).toBe(200);
 		expect(await stored(second.sessionId)).toBeNull();
 	});

@@ -1766,7 +1766,7 @@ function reachableNotificationSql(sql: DbClient, userId: string, { organizationI
 	const access = connectionFkVisibilitySql("e", organization, principal)
 		+ resourceVisibilitySql("e", organization, principal, "NULL::text");
 	return sql`${sql.unsafe(inlineSqlParams(readable, params))}
-	AND (e.automation_id IS NULL OR e.metadata->>'notification_type' NOT IN ('generic', 'agent_message')
+	AND ((e.automation_id IS NULL AND t.browser_run_id IS NULL) OR e.metadata->>'notification_type' NOT IN ('generic', 'agent_message')
 		OR (TRUE ${sql.unsafe(access)})) AND (
 		EXISTS (
 			SELECT 1 FROM public."member" reader

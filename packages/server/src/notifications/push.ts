@@ -40,7 +40,8 @@ function sessionOpensWorkspace(row: PushRow, organizationId: string): boolean {
 	return !row.sso_required || row.role === "owner";
 }
 
-const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+/** A phone that was off this long finds the rest in the inbox. */
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 function buildAlert(eventId: number, row: PushRow): PushAlert {
 	const site = row.site ?? "Lobu";
@@ -50,8 +51,8 @@ function buildAlert(eventId: number, row: PushRow): PushAlert {
 		: row.type === "connection_permission_request" || row.type === "browser_auth_expired" ? ["Sign-in needed", "access"]
 		: row.type === "invitation_received" ? ["Workspace invitation", "invitation"]
 		: ["New message", "message"];
-	// An alert opens a page of Lobu, never an address somebody put in a notice.
-	const page = row.resource_url?.startsWith("/") && !row.resource_url.startsWith("//")
+	// Apple carries this, so an address that the sender of a message wrote stays out: its own page shows it.
+	const page = kind !== "draft" && kind !== "message" && row.resource_url?.startsWith("/") && !row.resource_url.startsWith("//")
 		? row.resource_url
 		: buildResourcePermalink(row.slug, { kind: "event", eventId }) ?? `/${row.slug}/events`;
 	return {
@@ -60,7 +61,10 @@ function buildAlert(eventId: number, row: PushRow): PushAlert {
 		thread: draft ? `draft:${row.connector_key}` : kind,
 		collapseId: draft ? `draft-${row.draft_run_id}` : `event-${eventId}`,
 		quiet: kind === "message",
-		expiresAt: draft && row.draft_expires_at ? new Date(row.draft_expires_at) : new Date(Date.now() + WEEK_MS),
+		expiresAt: new Date(Math.min(
+			Date.now() + DAY_MS,
+			draft && row.draft_expires_at ? new Date(row.draft_expires_at).getTime() : Infinity,
+		)),
 		lobu: {
 			event: eventId,
 			kind,
@@ -119,6 +123,10 @@ export async function pushNotificationTask(
 				AND draft.activated_at IS NULL
 				AND draft.run_metadata->>'page_activation_identity' = 'exact'
 				AND draft.expires_at > current_timestamp
+				AND EXISTS (
+					SELECT 1 FROM connections dc
+					WHERE dc.id = draft.connection_id AND dc.status = 'active' AND dc.deleted_at IS NULL
+				)
 			))
 		LIMIT 1
 	`;
@@ -154,7 +162,7 @@ export async function announceDrafts(): Promise<number> {
 			r.activation_target_urls AS urls, site.name AS site
 		FROM runs r
 		JOIN member m ON m."organizationId" = r.organization_id AND m."userId" = r.created_by_user_id
-		JOIN connections c ON c.id = r.connection_id AND c.deleted_at IS NULL
+		JOIN connections c ON c.id = r.connection_id AND c.deleted_at IS NULL AND c.status = 'active'
 		LEFT JOIN connector_definitions site ON site.organization_id = r.organization_id
 			AND site.key = r.connector_key AND site.status = 'active'
 		WHERE r.status = 'pending' AND r.run_type = 'action'

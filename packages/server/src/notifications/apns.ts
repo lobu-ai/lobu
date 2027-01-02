@@ -14,10 +14,16 @@ const TOKEN_LIFETIME_MS = 45 * 60 * 1000;
 
 const ADDRESS = /^apns:(sandbox|production):([A-Za-z0-9][A-Za-z0-9.-]{0,154}):([0-9a-f]{64,200})$/;
 
+/** The apps this server alerts. Apple's key can sign for every app of its team, so an app never names its own. */
+function isOwnApp(appId: string): boolean {
+	return (process.env.APNS_APP_IDS ?? "ai.lobu.ios").split(",").some((own) => own.trim() === appId);
+}
+
 /** `session.pushAddress` as an app may write it; null turns its alerts off. */
 export const pushAddressSchema = z
 	.string()
 	.regex(ADDRESS, "Expected apns:<sandbox|production>:<app id>:<token>.")
+	.refine((address) => isOwnApp(ADDRESS.exec(address)?.[2] ?? ""), "This server sends no alerts to that app.")
 	.nullable();
 
 export interface PushAlert {
@@ -80,7 +86,7 @@ export async function sendApns(
 	origin?: string,
 ): Promise<PushOutcome> {
 	const match = ADDRESS.exec(address);
-	if (!match) return "gone";
+	if (!match || !isOwnApp(match[2]!)) return "gone";
 	const key = apnsKey();
 	if (!key) throw new Error("Apple push is not configured");
 	const [, environment, topic, token] = match as unknown as [string, keyof typeof ORIGINS, string, string];
