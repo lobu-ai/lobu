@@ -193,33 +193,8 @@ post_review_status() {
     || { echo ">> could not post '$PI_REVIEW_STATUS_CONTEXT' (${reason//$'\n'/ })" >&2; return 1; }
 }
 
-# REVIEW_YIELD=1 (the Codex Review workflow, which only starts on a commit with
-# no verdict): a failure that another machine posted meanwhile outranks this run.
-# GitHub has no conditional status write, so this looks at the full status
-# history after publishing: a failure posted before our write is put back, and
-# one posted after it already stands. Returns 1 when there is none to restore.
-review_restore_other_failure() {
-  local attempt history other
-  for attempt in 1 2 3; do
-    if history="$(gh api "repos/{owner}/{repo}/commits/$HEAD_SHA/statuses?per_page=100")" &&
-       other="$(jq -c --arg context "$PI_REVIEW_STATUS_CONTEXT" \
-         '[.[] | select(.context == $context and .state == "failure")][0] // empty' <<<"$history")"; then
-      [ -n "$other" ] || return 1
-      echo ">> another review of this commit failed; its verdict stands"
-      post_review_status failure "$(jq -r '.description // ""' <<<"$other")" \
-        "$(jq -r '.target_url // ""' <<<"$other")" || return 2
-      return 0
-    fi
-    sleep "$((attempt * 2))"
-  done
-  echo "!! could not check for another review of this commit" >&2
-  return 2
-}
-
 REVIEW_STATUS_STARTED=0
 REVIEW_STATUS_FINALIZED=0
-# A finalized status always links somewhere, even while it waits for CI; the
-# running status never does. The Codex Review workflow tells them apart by that.
 finalize_review_status() {
   # The upstream can move during the reviewer run. Do not finalize a verdict
   # on a commit that is no longer the PR head.
@@ -235,20 +210,10 @@ finalize_review_status() {
     REVIEW_STATUS_FINALIZED=1
     return 2
   fi
-  post_review_status "$1" "$2" "${3:-https://github.com/lobu-ai/lobu/commit/$HEAD_SHA}" || {
+  post_review_status "$1" "$2" "${3:-}" || {
     echo ">> rerun to publish the saved verdict" >&2
     return 1
   }
-  if [ "${REVIEW_YIELD:-}" = 1 ] && [ "$GH_AVAILABLE" = 1 ] && [ "$1" != failure ]; then
-    local restored=0
-    review_restore_other_failure || restored=$?
-    # Unchecked: the exit trap replaces this verdict with an error.
-    [ "$restored" != 2 ] || exit 2
-    if [ "$restored" = 0 ]; then
-      REVIEW_STATUS_FINALIZED=1
-      exit 1
-    fi
-  fi
   REVIEW_STATUS_FINALIZED=1
 }
 
