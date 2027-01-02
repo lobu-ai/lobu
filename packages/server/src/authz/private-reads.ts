@@ -5,11 +5,12 @@
  * read by the whole workspace. Its declared sources are already on
  * `runs.run_metadata.read_sources`; this module adds the private connections it
  * looked up itself (an operation, a live read, a stored item, a SQL query), as
- * `connection_ids`, and logs the shared changes such a run makes.
+ * `connection_ids`. A run that reads another run's result takes over its list,
+ * which may name someone else's connections, so no API returns it.
  *
- * It records and logs only. Nothing here hides a result or refuses a change,
- * and `connection_ids` is not read by any visibility rule. So a list that cannot
- * be written never fails the read or the change it describes: it is logged.
+ * It records only. Nothing here hides a result or refuses a change, and
+ * `connection_ids` is not read by any visibility rule. So a list that cannot be
+ * written never fails or holds up the read it describes: it is logged.
  */
 import { encodeExternalAutomationClaimOwner } from '../automations/external-claim-owner';
 import { trustedSessionAutomation } from '../automations/automation-source';
@@ -93,8 +94,10 @@ async function privateConnectionsOf(sql: DbClient, organizationId: string, sourc
         SELECT made.id FROM events made JOIN earlier ON made.run_id = earlier.id
         WHERE made.organization_id = ${organizationId} AND made.metadata ? 'automation_output'))
     ), used AS (
-      SELECT unnest(${ids('connectionIds')}::bigint[] || ARRAY(
-        SELECT jsonb_array_elements_text(read -> 'connection_ids')::bigint FROM earlier)) AS connection_id, TRUE AS grouped
+      SELECT unnest(${ids('connectionIds')}::bigint[]) AS connection_id, TRUE AS grouped
+      UNION ALL
+      -- Already found private: a chat on the list is there because it named no group.
+      SELECT jsonb_array_elements_text(read -> 'connection_ids')::bigint, FALSE FROM earlier
       UNION ALL
       SELECT f.connection_id, ${grouped("COALESCE(f.entity_ids, '{}') || COALESCE(c.entity_ids, '{}')")}
       FROM feeds f JOIN connections c ON c.id = f.connection_id
@@ -119,46 +122,44 @@ async function privateConnectionsOf(sql: DbClient, organizationId: string, sourc
   return rows.map((row) => Number(row.id));
 }
 
-/** Do `work` apart from the caller and with short waits, so a busy run row or a failure never reaches the caller. */
-async function aside(
-  reader: RunReader, failure: string,
-  work: (tx: DbClient, runs: NonNullable<Awaited<ReturnType<typeof runsOfReader>>>) => Promise<void>,
-): Promise<void> {
-  try {
-    const runs = await runsOfReader(getDb(), reader);
-    if (!runs) return;
-    await getDb().begin(async (tx) => {
-      await tx`SELECT set_config('lock_timeout', '1s', true), set_config('statement_timeout', '5s', true)`;
-      await work(tx, runs);
-    });
-  } catch (err) {
-    logger.error({ err }, failure);
-  }
-}
+/** The longest a caller waits for its list: less than the slack any caller leaves after its own deadline. */
+const RECORD_WAIT_MS = 400;
 
 /**
  * Put the private connections a run read on its list. `read` names them; it
  * runs only for an Automation run, so an ordinary caller pays for one lease
- * lookup at most.
+ * lookup at most. The write has its own transaction, and a caller stops waiting
+ * for it after `RECORD_WAIT_MS`: a busy run row or a failure never reaches it.
  */
 async function recordPrivateReads(
   reader: RunReader, via: ReadVia, read: (sql: DbClient) => Promise<number[]>,
 ): Promise<void> {
-  await aside(reader, 'Private reads of an Automation run could not be recorded', async (sql, runs) => {
-    const connectionIds = await read(sql);
-    if (connectionIds.length === 0) return;
-    const added = await sql<{ id: number; automation_id: number }>`
-      UPDATE runs SET run_metadata = ${withReads(sql, { connection_ids: connectionIds })}
-      WHERE id = ANY(${pgBigintArray(runs.ids)}::bigint[]) AND ${runs.held(sql)}
-        AND NOT ${runReadsSql(sql)} @> ${sql.json({ connection_ids: connectionIds })}::jsonb
-      RETURNING id, automation_id`;
-    for (const run of added) {
-      logger.info(
-        { automation_id: Number(run.automation_id), run_id: Number(run.id), connection_ids: connectionIds, via },
-        'Automation run read a private account'
-      );
-    }
-  });
+  const record = async () => {
+    const runs = await runsOfReader(getDb(), reader);
+    if (!runs) return;
+    await getDb().begin(async (sql) => {
+      await sql`SELECT set_config('lock_timeout', '1s', true), set_config('statement_timeout', '5s', true)`;
+      const connectionIds = await read(sql);
+      if (connectionIds.length === 0) return;
+      const added = await sql<{ id: number; automation_id: number }>`
+        UPDATE runs SET run_metadata = ${withReads(sql, { connection_ids: connectionIds })}
+        WHERE id = ANY(${pgBigintArray(runs.ids)}::bigint[]) AND ${runs.held(sql)}
+          AND NOT ${runReadsSql(sql)} @> ${sql.json({ connection_ids: connectionIds })}::jsonb
+        RETURNING id, automation_id`;
+      for (const run of added) {
+        logger.info(
+          { automation_id: Number(run.automation_id), run_id: Number(run.id), connection_ids: connectionIds, via },
+          'Automation run read a private account'
+        );
+      }
+    });
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    record().catch((err) => logger.error({ err }, 'Private reads of an Automation run could not be recorded')),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, RECORD_WAIT_MS); }),
+  ]);
+  clearTimeout(timer);
 }
 
 /** Record the private connections among named sources. Nothing to do for a caller that runs no Automation. */
@@ -192,27 +193,5 @@ export async function recordSqlReads(
           OR (${messages} AND ${chat}))
       ORDER BY c.id`;
     return rows.map((row) => Number(row.id));
-  });
-}
-
-/**
- * Log a change to something the workspace shares when the run that made it read
- * a private account, so the Automations that need their creator's approval to
- * keep sharing can be listed before any change is stopped.
- */
-export async function logPrivateRunChange(
-  reader: RunReader, change: { tool: string; action: string },
-): Promise<void> {
-  await aside(reader, 'A change by an Automation run could not be checked for private reads', async (sql, runs) => {
-    for (const runId of runs.ids) {
-      const [row] = await sql<{ organization_id: string; automation_id: number }>`
-        SELECT organization_id, automation_id FROM runs WHERE id = ${runId}`;
-      const connectionIds = await privateConnectionsOf(sql, row.organization_id, { runIds: [runId] });
-      if (connectionIds.length === 0) continue;
-      logger.info(
-        { automation_id: Number(row.automation_id), run_id: runId, connection_ids: connectionIds, ...change },
-        'Automation run changed shared data after reading a private account'
-      );
-    }
   });
 }

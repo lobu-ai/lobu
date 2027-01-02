@@ -1,7 +1,7 @@
 /**
  * An Automation run that looks something up in one of its creator's private
- * accounts has that account on its list, whichever way it read it, and the
- * shared changes it then makes are logged. Nothing is hidden or refused.
+ * accounts has that account on its list, whichever way it read it. Nothing is
+ * hidden or refused.
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
@@ -24,17 +24,6 @@ import {
 import { TestWorkspace } from '../../setup/test-mcp-client';
 
 const SOURCE = 'demo.private.reads';
-
-/** The shared changes logged while `during` runs. */
-async function loggedChanges(during: (changes: () => unknown[]) => Promise<void>) {
-  const info = vi.spyOn(logger, 'info');
-  try {
-    await during(() => info.mock.calls.flatMap(([fields, message]) =>
-      message === 'Automation run changed shared data after reading a private account' ? [fields] : []));
-  } finally {
-    info.mockRestore();
-  }
-}
 
 describe('private accounts an Automation run reads', () => {
   const sql = getTestDb();
@@ -104,7 +93,7 @@ describe('private accounts an Automation run reads', () => {
     workspace = await TestWorkspace.create({ name: 'Private Reads' });
     await createTestConnectorDefinition({
       key: SOURCE, name: 'Private reads source', organization_id: workspace.org.id,
-      feeds_schema: { default: { operations: ['sync', 'read'] } },
+      feeds_schema: { default: { operations: ['sync', 'read'], readWindowAxis: 'occurred_at' } },
       actions_schema: {
         look_up: { name: 'Look up', kind: 'read', input_schema: { type: 'object', properties: {} } },
         send: { name: 'Send', kind: 'write', input_schema: { type: 'object', properties: {} } },
@@ -113,6 +102,10 @@ describe('private accounts an Automation run reads', () => {
     await sql`UPDATE connector_versions SET compiled_code = ${`
       class ConnectorRuntime {
         async sync() { return { items: [] }; }
+        async read(ctx) {
+          return { rows: [{ id: 'q', name: 'quokka' }], columns: [{ name: 'name', type: 'text' }], total: 1, hasMore: false,
+            window: ctx.window && { ...ctx.window, axis: 'occurred_at' } };
+        }
         async query() { return { rows: [{ name: 'quokka' }], columns: [{ name: 'name', type: 'text' }], total: 1 }; }
         async execute() { return { success: true, output: { found: 'quokka' } }; }
       }
@@ -182,36 +175,72 @@ describe('private accounts an Automation run reads', () => {
     }
   });
 
-  it('answers the read when the list cannot be written', async () => {
+  it('answers a live read within its own time limit when the list cannot be written', async () => {
     const runId = await addRun();
     const failed = vi.spyOn(logger, 'error');
     try {
       await sql.begin(async (tx) => {
         await tx`SELECT id FROM runs WHERE id = ${runId} FOR UPDATE`;
-        const read = await script(runId).knowledge.read({ content_ids: [connections.private.eventId] }) as { content: unknown[] };
-        expect(read.content).toHaveLength(1);
+        const read = await script(runId).feeds.readMany({ reads: [{ feed_id: connections.private.feedId }], timeout_ms: 1000 });
+        expect(read).toMatchObject({ failures: 0 });
+        await vi.waitFor(() => expect(failed.mock.calls.map(([, message]) => message))
+          .toContain('Private reads of an Automation run could not be recorded'), { timeout: 5000 });
       });
-      expect(failed.mock.calls.map(([, message]) => message))
-        .toContain('Private reads of an Automation run could not be recorded');
+      expect(await connectionIds(runId)).toEqual([]);
     } finally {
       failed.mockRestore();
     }
   });
 
-  it('shows the list to the creator of the Automation only', async () => {
+  it('returns the list to nobody, as it can name accounts of someone else', async () => {
     const runId = await addRun();
     await script(runId).operations.execute({ connection_id: connections.private.id, operation_key: 'look_up', input: {} });
     await createAutomationResultRun({
       automationId, organizationId: workspace.org.id, runId,
       windowStart: '2026-02-01T00:00:00Z', windowEnd: '2026-02-02T00:00:00Z', extractedData: { summary: 'quokka' },
     });
-    const listFor = async (client: TestWorkspace['owner']) => {
+    expect(await connectionIds(runId)).toEqual([connections.private.id]);
+    for (const client of [workspace.owner, workspace.member]) {
       const { windows } = await client.automations.get({ automation_id: automationId } as never) as unknown as
         { windows: Array<{ run_id: number; run_metadata: { read_sources: object } }> };
-      return windows.find((window) => window.run_id === runId)!.run_metadata.read_sources;
-    };
-    expect(await listFor(workspace.owner)).toMatchObject({ connection_ids: [connections.private.id] });
-    expect(await listFor(workspace.member)).not.toHaveProperty('connection_ids');
+      const { read_sources } = windows.find((window) => window.run_id === runId)!.run_metadata;
+      expect(read_sources).toBeDefined();
+      expect(read_sources).not.toHaveProperty('connection_ids');
+    }
+  });
+
+  it('does not count a lookup or a live read that was held or refused, and counts the lookup once it is approved', async () => {
+    const policy = (effect: 'auto' | 'approval') => upsertEntityApprovalPolicy(workspace.org.id, {
+      resourceClass: 'connector_action', connectionId: connections.private.id, effects: { execute: effect },
+    });
+    await policy('approval');
+    try {
+      const runId = await addRun();
+      const client = script(runId);
+      const held = await client.operations.execute({ connection_id: connections.private.id, operation_key: 'look_up', input: {} }) as { run_id: number; status: string };
+      expect(held.status).toBe('pending_approval');
+      expect(await client.feeds.readMany({ reads: [{ feed_id: connections.private.feedId }] })).toMatchObject({ failures: 1 });
+      expect(await connectionIds(runId)).toEqual([]);
+      await workspace.owner.operations.approve({ run_id: held.run_id } as never);
+      const [approved] = await sql`UPDATE runs SET status = 'completed', action_output = ${sql.json({ found: 'quokka' })}
+        WHERE id = ${held.run_id} RETURNING approval_status`;
+      expect(approved.approval_status).toBe('approved');
+      await client.operations.getRun(held.run_id);
+      expect(await connectionIds(runId)).toEqual([connections.private.id]);
+    } finally {
+      await policy('auto');
+    }
+  });
+
+  it('counts a feed test whose preview shows private items', async () => {
+    const runId = await addRun();
+    await sql`INSERT INTO runs (organization_id, run_type, feed_id, connection_id, status, dry_run, dry_run_preview)
+      VALUES (${workspace.org.id}, 'sync', ${connections.private.feedId}, ${connections.private.id}, 'completed', TRUE,
+        ${sql.json({ total: 1, items: [{ title: 'quokka' }] })})`;
+    await script(runId).feeds.get({ feed_id: connections.org.feedId });
+    expect(await connectionIds(runId)).toEqual([]);
+    await script(runId).feeds.get({ feed_id: connections.private.feedId });
+    expect(await connectionIds(runId)).toEqual([connections.private.id]);
   });
 
   it('does not count sending through a private account', async () => {
@@ -277,29 +306,7 @@ describe('private accounts an Automation run reads', () => {
     expect(await connectionIds(held)).toEqual([connections.private.id]);
   });
 
-  it('logs a shared change after a private read and lets it, and what the run saves, through', async () => {
-    await loggedChanges(async (changes) => {
-      const runId = await addRun();
-      const client = script(runId);
-      await client.entities.create({ entity_type: 'deal', name: 'Before the read' });
-      expect(changes()).toEqual([]);
-      await client.operations.execute({ connection_id: connections.private.id, operation_key: 'look_up', input: {} });
-      const saved = await client.knowledge.save({ content: 'Digest of the lookup', semantic_type: 'note' }) as { id: number };
-      await expect(client.entities.create({ entity_type: 'missing-type', name: 'Refused' })).rejects.toThrow();
-      expect(changes()).toEqual([]);
-      const created = await client.entities.create({ entity_type: 'deal', name: 'After the read' }) as { entity: { id: number } };
-      expect(changes()).toEqual([{
-        automation_id: automationId, run_id: runId, connection_ids: [connections.private.id],
-        tool: 'manage_entity', action: 'create',
-      }]);
-      // Recording alone changes nobody's access yet.
-      expect(created.entity.id).toBeGreaterThan(0);
-      const read = await workspace.member.knowledge.read({ content_ids: [saved.id] }) as { content: unknown[] };
-      expect(read.content).toHaveLength(1);
-    });
-  });
-
-  it('logs the records a window declares once its app has read a private account', async () => {
+  it('counts what a later window is shown of a private one: its reactions and its corrections', async () => {
     const { automation_id } = await workspace.owner.automations.create({
       slug: 'deal-tracker', prompt: 'List the deals.', triggers: [{ kind: 'schedule', cron: '0 9 * * 1' }],
       sources: [{ name: 'shared', query: `SELECT * FROM events WHERE connection_id = ${connections.org.id}` }],
@@ -315,22 +322,26 @@ describe('private accounts an Automation run reads', () => {
       await client.automations.completeWindow({ automation_id, run_id: window.run_id, window_token: window.context.window_token, extracted_data: { deals: [{ name }] } });
       return Number(window.run_id);
     };
-    await loggedChanges(async (changes) => {
-      await complete('Shared deal', false);
-      expect(changes()).toEqual([]);
-      const runId = await complete('Private deal', true);
-      expect(changes()).toEqual([{
-        automation_id: Number(automation_id), run_id: runId, connection_ids: [connections.private.id],
-        tool: 'manage_automations', action: 'complete_window',
-      }]);
-    });
-    // A later window is shown what the script did after the private one.
-    const [earlier] = await sql`SELECT MAX(id) AS id FROM runs WHERE automation_id = ${Number(automation_id)}`;
+    expect(await connectionIds(await complete('Shared deal', false))).toEqual([]);
+    const earlier = await complete('Private deal', true);
+    const shownAfter = async (name: string) => {
+      const later = await complete(name, false);
+      const ids = await connectionIds(later);
+      await sql`UPDATE runs SET run_metadata = run_metadata - 'read_sources' WHERE id = ${later}`;
+      return ids;
+    };
+    expect(await shownAfter('Unrelated deal')).toEqual([]);
+    await workspace.owner.automations.submitFeedback({
+      automation_id, run_id: earlier, corrections: [{ field_path: 'deals[0].name', mutation: 'set', value: 'Quokka deal' }],
+    } as never);
+    expect(await shownAfter('Corrected deal')).toEqual([connections.private.id]);
+    const reading = await addRun();
+    await script(reading).automations.getFeedback({ automation_id } as never);
+    expect(await connectionIds(reading)).toEqual([connections.private.id]);
+    await sql`UPDATE events SET run_id = NULL WHERE organization_id = ${workspace.org.id} AND semantic_type = 'correction'`;
     await sql`INSERT INTO automation_reactions (organization_id, automation_id, source_run_id, reaction_type, tool_name, tool_args)
-      VALUES (${workspace.org.id}, ${Number(automation_id)}, ${earlier.id}, 'script_execution', 'reaction_script', ${sql.json({ found: 'quokka' })})`;
-    expect(await connectionIds(await complete('Later deal', false))).toEqual([connections.private.id]);
-    const deals = await sql`SELECT name FROM entities WHERE organization_id = ${workspace.org.id} AND name LIKE '% deal' ORDER BY id`;
-    expect(deals.map((deal) => deal.name)).toEqual(['Shared deal', 'Private deal', 'Later deal']);
+      VALUES (${workspace.org.id}, ${Number(automation_id)}, ${earlier}, 'script_execution', 'reaction_script', ${sql.json({ found: 'quokka' })})`;
+    expect(await shownAfter('Later deal')).toEqual([connections.private.id]);
   });
 
   it('counts a declared context query over events, which returns no item to go by', async () => {
@@ -346,5 +357,32 @@ describe('private accounts an Automation run reads', () => {
     await arrivalsSettled();
     const window = await app('count-app').automations.claimNextWindow({ automation_id }) as { run_id: number };
     expect(await connectionIds(Number(window.run_id))).toEqual([connections.private.id]);
+  });
+
+  it('counts event SQL that can show one event under the id of another', async () => {
+    const shown = async (slug: string, query: string) => {
+      const { automation_id } = await workspace.owner.automations.create({
+        slug, prompt: 'Read.', triggers: [{ kind: 'schedule', cron: '0 9 * * 1' }], sources: [{ name: 'content', query }],
+      }) as { automation_id: string };
+      await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '10 minutes' WHERE id = ${Number(automation_id)}`;
+      await createTestEvent({ organization_id: workspace.org.id, connection_id: connections.org.id, content: `News for ${slug}` });
+      await arrivalsSettled();
+      const window = await app(slug).automations.claimNextWindow({ automation_id }) as { run_id: number };
+      return connectionIds(Number(window.run_id));
+    };
+    const fromShared = `FROM events WHERE connection_id = ${connections.org.id}`;
+    expect(await shown('own-rows', `SELECT id, upper(payload_text) AS payload_text ${fromShared}`)).toEqual([]);
+    expect(await shown('other-rows', `SELECT id, (SELECT max(p.payload_text) FROM events p) AS payload_text ${fromShared}`))
+      .toEqual([connections.private.id]);
+  });
+
+  it('lists a live source on the run that reads the window, not only on the window', async () => {
+    const { automation_id } = await workspace.owner.automations.create({
+      slug: 'live-source', prompt: 'Read.', triggers: [{ kind: 'schedule', cron: '0 9 * * 1' }],
+      sources: [{ name: 'live', query: `@feed:${connections.private.feedId}` }],
+    }) as { automation_id: string };
+    const runId = await addRun();
+    await script(runId).knowledge.read({ automation_id: Number(automation_id) } as never);
+    expect(await connectionIds(runId)).toEqual([connections.private.id]);
   });
 });

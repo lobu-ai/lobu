@@ -7,6 +7,7 @@
 
 import { compileRunConnectionVisibility } from '../authz/connection-visibility';
 import type { EventReadScope } from '../authz/event-read-scope';
+import { recordSourceReads, type RunReader } from '../authz/private-reads';
 import { getDb } from '../db/client';
 import { CONTENT_TEXT_HEAD_CHARS } from './content-read-bounds';
 
@@ -16,6 +17,7 @@ const FEEDBACK_LOOKBACK = 1000;
 type FeedbackReadScope = Pick<EventReadScope, 'scope' | 'restrictions' | 'excludeOperationalTrail'> & {
   /** The Automation the caller is running as. */
   actingAutomationId?: number | null;
+  reader: RunReader;
 };
 
 // Read the same scoped timeline for the review UI and the next Automation
@@ -37,7 +39,7 @@ export async function readAutomationFeedback(
   const readsDeletedRun = isItself ? sql`TRUE`
     : read.restrictions.length > 0 ? sql`FALSE`
     : sql`${read.scope.principal}::text IN (e.created_by, (SELECT created_by FROM automations WHERE id = ${automationId}))`;
-  return sql`
+  const feedback = await sql`
     WITH correction AS (
       SELECT e.id, e.origin_id, e.run_id, e.metadata, e.created_by, e.created_at
       FROM events e
@@ -91,6 +93,9 @@ export async function readAutomationFeedback(
     ORDER BY e.created_at DESC, e.id DESC
     LIMIT ${limit}
   `;
+  const runIds = [...new Set(feedback.flatMap((row) => row.run_id == null ? [] : [Number(row.run_id)]))];
+  await recordSourceReads(read.reader, 'earlier_run', { runIds });
+  return feedback;
 }
 
 /** Prefer recent fields. Bound the lookback even if one field is edited repeatedly. */

@@ -1355,9 +1355,6 @@ export async function handleExecute(
       error: "This SQLite query requires approval. Use operations.execute to request approval from the device owner.",
     }, "PERMISSION");
   }
-	if (operation.kind === "read") {
-		await recordSourceReads(ctx, "operation", { connectionIds: [Number(connection.id)] });
-	}
 	// Denied operations must not publish a copy of an adopted run artifact.
 	await preparedFiles.publishAdoptions();
 	const notificationContext: ActionApprovalNotificationContext = {
@@ -1639,7 +1636,8 @@ export async function handleExecute(
 		});
 		if (!claim.created) {
 			await trackOperationReaction(claim.runId);
-			return replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery);
+			return recordOperationRead(ctx, connection, operation, () =>
+				replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery));
 		}
 		if (eventId == null) {
 			throw new Error("Created approval action run has no approval event.");
@@ -1669,7 +1667,8 @@ export async function handleExecute(
 			return createRun(tx, "check");
 		});
 		await trackOperationReaction(claim.runId);
-		if (!claim.created) return replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery);
+		if (!claim.created) return recordOperationRead(ctx, connection, operation, () =>
+				replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery));
 		return pendingCheckResult(claim.runId, operation.name, ctx, policyExplanation);
 	}
 
@@ -1701,15 +1700,40 @@ export async function handleExecute(
 	});
 	if (!claim.created) {
 		await trackOperationReaction(claim.runId);
-		return replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery);
+		return recordOperationRead(ctx, connection, operation, () =>
+				replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery));
 	}
-	return dispatchAdmittedRun({
+	return recordOperationRead(ctx, connection, operation, () => dispatchAdmittedRun({
 		claim, ctx, connection, operation, input, visibilityUserId, runMetadata,
 		device: approvalMode === "device",
 		activation: activation !== undefined,
 		background: args.background === true,
 		trackOperationReaction,
-	});
+	}));
+}
+
+/**
+ * Answer an operation call, and list a read operation's connection on the
+ * Automation run that made it once the operation ran or is on its way to run.
+ * One that waits for a decision, or was refused, read nothing.
+ */
+export async function recordOperationRead(
+	ctx: ToolContext,
+	connection: ConnectionRow,
+	operation: OperationDescriptor,
+	answer: () => Promise<ManageOperationsResult>,
+): Promise<ManageOperationsResult> {
+	// A wait the caller gave up on leaves the operation running.
+	let status = "in_progress";
+	try {
+		const result = await answer();
+		status = "status" in result ? String(result.status) : "";
+		return result;
+	} finally {
+		if (operation.kind === "read" && ["completed", "failed", "timeout", "in_progress"].includes(status)) {
+			await recordSourceReads(ctx, "operation", { connectionIds: [Number(connection.id)] });
+		}
+	}
 }
 
 /**

@@ -361,6 +361,36 @@ export function extractTableRefs(
   return Array.from(refs);
 }
 
+/**
+ * Does each row of this event query come from the one event its `id` names? It
+ * does for a plain SELECT from one table that projects that table's own `id`
+ * and combines no rows. Anything else may show one event under another's id.
+ */
+export function rowsNameTheirEvent(query: string): boolean {
+  type RawNode = Record<string, unknown>;
+  const res = parseSql(stripPlaceholders(query), Dialect.PostgreSQL);
+  const statements = res.success && res.ast ? [res.ast].flat() : [];
+  const select = (statements[0] as { select?: { expressions?: RawNode[]; group_by?: unknown } } | undefined)?.select;
+  if (statements.length !== 1 || !select || select.group_by) return false;
+  let selects = 0;
+  let combines = false;
+  visitAstNodes(statements[0], (node) => {
+    if (node.select) selects += 1;
+    if (node.window_function || (Array.isArray(node.ctes) && node.ctes.length > 0)) combines = true;
+  });
+  if (selects !== 1 || combines || collectAllTableNames(statements[0]).length !== 1) return false;
+  const columnName = (node: RawNode | undefined) => identName((node?.column as RawNode | undefined)?.name)?.toLowerCase();
+  let ownId = false;
+  for (const expression of select.expressions ?? []) {
+    const alias = expression.alias as RawNode | undefined;
+    const name = alias ? identName(alias.alias)?.toLowerCase() : columnName(expression);
+    const source = alias ? columnName(alias.this as RawNode | undefined) : name;
+    if (name === 'id' && source !== 'id') return false;
+    ownId ||= expression.star != null || name === 'id';
+  }
+  return ownId;
+}
+
 // ============================================
 // Validate + Scope (shared by query_sql and reaction SDK)
 // ============================================

@@ -16,7 +16,6 @@ import {
   resolveActingPrincipal,
   resolveWritePolicyDecision,
 } from '../../authz/entity-policy';
-import { logPrivateRunChange } from '../../authz/private-reads';
 import { feedDefinitionSelection } from '../../connectors/feed-definition-selection';
 import { getDb } from '../../db/client';
 import { getScheduledJob } from '../../scheduled/scheduled-jobs-service';
@@ -56,12 +55,6 @@ export const ACTION_NOUNS: Record<string, string> = {
   save_memory: 'saved note',
   delete_knowledge: 'saved note',
 };
-
-/**
- * Not changes to shared data: a saved note and a notification carry the limits
- * of what the run read, and a message or an operation goes to its connection.
- */
-const KEEPS_OWN_LIMITS = new Set(['save_memory', 'notify', 'manage_conversations', 'manage_operations']);
 
 const DECISION_RANK: Record<EntityPolicyDecision, number> = { allow: 0, require_approval: 1, deny: 2 };
 
@@ -150,13 +143,6 @@ async function installsConnector(
     SELECT 1 FROM connector_definitions
     WHERE key = ${key} AND organization_id = ${organizationId} AND status = 'active' LIMIT 1`;
   return active.length === 0;
-}
-
-/** Log a change that went through, when the Automation run making it read a private account. */
-export async function logGovernedChange(toolName: string, action: string, ctx: ToolContext): Promise<void> {
-  const governance = governanceOf(toolName, action);
-  if (governance === undefined || governance === 'not_a_change' || KEEPS_OWN_LIMITS.has(toolName)) return;
-  await logPrivateRunChange(ctx, { tool: toolName, action });
 }
 
 /** Null when the call may run now; the pending approval when a person must decide first. Throws when refused. */

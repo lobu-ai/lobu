@@ -15,6 +15,7 @@
 import { describe, expect, it } from 'bun:test';
 import {
   isReadQuery,
+  rowsNameTheirEvent,
   stripLeadingComments,
   validateAndScopeQuery,
 } from '../../utils/execute-data-sources';
@@ -361,5 +362,32 @@ describe('isReadQuery / stripLeadingComments (ReDoS-safe)', () => {
     const start = Date.now();
     expect(isReadQuery(`${'/*'.repeat(100_000)} SELECT 1`)).toBe(false);
     expect(Date.now() - start).toBeLessThan(1000); // a backtracking regex would hang
+  });
+});
+
+describe('rowsNameTheirEvent', () => {
+  it.each([
+    'SELECT * FROM events',
+    "SELECT e.id, e.title AS t, metadata->>'x' AS x FROM events e WHERE e.connection_id = 1 ORDER BY id LIMIT 5",
+  ])('accepts one row per event: %s', (query) => {
+    expect(rowsNameTheirEvent(query)).toBe(true);
+  });
+
+  it.each([
+    'SELECT a.id, b.payload_text FROM events a, events b',
+    'SELECT a.id, b.payload_text FROM events a JOIN events b ON TRUE',
+    'SELECT id, (SELECT max(payload_text) FROM events) AS t FROM events',
+    'SELECT id, lag(payload_text) OVER (ORDER BY id) AS t FROM events',
+    'SELECT max(id) AS id, max(payload_text) AS t FROM events GROUP BY title',
+    'SELECT max(id) AS id, max(payload_text) AS t FROM events',
+    'SELECT id + 1 AS id, payload_text FROM events',
+    'SELECT run_id AS id, payload_text FROM events',
+    'SELECT * FROM (SELECT 1 AS id, payload_text FROM events) x',
+    'WITH x AS (SELECT payload_text FROM events) SELECT 1 AS id, payload_text FROM x',
+    'SELECT id, title FROM events UNION SELECT 1, payload_text FROM events',
+    'SELECT title FROM events',
+    'not sql',
+  ])('refuses what may show another event: %s', (query) => {
+    expect(rowsNameTheirEvent(query)).toBe(false);
   });
 });

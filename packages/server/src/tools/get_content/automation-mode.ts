@@ -19,7 +19,7 @@ import { type DbClient, parsePgNumberArray, pgBigintArray } from '../../db/clien
 import type { Env } from '../../index';
 import type { Outputs, UnprocessedRange, AutomationSource } from '../../types/automations';
 import { ToolUserError } from '../../utils/errors';
-import { buildScopedQuery, type DataSourceContext, executeDataSources, extractTableRefs, MAX_DATA_SOURCE_ROWS } from '../../utils/execute-data-sources';
+import { buildScopedQuery, type DataSourceContext, executeDataSources, extractTableRefs, MAX_DATA_SOURCE_ROWS, rowsNameTheirEvent } from '../../utils/execute-data-sources';
 import { AUTOMATION_READ_MAX_BYTES, finalizeDynamicQueryRows } from '../../utils/content-read-bounds';
 import { approvalNoticeExclusionSql } from '../../utils/content-search/sql-fragments';
 import logger from '../../utils/logger';
@@ -389,11 +389,13 @@ async function queryContentData(
   }
 
   if (params.reader) {
-    // Event rows carry the ids they are recorded by. A message names its own, and
-    // the rows of a context query do not say what they were made from.
+    // Event rows carry the ids they are recorded by, and a message names its own.
+    // The rows of a context query, or of event SQL that combines events, do not
+    // say what they were made from.
     for (const source of normalizedSources) {
       const rows = (results[source.name] ?? []) as Array<{ id?: unknown }>;
-      if (rows.length === 0 || !pagedSourceNames.has(source.name) || eventSourceNames.has(source.name)) continue;
+      if (rows.length === 0 || !pagedSourceNames.has(source.name)
+        || (source.kind === 'event' && (!source.dynamicEventProjection || rowsNameTheirEvent(source.query)))) continue;
       if (source.kind === 'channel') {
         await recordSourceReads(params.reader, 'stored_items', { messageIds: rows.map((row) => Number(row.id)) });
       } else {
@@ -512,7 +514,7 @@ async function queryContentData(
           window: { start: params.window_start, end: params.window_end },
           cursor: params.sourcePage?.next_cursor,
           sourceRevision: params.sourcePage?.revision,
-        }, 30_000, sourceReadScopeFromToolContext(params), params.abortSignal, params.actingAutomationId),
+        }, 30_000, { ...sourceReadScopeFromToolContext(params), reader: params.reader }, params.abortSignal, params.actingAutomationId),
       })));
     for (const { source, result } of livePages) {
       results[source.name] = result.rows;

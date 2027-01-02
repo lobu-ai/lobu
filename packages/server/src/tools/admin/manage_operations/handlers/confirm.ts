@@ -25,7 +25,7 @@ import { withFailureCode } from "../../../../utils/errors";
 import { isAutomationScriptCall } from "../../../access-control";
 import type { ToolContext } from "../../../registry";
 import type { ConfirmAction, ManageOperationsResult } from "../schemas";
-import { dispatchAdmittedRun, insertDispatchCard, resolveConnectionCardEntityIds } from "./execute";
+import { dispatchAdmittedRun, insertDispatchCard, recordOperationRead, resolveConnectionCardEntityIds } from "./execute";
 import { heldRunContractError, loadHeldOperationRun } from "./held-run";
 
 const noReactionTracking = async (): Promise<void> => {};
@@ -228,7 +228,7 @@ export async function handleConfirm(
 
 	const { resolved, input, released, device, activation, background } = decided.release;
 	if (device) await notifyWorkerWork(sql);
-	return dispatchAdmittedRun({
+	return recordOperationRead(ctx, resolved.connection, resolved.operation, () => dispatchAdmittedRun({
 		claim: {
 			runId: args.run_id,
 			created: true,
@@ -251,5 +251,5 @@ export async function handleConfirm(
 		background,
 		// Reactions were tracked when the run was held.
 		trackOperationReaction: noReactionTracking,
-	});
+	}));
 }
