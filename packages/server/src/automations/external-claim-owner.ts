@@ -8,7 +8,7 @@ import { ToolUserError } from '../utils/errors';
  */
 export function encodeExternalAutomationClaimOwner(
   ctx: Pick<ToolContext, 'userId' | 'agentId' | 'clientId'>,
-  action: 'claim_next_window' | 'complete_window' = 'claim_next_window'
+  action: 'claim_next_window' | 'complete_window' | 'release_window' = 'claim_next_window'
 ): string {
   const identity = {
     user_id: ctx.userId ?? null,

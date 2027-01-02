@@ -602,6 +602,7 @@ it("keeps foreign work out and exposes the issue repair queue to external claims
     run_id: (claim as any).run_id,
     window_token: context.window_token,
     extracted_data: {},
+    note: "Inspected the listed issue and recorded its evidence.",
   });
   const [run] =
     await sql`SELECT status FROM runs WHERE id = ${(claim as any).run_id}`;

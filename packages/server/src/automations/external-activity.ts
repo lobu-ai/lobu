@@ -1,8 +1,10 @@
-import { getDb } from '../db/client';
+import { type DbClient, getDb } from '../db/client';
+import { ToolUserError } from '../utils/errors';
 import { canWriteOrg } from '../utils/organization-access';
 import { automationArrivalSettleMs } from '../utils/window-utils';
 import type { ToolContext } from '../tools/registry';
 import { encodeExternalAutomationClaimOwner } from './external-claim-owner';
+import { REQUEUED_FROM_RUN_KEY } from '../runs/queue-service';
 import { externalAutomationPredicate } from '../tools/admin/manage_automations/executors';
 
 export type ExternalActivityCaller = Pick<ToolContext, 'userId' | 'agentId' | 'clientId'>;
@@ -23,6 +25,37 @@ export async function listExternalSourceSubscriptions(params: {
         WHERE trigger->>'kind' = 'event' AND trigger->>'source' IS DISTINCT FROM 'workspace'
           AND trigger->>'capture' = 'references')
     ORDER BY a.id LIMIT ${params.limit}`;
+}
+
+/**
+ * True while `owner` waits out a lease it released: the window is due again, but
+ * for other clients first. Handing it straight back would let one client burn
+ * through the failure limit in seconds. Every release counts a failure and any
+ * success resets the count, so the zero check skips the runs lookup for healthy
+ * Automations. `alias` is a trusted table alias supplied by the caller.
+ */
+export function releasedByOwnerPredicate(sql: DbClient, alias: string, owner: string) {
+  const row = sql.unsafe(alias);
+  return sql`(${row}.consecutive_scheduled_failures > 0 AND EXISTS (
+    SELECT 1 FROM runs released
+    WHERE released.automation_id = ${row}.id AND released.run_type = 'automation'
+      AND released.status = 'failed' AND released.claimed_by = ${owner}
+      AND released.expires_at > CURRENT_TIMESTAMP
+      AND released.run_metadata ? 'released_at'))`;
+}
+
+/** Refuse work its own releaser is still waiting out; see `releasedByOwnerPredicate`. */
+export async function assertNotReleasedByOwner(sql: DbClient, automationId: number, owner: string): Promise<void> {
+  const [cooling] = await sql`
+    SELECT 1 FROM automations a
+    WHERE a.id = ${automationId} AND ${releasedByOwnerPredicate(sql, 'a', owner)}
+  `;
+  if (!cooling) return;
+  throw new ToolUserError(
+    `You released Automation ${automationId}'s window. Another client can claim it now; ` +
+      'you can claim it again once the lease you released would have expired.',
+    409
+  );
 }
 
 /** Read current config + active runs only. Discovery never creates a run or renews a lease. */
@@ -52,6 +85,7 @@ export async function listExternalAutomationWork(params: {
     FROM automations a
     LEFT JOIN LATERAL (
       SELECT r.id, r.status, r.claimed_by, r.created_at, r.expires_at,
+             COALESCE(r.run_metadata ? ${REQUEUED_FROM_RUN_KEY}, false) AS requeued,
              r.approved_input->'executor'->>'kind' AS executor_kind,
              r.approved_input->>'agent_id' AS agent_id
       FROM runs r
@@ -67,11 +101,13 @@ export async function listExternalAutomationWork(params: {
       ${identityFilter}
       AND (
         (${!excludeOwnClaims} AND active.executor_kind = 'external' AND active.status IN ('claimed', 'running') AND active.claimed_by = ${owner})
-        OR (active.executor_kind = 'external' AND active.status = 'pending')
+        OR (active.executor_kind = 'external' AND active.status = 'pending'
+          AND NOT (active.requeued AND ${releasedByOwnerPredicate(sql, 'a', owner)}))
         OR (active.id IS NULL AND ${externalAutomationPredicate(sql, 'a')}
           AND a.next_window_start < CURRENT_TIMESTAMP - (${automationArrivalSettleMs()} * INTERVAL '1 millisecond')
           AND a.schedule IS NOT NULL
-          AND a.next_run_at <= CURRENT_TIMESTAMP)
+          AND a.next_run_at <= CURRENT_TIMESTAMP
+          AND NOT ${releasedByOwnerPredicate(sql, 'a', owner)})
       )
     ORDER BY CASE WHEN active.claimed_by = ${owner} THEN 0 ELSE 1 END,
              a.next_run_at ASC NULLS LAST, a.id

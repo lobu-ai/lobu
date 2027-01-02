@@ -9,6 +9,7 @@
 
 import type {
 	AutomationClaimNextWindowResult,
+	AutomationReleaseWindowResult,
 	AutomationListDueResult,
 	AutomationTriggerResult,
 	ListAutomationsArgs,
@@ -90,11 +91,16 @@ const FIELDS = {
 		optional: [
 			"window_token",
 			"window_tokens",
+			"note",
 			"client_id",
 			"model",
 			"run_metadata",
 			"template_version_id",
 		],
+	},
+	release_window: {
+		required: ["automation_id", "run_id", "window_token", "reason"],
+		optional: [],
 	},
 	claim_next_window: {
 		required: ["automation_id"],
@@ -148,6 +154,7 @@ export type AutomationCreateInput = Input<"create">;
 export type AutomationUpdateInput = Input<"update">;
 export type AutomationCreateVersionInput = Input<"create_version">;
 export type AutomationCompleteWindowInput = Input<"complete_window">;
+export type AutomationReleaseWindowInput = Input<"release_window">;
 export type AutomationListDueInput = Input<"list_due">;
 export type AutomationClaimNextWindowInput = Input<"claim_next_window">;
 export type AutomationVersionDetailsInput = Input<"get_version_details">;
@@ -172,6 +179,8 @@ export interface AutomationsNamespace {
 	update(input: AutomationUpdateInput): Promise<unknown>;
 	createVersion(input: AutomationCreateVersionInput): Promise<unknown>;
 	completeWindow(input: AutomationCompleteWindowInput): Promise<unknown>;
+	/** Give back a claimed window you could not process; it stays due. */
+	releaseWindow(input: AutomationReleaseWindowInput): Promise<AutomationReleaseWindowResult>;
 	claimNextWindow(input: AutomationClaimNextWindowInput): Promise<AutomationClaimNextWindowResult>;
 	trigger(input: { automation_id: AutomationId }): Promise<AutomationTriggerResult>;
 	/** Delete one or more Automations. */
@@ -226,6 +235,7 @@ export function buildAutomationsNamespace(
 		update: method("update"),
 		createVersion: method("create_version"),
 		completeWindow: method("complete_window"),
+		releaseWindow: method("release_window"),
 		claimNextWindow: method("claim_next_window"),
 		trigger: method("trigger"),
 		delete: method("delete"),
