@@ -9,13 +9,44 @@ Your work is spread across apps, browser tabs and chats, and each AI agent sees 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![npm](https://img.shields.io/npm/v/@lobu/cli?label=%40lobu%2Fcli)](https://www.npmjs.com/package/@lobu/cli)
 
-![Claude Code saves that a launch moved from Tuesday to Thursday. Codex then finds the new date, the old date and the reason through Lobu.](.github/assets/two-agents.gif)
+<picture>
+  <source media="(max-width: 600px)" srcset=".github/assets/shared-context-phone.gif">
+  <img src=".github/assets/shared-context.gif" alt="A release tracker moves the Atlas launch from Tuesday to Thursday and sends the update to Lobu. Claude Code and Codex are asked separately, and both answer with the new date, the old date and the reason.">
+</picture>
 
-<sub>Real answers from Claude Code and Codex on a local install. Waiting time is cut.</sub>
+<sub>A test release tracker, with real answers from Claude Code and Codex on a local install. Waiting time is cut.</sub>
 
-## Try it on your machine
+## Get started
 
-You need [Node.js 26](https://nodejs.org/). You don't need a Lobu account or a model API key: your own agents do the thinking, and Lobu runs with its own Postgres.
+### Quickest: the hosted version
+
+[Lobu Cloud](https://lobu.ai) is free during the preview, and there is nothing to install. Pick your agent, then sign in when it asks:
+
+- **ChatGPT:** open the [Lobu app](https://chatgpt.com/plugins/plugin_asdk_app_6a73b856e4348191a97dc8e3a1e58a94) and connect it.
+- **Claude Code:** run `claude mcp add --transport http lobu https://lobu.ai/mcp`, then open `/mcp` to sign in.
+- **Codex:** run `codex mcp add lobu --url https://lobu.ai/mcp`, then `codex mcp login lobu`.
+- **Anything else that speaks MCP:** add `https://lobu.ai/mcp`. There are guides for [Grok](https://lobu.ai/connect-from/grok/) and [other clients](https://lobu.ai/mcp/).
+
+Then [connect a source](https://lobu.ai/connectors/), such as Slack, GitHub or your browser, and ask about something in it.
+
+### On your machine: let your coding agent do it
+
+Paste this into Claude Code, Codex or another coding agent. You need [Node.js 26](https://nodejs.org/), but no Lobu account or model API key.
+
+```text
+Set up Lobu on this machine so my AI agents can share context. If a step fails, stop and show me the exact error.
+
+1. Check that `node --version` is 26. If it isn't, ask me before you install or switch anything.
+2. Run `npx @lobu/cli@latest init my-lobu --yes`. Note the port in the API docs address it prints.
+3. In the my-lobu folder, start `npx @lobu/cli@latest run` in the background and leave it running. The first start downloads packages and can take a few minutes. Wait until http://localhost:<port>/health answers.
+4. Run `npx @lobu/cli@latest connect <agent> --url http://localhost:<port>/mcp` for yourself, using claude-code or codex as the agent name. Ask me which other agents to connect. I will approve access in the browser.
+5. Tell me the web address, how to stop and restart Lobu, and whether I need to restart you to see the new tools.
+```
+
+<details>
+<summary><b>On your machine: by hand</b></summary>
+
+You need [Node.js 26](https://nodejs.org/). Your own agents do the thinking, and Lobu runs with its own Postgres.
 
 ```bash
 npx @lobu/cli@latest init my-lobu --yes
@@ -42,9 +73,7 @@ Then ask the other one:
 
 Open `http://localhost:8787` (or the port `init` chose) to see what was saved and to connect more sources. Apps that use a browser sign-in, such as Gmail, get it [through a Lobu Cloud account](docs/managed-auth.md), while their data stays in your local install.
 
-### Use the hosted version
-
-[Lobu Cloud](https://lobu.ai) is free during the preview. Run `npx @lobu/cli@latest connect claude-code`, or add `https://lobu.ai/mcp` to any MCP client and sign in. There are guides for [Claude Code](https://lobu.ai/connect-from/claude-code/), [ChatGPT](https://lobu.ai/connect-from/chatgpt/), [Codex](https://lobu.ai/connect-from/codex/), [Grok](https://lobu.ai/connect-from/grok/) and [other clients](https://lobu.ai/mcp/).
+</details>
 
 ## See it in ChatGPT
 
