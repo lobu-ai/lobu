@@ -19,7 +19,7 @@ import { type DbClient, parsePgNumberArray, pgBigintArray } from '../../db/clien
 import type { Env } from '../../index';
 import type { Outputs, UnprocessedRange, AutomationSource } from '../../types/automations';
 import { ToolUserError } from '../../utils/errors';
-import { buildScopedQuery, type DataSourceContext, executeDataSources, MAX_DATA_SOURCE_ROWS } from '../../utils/execute-data-sources';
+import { buildScopedQuery, type DataSourceContext, executeDataSources, extractTableRefs, MAX_DATA_SOURCE_ROWS } from '../../utils/execute-data-sources';
 import { AUTOMATION_READ_MAX_BYTES, finalizeDynamicQueryRows } from '../../utils/content-read-bounds';
 import { approvalNoticeExclusionSql } from '../../utils/content-search/sql-fragments';
 import logger from '../../utils/logger';
@@ -50,7 +50,7 @@ import { indexingStatusFields, loadIndexingStatuses, type ReadableEventIds } fro
 import type { GetContentResult, IndexingStatus, IndexingStatusFields } from './types';
 import { parseJson, parseRecordArray, toNullableScore } from './types';
 import { stableJson } from '../../utils/insert-event';
-import { recordSourceReads } from '../../authz/private-reads';
+import { recordSourceReads, recordSqlReads, type RunReader } from '../../authz/private-reads';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { entityReadRestrictions } from '../../authz/entity-read-policy';
 import { withFileLinks } from '../../authz/event-files';
@@ -61,7 +61,9 @@ import { type LiveReads, recordRunReads } from '../../authz/event-inheritance';
 // Content Query (inlined from automation-content-query)
 // ============================================
 
-interface ContentQueryParams extends Pick<ToolContext, 'agentId' | 'clientId' | 'actingAutomationId' | 'actingRunId' | 'abortSignal'> {
+interface ContentQueryParams extends Pick<ToolContext, 'agentId' | 'actingAutomationId' | 'abortSignal'> {
+  /** Who reads, or null for the scheduler's own check: a run that reads private content is recorded (authz/private-reads.ts). */
+  reader: RunReader | null;
   /** The caller's chat tier source; required so a device-backed live read is gated (authz/device-access.ts). */
   sourceContext: ToolContext['sourceContext'] | null;
   tokenType: ToolContext['tokenType'] | null;
@@ -386,6 +388,21 @@ async function queryContentData(
     }
   }
 
+  if (params.reader) {
+    // Event rows carry the ids they are recorded by. A message names its own, and
+    // the rows of a context query do not say what they were made from.
+    for (const source of normalizedSources) {
+      const rows = (results[source.name] ?? []) as Array<{ id?: unknown }>;
+      if (rows.length === 0 || !pagedSourceNames.has(source.name) || eventSourceNames.has(source.name)) continue;
+      if (source.kind === 'channel') {
+        await recordSourceReads(params.reader, 'stored_items', { messageIds: rows.map((row) => Number(row.id)) });
+      } else {
+        await recordSqlReads(params.reader, { organizationId: params.organizationId, principal: params.userId },
+          extractTableRefs(source.query));
+      }
+    }
+  }
+
   if (params.fingerprintMode) {
     // Ref-backed event sources add stored content_length solely so paged agent
     // reads can bound payload_text after LIMIT. It is derived from the full text
@@ -418,7 +435,7 @@ async function queryContentData(
           // declared measure rather than the reader-driven SQL rule.
           excludeMemberEntities: false,
           entityReadRestrictions: readRestrictions,
-          reader: params,
+          reader: params.reader,
         });
       } catch (err) {
         if (params.throwOnSourceError) throw err;
@@ -731,6 +748,7 @@ export async function fingerprintAutomationSources(args: {
     // Scheduled and headless: no caller tier. Live feed sources returned above.
     sourceContext: null,
     tokenType: null,
+    reader: null,
     // Scheduled fingerprinting is a read on behalf of the Automation author.
     // Without that durable principal, private sources look permanently empty.
     userId: row.created_by as string,
@@ -1037,8 +1055,7 @@ export async function handleAutomationMode(
     // The requested Automation selects sources, never the caller's authority.
     agentId: context.agentId,
     actingAutomationId: context.actingAutomationId,
-    actingRunId: context.actingRunId,
-    clientId: context.clientId,
+    reader: context,
     sourceContext: context.sourceContext,
     tokenType: context.tokenType,
     abortSignal: context.abortSignal,
@@ -1122,7 +1139,8 @@ export async function handleAutomationMode(
       await recordRunReads(sql, context, automationId, tokenRunId, contentIds, contentData.liveReads);
     }
     // The run reading this window need not be the run the window belongs to.
-    await recordSourceReads(sql, context, 'stored_items', { eventIds: contentIds });
+    // Custom event SQL may project any id: count only the events it could read.
+    await recordSourceReads(context, 'stored_items', { eventIds: contentIds.filter((id) => indexingStatuses.has(id)) });
   };
   const signWindow = () => generateWindowToken(
     {
@@ -1168,6 +1186,7 @@ export async function handleAutomationMode(
     excludeOperationalTrail: false,
     excludeWorkspaceAudit: context.excludeWorkspaceAudit ?? false,
     actingAutomationId: trustedSessionAutomation(context)?.automationId,
+    reader: context,
   };
 
   // Compute unprocessed ranges when no specific date range requested

@@ -148,14 +148,11 @@ async function groupsAmong(sql: DbClient, organizationId: string, entityIds: num
 
 /** A run's metadata with more reads on its list. Nothing is ever taken off. */
 export function withReads(sql: DbClient, read: Partial<RunReads>) {
-  const merged = (key: keyof RunReads) => sql`(
-    SELECT COALESCE(jsonb_agg(DISTINCT item), '[]'::jsonb) FROM jsonb_array_elements(
+  const reads = (Object.keys(read) as Array<keyof RunReads>).reduce((list, key) => sql`${list} || jsonb_build_object(
+    ${key}::text, (SELECT COALESCE(jsonb_agg(DISTINCT item), '[]'::jsonb) FROM jsonb_array_elements(
       COALESCE(${runReadsSql(sql)} -> ${key}::text, '[]'::jsonb) || ${sql.json(read[key] ?? [])}::jsonb
-    ) item)`;
-  return sql`COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object(
-    ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object('event_ids', ${merged('event_ids')},
-      'feed_ids', ${merged('feed_ids')}, 'group_ids', ${merged('group_ids')},
-      'connection_ids', ${merged('connection_ids')}))`;
+    ) item))`, runReadsSql(sql));
+  return sql`COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object(${RUN_READ_SOURCES_KEY}::text, ${reads})`;
 }
 
 /**

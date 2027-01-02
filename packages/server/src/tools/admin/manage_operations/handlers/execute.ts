@@ -1355,9 +1355,8 @@ export async function handleExecute(
       error: "This SQLite query requires approval. Use operations.execute to request approval from the device owner.",
     }, "PERMISSION");
   }
-	// A connector's own inner call answers to the operation that made it.
-	if (!delegation && operation.kind === "read") {
-		await recordSourceReads(sql, ctx, "operation", { connectionIds: [Number(connection.id)] });
+	if (operation.kind === "read") {
+		await recordSourceReads(ctx, "operation", { connectionIds: [Number(connection.id)] });
 	}
 	// Denied operations must not publish a copy of an adopted run artifact.
 	await preparedFiles.publishAdoptions();

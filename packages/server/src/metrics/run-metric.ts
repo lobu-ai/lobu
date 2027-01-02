@@ -129,7 +129,7 @@ export async function runMetric(input: RunMetricInput): Promise<Record<string, u
     excludeMemberEntities: input.excludeMemberEntities,
     entityReadRestrictions: input.entityReadRestrictions,
   });
-  if (input.reader) await recordSqlReads(sql, input.reader, scoped.scope, scoped.tableRefs);
+  if (input.reader) await recordSqlReads(input.reader, scoped.scope, scoped.tableRefs);
 
   let rows: unknown;
   try {

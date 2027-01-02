@@ -614,7 +614,7 @@ export async function querySqlImpl(
   const dataSql = `SELECT *, COUNT(*) OVER () AS "${TOTAL_COL}" FROM (${scopedSql}) AS _t ${searchWhere} ${orderBy} LIMIT ${limit} OFFSET ${offset}`;
   const plainDataSql = `SELECT * FROM (${scopedSql}) AS _t ${searchWhere} ${orderBy} LIMIT ${limit} OFFSET ${offset}`;
 
-  await recordSqlReads(getDb(), ctx, scope, tableRefs);
+  await recordSqlReads(ctx, scope, tableRefs);
   try {
     const signal = ctx.abortSignal;
     // Postgres caps each statement at 5s, and the caller's abort (a closed

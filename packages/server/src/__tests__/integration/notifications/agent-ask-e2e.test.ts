@@ -1300,7 +1300,7 @@ describe("notify input_schema — agent asks a human", () => {
 			TEST_ENV,
 			humanCtx,
 		);
-		const summary = await getPastReactionsSummary({ scope: { organizationId: orgId, principal: humanCtx.userId }, restrictions: [] }, automationId);
+		const summary = await getPastReactionsSummary({ scope: { organizationId: orgId, principal: humanCtx.userId }, restrictions: [], reader: null }, automationId);
 		expect(summary).toContain("Durable state makes this workflow dependable.");
 		expect(summary).toMatch(/rejected/i);
 		expect(summary).toContain(
@@ -1384,7 +1384,7 @@ describe("notify input_schema — agent asks a human", () => {
 				${sql.json({ title: "Forged cross-org review" })}, ${sent.run_id}
 			)
 		`;
-		expect(await getPastReactionsSummary({ scope: { organizationId: victimOrg.id, principal: victimOwner.id }, restrictions: [] }, victimAutomationId)).toBeUndefined();
+		expect(await getPastReactionsSummary({ scope: { organizationId: victimOrg.id, principal: victimOwner.id }, restrictions: [], reader: null }, victimAutomationId)).toBeUndefined();
 	});
 
 	it("repairs a missing Automation feedback edge when an idempotent ask retries", async () => {
@@ -1471,7 +1471,7 @@ describe("notify input_schema — agent asks a human", () => {
 				TEST_ENV,
 				humanCtx,
 			);
-			const summary = await getPastReactionsSummary({ scope: { organizationId: orgId, principal: humanCtx.userId }, restrictions: [] }, automationId);
+			const summary = await getPastReactionsSummary({ scope: { organizationId: orgId, principal: humanCtx.userId }, restrictions: [], reader: null }, automationId);
 			expect(summary).toContain("Was the staged LinkedIn comment relevant?");
 			expect(summary).toContain(
 				"This discussion was not relevant to our product.",

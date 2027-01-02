@@ -1,5 +1,6 @@
 import { compileRunConnectionVisibility } from '../authz/connection-visibility';
 import { eventReadScopeFromToolContext, eventReadSqlLiteral } from '../authz/event-read-scope';
+import { RUN_READ_SOURCES_KEY } from '../authz/event-inheritance';
 import { recordSourceReads } from '../authz/private-reads';
 import { visibleAutomationReactions } from '../utils/automation-reactions';
 import { identityMemberIdsSql } from '../utils/entity-identity';
@@ -445,7 +446,6 @@ async function getAutomationImpl(
   }
   const outputsByRunId = new Map<number, unknown>();
   if (fittingRunIds.length > 0) {
-    await recordSourceReads(pgSql, ctx, 'earlier_run', { runIds: fittingRunIds });
     // PG array literal, not a JS array bind: see the reactions query below.
     const outputRows = (await sql.unsafe(
       `SELECT id, action_output FROM runs WHERE id = ANY($1::bigint[])`,
@@ -462,6 +462,8 @@ async function getAutomationImpl(
   // did (or why it failed).
   const reactionsMap: Map<number, AutomationWindowReaction[]> = new Map();
   if (runIds.length > 0) {
+    // Before any output or reaction result of these windows is returned.
+    await recordSourceReads(ctx, 'earlier_run', { runIds });
     // PG array literal, not a JS array bind: the pool runs fetch_types:false,
     // so postgres.js ships a one-element JS array as a scalar and PG throws
     // `malformed array literal` (same trap as the reconciler regression
@@ -674,7 +676,12 @@ async function getAutomationImpl(
     const runId = ensureNumber(w.run_id);
     const stats = classificationStatsMap.get(runId);
     const fits = outputsByRunId.has(runId);
-    const { preparation_sources: _prepared, ...sharedMetadata } = w.run_metadata ?? {};
+    const { preparation_sources: _prepared, [RUN_READ_SOURCES_KEY]: reads, ...sharedMetadata } = w.run_metadata ?? {};
+    // Which private connections a run looked up is its creator's business.
+    if (reads) {
+      const { connection_ids: _private, ...sharedReads } = reads as Record<string, unknown>;
+      sharedMetadata[RUN_READ_SOURCES_KEY] = sharedReads;
+    }
     return {
       run_id: ensureNumber(w.run_id),
       automation_id: String(w.automation_id),

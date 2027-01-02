@@ -179,7 +179,7 @@ export async function runConnectorQuery(p: ConnectorQueryParams): Promise<Connec
     );
   }
   const conn = connRows[0] as QueryConnection;
-  if (p.reader) await recordSourceReads(sql, p.reader, 'live_read', { connectionIds: [Number(conn.id)] });
+  if (p.reader) await recordSourceReads(p.reader, 'live_read', { connectionIds: [Number(conn.id)] });
   try {
     return await queryConnection(p, conn, deadlineAt);
   } catch (error) {
@@ -683,7 +683,7 @@ async function readSourceFeedWithinDeadline(
     );
   }
   const feed = feedRows[0];
-  if (p.scope.reader) await recordSourceReads(sql, p.scope.reader, 'live_read', { feedIds: [p.feedId] });
+  if (p.scope.reader) await recordSourceReads(p.scope.reader, 'live_read', { feedIds: [p.feedId] });
   if (p.automationId != null) {
     const actor = await resolveActingPrincipal(sql, { organizationId: p.scope.organizationId, sessionAutomationId: p.automationId });
     const policy = await resolveConnectorPolicy({ skipCallerAllowlists: true, organizationId: p.scope.organizationId, connectionId: Number(feed.connection_id), actor,

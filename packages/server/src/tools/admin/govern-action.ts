@@ -152,6 +152,13 @@ async function installsConnector(
   return active.length === 0;
 }
 
+/** Log a change that went through, when the Automation run making it read a private account. */
+export async function logGovernedChange(toolName: string, action: string, ctx: ToolContext): Promise<void> {
+  const governance = governanceOf(toolName, action);
+  if (governance === undefined || governance === 'not_a_change' || KEEPS_OWN_LIMITS.has(toolName)) return;
+  await logPrivateRunChange(ctx, { tool: toolName, action });
+}
+
 /** Null when the call may run now; the pending approval when a person must decide first. Throws when refused. */
 export async function governAction(
   toolName: string,
@@ -163,9 +170,6 @@ export async function governAction(
   if (governance === undefined) {
     if (getRequiredAccessLevel(toolName, { action }, false) === 'read') return null;
     throw new Error(`${toolName}.${action} changes the workspace but has no entry in ACTION_GOVERNANCE.`);
-  }
-  if (governance !== 'not_a_change' && !KEEPS_OWN_LIMITS.has(toolName)) {
-    await logPrivateRunChange(getDb(), ctx, { tool: toolName, action });
   }
   if (typeof governance === 'string') return null;
 

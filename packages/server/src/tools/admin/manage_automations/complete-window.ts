@@ -576,6 +576,7 @@ export async function handleCompleteWindow(
   // ============================================
   // Deferred approvals persist a task with the window before their post-commit delivery.
   const deferredApprovals: DeferredMutation[] = [];
+  let changedRecords = false;
   const result = await sql.begin(async (tx) => {
     if (externalClaimedBy !== null) {
       // Claim and complete in one transaction. A downstream write failure must
@@ -800,7 +801,7 @@ export async function handleCompleteWindow(
 
     // One run-level change set covers every entity output.
     if (entityChanges.length > 0) {
-      await logPrivateRunChange(tx, runId, { tool: 'manage_automations', action: 'complete_window' }, { eventIds: batchContentIds });
+      changedRecords = entityChanges.some((change) => change.kind !== 'denied');
       // Count each kind explicitly. Deriving one by subtraction silently
       // mislabels every kind added later — `denied` would have counted as
       // `updated`, reporting a refusal as a write.
@@ -992,6 +993,13 @@ export async function handleCompleteWindow(
         { err, automationId },
         '[complete-window] approval task will retry delivery'
       )
+    );
+  }
+
+  if (changedRecords) {
+    await logPrivateRunChange(
+      { ...ctx, actingAutomationId: Number(automationId), actingRunId: runId },
+      { tool: 'manage_automations', action: 'complete_window' },
     );
   }
 

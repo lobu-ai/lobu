@@ -30,7 +30,7 @@ import { assertCanRemoveGuidance } from '../utils/org-guidance';
 import { AccessDeniedError, isSystemContext, scopeRemedy, workspaceScopeDenialMessage } from './access-control';
 import { withAccessRemedy } from './access-fix';
 import { registerApprovedActionRunner } from './admin/action-tool-registry';
-import { governAction, type PendingActionApproval } from './admin/govern-action';
+import { governAction, logGovernedChange, type PendingActionApproval } from './admin/govern-action';
 import { TOMBSTONE_SEMANTIC_TYPE } from './constants';
 import type { ToolContext } from './registry';
 import { withValidatedArgs } from './validate-args';
@@ -58,7 +58,11 @@ export const deleteContent = withValidatedArgs(
   ): Promise<DeleteContentResult | PendingActionApproval> => {
     await requireDeleteAccess(ctx);
     requestedIds(args);
-    return (await governAction('delete_knowledge', 'delete', args, ctx)) ?? deleteContentImpl(args, env, ctx);
+    const held = await governAction('delete_knowledge', 'delete', args, ctx);
+    if (held) return held;
+    const result = await deleteContentImpl(args, env, ctx);
+    await logGovernedChange('delete_knowledge', 'delete', ctx);
+    return result;
   }
 );
 

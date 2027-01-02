@@ -135,6 +135,19 @@ describe("connector delegation through the public operation lifecycle", () => {
       })
     ).rejects.toThrow(/idempotency/i);
   });
+  it("lists a private device account on the Automation run behind the connector", async () => {
+    const { params, org, user } = await fixture();
+    await upsertEntityApprovalPolicy(org.id, { resourceClass: "connector_action", connectorKey: "os.shell", effects: { execute: "auto" } });
+    await sql`UPDATE connections SET visibility='private' WHERE id=${params.request.connection_id}`;
+    await sql`UPDATE device_workers SET connector_manifests=jsonb_set(connector_manifests,'{os.shell,manifest,actions_schema,run,kind}','"read"')`;
+    const [automation] = await sql`INSERT INTO automations(id,automation_group_id,organization_id,created_by,name,slug)
+      VALUES(1,1,${org.id},${user.id},'Delegating','delegating') RETURNING id`;
+    const [run] = await sql`INSERT INTO runs(organization_id,run_type,automation_id,status) VALUES(${org.id},'automation',${automation.id},'running') RETURNING id`;
+    await sql`UPDATE runs SET automation_id=${automation.id} WHERE id=${params.parentRunId}`;
+    await executeConnectorOperation(params);
+    const [listed] = await sql`SELECT run_metadata->'read_sources'->'connection_ids' AS ids FROM runs WHERE id=${run.id}`;
+    expect(listed.ids).toEqual([params.request.connection_id]);
+  });
   it("enqueues only on the saved device and keeps that routing on replay", async () => {
     const { params, org, devices } = await fixture();
     await upsertEntityApprovalPolicy(org.id, {

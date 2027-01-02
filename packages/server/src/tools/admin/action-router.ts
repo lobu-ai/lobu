@@ -4,7 +4,7 @@ import logger from '../../utils/logger';
 import { enforceAdminToolAllowlist, enforceRoleScopeAccess, isSystemContext } from '../access-control';
 import type { ToolContext } from '../registry';
 import { getErrorMessage } from "@lobu/core";
-import { governAction, type PendingActionApproval } from './govern-action';
+import { governAction, logGovernedChange, type PendingActionApproval } from './govern-action';
 
 /**
  * Routes admin tool actions to handler functions with standardized error wrapping.
@@ -51,6 +51,9 @@ export async function enforceActionAccess(toolName: string, action: string, ctx:
   );
 }
 
+const isPendingApproval = (result: unknown) =>
+  (result as { status?: unknown } | null)?.status === 'pending_approval';
+
 export async function routeAction<TResult>(
   toolName: string,
   args: { action: string },
@@ -69,7 +72,9 @@ export async function routeAction<TResult>(
   if (held) return held;
 
   try {
-    return await handler();
+    const result = await handler();
+    if (!isPendingApproval(result)) await logGovernedChange(toolName, action, ctx);
+    return result;
   } catch (error) {
     if (shouldWarn(error, ctx)) logger.warn(
       {

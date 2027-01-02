@@ -2323,25 +2323,12 @@ async function searchImpl(
   // when a read before or after them (grants, guardrails, read policy) hangs.
   const { signal } = readBoundsUntil(deadlineAt + SEARCH_ANSWER_GRACE_MS, ctx.abortSignal);
   try {
-    return await raceAbort(searchAndRecord(args, env, { ...ctx, deadlineAt }), signal);
+    return await raceAbort(searchBeforeDeadline(args, env, { ...ctx, deadlineAt }), signal);
   } catch (error) {
     ctx.abortSignal?.throwIfAborted();
     if (error instanceof DOMException && error.name === 'TimeoutError') throw searchTimedOut();
     throw error;
   }
-}
-
-async function searchAndRecord(
-  args: SearchArgs,
-  env: Env,
-  ctx: AccountToolContext & { deadlineAt: number }
-): Promise<UnifiedSearchResult> {
-  const result = await searchBeforeDeadline(args, env, ctx);
-  await recordSourceReads(getDb(), ctx, 'stored_items', {
-    eventIds: result.content?.map((item) => item.id),
-    messageIds: result.conversation_messages?.map((item) => item.message_id),
-  });
-  return result;
 }
 
 async function searchBeforeDeadline(
@@ -2573,6 +2560,20 @@ async function filterEntitiesByReadPolicy<T extends { id?: number | string; enti
 }
 
 async function searchWorkspaceImpl(
+  args: SearchArgs,
+  env: Env,
+  ctx: ToolContext,
+  execution: WorkspaceSearchExecution
+): Promise<UnifiedSearchResult> {
+  const result = await searchOneWorkspace(args, env, ctx, execution);
+  await recordSourceReads(ctx, 'stored_items', {
+    eventIds: result.content?.map((item) => item.id),
+    messageIds: result.conversation_messages?.map((item) => item.message_id),
+  });
+  return result;
+}
+
+async function searchOneWorkspace(
   args: SearchArgs,
   env: Env,
   ctx: ToolContext,

@@ -190,7 +190,7 @@ async function metricSeriesImpl(
     entityReadRestrictions: readRestrictions,
   });
   const db = getDb();
-  await recordSqlReads(db, ctx, scope, tableRefs);
+  await recordSqlReads(ctx, scope, tableRefs);
   // One row past the cap tells "too many" apart without loading the rest. The
   // newline keeps a trailing `--` comment from swallowing the parenthesis.
   const cappedSql = `SELECT * FROM (${scopedSql.replace(/;\s*$/, '')}\n) AS __q LIMIT ${MAX_ROWS + 1}`;

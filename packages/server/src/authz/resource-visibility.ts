@@ -72,7 +72,7 @@ const CHAT_PLATFORMS_SQL = CHAT_PLATFORMS.map((key) => `'${key}'`).join(', ');
 export const chatConnectionSql = (alias: string) =>
   `(${alias}.credential_mode IS NOT NULL AND ${alias}.connector_key IN (${CHAT_PLATFORMS_SQL}))`;
 
-const neverGraphedSql = (alias: 'c', orgSql: string) => `NOT EXISTS (
+export const neverGraphedSql = (alias: 'c', orgSql: string) => `NOT EXISTS (
               SELECT 1
               FROM public.authz_source_acl_state s
               WHERE s.organization_id = ${orgSql}

@@ -15,6 +15,7 @@ import type { Env } from '../index';
 import { feedLinkedToBusinessEntitySql } from '../authz/channel-about';
 import { compileConnectionRowVisibility } from '../authz/connection-visibility';
 import { type EventReadScope, eventReadScopeFromToolContext, eventReadSql } from '../authz/event-read-scope';
+import { recordSourceReads } from '../authz/private-reads';
 import { publicBrowseContext } from '../authz/public-browse-context';
 import type { AuthzScope } from '../authz/scope';
 import { entityLinkMatchSql } from '../utils/content-search';
@@ -930,6 +931,7 @@ async function fetchBootstrap(
     entity?.is_derived ? Promise.resolve([]) : fetchRecentContent(sql, typeof entity?.id === "number" ? entity.id : null, eventRead),
     entity?.is_derived ? Promise.resolve([]) : fetchRecentFeeds(sql, workspace.id, typeof entity?.id === "number" ? entity.id : null, eventRead),
   ]);
+  await recordSourceReads(ctx, 'stored_items', { eventIds: recentContent.map((item) => item.id) });
   const connectorDefinitions = await listWorkspaceConnectorDefinitions(
     sql,
     workspace.id,

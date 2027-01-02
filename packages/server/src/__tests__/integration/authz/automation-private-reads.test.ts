@@ -5,9 +5,11 @@
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
+import { pgBigintArray } from '../../../db/client';
 import { encodeExternalAutomationClaimOwner } from '../../../automations/external-claim-owner';
 import { buildClientSDK } from '../../../sandbox/client-sdk';
 import type { ToolContext } from '../../../tools/registry';
+import { resolvePath } from '../../../tools/resolve_path';
 import logger from '../../../utils/logger';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
@@ -84,12 +86,13 @@ describe('private accounts an Automation run reads', () => {
     automationReadMemberRole: { organizationId: workspace.org.id, role: 'owner' },
   }, createTestEnv());
 
-  /** The SDK of an app that works through Automation windows for its user. */
-  const app = (clientId: string) => buildClientSDK({
+  /** An app that works through Automation windows for its user, and its SDK. */
+  const appContext = (clientId: string) => ({
     organizationId: workspace.org.id, userId: workspace.users.owner.id, memberRole: 'owner', isAuthenticated: true,
     tokenType: 'oauth', clientId, scopes: ['mcp:read', 'mcp:write', 'mcp:admin'], scopedToOrg: true,
     allowCrossOrg: false, grantedOrganizationIds: null, directSearchFederation: false, sourceContext: null,
-  } as ToolContext, createTestEnv());
+  }) as ToolContext;
+  const app = (clientId: string) => buildClientSDK(appContext(clientId), createTestEnv());
   const leaseOf = (clientId: string) =>
     encodeExternalAutomationClaimOwner({ userId: workspace.users.owner.id, agentId: null, clientId });
 
@@ -160,6 +163,57 @@ describe('private accounts an Automation run reads', () => {
     expect(await connectionIds(runId)).toEqual([connections.private.id]);
   });
 
+  it('counts an unsynced shared chat, and an account that is only read live, when SQL reads events', async () => {
+    const add = async (connector_key: string, visibility: 'org' | 'private', createDefaultFeed: boolean) =>
+      (await createTestConnection({
+        organization_id: workspace.org.id, connector_key, created_by: workspace.users.owner.id, visibility, createDefaultFeed,
+      })).id;
+    const live = await add(SOURCE, 'private', true);
+    const unused = await add(SOURCE, 'private', false);
+    const chat = await add('slack', 'org', false);
+    await sql`UPDATE connections SET credential_mode = 'managed' WHERE id = ${chat}`;
+    await createTestEvent({ organization_id: workspace.org.id, connection_id: chat, content: 'A chat message' });
+    try {
+      const runId = await addRun();
+      await script(runId).query('SELECT COUNT(*) AS n FROM events');
+      expect(await connectionIds(runId)).toEqual([connections.private.id, live, chat]);
+    } finally {
+      await sql`UPDATE connections SET deleted_at = NOW() WHERE id = ANY(${pgBigintArray([live, unused, chat])}::bigint[])`;
+    }
+  });
+
+  it('answers the read when the list cannot be written', async () => {
+    const runId = await addRun();
+    const failed = vi.spyOn(logger, 'error');
+    try {
+      await sql.begin(async (tx) => {
+        await tx`SELECT id FROM runs WHERE id = ${runId} FOR UPDATE`;
+        const read = await script(runId).knowledge.read({ content_ids: [connections.private.eventId] }) as { content: unknown[] };
+        expect(read.content).toHaveLength(1);
+      });
+      expect(failed.mock.calls.map(([, message]) => message))
+        .toContain('Private reads of an Automation run could not be recorded');
+    } finally {
+      failed.mockRestore();
+    }
+  });
+
+  it('shows the list to the creator of the Automation only', async () => {
+    const runId = await addRun();
+    await script(runId).operations.execute({ connection_id: connections.private.id, operation_key: 'look_up', input: {} });
+    await createAutomationResultRun({
+      automationId, organizationId: workspace.org.id, runId,
+      windowStart: '2026-02-01T00:00:00Z', windowEnd: '2026-02-02T00:00:00Z', extractedData: { summary: 'quokka' },
+    });
+    const listFor = async (client: TestWorkspace['owner']) => {
+      const { windows } = await client.automations.get({ automation_id: automationId } as never) as unknown as
+        { windows: Array<{ run_id: number; run_metadata: { read_sources: object } }> };
+      return windows.find((window) => window.run_id === runId)!.run_metadata.read_sources;
+    };
+    expect(await listFor(workspace.owner)).toMatchObject({ connection_ids: [connections.private.id] });
+    expect(await listFor(workspace.member)).not.toHaveProperty('connection_ids');
+  });
+
   it('does not count sending through a private account', async () => {
     const runId = await addRun();
     await script(runId).operations.execute({ connection_id: connections.private.id, operation_key: 'send', input: {} });
@@ -204,6 +258,25 @@ describe('private accounts an Automation run reads', () => {
     expect(await connectionIds(held)).toEqual([connections.private.id]);
   });
 
+  it('does not list what an app reads in another workspace than the window it holds', async () => {
+    const elsewhere = await TestWorkspace.create({ name: 'Elsewhere' });
+    const created = await elsewhere.owner.automations.create({
+      slug: 'elsewhere', prompt: 'Check.', triggers: [{ kind: 'schedule', cron: '0 9 * * 1' }],
+    }) as { automation_id: string };
+    const [held] = await sql`
+      INSERT INTO runs (organization_id, run_type, automation_id, status, claimed_by, expires_at)
+      VALUES (${elsewhere.org.id}, 'automation', ${Number(created.automation_id)}, 'running', ${leaseOf('app-one')}, NOW() + INTERVAL '10 minutes')
+      RETURNING id`;
+    await app('app-one').knowledge.read({ content_ids: [connections.private.eventId] });
+    expect(await connectionIds(Number(held.id))).toEqual([]);
+  });
+
+  it('lists the recent items an app gets with a workspace overview', async () => {
+    const held = await addRun(leaseOf('app-one'));
+    await resolvePath({ path: `/${workspace.org.slug}`, include_bootstrap: true }, createTestEnv(), appContext('app-one'));
+    expect(await connectionIds(held)).toEqual([connections.private.id]);
+  });
+
   it('logs a shared change after a private read and lets it, and what the run saves, through', async () => {
     await loggedChanges(async (changes) => {
       const runId = await addRun();
@@ -212,6 +285,7 @@ describe('private accounts an Automation run reads', () => {
       expect(changes()).toEqual([]);
       await client.operations.execute({ connection_id: connections.private.id, operation_key: 'look_up', input: {} });
       const saved = await client.knowledge.save({ content: 'Digest of the lookup', semantic_type: 'note' }) as { id: number };
+      await expect(client.entities.create({ entity_type: 'missing-type', name: 'Refused' })).rejects.toThrow();
       expect(changes()).toEqual([]);
       const created = await client.entities.create({ entity_type: 'deal', name: 'After the read' }) as { entity: { id: number } };
       expect(changes()).toEqual([{
@@ -250,7 +324,27 @@ describe('private accounts an Automation run reads', () => {
         tool: 'manage_automations', action: 'complete_window',
       }]);
     });
+    // A later window is shown what the script did after the private one.
+    const [earlier] = await sql`SELECT MAX(id) AS id FROM runs WHERE automation_id = ${Number(automation_id)}`;
+    await sql`INSERT INTO automation_reactions (organization_id, automation_id, source_run_id, reaction_type, tool_name, tool_args)
+      VALUES (${workspace.org.id}, ${Number(automation_id)}, ${earlier.id}, 'script_execution', 'reaction_script', ${sql.json({ found: 'quokka' })})`;
+    expect(await connectionIds(await complete('Later deal', false))).toEqual([connections.private.id]);
     const deals = await sql`SELECT name FROM entities WHERE organization_id = ${workspace.org.id} AND name LIKE '% deal' ORDER BY id`;
-    expect(deals.map((deal) => deal.name)).toEqual(['Shared deal', 'Private deal']);
+    expect(deals.map((deal) => deal.name)).toEqual(['Shared deal', 'Private deal', 'Later deal']);
+  });
+
+  it('counts a declared context query over events, which returns no item to go by', async () => {
+    const { automation_id } = await workspace.owner.automations.create({
+      slug: 'event-count', prompt: 'Report the count.', triggers: [{ kind: 'schedule', cron: '0 9 * * 1' }],
+      sources: [
+        { name: 'content', query: `SELECT * FROM events WHERE connection_id = ${connections.org.id}` },
+        { name: 'total', context: true, query: 'SELECT COUNT(*) AS n FROM events' },
+      ],
+    }) as { automation_id: string };
+    await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '10 minutes' WHERE id = ${Number(automation_id)}`;
+    await createTestEvent({ organization_id: workspace.org.id, connection_id: connections.org.id, content: 'One more' });
+    await arrivalsSettled();
+    const window = await app('count-app').automations.claimNextWindow({ automation_id }) as { run_id: number };
+    expect(await connectionIds(Number(window.run_id))).toEqual([connections.private.id]);
   });
 });

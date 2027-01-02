@@ -13,7 +13,6 @@ import {
 import type { Static } from "@sinclair/typebox";
 import { trustedSessionAutomation } from "../../../../automations/automation-source";
 import {
-	type DbClient,
 	getDb,
 	pgBigintArray,
 	pgTextArray,
@@ -186,14 +185,13 @@ function runDeviceAttribution(sql: ReturnType<typeof getDb>) {
  * A caller's own operation was recorded when it was made.
  */
 async function recordResultReads(
-  sql: DbClient,
   ctx: ToolContext,
   rows: ReadonlyArray<Record<string, unknown>>,
 ): Promise<void> {
   const acting = trustedSessionAutomation(ctx)?.runId;
   const results = rows.filter((row) =>
-    row.output != null && (acting == null || (Number(row.id) !== acting && Number(row.parent_run_id) !== acting)));
-  await recordSourceReads(sql, ctx, "earlier_run", {
+    (row.output != null || row.error_message != null) && (acting == null || (Number(row.id) !== acting && Number(row.parent_run_id) !== acting)));
+  await recordSourceReads(ctx, "earlier_run", {
     connectionIds: results.flatMap((row) => row.connection_id == null ? [] : [Number(row.connection_id)]),
     runIds: results.flatMap((row) => row.run_type === "automation" ? [Number(row.id)] : []),
   });
@@ -318,7 +316,7 @@ export async function handleListRuns(
   const [countResult, rows] = await Promise.all([countQuery, query]);
   const hasMore = rows.length > limit;
   const pageRows = hasMore ? rows.slice(0, limit) : rows;
-  await recordResultReads(sql, ctx, pageRows);
+  await recordResultReads(ctx, pageRows);
   // The caller a policy decided for, named once per distinct caller on the page.
   // An anonymous reader of a public workspace never learns who asked.
   const publicReader = isPublicReader(ctx);
@@ -407,7 +405,7 @@ export async function handleGetRun(
   if (temporaryQuery && row.status === "completed" && ctx.userId) {
     row.output = await consumeDeviceQueryResult(Number(row.id), ctx.organizationId, { userId: ctx.userId });
   }
-  await recordResultReads(sql, ctx, [row]);
+  await recordResultReads(ctx, [row]);
 	return {
 		action: "get_run",
 		run: publicRunRecord(

@@ -5,6 +5,7 @@
 import { getDb } from '../db/client';
 import { compileRunConnectionVisibility } from '../authz/connection-visibility';
 import type { EventReadScope } from '../authz/event-read-scope';
+import { recordSourceReads, type RunReader } from '../authz/private-reads';
 import { CONTENT_TEXT_HEAD_CHARS } from './content-read-bounds';
 import { resolveActingPrincipal, listEntityApprovalPolicies } from '../authz/entity-policy';
 import { evaluateConnectorPolicy } from '../authz/connector-policy';
@@ -121,13 +122,13 @@ export function visibleAutomationReactions(
  * Build a human-readable summary of past automation reactions.
  */
 export async function getPastReactionsSummary(
-  read: Pick<EventReadScope, 'scope' | 'restrictions'>,
+  read: Pick<EventReadScope, 'scope' | 'restrictions'> & { reader: RunReader | null },
   automationId: number | string,
   limit = 20
 ): Promise<string | undefined> {
   const sql = getDb();
   const reactions = await sql`
-    SELECT wr.reaction_type, wr.tool_name, wr.tool_args, wr.created_at,
+    SELECT wr.source_run_id, wr.reaction_type, wr.tool_name, wr.tool_args, wr.created_at,
            (source.approved_input->>'window_start')::timestamptz AS window_start,
            linked_run.id AS linked_id,
            linked_run.status, linked_run.approval_status,
@@ -148,6 +149,10 @@ export async function getPastReactionsSummary(
     LIMIT ${limit}
   `;
   if (reactions.length === 0) return undefined;
+  if (read.reader) {
+    const runIds = [...new Set(reactions.map((r) => Number(r.source_run_id)))];
+    await recordSourceReads(read.reader, 'earlier_run', { runIds });
+  }
   const lines: string[] = ['## Past Reactions'];
   for (const r of reactions) {
     const date = r.window_start

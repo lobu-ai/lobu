@@ -304,7 +304,7 @@ export function isReadQuery(sql: string): boolean {
  *    in `WITH events AS (SELECT … FROM events)` is the CTE or the base table —
  *    so we forbid the ambiguity rather than risk an unscoped base-table read.
  */
-function extractTableRefs(
+export function extractTableRefs(
   query: string,
   queryableTableNames: ReadonlySet<string> = QUERYABLE_TABLE_NAMES
 ): string[] {

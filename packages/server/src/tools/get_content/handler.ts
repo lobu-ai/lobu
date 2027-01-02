@@ -254,7 +254,7 @@ export const getContent = withValidatedArgs('read_knowledge', GetContentSchema, 
   const result = await getContentImpl(args, env, ctx);
   // Live rows and an Automation's window are recorded where they are read.
   if (!args.record && (!args.automation_id || args.view)) {
-    await recordSourceReads(getDb(), ctx, 'stored_items', {
+    await recordSourceReads(ctx, 'stored_items', {
       eventIds: result.content.map((item) => Number((item as { id?: unknown }).id)),
     });
   }
