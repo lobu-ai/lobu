@@ -23,7 +23,7 @@ export async function buildBrowserDrafts(
     format,
     minify: true,
     files: {
-      [join(source, "browser-draft-catalog.js")]:
+      [join(source, "browser-draft-catalog.ts")]:
         `${imports.join("\n")}\nexport const catalog = new Map([${entries.join(",")}]);`,
     },
   });
