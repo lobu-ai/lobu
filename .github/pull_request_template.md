@@ -11,3 +11,4 @@
 
 ## Notes
 <!-- Screenshots, follow-ups, linked issues (`Closes #123`), breaking-change callouts. Delete if none. -->
+<!-- Working around a bug in a dependency? Link the upstream issue as `owner/repo#123`. -->
