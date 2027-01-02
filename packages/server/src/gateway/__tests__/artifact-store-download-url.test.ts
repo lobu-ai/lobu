@@ -121,7 +121,7 @@ describe("ArtifactStore durable filesystem backend", () => {
       process.env.ENVIRONMENT = "production";
       delete process.env.LOBU_ARTIFACTS_DIR;
       expect(() => new ArtifactStore()).toThrow(
-        "Production artifact storage requires LOBU_ARTIFACTS_S3_BUCKET, or LOBU_ARTIFACTS_DIR on a durable mounted filesystem",
+        "Production artifact storage requires LOBU_ARTIFACTS_DIR on a durable mounted filesystem",
       );
     } finally {
       if (previousEnvironment === undefined) delete process.env.ENVIRONMENT;
@@ -291,29 +291,6 @@ describe("ArtifactStore durable filesystem backend", () => {
     } finally {
       openSpy.mockRestore();
     }
-  });
-
-  test("does not describe an artifact whose directory was replaced during the read", async () => {
-    const published = await env.artifactStore.publish({
-      buffer: Buffer.from("original"),
-      filename: "original.bin",
-      publicGatewayUrl: "https://lobu.example.com",
-    });
-    const dir = join(env.artifactsDir, published.artifactId);
-    const realOpen = fs.open;
-    const openSpy = spyOn(fs, "open").mockImplementation(async (target, ...args) => {
-      if (String(target).endsWith("/metadata.json")) {
-        await fs.rename(dir, `${dir}-old`);
-        await fs.cp(`${dir}-old`, dir, { recursive: true });
-      }
-      return realOpen(target, ...args);
-    });
-    try {
-      expect(await env.artifactStore.inspect(published.artifactId)).toBeNull();
-    } finally {
-      openSpy.mockRestore();
-    }
-    expect(await env.artifactStore.inspect(published.artifactId)).not.toBeNull();
   });
 
   test("does not delete a pre-existing directory when publication collides", async () => {

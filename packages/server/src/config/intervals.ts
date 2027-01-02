@@ -196,6 +196,12 @@ export const intervals = {
     return Math.max(1, parseEnvInt('RUNS_RETENTION_DAYS', 30));
   },
 
+  /** Days an ended run outside the queue lanes is kept, and with it the files it
+   *  returned, which only the run's own readers can open. */
+  get endedRunRetentionDays(): number {
+    return Math.max(30, intervals.runsRetentionDays);
+  },
+
   /** Days a FAILED run is kept: the dead-letter record an operator inspects or
    *  replays. Never shorter than `runsRetentionDays`, which is the default. */
   get failedRunsRetentionDays(): number {

@@ -137,16 +137,10 @@ spec:
                   key: {{ .Values.database.existingSecretKey }}
             {{- end }}
             {{- end }}
-          {{- if or .Values.secretName .Values.app.artifacts.bucketSecretName }}
+          {{- if .Values.secretName }}
           envFrom:
-            {{- with .Values.secretName }}
             - secretRef:
-                name: {{ . }}
-            {{- end }}
-            {{- with .Values.app.artifacts.bucketSecretName }}
-            - secretRef:
-                name: {{ . }}
-            {{- end }}
+                name: {{ .Values.secretName }}
           {{- end }}
           # Readiness probes the DB too (/health/ready does SELECT 1).
           # Failing readiness pulls the pod out of the Service endpoint set

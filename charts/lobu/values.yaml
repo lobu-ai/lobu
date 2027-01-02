@@ -146,20 +146,12 @@ app:
   #     accessMode: ReadWriteMany.
   # ReadWriteOnce is therefore supported only at replicaCount: 1, where one pod
   # both writes and serves.
-  # An S3-compatible bucket needs none of this: set LOBU_ARTIFACTS_S3_BUCKET in
-  # `app.env` (plus LOBU_ARTIFACTS_S3_ENDPOINT outside AWS and
-  # LOBU_ARTIFACTS_S3_REGION where the provider has regions). The bucket then
-  # wins over the volume. Put LOBU_ARTIFACTS_S3_ACCESS_KEY_ID and
-  # LOBU_ARTIFACTS_S3_SECRET_ACCESS_KEY in a secret of their own and name it in
-  # `bucketSecretName`: only the app reads that one, while `secretName` also
-  # reaches the workers, which must never hold this key.
   artifacts:
     enabled: false
     size: 20Gi
     storageClass: ""
     accessMode: ReadWriteOnce
     mountPath: /var/lib/lobu/artifacts
-    bucketSecretName: ""
 
   # Keep replicas off a single node. Without this the scheduler is free to put
   # every replica on one node, where one node loss removes all capacity and the

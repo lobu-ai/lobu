@@ -106,12 +106,10 @@ download served by a different pod than the publish 404s — intermittently,
 which reads as flakiness rather than a topology error. The server cannot catch
 this: it only checks that LOBU_ARTIFACTS_DIR is set, and a pod-local /tmp
 satisfies that. This is the only place that knows both the replica count and
-whether the volume is shared. A bucket (LOBU_ARTIFACTS_S3_BUCKET) is shared by
-every replica, and then the server ignores the directory.
+whether the volume is shared.
 */}}
-{{- $bucket := get $appEnv "LOBU_ARTIFACTS_S3_BUCKET" | default "" | toString | trim }}
-{{- if and (not $bucket) (gt (int .Values.app.replicaCount) 1) (not .Values.app.artifacts.enabled) }}
-{{- fail "app.replicaCount > 1 requires app.artifacts.enabled=true or app.env.LOBU_ARTIFACTS_S3_BUCKET: with both off every replica writes to its own pod-local /tmp, so a download that lands on a different pod than the publish returns 404 intermittently. Name a bucket, enable artifacts with an RWX class, or keep app.replicaCount at 1." }}
+{{- if and (gt (int .Values.app.replicaCount) 1) (not .Values.app.artifacts.enabled) }}
+{{- fail "app.replicaCount > 1 requires app.artifacts.enabled=true: with artifact storage off every replica writes to its own pod-local /tmp, so a download that lands on a different pod than the publish returns 404 intermittently. Enable artifacts with an RWX class, or keep app.replicaCount at 1." }}
 {{- end }}
 {{- if .Values.app.artifacts.enabled }}
 {{- if and (gt (int .Values.app.replicaCount) 1) (ne .Values.app.artifacts.accessMode "ReadWriteMany") }}

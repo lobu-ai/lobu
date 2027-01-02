@@ -813,7 +813,7 @@ export async function checkStalledExecutions(_env: Env): Promise<void> {
   // applies; a shorter one is for the lobu-queue lanes, which their own sweep
   // prunes, so the other lanes keep 30 days. Delete in bounded batches to
   // avoid long-held locks.
-  const retentionDays = Math.max(30, intervals.runsRetentionDays);
+  const retentionDays = intervals.endedRunRetentionDays;
   const failedRetentionDays = Math.max(30, intervals.failedRunsRetentionDays);
   const deleted = await sql`
     DELETE FROM runs

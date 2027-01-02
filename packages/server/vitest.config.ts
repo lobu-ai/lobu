@@ -31,8 +31,6 @@ export default defineConfig({
     // separate process whose env does not reliably reach the forked workers.
     env: {
       AUTOMATION_ARRIVAL_SETTLE_MS: "0",
-      // Files a test stores stay on local disk, whatever the developer's shell names.
-      LOBU_ARTIFACTS_S3_BUCKET: "",
       // An unset URL falls back to the production setup catalog. Discovery
       // ignores non-HTTP origins. Cloud tests supply their own local server.
       LOBU_CLOUD_URL: "about:blank",
