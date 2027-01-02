@@ -95,11 +95,8 @@ review_bb_provider_for() {
 }
 
 # review_bb_model_for <codex|claude> <model>: resolve the reviewer model to a
-# BB catalog model id. Codex ids pass through. Claude models must FIRST pass
-# the same allowlist the direct CLI path enforces (review_validate_claude_model:
-# fable, opus, or claude-opus-*); a disallowed literal such as a Sonnet id
-# fails here, before any spawn, even when the catalog lists it. Allowed values
-# then resolve against the live catalog so a renamed catalog fails explicitly
+# BB catalog model id. Codex ids pass through. A Claude family alias (`opus`)
+# becomes its newest id in the live catalog; a renamed catalog fails explicitly
 # instead of spawning on the wrong model.
 review_bb_model_for() {
   local reviewer="$1" model="$2" provider catalog match
@@ -108,16 +105,13 @@ review_bb_model_for() {
     printf '%s\n' "$model"
     return 0
   fi
-  review_validate_claude_model "$model" || return $?
   catalog="$(review_bb_cli_invoke provider models "$provider" --json 2>/dev/null)" || {
     echo "review_bb_model_for: could not list models for provider '$provider'" >&2
     return 1
   }
-  # Prefer an exact id/model match; fall back to the first substring match.
-  match="$(printf '%s\n' "$catalog" | jq -r --arg m "$model" '[.[] | select(.id == $m or .model == $m)][0].id // empty' | grep . || true)"
-  if [ -z "$match" ]; then
-    match="$(printf '%s\n' "$catalog" | jq -r --arg m "$model" '[.[] | select((.id | ascii_downcase | contains($m)) // false)][0].id // empty' | grep . || true)"
-  fi
+  # A dated snapshot id would outrank newer releases, so only plain versions count.
+  match="$(printf '%s\n' "$catalog" | jq -r '.[].id' |
+    review_newest_model "^claude-$model-[0-9]{1,2}(-[0-9]{1,2})?\$" || true)"
   if [ -z "$match" ]; then
     echo "review_bb_model_for: no '$provider' catalog model matches '$model'" >&2
     return 1

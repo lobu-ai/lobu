@@ -45,16 +45,11 @@ if review_select_reviewer invalid >/dev/null 2>&1; then
   fail "invalid reviewer override unexpectedly succeeded"
 fi
 
-for allowed_model in fable opus claude-opus-4-6 claude-opus-4-5-20251101; do
-  review_validate_claude_model "$allowed_model" ||
-    fail "allowed Claude reviewer model '$allowed_model' was rejected"
-done
-
-for rejected_model in "" sonnet claude-sonnet-4-6 haiku claude-haiku-4-5 arbitrary; do
-  if review_validate_claude_model "$rejected_model" >/dev/null 2>&1; then
-    fail "disallowed Claude reviewer model '$rejected_model' was accepted"
-  fi
-done
+# Versions compare as numbers, whatever order the catalog lists them in.
+[ "$(printf 'gpt-6-astra\ngpt-6.9-astra\ngpt-6.10-astra\ngpt-7-sol\n' | review_newest_model '^gpt-[0-9.]+-astra$')" = gpt-6.10-astra ] ||
+  fail "the newest version of the family must win"
+[ -z "$(printf 'gpt-7-sol\n' | review_newest_model '^gpt-[0-9.]+-astra$')" ] ||
+  fail "another family must not stand in"
 
 failure_message="$(review_fail_closed_message codex "command not found on PATH")"
 case "$failure_message" in
@@ -71,52 +66,52 @@ case "$failure_message" in
 esac
 
 review_script="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/review.sh"
-# Model configuration is dotenv data, with explicit shell values taking priority.
+# Configuration is dotenv data, with explicit shell values taking priority.
+# Models are the exception: only the Codex catalog decides them.
 config_dir="$(mktemp -d /tmp/lobu-review-config.XXXXXX)"
 trap 'rm -rf "$config_dir"' EXIT
+codex() {
+  [ "$*" = 'debug models' ] || return 1
+  echo '{"models":[{"slug":"gpt-6.2-astra","visibility":"list"},{"slug":"gpt-6.3-astra","visibility":"list"},{"slug":"gpt-6.4-astra","visibility":"hide"},{"slug":"gpt-7-sol","visibility":"list"}]}'
+}
 cat > "$config_dir/.env" <<'ENV'
 CLAUDE_REVIEW_MODEL=fable
 CODEX_REVIEW_MODEL=old-model
-CLAUDE_REVIEW_EFFORT=high
+CLAUDE_REVIEW_EFFORT=low
 UNRELATED_REVIEW_SECRET=never-export-this
 ENV
 cat > "$config_dir/.env.local" <<'ENV'
-export CLAUDE_REVIEW_MODEL="claude-opus-5-5" # local override
+export CLAUDE_REVIEW_EFFORT="high" # local override
 CODEX_REVIEW_MODEL='gpt-6.1-sol'
 CODEX_REVIEW_EFFORT=xhigh
 REVIEWER_CLI=codex
 ENV
 (
-  unset CLAUDE_REVIEW_MODEL CODEX_REVIEW_MODEL CLAUDE_REVIEW_EFFORT CODEX_REVIEW_EFFORT REVIEWER_CLI
+  unset CLAUDE_REVIEW_EFFORT CODEX_REVIEW_EFFORT REVIEWER_CLI
+  export CLAUDE_REVIEW_MODEL=fable CODEX_REVIEW_MODEL=shell-model
   review_load_config "$config_dir"
-  [ "$CLAUDE_REVIEW_MODEL" = claude-opus-5-5 ] || fail "local Claude model did not win"
-  [ "$CODEX_REVIEW_MODEL" = gpt-6.1-sol ] || fail "local Codex model did not win"
-  [ "$CLAUDE_REVIEW_EFFORT" = high ] || fail "base effort did not load"
+  [ "$CLAUDE_REVIEW_MODEL" = opus ] || fail "a configured Claude model was used"
+  [ "$CODEX_REVIEW_MODEL" = gpt-6.3-astra ] || fail "the newest listed Astra was not used"
+  [ "$CLAUDE_REVIEW_EFFORT" = high ] || fail "local effort did not win"
   [ "$REVIEWER_CLI" = codex ] || fail "reviewer selection did not load"
   [ -z "${UNRELATED_REVIEW_SECRET+x}" ] || fail "unrelated secrets must not load"
-  export CODEX_REVIEW_MODEL=shell-model CLAUDE_REVIEW_MODEL=opus
+  export CODEX_REVIEW_EFFORT='' CLAUDE_REVIEW_EFFORT=max
   review_load_config "$config_dir"
-  [ "$CODEX_REVIEW_MODEL" = shell-model ] || fail "exported Codex value was overridden"
-  [ "$CLAUDE_REVIEW_MODEL" = opus ] || fail "exported Claude value was overridden"
-  export CODEX_REVIEW_MODEL=''
+  [ -z "$CODEX_REVIEW_EFFORT" ] || fail "explicit empty effort was overridden"
+  [ "$CLAUDE_REVIEW_EFFORT" = max ] || fail "exported effort was overridden"
+  # Without a catalog the config still loads, and only a Codex review stops.
+  codex() { return 1; }
   review_load_config "$config_dir"
-  review_require_model codex >/dev/null 2>&1 && fail "explicit empty model must fail closed"
-  true
+  review_require_model codex >/dev/null 2>&1 && fail "a Codex review without an Astra model must fail closed"
+  review_require_model claude || fail "a Claude review must not need the Codex catalog"
 )
-printf 'CODEX_REVIEW_MODEL=$(touch %s/executed)\n' "$config_dir" > "$config_dir/.env.local"
+printf 'CODEX_REVIEW_EFFORT=$(touch %s/executed)\n' "$config_dir" > "$config_dir/.env.local"
 (
-  unset CODEX_REVIEW_MODEL
+  unset CODEX_REVIEW_EFFORT
   review_load_config "$config_dir"
   [ ! -e "$config_dir/executed" ] || fail "dotenv must not execute shell code"
 )
-rm -f "$config_dir/.env" "$config_dir/.env.local"
-(
-  unset CODEX_REVIEW_MODEL CLAUDE_REVIEW_MODEL
-  review_load_config "$config_dir"
-  review_require_model codex >/dev/null 2>&1 && fail "missing Codex configuration must fail closed"
-  review_require_model claude >/dev/null 2>&1 && fail "missing Claude configuration must fail closed"
-  true
-)
+unset -f codex
 rm -rf "$config_dir"
 trap - EXIT
 

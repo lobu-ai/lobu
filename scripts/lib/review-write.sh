@@ -80,7 +80,6 @@ cat "$FINDINGS_FILE" >> "$bounded_prompt"
 PROMPT_FILE="$bounded_prompt"
 
 FIXER_CLI="$(review_select_reviewer "${REVIEWER_CLI:-auto}")"
-CLAUDE_REVIEW_MODEL="${CLAUDE_REVIEW_MODEL:-}"
 review_require_model "$FIXER_CLI" || exit $?
 
 if review_bb_wants_run; then
@@ -89,7 +88,6 @@ if review_bb_wants_run; then
   exit $?
 fi
 CLAUDE_REVIEW_EFFORT="${CLAUDE_REVIEW_EFFORT:-high}"
-CODEX_REVIEW_MODEL="${CODEX_REVIEW_MODEL:-}"
 CODEX_REVIEW_EFFORT="${CODEX_REVIEW_EFFORT:-xhigh}"
 command -v "$FIXER_CLI" >/dev/null 2>&1 || { echo ">> $FIXER_CLI not found on PATH" >&2; exit 1; }
 

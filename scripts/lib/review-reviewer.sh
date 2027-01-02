@@ -20,14 +20,25 @@ review_select_reviewer() {
   esac
 }
 
-review_validate_claude_model() {
-  case "$1" in
-    fable|opus|claude-opus-?*) return 0 ;;
-    *)
-      echo "invalid CLAUDE_REVIEW_MODEL=$1 (only fable, opus, or a claude-opus-* model is allowed)" >&2
-      return 2
-      ;;
-  esac
+# Reviews always run on the newest model of a fixed family: Astra for Codex,
+# Opus for Claude. Nothing configures them, because a model pinned in a copied
+# .env outlived two releases unnoticed.
+#
+# review_newest_model <regex>: from model ids on stdin, one per line, the id
+# matching <regex> with the highest version number; empty if none matches.
+review_newest_model() {
+  jq -Rrn --arg re "$1" '[inputs | select(test($re))]
+    | max_by(match("[0-9]+([.-][0-9]+)*").string | [splits("[.-]") | tonumber]) // empty'
+}
+
+# Claude's own `opus` alias already means the newest Opus. Codex has no alias,
+# so the id comes from its model catalog. Empty when Codex is absent, so paths
+# that never call a model still work; review_require_model refuses the rest.
+review_resolve_models() {
+  export CLAUDE_REVIEW_MODEL=opus CODEX_REVIEW_MODEL
+  CODEX_REVIEW_MODEL="$(codex debug models 2>/dev/null |
+    jq -r '.models[] | select(.visibility == "list") | .slug' 2>/dev/null |
+    review_newest_model '^gpt-[0-9]+([.][0-9]+)*-astra$' || true)"
 }
 
 review_fail_closed_message() {
@@ -67,8 +78,8 @@ for (const file of ['.env', '.env.local']) {
   const name = path.join(root, file);
   if (fs.existsSync(name)) Object.assign(values, parseEnv(fs.readFileSync(name, 'utf8')));
 }
-const keys = ['CLAUDE_REVIEW_MODEL', 'CODEX_REVIEW_MODEL', 'CLAUDE_REVIEW_EFFORT',
-  'CODEX_REVIEW_EFFORT', 'REVIEWER_CLI', 'REVIEW_MAX_AUTOFIX_PASSES'];
+const keys = ['CLAUDE_REVIEW_EFFORT', 'CODEX_REVIEW_EFFORT', 'REVIEWER_CLI',
+  'REVIEW_MAX_AUTOFIX_PASSES'];
 for (const key of keys) {
   if (Object.hasOwn(values, key)) console.log(key + '=' + JSON.stringify(values[key]));
 }
@@ -82,19 +93,13 @@ JS
       export "$key"
     fi
   done <<< "$settings"
+  review_resolve_models
 }
 
 review_require_model() {
-  local reviewer="$1" model
-  if [ "$reviewer" = claude ]; then
-    model="${CLAUDE_REVIEW_MODEL:-}"
-    review_validate_claude_model "$model" || return $?
-  else
-    model="${CODEX_REVIEW_MODEL:-}"
-    if [ -z "$model" ]; then
-      echo 'Set CODEX_REVIEW_MODEL in .env, .env.local, or the exported environment.' >&2
-      return 2
-    fi
+  if [ "$1" = codex ] && [ -z "${CODEX_REVIEW_MODEL:-}" ]; then
+    echo "'codex debug models' lists no Astra model. Install, update or sign in to the Codex CLI." >&2
+    return 2
   fi
 }
 

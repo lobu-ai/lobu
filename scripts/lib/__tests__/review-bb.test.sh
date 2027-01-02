@@ -26,7 +26,7 @@ mkdir -p "$FAKE_BIN" "$FAKE_STATE"
 export BB_CLI="$FAKE_BIN/bb"
 export BB_THREAD_ID="thr_parent1"
 unset BB_ENVIRONMENT_ID
-export CODEX_REVIEW_MODEL=gpt-6-astra CLAUDE_REVIEW_MODEL=fable
+export CODEX_REVIEW_MODEL=gpt-6-astra CLAUDE_REVIEW_MODEL=opus
 
 cleanup() {
   rm -rf "$TEST_DIR"
@@ -128,7 +128,7 @@ cat > "$FAKE_STATE/models-codex.json" <<'JSON'
 [{"id":"gpt-6-astra","model":"gpt-6-astra","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"xhigh"}]}]
 JSON
 cat > "$FAKE_STATE/models-claude-code.json" <<'JSON'
-[{"id":"claude-fable-5-1","model":"claude-fable-5-1","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]},{"id":"claude-opus-5-5","model":"claude-opus-5-5","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"id":"claude-sonnet-5-5","model":"claude-sonnet-5-5","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]
+[{"id":"claude-fable-5-1","model":"claude-fable-5-1","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]},{"id":"claude-opus-5","model":"claude-opus-5"},{"id":"claude-opus-5-20270101","model":"claude-opus-5-20270101"},{"id":"claude-opus-5-5","model":"claude-opus-5-5","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"id":"claude-sonnet-5-5","model":"claude-sonnet-5-5","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]
 JSON
 printf '[]\n' > "$FAKE_STATE/list.json"
 printf '{"id":"thr_child9"}\n' > "$FAKE_STATE/spawn.json"
@@ -186,15 +186,7 @@ review_bb_active || fail "valid BB context must load"
 review_bb_provider_for pi >/dev/null 2>&1 && fail "unknown reviewer must fail"
 true
 [ "$(review_bb_model_for codex gpt-6-astra)" = "gpt-6-astra" ] || fail "codex model passthrough"
-[ "$(review_bb_model_for claude fable)" = "claude-fable-5-1" ] || fail "fable must resolve to the catalog id"
-[ "$(review_bb_model_for claude claude-opus-5-5)" = "claude-opus-5-5" ] || fail "literal claude model must pass through"
-# The Claude allowlist (review_validate_claude_model) applies BEFORE any
-# catalog lookup: a disallowed alias or literal fails even when the live
-# catalog lists that model.
-review_bb_model_for claude sonnet >/dev/null 2>&1 && fail "disallowed claude alias must fail"
-true
-review_bb_model_for claude claude-sonnet-5-5 >/dev/null 2>&1 && fail "disallowed claude literal must fail even when catalogued"
-true
+[ "$(review_bb_model_for claude opus)" = "claude-opus-5-5" ] || fail "opus must resolve to the newest plain catalog id"
 review_bb_model_for claude does-not-exist >/dev/null 2>&1 && fail "unknown model must fail explicitly"
 true
 review_bb_check_effort codex gpt-6-astra xhigh || fail "listed effort must pass"
@@ -646,16 +638,6 @@ fixer_env_ready
 printf 'diff --git a/other.txt b/other.txt\n--- /dev/null\n+++ b/other.txt\n@@ -0,0 +1 @@\n+sneaky commit\n' > "$FAKE_STATE/committed.patch"
 review_bb_run_fixer "origin/main" "prompts/write-prompt.txt" >/dev/null 2>&1 && fail "committed-stack mismatch must fail explicitly"
 [ "$(cat file.txt)" = "one" ] || fail "committed-stack mismatch must leave the tree untouched"
-
-# 14e. A disallowed Claude fixer model fails before any spawn (fixer flow
-# shares the same resolver choke point as the reviewer flow).
-fixer_env_ready
-export FIXER_CLI=claude CLAUDE_REVIEW_MODEL=claude-sonnet-5-5
-review_bb_run_fixer "origin/main" "prompts/write-prompt.txt" >/dev/null 2>&1 && fail "disallowed fixer model must fail closed"
-unset FIXER_CLI
-export CLAUDE_REVIEW_MODEL=fable
-[ "$(spawn_calls)" = "0" ] || fail "disallowed fixer model must never spawn"
-[ "$(cat file.txt)" = "one" ] || fail "disallowed fixer model must leave the tree untouched"
 
 # 15. Concurrent driver edits abort the transfer; the tree is untouched.
 printf 'one\n' > file.txt
