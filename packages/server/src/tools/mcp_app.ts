@@ -58,11 +58,14 @@ const APPROVAL_IMPACT_REASON_MAX_LENGTH = 500;
 const APPROVAL_IMPACT_CONSEQUENCE_MAX_LENGTH = 500;
 const APPROVAL_IMPACT_CONSEQUENCE_MAX_ITEMS = 5;
 /** What held a request whose deciding rules carry no note. */
-const HOLD_REASON_TEXT: Partial<Record<ConnectorPolicyExplanation['reason'], string>> = {
-  guardrail: 'An organization guardrail requires approval.',
-  allowlist: "This caller's allowed actions list requires approval.",
-  device_owner: "The device's owner must approve this.",
-};
+const HOLD_REASON_TEXT: ReadonlyMap<unknown, string> = new Map<
+  ConnectorPolicyExplanation['reason'],
+  string
+>([
+  ['guardrail', 'An organization guardrail requires approval.'],
+  ['allowlist', "This caller's allowed actions list requires approval."],
+  ['device_owner', "The device's owner must approve this."],
+]);
 const CONNECTOR_KEY_MAX_LENGTH = 200;
 const CONNECTOR_NAME_MAX_LENGTH = 200;
 const CONNECTOR_FAVICON_DOMAIN_MAX_LENGTH = 253;
@@ -718,9 +721,15 @@ function approvalOriginBlock(origin: ActionOrigin): LobuViewBlock {
  * error stay off it.
  */
 function approvalRuleBlock(row: ApprovalContentItem, status: string): LobuViewBlock | null {
-  const policy = row.metadata?.policy as ConnectorPolicyExplanation | undefined;
+  const policy = row.metadata?.policy;
   if (status !== 'pending' || !isRecord(policy) || !Array.isArray(policy.rules)) return null;
-  const value = connectorPolicyNote(policy) || HOLD_REASON_TEXT[policy.reason];
+  // Stored data: an unreadable rule loses its line, never the whole card.
+  const rules = (policy.rules as unknown[]).filter(
+    (rule): rule is ConnectorPolicyExplanation['rules'][number] =>
+      isRecord(rule) && typeof rule.note === 'string'
+  );
+  const reason = policy.reason as ConnectorPolicyExplanation['reason'];
+  const value = connectorPolicyNote({ reason, rules }) || HOLD_REASON_TEXT.get(reason);
   if (!value) return null;
   return {
     type: 'text',

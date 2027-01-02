@@ -1201,7 +1201,29 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       { reason: 'device_owner', rules: [{ id: 1, kind: 'grant', note: 'Runs on its own.' }] },
       "The device's owner must approve this.",
     ],
-    // No note and nothing else to say: no line. A broken condition stays with approvers.
+    // The requester reads this card: a rule's condition and its error stay with approvers.
+    [
+      {
+        reason: 'matched_rule',
+        rules: [
+          {
+            id: 1,
+            kind: 'grant',
+            note: 'Ask first.',
+            when: [{ field: '/to', op: 'eq', value: 'private condition' }],
+            error: 'private condition',
+          },
+        ],
+      },
+      'Ask first.',
+    ],
+    // Unreadable stored rules never break the card.
+    [
+      { reason: 'guardrail', rules: [null, { id: 1, kind: 'guardrail', note: 123 }] },
+      'An organization guardrail requires approval.',
+    ],
+    [{ reason: 'constructor', rules: [] }, null],
+    // No note and nothing else to say: no line.
     [{ reason: 'matched_rule', rules: [{ id: 1, kind: 'grant', error: 'private condition' }] }, null],
     [undefined, null],
   ])('says on the card why %j held the request', async (policy, expected) => {
