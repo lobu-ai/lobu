@@ -2,9 +2,9 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { isToolImageMimeType, MAX_TOOL_IMAGE_BYTES, MAX_TOOL_IMAGE_BYTES_TOTAL, MAX_TOOL_IMAGES, mcpToolResult } from '@lobu/plugin-toolkit';
 import {
   ArtifactStore,
-  eventArtifactBinding,
   runArtifactBinding,
 } from './gateway/files/artifact-store';
+import { canReadEventFile } from './authz/event-files';
 import type { Env } from './index';
 import { getLobuCoreServices } from './lobu/gateway';
 import { isRecord, positiveInteger } from './mcp-resource-links';
@@ -87,7 +87,7 @@ async function loadResourceAttachment(
   ref: ResourceRef,
   env: Env,
   authCtx: AuthContext
-): Promise<{ attachment: Record<string, unknown>; binding: string } | null> {
+): Promise<Record<string, unknown> | null> {
   if (ref.kind === 'run') {
     const result = await executeTool(
       'manage_operations',
@@ -101,9 +101,7 @@ async function loadResourceAttachment(
     const output = result.run.output;
     if (!isRecord(output) || !Array.isArray(output.attachments)) return null;
     const raw = output.attachments[ref.index];
-    return isRecord(raw)
-      ? { attachment: raw, binding: runArtifactBinding(ref.id) }
-      : null;
+    return isRecord(raw) ? raw : null;
   }
 
   const result = await executeTool(
@@ -118,18 +116,7 @@ async function loadResourceAttachment(
   );
   if (!isRecord(item) || !Array.isArray(item.attachments)) return null;
   const raw = item.attachments[ref.index];
-  if (!isRecord(raw) || !authCtx.organizationId) return null;
-  const originId = typeof item.origin_id === 'string' ? item.origin_id : '';
-  if (!originId) return null;
-  return {
-    attachment: raw,
-    binding: eventArtifactBinding({
-      organizationId: authCtx.organizationId,
-      connectionId: positiveInteger(item.connection_id),
-      feedId: positiveInteger(item.feed_id),
-      originId,
-    }),
-  };
+  return isRecord(raw) ? raw : null;
 }
 
 /**
@@ -172,9 +159,9 @@ export async function readMcpAttachmentResource(
         memberRole: workspace.memberRole, agentId: workspace.agentId ?? null };
     }
   }
-  const loaded = await loadResourceAttachment(ref, env, authCtx);
-  const attachment = loaded?.attachment;
-  if (!loaded || !attachment || typeof attachment.artifact_id !== 'string') {
+  const attachment = await loadResourceAttachment(ref, env, authCtx);
+  const reader = toAccountToolContext(authCtx);
+  if (typeof attachment?.artifact_id !== 'string' || !reader.organizationId) {
     throw new Error(`Unknown resource: ${uri}`);
   }
 
@@ -183,10 +170,11 @@ export async function readMcpAttachmentResource(
   // Metadata first: a bounded `read` reports an oversized artifact as simply
   // absent, and the caller needs to be told the payload exists but cannot be
   // inlined.
-  const metadata = await artifactStore.inspect(attachment.artifact_id, {
-    binding: loaded.binding,
-  });
-  if (!metadata) throw new Error(`Unknown resource: ${uri}`);
+  const metadata = await artifactStore.inspect(attachment.artifact_id);
+  const allowed = metadata && (ref.kind === 'run'
+    ? metadata.binding === runArtifactBinding(ref.id)
+    : await canReadEventFile({ ...reader, organizationId: reader.organizationId }, metadata.binding));
+  if (!allowed) throw new Error(`Unknown resource: ${uri}`);
   const limit = Math.min(MAX_MCP_RESOURCE_BYTES, maxBytes);
   if (metadata.size > limit) {
     throw new Error(
@@ -195,7 +183,7 @@ export async function readMcpAttachmentResource(
   }
 
   const stored = await artifactStore.read(attachment.artifact_id, {
-    binding: loaded.binding,
+    binding: metadata.binding,
     maxBytes: limit,
   });
   if (!stored) throw new Error(`Unknown resource: ${uri}`);

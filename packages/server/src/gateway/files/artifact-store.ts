@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { decrypt, encrypt } from "@lobu/core";
-import type { EventAttachmentReader } from "../../authz/event-attachment-reader";
+import type { EventFileReader } from "../../authz/event-files";
 import baseLogger from "../../utils/logger";
 
 const logger = baseLogger.child({ module: "artifact-store" });
@@ -112,6 +112,54 @@ export function eventArtifactBinding(params: {
         ? `feed:${params.feedId}`
         : "unscoped";
   return `event:${params.organizationId}:${sourceScope}:${params.originId}`;
+}
+
+/** The event a file was stored with, as {@link eventArtifactBinding} wrote it. */
+export function parseEventArtifactBinding(binding: string | undefined): {
+  organizationId: string;
+  connectionId: number | null;
+  feedId: number | null;
+  originId: string;
+} | undefined {
+  const match = binding?.match(/^event:([^:]+):(?:(connection|feed):(\d+)|unscoped):(.+)$/s);
+  if (!match) return undefined;
+  const [, organizationId, scope, id, originId] = match;
+  return {
+    organizationId: organizationId!,
+    connectionId: scope === "connection" ? Number(id) : null,
+    feedId: scope === "feed" ? Number(id) : null,
+    originId: originId!,
+  };
+}
+
+/**
+ * The file an attachment names, when it is one of ours: it gives no address, or
+ * a link this deployment made, even one that has expired. The token decides,
+ * not the host, so a changed address is still ours and another Lobu's link to
+ * its own file is not.
+ */
+export function ownFileId(attachment: unknown): string | undefined {
+  const file = (attachment ?? {}) as { artifact_id?: unknown; download_url?: unknown; url?: unknown };
+  const { artifact_id: id, download_url: link } = file;
+  if (typeof id !== "string" || !ARTIFACT_ID_PATTERN.test(id)) return undefined;
+  if (link == null) return file.url == null ? id : undefined;
+  try {
+    const { pathname, searchParams } = new URL(String(link));
+    if (!pathname.endsWith(`/api/v1/files/${id}`)) return undefined;
+    const token = searchParams.get("token");
+    return token === null || decrypt(token) ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Attachments as an event keeps them: which file it is, never a link to it. */
+export function withoutFileLinks<T>(attachments: T[]): T[] {
+  return attachments.map((attachment) => {
+    if (!ownFileId(attachment)) return attachment;
+    const { download_url: _link, ...stored } = attachment as { download_url?: unknown };
+    return stored as T;
+  });
 }
 
 function normalizeBaseUrl(publicGatewayUrl: string): string {
@@ -483,7 +531,6 @@ export class ArtifactStore {
         normalizeBaseUrl(params.publicGatewayUrl),
         artifactId,
         ttlMs,
-        params.binding,
       ),
       sha256: checksum,
     };
@@ -584,30 +631,20 @@ export class ArtifactStore {
   }
 
   /**
-   * A token carries the binding it was minted for so the download route can
-   * enforce it without the minting side touching the filesystem. Only this
-   * process can mint one (the payload is encrypted with the app key), so the
-   * binding inside is as trustworthy as the artifact id beside it.
-   *
-   * A tokenless-ref re-sign (`resignFileRefs`) still mints unbound tokens: the
-   * ids come from a transcript the caller is already authorized to read, and
-   * there is no per-ref binding to carry. Unbound stays exactly as permissive
-   * as it is today; bound is strictly tighter.
-   *
-   * `reader` names the caller an event attachment link was made for, so the
-   * route can check that they may still read the event.
+   * `reader` names the caller a link to an event's file was made for. The
+   * download route decides from the file's own binding whether one is needed
+   * and whether they may still read that event, so making a link touches no
+   * storage and grants nothing by itself.
    */
   createDownloadToken(
     artifactId: string,
     ttlMs = this.defaultTtlMs,
-    binding?: string,
-    reader?: EventAttachmentReader,
+    reader?: EventFileReader,
   ): string {
     return encrypt(
       JSON.stringify({
         artifactId,
         exp: Date.now() + ttlMs,
-        ...(binding ? { binding } : {}),
         ...(reader ? { reader } : {}),
       }),
     );
@@ -619,8 +656,7 @@ export class ArtifactStore {
   ): {
     valid: boolean;
     error?: string;
-    binding?: string;
-    reader?: EventAttachmentReader;
+    reader?: EventFileReader;
   } {
     if (
       token.length === 0 ||
@@ -633,8 +669,7 @@ export class ArtifactStore {
       const payload = JSON.parse(decrypt(token)) as {
         artifactId?: string;
         exp?: number;
-        binding?: unknown;
-        reader?: EventAttachmentReader;
+        reader?: EventFileReader;
       };
       if (payload.artifactId !== artifactId) {
         return { valid: false, error: "artifact_mismatch" };
@@ -642,13 +677,8 @@ export class ArtifactStore {
       if (!payload.exp || Date.now() > payload.exp) {
         return { valid: false, error: "expired" };
       }
-      const binding =
-        typeof payload.binding === "string" && payload.binding.length > 0
-          ? payload.binding
-          : undefined;
       return {
         valid: true,
-        ...(binding ? { binding } : {}),
         ...(payload.reader ? { reader: payload.reader } : {}),
       };
     } catch {
@@ -660,8 +690,7 @@ export class ArtifactStore {
     publicGatewayUrl: string,
     artifactId: string,
     ttlMs = this.defaultTtlMs,
-    binding?: string,
-    reader?: EventAttachmentReader,
+    reader?: EventFileReader,
   ): string {
     const baseUrl = normalizeBaseUrl(publicGatewayUrl);
     // Concatenate onto the base rather than `new URL("/api/v1/...", baseUrl)`:
@@ -673,7 +702,7 @@ export class ArtifactStore {
     );
     url.searchParams.set(
       "token",
-      this.createDownloadToken(artifactId, ttlMs, binding, reader),
+      this.createDownloadToken(artifactId, ttlMs, reader),
     );
     return url.toString();
   }

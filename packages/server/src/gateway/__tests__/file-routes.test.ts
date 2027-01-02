@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { generateWorkerToken } from "@lobu/core";
 import { Hono } from "hono";
 import { secureHeaders } from "hono/secure-headers";
+import type { EventFileReader } from "../../authz/event-files.js";
 import {
   ArtifactStorageError,
   MAX_ARTIFACT_BYTES,
+  eventArtifactBinding,
   runArtifactBinding,
 } from "../files/artifact-store.js";
 import type { PlatformRegistry } from "../platform.js";
@@ -298,39 +300,27 @@ describe("file routes", () => {
     expect(response.status).toBe(413);
   });
 
-  test("refuses a bound download URL pointed at another resource's artifact", async () => {
-    // Event attachment URLs are re-minted on every read without touching the
-    // store, so the binding travels inside the token and this route is where
-    // it is checked. Without that check the grafted id downloads fine.
+  test("lets the file decide who may open it, never the link", async () => {
+    // Making a link touches no storage, so a row can name any file id. This
+    // route is the one place that looks at what the file was stored with.
     const app = buildApp();
-    const { artifactId } = await env.artifactStore.publish({
-      buffer: Buffer.from("someone else's bytes"),
-      filename: "victim.txt",
-      contentType: "text/plain",
-      publicGatewayUrl: TEST_GATEWAY_URL,
-      binding: runArtifactBinding(1),
-    });
+    const open = async (binding: string, reader?: EventFileReader) => {
+      const { artifactId } = await env.artifactStore.publish({
+        buffer: Buffer.from("bytes"),
+        filename: "file.txt",
+        publicGatewayUrl: TEST_GATEWAY_URL,
+        binding,
+      });
+      const url = new URL(env.artifactStore.buildDownloadUrl(TEST_GATEWAY_URL, artifactId, undefined, reader));
+      return (await app.request(url.pathname + url.search)).status;
+    };
+    const reader = { organizationId: "org-1", userId: "user-1", isAuthenticated: true, tokenType: "oauth" } as EventFileReader;
+    const ofEvent = (organizationId: string) => eventArtifactBinding({ organizationId, originId: "note" });
 
-    const grafted = env.artifactStore.buildDownloadUrl(
-      TEST_GATEWAY_URL,
-      artifactId,
-      undefined,
-      runArtifactBinding(2)
-    );
-    const denied = await app.request(new URL(grafted).pathname + new URL(grafted).search);
-    expect(denied.status).toBe(404);
-
-    const legitimate = env.artifactStore.buildDownloadUrl(
-      TEST_GATEWAY_URL,
-      artifactId,
-      undefined,
-      runArtifactBinding(1)
-    );
-    const allowed = await app.request(
-      new URL(legitimate).pathname + new URL(legitimate).search
-    );
-    expect(allowed.status).toBe(200);
-    expect(await allowed.text()).toBe("someone else's bytes");
+    expect(await open(runArtifactBinding(1))).toBe(200);
+    expect(await open(runArtifactBinding(1), reader)).toBe(404);
+    expect(await open(ofEvent("org-1"))).toBe(404);
+    expect(await open(ofEvent("org-2"), reader)).toBe(404);
   });
 
   test("allows an isolated view to render a signed JPEG while keeping download authorization", async () => {

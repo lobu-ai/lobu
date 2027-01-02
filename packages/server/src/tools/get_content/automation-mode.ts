@@ -52,12 +52,9 @@ import { parseJson, parseRecordArray, toNullableScore } from './types';
 import { stableJson } from '../../utils/insert-event';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { entityReadRestrictions } from '../../authz/entity-read-policy';
+import { withFileLinks } from '../../authz/event-files';
 import { eventReadSqlLiteral } from '../../authz/event-read-scope';
 import { recordRunReads } from '../../authz/event-inheritance';
-import { ArtifactStore } from '../../gateway/files/artifact-store';
-import { getLobuCoreServices } from '../../lobu/gateway';
-import { resolvePublicGatewayUrl } from '../../utils/public-origin';
-import { refreshEventArtifactDownloadUrls } from './render';
 
 // ============================================
 // Content Query (inlined from automation-content-query)
@@ -1069,47 +1066,16 @@ export async function handleAutomationMode(
     automation.organization_id as string,
     contentData.readableEvents
   );
-  // Custom SQL need only project id. Hydrate attachment bindings from readable
-  // events rather than trusting missing or authored source columns, keeping the
-  // declared projection intact. Refresh before normalization so both projections
-  // carry reader-bound links and their signed bytes count toward the budget.
-  // A context row's id need not be an event's, so a link is renewed only when the
-  // event with that id carries its file. The row stays outside the window.
-  const attachmentRows = [...eventSourceNames, ...contextSourceNames]
-    .flatMap((name) => (sourcesContent[name] ?? []) as ContentItem[])
-    .filter((item) => Array.isArray(item.attachments) && item.attachments.length > 0);
-  const attachmentIds = [...new Set(attachmentRows.map((item) => Number(item.id)))]
-    .filter((id) => Number.isSafeInteger(id) && id > 0);
-  const readable = contentData.readableEvents;
-  const bindingParams = [...readable.params, pgBigintArray(attachmentIds), automation.organization_id];
-  const bindingRows = attachmentIds.length > 0
-    ? await sql.unsafe<Pick<ContentItem, 'id' | 'origin_id' | 'connection_id' | 'feed_id'> & { artifact_ids: unknown[] | null }>(
-        `SELECT e.id, e.origin_id, e.connection_id, e.feed_id,
-                jsonb_path_query_array(e.attachments, '$[*].artifact_id') AS artifact_ids
-         FROM (${readable.sql}) readable JOIN public.events e ON e.id = readable.id
-         WHERE readable.id = ANY($${bindingParams.length - 1}::bigint[])
-           AND e.organization_id = $${bindingParams.length}`,
-        bindingParams as never[]
-      )
-    : [];
-  const bindings = new Map(bindingRows.map((row) => [Number(row.id), row]));
-  const artifactStore = getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore();
-  for (const row of attachmentRows) {
-    const binding = bindings.get(Number(row.id));
-    row.attachments = row.attachments!.map((attachment) => {
-      if (!binding?.artifact_ids?.includes(attachment?.artifact_id)) return attachment;
-      const item = { ...binding, attachments: [attachment] };
-      refreshEventArtifactDownloadUrls({
-        items: [item],
-        ctx: {
-          ...context, userId: visibilityUserId,
-          isAuthenticated: context.isAuthenticated ?? false, tokenType: context.tokenType ?? 'anonymous',
-        },
-        publicGatewayUrl: resolvePublicGatewayUrl(),
-        artifactStore,
-      });
-      return item.attachments[0];
-    });
+  // Before normalization, so both projections carry this reader's links and
+  // their bytes count toward the budget.
+  const fileReader = {
+    ...context, userId: visibilityUserId,
+    isAuthenticated: context.isAuthenticated ?? false, tokenType: context.tokenType ?? 'anonymous',
+  };
+  for (const name of [...eventSourceNames, ...contextSourceNames]) {
+    for (const row of (sourcesContent[name] ?? []) as ContentItem[]) {
+      if (Array.isArray(row.attachments)) row.attachments = withFileLinks(row.attachments, fileReader);
+    }
   }
   let allContent = normalizeEventSources(sourcesContent, eventSourceNames, indexingStatuses);
 

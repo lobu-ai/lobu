@@ -366,6 +366,20 @@ describe('a repeated turn write runs once per input message', () => {
     expect(stored).toHaveLength(2);
   });
 
+  it('save_memory repeated with the same file stores one memory, though its link is signed afresh', async () => {
+    const save = async (file: string, token: string) => callTool(
+      org.slug, await turnFor(org.id, OWNER_PLATFORM_ID, 'm-file', { isDirect: true }), 'save_memory', {
+        content: 'The signed lease.', semantic_type: 'note',
+        attachments: [{
+          kind: 'file', artifact_id: file,
+          download_url: `https://gateway.test.invalid/lobu/api/v1/files/${file}?token=${token}`,
+        }],
+      });
+    const first = await save('11111111-1111-4111-8111-111111111111', 'aa%3Abb%3Acc');
+    expect((await save('11111111-1111-4111-8111-111111111111', 'dd%3Aee%3Aff')).id).toBe(first.id);
+    expect((await save('22222222-2222-4222-8222-222222222222', 'aa%3Abb%3Acc')).id).not.toBe(first.id);
+  });
+
   it('notify repeated by a re-run delivers one notification; a new input message delivers another', async () => {
     const args = { action: 'send', title: 'Lunch is ready', recipients: 'admins' };
     const first = await callTool(org.slug, await turnFor(org.id, ADMIN_PLATFORM_ID, 'm-1', { isDirect: true }),

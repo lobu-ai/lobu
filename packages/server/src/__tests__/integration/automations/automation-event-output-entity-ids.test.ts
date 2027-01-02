@@ -636,9 +636,9 @@ describe('Automation event output entity_ids', () => {
             read.sources.background[0].attachments[0].download_url,
           ]);
           for (const url of links) expect(await download(url)).toBe(200);
-          // The stored link names no reader, so copying it out with SQL gives nothing.
-          const [stored] = await h.sql`SELECT attachments->0->>'download_url' AS url FROM events WHERE id = ${id}`;
-          expect(await download(String(stored.url))).toBe(404);
+          // The event keeps no link, so there is none to copy out with SQL.
+          const [stored] = await h.sql`SELECT attachments->0 AS file FROM events WHERE id = ${id}`;
+          expect(stored.file).not.toHaveProperty('download_url');
 
           await withAclEdgeWrite(h.sql, (tx) => tx`
             UPDATE entity_relationships SET deleted_at = NOW()
@@ -716,8 +716,8 @@ describe('Automation event output entity_ids', () => {
           for (const read of [preview, claimed.context as AttachmentRead]) {
             expect(read.sources.content[0]).not.toHaveProperty('connection_id');
             expect(read.sources.content[0]).not.toHaveProperty('feed_id');
-            expect(read.sources.mismatched[0].attachments[0].download_url).toBe(artifact.downloadUrl);
-            for (const [{ attachments: [{ download_url: url }] }] of [read.content, read.sources.content, read.sources.background]) {
+            const { content, background, mismatched } = read.sources;
+            for (const [{ attachments: [{ download_url: url }] }] of [read.content, content, background, mismatched]) {
               const { pathname, search } = new URL(url);
               const response = await createPublicFileRoutes(store).request(pathname.replace(/^\/lobu/, '') + search);
               expect(response.status).toBe(200);
