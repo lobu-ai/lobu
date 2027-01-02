@@ -304,13 +304,20 @@ workspace after `client.org(slug)`.
    Automations does not by itself authorize inbox reads.
 2. `automations.claimNextWindow(next_action.input)` leases the window. Take the
    task from the first page's `context.instructions`, the prompt and skills of the
-   run's pinned version, never a cached copy. A `status: "completed"` receipt
-   needs no further call.
+   run's pinned version, never a cached copy. `context.window_guidance` beside it
+   says how to page, finish, give back and renew the window. A
+   `status: "completed"` receipt needs no further call.
 3. `automations.completeWindow({ automation_id, run_id, window_token,
    extracted_data })` finishes every window you processed, quiet ones included.
    An empty result needs a `note` saying what you checked. If you could not do
    the work, call `automations.releaseWindow` instead. A 409 means the work
    changed or another client claimed it: refresh `listDue`.
+
+The guidance is the same for every Automation and comes from the server, so it is
+current even for a run pinned to an old version. Keep it out of prompts: a prompt
+says what the job is, what counts as a result, and when a partial read is enough.
+When `trigger` returns `next_action.kind: "complete_window"`, the run has no lease
+and `next_action.guidance` carries its version of the text.
 
 Claiming and completing a window write to the workspace, so only callers with
 workspace write access (owners, admins, and Automation or agent tokens) see due

@@ -256,6 +256,8 @@ describe('external MCP claim then completion', () => {
       automation_id: String(automationId), run_id: claimed.run_id, lease_seconds: 1800,
     });
     expect(renewed.context.instructions).toEqual(claimed.context.instructions);
+    expect(claimed.context.window_guidance).toContain('automations.completeWindow');
+    expect(renewed.context.window_guidance).toBe(claimed.context.window_guidance);
   });
 
   it('keeps a paginated external claim completable until its explicit lease expires', async () => {
@@ -278,6 +280,7 @@ describe('external MCP claim then completion', () => {
     expect(second.context.page.has_more).toBe(false);
     // Instructions belong to the window, not each page: continuations omit them.
     expect(second.context).not.toHaveProperty('instructions');
+    expect(second.context).not.toHaveProperty('window_guidance');
     // The continuation advances the heartbeat past the claim. A processor can
     // then legitimately spend more than three minutes investigating this window.
     await sql`
@@ -286,12 +289,25 @@ describe('external MCP claim then completion', () => {
       WHERE id = ${first.run_id}
     `;
     expect((await sweepStaleAutomationRuns(sql)).timedOut).toBe(0);
-    const completed = await api.automations.completeWindow({
+    // Repeating the last page call renews the lease, and its token replaces
+    // that page's: only the newest lease can complete.
+    const renewed = await api.automations.claimNextWindow({
+      automation_id: String(automationId), run_id: first.run_id,
+      before_occurred_at: cursor.occurred_at, before_id: cursor.id,
+      limit: 1, lease_seconds: 3600,
+    });
+    await expect(api.automations.completeWindow({
       automation_id: String(automationId), run_id: first.run_id,
       window_tokens: [first.context.window_token, second.context.window_token],
       extracted_data: { signals: [] }, note: NOTE,
+    })).rejects.toThrow(/does not own the current Automation lease/);
+    const completed = await api.automations.completeWindow({
+      automation_id: String(automationId), run_id: first.run_id,
+      window_tokens: [first.context.window_token, renewed.context.window_token],
+      extracted_data: { signals: [] }, note: NOTE,
     });
     expect(completed.completed_now).toBe(true);
+    expect(completed.content_linked).toBe(2);
     const [after] = await sql`SELECT next_window_start FROM automations WHERE id = ${automationId}`;
     expect(new Date(after.next_window_start).toISOString()).toBe(first.context.window_end);
   });
