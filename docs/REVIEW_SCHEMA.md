@@ -87,8 +87,10 @@ Malformed nonempty BB output gets one formatting-only continuation in the same
 thread on retry. Quota/auth failures and blocked sessions return control instead
 of spawning repeated replacements. No silent model fallback occurs.
 
-Reviews always use the newest Astra (Codex) or Opus (Claude) model that the
-catalog lists, and stop when it lists none. No setting changes that. Effort and
+Reviews always use the newest Astra (Codex) or Opus (Claude) model, and stop when
+it cannot be established. No setting changes that. BB's catalog decides inside
+BB, and the Codex CLI's outside it. A direct Claude run uses the newest Opus its
+installed CLI knows, so keep that CLI updated. Effort and
 reviewer selection come from the exported environment, then `.env.local`, then
 `.env`; dotenv is parsed as data, never executed.
 `REVIEWER_CLI=auto` selects the other harness; `claude|codex` is an explicit

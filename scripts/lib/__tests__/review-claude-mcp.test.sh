@@ -27,6 +27,7 @@ Path(sys.argv[2]).write_text(match.group(1))
 PY
 export REVIEW_ARGV_CAPTURE="$scratch/argv.json"
 export PATH="$scratch/bin:$PATH"
+. "$repo_root/scripts/lib/review-reviewer.sh"
 BASE_BRANCH='origin/main'
 HEAD_SHA='0123456789012345678901234567890123456789'
 CI_CHECKS_FILE="$scratch/ci checks.json"
@@ -46,6 +47,8 @@ assert args.count('--strict-mcp-config')==1, args
 assert args.count('--mcp-config')==1, args
 assert json.loads(args[args.index('--mcp-config')+1])=={'mcpServers':{}}, args
 assert args[args.index('--model')+1]=='opus', args
+# Nothing in the machine's own settings may redirect the alias.
+assert json.loads(args[args.index('--settings')+1])=={'env':{'ANTHROPIC_DEFAULT_OPUS_MODEL':''}}, args
 assert args[args.index('--effort')+1]=='high', args
 assert args[args.index('--tools')+1]=='Bash,Read,Grep,LS', args
 assert args[args.index('--permission-mode')+1]=='bypassPermissions', args

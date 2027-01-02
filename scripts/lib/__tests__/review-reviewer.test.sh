@@ -97,13 +97,11 @@ ENV
 (
   unset CLAUDE_REVIEW_EFFORT CODEX_REVIEW_EFFORT REVIEWER_CLI
   export CLAUDE_REVIEW_MODEL=fable CODEX_REVIEW_MODEL=shell-model
-  export ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-6
   review_load_config "$config_dir"
   review_resolve_model codex
   [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = gpt-6.3-astra/ ] || fail "the newest listed Astra was not used alone"
   review_resolve_model claude
   [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = /opus ] || fail "the Opus alias was not used alone"
-  [ -z "${ANTHROPIC_DEFAULT_OPUS_MODEL+x}" ] || fail "the Opus alias can still be redirected"
   signature="$(review_reviewer_signature)"
   review_resolve_model claude
   [ "$(review_reviewer_signature)" = "$signature" ] || fail "an unchanged Claude CLI must reuse its verdict"
@@ -126,6 +124,12 @@ ENV
   done
   review_resolve_model claude
   review_require_model claude || fail "a Claude review must not need the Codex catalog"
+  for reply in 'return 0' 'echo 9.0.2; return 1'; do
+    eval "claude() { $reply; }"
+    review_resolve_model claude
+    review_require_model claude >/dev/null 2>&1 && fail "an unknown Claude CLI release must fail closed: $reply"
+  done
+  true
 )
 printf 'CODEX_REVIEW_EFFORT=$(touch %s/executed)\n' "$config_dir" > "$config_dir/.env.local"
 (

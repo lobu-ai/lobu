@@ -121,6 +121,7 @@ case "$FIXER_CLI" in
     env BASE_BRANCH="$BASE_BRANCH" \
       claude -p "$(cat "$PROMPT_FILE")" \
         --model "$CLAUDE_REVIEW_MODEL" \
+        --settings "$REVIEW_CLAUDE_SETTINGS" \
         --effort "$CLAUDE_REVIEW_EFFORT" \
         --output-format text \
         --no-session-persistence \
