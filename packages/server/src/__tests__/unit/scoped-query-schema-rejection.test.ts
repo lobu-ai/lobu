@@ -382,6 +382,7 @@ describe('rowsNameTheirEvent', () => {
     'SELECT max(id) AS id, max(payload_text) AS t FROM events',
     'SELECT id + 1 AS id, payload_text FROM events',
     'SELECT run_id AS id, payload_text FROM events',
+    'SELECT id, payload_text FROM events e(actual_id, organization_id, entity_ids, id)',
     'SELECT * FROM (SELECT 1 AS id, payload_text FROM events) x',
     'WITH x AS (SELECT payload_text FROM events) SELECT 1 AS id, payload_text FROM x',
     'SELECT id, title FROM events UNION SELECT 1, payload_text FROM events',

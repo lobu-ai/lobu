@@ -228,7 +228,7 @@ export async function handleConfirm(
 
 	const { resolved, input, released, device, activation, background } = decided.release;
 	if (device) await notifyWorkerWork(sql);
-	return recordOperationRead(ctx, resolved.operation, args.run_id, () => dispatchAdmittedRun({
+	return recordOperationRead(ctx, args.run_id, () => dispatchAdmittedRun({
 		claim: {
 			runId: args.run_id,
 			created: true,

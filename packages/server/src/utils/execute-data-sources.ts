@@ -364,7 +364,7 @@ export function extractTableRefs(
 /**
  * Does each row of this event query come from the one event its `id` names? It
  * does for a plain SELECT from `events` that projects that table's own `id`
- * and combines no rows. Anything else may show one event under another's id.
+ * and combines no rows or renames its columns. Anything else may show one event under another's id.
  */
 export function rowsNameTheirEvent(query: string): boolean {
   type RawNode = Record<string, unknown>;
@@ -376,7 +376,7 @@ export function rowsNameTheirEvent(query: string): boolean {
   let combines = false;
   visitAstNodes(statements[0], (node) => {
     if (node.select) selects += 1;
-    if (node.window_function || (Array.isArray(node.ctes) && node.ctes.length > 0)) combines = true;
+    if (node.window_function || [node.ctes, node.column_aliases].some((list) => Array.isArray(list) && list.length > 0)) combines = true;
   });
   if (selects !== 1 || combines || collectAllTableNames(statements[0]).join() !== 'events') return false;
   const columnName = (node: RawNode | undefined) => identName((node?.column as RawNode | undefined)?.name)?.toLowerCase();

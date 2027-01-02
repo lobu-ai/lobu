@@ -388,23 +388,6 @@ async function queryContentData(
     }
   }
 
-  if (params.reader) {
-    // Event rows carry the ids they are recorded by, and a message names its own.
-    // The rows of a context query, or of event SQL that combines events, do not
-    // say what they were made from.
-    for (const source of normalizedSources) {
-      const rows = (results[source.name] ?? []) as Array<{ id?: unknown }>;
-      if (rows.length === 0 || !pagedSourceNames.has(source.name)
-        || (source.kind === 'event' && (!source.dynamicEventProjection || rowsNameTheirEvent(source.query)))) continue;
-      if (source.kind === 'channel') {
-        await recordSourceReads(params.reader, 'stored_items', { messageIds: rows.map((row) => Number(row.id)) });
-      } else {
-        await recordSqlReads(params.reader, { organizationId: params.organizationId, principal: params.userId },
-          extractTableRefs(source.query));
-      }
-    }
-  }
-
   if (params.fingerprintMode) {
     // Ref-backed event sources add stored content_length solely so paged agent
     // reads can bound payload_text after LIMIT. It is derived from the full text
@@ -579,6 +562,25 @@ async function queryContentData(
           : {}),
       };
     }
+  }
+
+  if (params.reader) {
+    // Event rows carry the ids they are recorded by, and a message names its own.
+    // The rows of a context query, or of event SQL that combines events, do not
+    // say what they were made from.
+    const messageIds: number[] = [];
+    const tableRefs: string[] = [];
+    for (const source of normalizedSources) {
+      const rows = (results[source.name] ?? []) as Array<{ id?: unknown }>;
+      if (rows.length === 0 || !pagedSourceNames.has(source.name)
+        || (source.kind === 'event' && (!source.dynamicEventProjection || rowsNameTheirEvent(source.query)))) continue;
+      if (source.kind === 'channel') messageIds.push(...rows.map((row) => Number(row.id)));
+      else tableRefs.push(...extractTableRefs(source.query));
+    }
+    await Promise.all([
+      recordSourceReads(params.reader, 'stored_items', { messageIds }),
+      recordSqlReads(params.reader, { organizationId: params.organizationId, principal: params.userId }, tableRefs),
+    ]);
   }
 
   return {

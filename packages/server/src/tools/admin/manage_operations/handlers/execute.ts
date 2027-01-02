@@ -1638,7 +1638,7 @@ export async function handleExecute(
 		});
 		if (!claim.created) {
 			await trackOperationReaction(claim.runId);
-			return recordOperationRead(ctx, operation, claim.runId, () =>
+			return recordOperationRead(ctx, claim.runId, () =>
 				replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery));
 		}
 		if (eventId == null) {
@@ -1669,7 +1669,7 @@ export async function handleExecute(
 			return createRun(tx, "check");
 		});
 		await trackOperationReaction(claim.runId);
-		if (!claim.created) return recordOperationRead(ctx, operation, claim.runId, () =>
+		if (!claim.created) return recordOperationRead(ctx, claim.runId, () =>
 				replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery));
 		return pendingCheckResult(claim.runId, operation.name, ctx, policyExplanation);
 	}
@@ -1702,10 +1702,10 @@ export async function handleExecute(
 	});
 	if (!claim.created) {
 		await trackOperationReaction(claim.runId);
-		return recordOperationRead(ctx, operation, claim.runId, () =>
+		return recordOperationRead(ctx, claim.runId, () =>
 				replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery));
 	}
-	return recordOperationRead(ctx, operation, claim.runId, () => dispatchAdmittedRun({
+	return recordOperationRead(ctx, claim.runId, () => dispatchAdmittedRun({
 		claim, ctx, connection, operation, input, visibilityUserId, runMetadata,
 		device: approvalMode === "device",
 		activation: activation !== undefined,
@@ -1716,20 +1716,19 @@ export async function handleExecute(
 
 /**
  * Answer an operation call, and list a read operation's connection on the
- * Automation run that made it. That is checked once there is an answer, or the
- * caller gave up waiting for one: an operation that was held or refused, or
- * that failed with nothing to show, read nothing.
+ * Automation run that made it. That is checked on the operation run once there
+ * is an answer, or the caller gave up waiting for one: an operation that was
+ * held or refused, or that failed with nothing to show, read nothing.
  */
 export async function recordOperationRead(
 	ctx: ToolContext,
-	operation: OperationDescriptor,
 	runId: number,
 	answer: () => Promise<ManageOperationsResult>,
 ): Promise<ManageOperationsResult> {
 	try {
 		return await answer();
 	} finally {
-		if (operation.kind === "read") await recordSourceReads(ctx, "operation", { operationIds: [runId] });
+		await recordSourceReads(ctx, "operation", { operationIds: [runId] });
 	}
 }
 

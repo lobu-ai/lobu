@@ -292,8 +292,6 @@ export async function buildContentItems(opts: {
       : loadIndexingStatuses(sql, rawContent.map((f) => Number(f.id)), organizationId),
   ]);
 
-  if (reader) await recordSourceReads(reader, 'stored_items', { eventIds: contextRows.map((row) => Number(row.id)) });
-
   const attributionMap = new Map<number, ContentRow>();
   for (const row of attributionRows) {
     attributionMap.set(Number(row.id), row as unknown as ContentRow);
@@ -305,10 +303,12 @@ export async function buildContentItems(opts: {
     contextRows.find(
       (row) => row.origin_id === originId && String(row.connection_id) === String(f.connection_id)
     );
+  const shownContextIds = new Set<number>();
   const rootContext = (f: ContentRow): ContentItem['root_context'] => {
     if (f.has_thread_root === undefined) return undefined;
     // The thread walk that finds a root follows one connection.
     const row = f.connection_id != null && f.has_thread_root ? ownContext(f, f.root_origin_id) : undefined;
+    if (row) shownContextIds.add(Number(row.id));
     return row
       ? {
           author_name: row.author_name as string,
@@ -323,6 +323,7 @@ export async function buildContentItems(opts: {
     const row = ownContext(f, f.origin_parent_id)
       ?? contextRows.find((candidate) => candidate.origin_id === f.origin_parent_id);
     if (!row) return null;
+    shownContextIds.add(Number(row.id));
     const text = String(row.payload_text ?? '');
     return {
       author_name: String(row.author_name ?? ''),
@@ -440,6 +441,8 @@ export async function buildContentItems(opts: {
       ...indexingStatusFields(indexingStatuses, Number(f.id)),
     };
   });
+
+  if (reader) await recordSourceReads(reader, 'stored_items', { eventIds: [...shownContextIds] });
 
   // Event rendering resolution tail: a metadata-only event ('empty') with no
   // authored payload_template falls back to a default render synthesized from

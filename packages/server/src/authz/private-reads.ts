@@ -5,8 +5,9 @@
  * read by the whole workspace. Its declared sources are already on
  * `runs.run_metadata.read_sources`; this module adds the private connections it
  * looked up itself (an operation, a live read, a stored item, a SQL query), as
- * `connection_ids`. Only what came from the account itself counts: the result of
- * another run is that run's to limit. The list is internal, so no API returns it.
+ * `connection_ids`. A stored item counts through the connections it was made
+ * from, those that limit who reads it; the result of another run is that run's
+ * to limit. The list is internal, so no API returns it.
  *
  * It records only. Nothing here hides a result or refuses a change, and
  * `connection_ids` is not read by any visibility rule. So a list that cannot be
@@ -49,12 +50,12 @@ interface ReadSources {
  * The Automation runs a caller is executing: the one its session is trusted to
  * be, or every window of this workspace it holds an unexpired lease on. An app
  * working through a window names no run on its other calls, so each of its open
- * windows counts. `held` is checked again when a run's list is written.
+ * windows counts.
  */
-async function runsOfReader(sql: DbClient, reader: RunReader) {
+async function runsOfReader(sql: DbClient, reader: RunReader): Promise<number[]> {
   const session = trustedSessionAutomation(reader);
   if (session) {
-    if (session.runId == null) return null;
+    if (session.runId == null) return [];
     // A connector's inner call carries the operation that made it. That names
     // its run, or only its Automation, which runs one window at a time.
     const rows = await sql<{ id: number }>`
@@ -63,19 +64,19 @@ async function runsOfReader(sql: DbClient, reader: RunReader) {
           SELECT w.id FROM runs w WHERE w.automation_id = ${session.automationId}
             AND w.run_type = 'automation' AND w.status = 'running')) END
         FROM runs r WHERE r.id = ${session.runId})`;
-    return rows.length === 0 ? null : { ids: rows.map((row) => Number(row.id)), held: (db: DbClient) => db`TRUE` };
+    return rows.map((row) => Number(row.id));
   }
-  if (!reader.userId && !reader.agentId && !reader.clientId) return null;
+  if (!reader.userId && !reader.agentId && !reader.clientId) return [];
   // A connector's inner call for an app names no app, only the operation the app made.
   const [parent] = reader.actingRunId == null || reader.clientId ? [] : await sql<{ client_id: string | null }>`
     SELECT run_metadata ->> ${OPERATION_CLIENT_KEY}::text AS client_id FROM runs
     WHERE id = ${reader.actingRunId} AND organization_id = ${reader.organizationId} AND run_type = 'action'`;
   const claimedBy = encodeExternalAutomationClaimOwner({ ...reader, clientId: reader.clientId ?? parent?.client_id });
-  const held = (db: DbClient) => db`organization_id = ${reader.organizationId}
-    AND run_type = 'automation' AND automation_id IS NOT NULL AND status = 'running'
-    AND claimed_by = ${claimedBy} AND expires_at > current_timestamp`;
-  const rows = await sql<{ id: number }>`SELECT id FROM runs WHERE ${held(sql)}`;
-  return rows.length === 0 ? null : { ids: rows.map((row) => Number(row.id)), held };
+  const rows = await sql<{ id: number }>`
+    SELECT id FROM runs WHERE organization_id = ${reader.organizationId}
+      AND run_type = 'automation' AND automation_id IS NOT NULL AND status = 'running'
+      AND claimed_by = ${claimedBy} AND expires_at > current_timestamp`;
+  return rows.map((row) => Number(row.id));
 }
 
 /**
@@ -137,15 +138,16 @@ async function recordPrivateReads(
   reader: RunReader, via: ReadVia, read: (sql: DbClient) => Promise<number[]>,
 ): Promise<void> {
   const record = async () => {
-    const runs = await runsOfReader(getDb(), reader);
-    if (!runs) return;
+    // The runs are fixed here, so one that completes meanwhile keeps its read.
+    const runIds = await runsOfReader(getDb(), reader);
+    if (runIds.length === 0) return;
     await getDb().begin(async (sql) => {
       await sql`SELECT set_config('lock_timeout', '1s', true), set_config('statement_timeout', '5s', true)`;
       const connectionIds = await read(sql);
       if (connectionIds.length === 0) return;
       const added = await sql<{ id: number; automation_id: number }>`
         UPDATE runs SET run_metadata = ${withReads(sql, { connection_ids: connectionIds })}
-        WHERE id = ANY(${pgBigintArray(runs.ids)}::bigint[]) AND ${runs.held(sql)}
+        WHERE id = ANY(${pgBigintArray(runIds)}::bigint[])
           AND NOT ${runReadsSql(sql)} @> ${sql.json({ connection_ids: connectionIds })}::jsonb
         RETURNING id, automation_id`;
       for (const run of added) {

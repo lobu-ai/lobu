@@ -194,6 +194,15 @@ describe('private accounts an Automation run reads', () => {
     }
   });
 
+  it('keeps a read on the run that made it when that run completes first', async () => {
+    const runId = await addRun(leaseOf('quick-app'));
+    await sql.begin(async (tx) => {
+      await tx`UPDATE runs SET status = 'completed' WHERE id = ${runId}`;
+      await app('quick-app').knowledge.read({ content_ids: [connections.private.eventId] });
+    });
+    await vi.waitFor(async () => expect(await connectionIds(runId)).toEqual([connections.private.id]));
+  });
+
   it('returns the list to nobody, not even the creator of the Automation', async () => {
     const runId = await addRun();
     await script(runId).operations.execute({ connection_id: connections.private.id, operation_key: 'look_up', input: {} });
@@ -253,6 +262,13 @@ describe('private accounts an Automation run reads', () => {
     const { content } = await script(runId).knowledge.read({ content_ids: [reply.id] }) as { content: Array<{ parent_context: { text_content: string } }> };
     expect(content[0].parent_context.text_content).toContain('quokka');
     expect(await connectionIds(runId)).toEqual([connections.private.id]);
+    // A shared message of the same origin id is the one shown to a reply on its own connection.
+    const shared = await createTestEvent({ organization_id: workspace.org.id, connection_id: connections.org.id, content: 'A shared parent' });
+    await sql`UPDATE events SET origin_id = 'private-parent' WHERE id = ${shared.id}`;
+    await finish(runId);
+    const next = await addRun();
+    await script(next).knowledge.read({ content_ids: [reply.id] });
+    expect(await connectionIds(next)).toEqual([]);
   });
 
   it('does not count sending through a private account', async () => {
