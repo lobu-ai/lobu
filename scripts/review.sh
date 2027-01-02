@@ -298,12 +298,13 @@ run_reviewer_inline() {
           --setting-sources project \
           --effort "$CLAUDE_REVIEW_EFFORT" \
           --json-schema "$(cat "$SCHEMA_FILE")" \
-          --output-format text \
+          --output-format stream-json --verbose \
           --no-session-persistence \
           --strict-mcp-config \
           --mcp-config '{"mcpServers":{}}' \
           --tools Bash,Read,Grep,LS \
-          --permission-mode bypassPermissions < /dev/null > "$raw_file"
+          --permission-mode bypassPermissions < /dev/null > "$raw_file" &&
+        review_claude_result "$raw_file"
       ;;
     codex)
       # The review subcommand cannot combine --base with the Lobu prompt. Use

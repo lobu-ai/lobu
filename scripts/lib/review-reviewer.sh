@@ -35,8 +35,9 @@ review_newest_model() {
 # clear the other's, so it never marks this reviewer's verdicts. The ids come
 # from whatever runs the review: BB's catalog inside BB, else the Codex CLI's.
 # The Claude CLI has no catalog, so it names the model its `opus` alias stands for
-# when it runs a local command, which starts no model. Direct Claude runs load
-# only the repository's settings: a person's own can redirect or restrict Opus.
+# when it runs a local command, which starts no model. Direct Claude runs skip a
+# person's own settings, which can redirect or restrict Opus, and the alias
+# ignores a version pinned in the repository's.
 # The model stays empty when a lookup fails, so runs that need no review still
 # work; review_require_model refuses the rest.
 review_resolve_model() {
@@ -53,7 +54,8 @@ review_resolve_model() {
   else
     # `model_restriction` reports an administrator's policy swapping in another model.
     filter='if any(.[]; .model_restriction) then empty else .[] | select(.subtype == "init") | .model end'
-    out="$(claude -p --model opus --setting-sources project --tools '' \
+    out="$(claude -p --model opus --setting-sources project \
+      --settings '{"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":""}}' --tools '' \
       --strict-mcp-config --mcp-config '{"mcpServers":{}}' --no-session-persistence \
       --output-format stream-json --verbose <<< /cost 2>/dev/null | jq -s .)" || return 0
   fi
@@ -61,6 +63,20 @@ review_resolve_model() {
   ids="$(review_newest_model "$pattern" <<< "$ids")"
   # shellcheck disable=SC2034 # read by the scripts that source this file
   if [ "$1" = codex ]; then CODEX_REVIEW_MODEL="$ids"; else CLAUDE_REVIEW_MODEL="$ids"; fi
+}
+
+# review_claude_result <file>: replace a Claude run's stream-json output with its
+# final answer. The CLI can fall back to another model mid-run, so fail and keep
+# nothing unless CLAUDE_REVIEW_MODEL wrote every message.
+review_claude_result() {
+  local answer='' status=0
+  answer="$(jq -rs --arg model "$CLAUDE_REVIEW_MODEL" '
+    ([.[] | select(.type == "assistant") | .message.model] | unique) as $used
+    | if $used != [$model] then error("expected \($model), but \($used) answered") else . end
+    | [.[] | select(.type == "result")] | last | .result // error("no final answer")
+  ' "$1")" || { answer=''; status=1; }
+  printf '%s\n' "$answer" > "$1"
+  return "$status"
 }
 
 review_fail_closed_message() {

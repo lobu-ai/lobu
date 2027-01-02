@@ -114,8 +114,8 @@ case "$FIXER_CLI" in
     FIXER_EXIT=$?
     ;;
   claude)
-    # `--output-last-message` has no claude equivalent; its stdout IS the
-    # summary, so capture that instead of discarding it as the codex arm does.
+    # `--output-last-message` has no claude equivalent, so take the summary from
+    # stdout instead of discarding it as the codex arm does.
     # Edit/Write are the point of this pass — without them it is a review that
     # cannot fix anything.
     env BASE_BRANCH="$BASE_BRANCH" \
@@ -123,10 +123,11 @@ case "$FIXER_CLI" in
         --model "$CLAUDE_REVIEW_MODEL" \
         --setting-sources project \
         --effort "$CLAUDE_REVIEW_EFFORT" \
-        --output-format text \
+        --output-format stream-json --verbose \
         --no-session-persistence \
         --tools Bash,Read,Grep,LS,Edit,Write \
-        --permission-mode bypassPermissions < /dev/null > "$LAST_MSG_FILE"
+        --permission-mode bypassPermissions < /dev/null > "$LAST_MSG_FILE" &&
+      review_claude_result "$LAST_MSG_FILE"
     FIXER_EXIT=$?
     ;;
 esac

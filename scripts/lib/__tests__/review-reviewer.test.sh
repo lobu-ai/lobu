@@ -80,7 +80,7 @@ codex() {
 # local command would start a model, and a person's settings can redirect it.
 claude() {
   [ "$(cat)" = /cost ] && [ -z "${ANTHROPIC_DEFAULT_OPUS_MODEL+x}" ] || return 1
-  case "$*" in *'--setting-sources project'*'--strict-mcp-config'*) ;; *) return 1 ;; esac
+  case "$*" in *'--setting-sources project'*'"ANTHROPIC_DEFAULT_OPUS_MODEL":""'*'--strict-mcp-config'*) ;; *) return 1 ;; esac
   printf '{"type":"system","subtype":"init","model":"%s"}\n{"type":"result"}\n' "$claude_model"
 }
 claude_model=claude-opus-5-6

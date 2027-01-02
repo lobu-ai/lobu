@@ -11,7 +11,10 @@ import json, os, sys
 with open(os.environ['REVIEW_ARGV_CAPTURE'], 'w') as handle:
     json.dump({'argv':sys.argv[1:], 'base':os.environ.get('BASE_BRANCH'),
                'head':os.environ.get('HEAD_SHA'), 'ci':os.environ.get('CI_CHECKS_FILE')},handle)
-print('synthetic reviewer output')
+models=os.environ['REPLY_MODELS'].split()
+for model in models:
+    print(json.dumps({'type':'assistant','message':{'model':model}}))
+print(json.dumps({'type':'result','result':'synthetic reviewer output'}))
 STUB
 chmod +x "$scratch/bin/claude"
 # Extract just the real Claude command, keeping quoting/redirections intact.
@@ -27,10 +30,11 @@ Path(sys.argv[2]).write_text(match.group(1))
 PY
 export REVIEW_ARGV_CAPTURE="$scratch/argv.json"
 export PATH="$scratch/bin:$PATH"
+. "$repo_root/scripts/lib/review-reviewer.sh"
 BASE_BRANCH='origin/main'
 HEAD_SHA='0123456789012345678901234567890123456789'
 CI_CHECKS_FILE="$scratch/ci checks.json"
-CLAUDE_REVIEW_MODEL='opus'
+CLAUDE_REVIEW_MODEL='claude-opus-5-6'
 CLAUDE_REVIEW_EFFORT='high'
 prompt_file="$scratch/prompt.txt"
 SCHEMA_FILE="$scratch/schema.json"
@@ -38,14 +42,23 @@ raw_file="$scratch/result.txt"
 printf '%s\n' 'Synthetic review prompt' > "$prompt_file"
 printf '%s\n' '{"type":"object"}' > "$SCHEMA_FILE"
 run_review_child() { "$@"; }
+export REPLY_MODELS='claude-opus-5-6 claude-opus-5-6'
 . "$scratch/invoke.sh"
+[ "$(cat "$raw_file")" = 'synthetic reviewer output' ] || { echo 'the final answer was not kept' >&2; exit 1; }
+# A run that another model answered, even in part, has no verdict.
+for REPLY_MODELS in '' 'claude-opus-5-6 claude-sonnet-5-6'; do
+  if (. "$scratch/invoke.sh") 2>/dev/null || grep -q . "$raw_file"; then
+    echo "a run answered by '$REPLY_MODELS' was accepted" >&2
+    exit 1
+  fi
+done
 python3 - "$REVIEW_ARGV_CAPTURE" <<'PY'
 import json, sys
 value=json.load(open(sys.argv[1]));args=value['argv']
 assert args.count('--strict-mcp-config')==1, args
 assert args.count('--mcp-config')==1, args
 assert json.loads(args[args.index('--mcp-config')+1])=={'mcpServers':{}}, args
-assert args[args.index('--model')+1]=='opus', args
+assert args[args.index('--model')+1]=='claude-opus-5-6', args
 # A person's own settings can redirect the model, so they must not load.
 assert args[args.index('--setting-sources')+1]=='project', args
 assert args[args.index('--effort')+1]=='high', args

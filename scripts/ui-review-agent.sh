@@ -62,10 +62,11 @@ case "$REVIEWER_CLI_SELECTED" in
       --setting-sources project \
       --effort "$CLAUDE_REVIEW_EFFORT" \
       --json-schema "$(cat "$SCHEMA_FILE")" \
-      --output-format text \
+      --output-format stream-json --verbose \
       --no-session-persistence \
       --tools Read,Grep,LS \
-      --permission-mode bypassPermissions < "$FULL_PROMPT_FILE" > "$RAW_FILE" 2> "$DIAGNOSTIC_FILE"
+      --permission-mode bypassPermissions < "$FULL_PROMPT_FILE" > "$RAW_FILE" 2> "$DIAGNOSTIC_FILE" &&
+      review_claude_result "$RAW_FILE" 2> "$DIAGNOSTIC_FILE"
     ;;
   codex)
     codex_args=(codex exec --sandbox read-only --output-schema "$SCHEMA_FILE" --output-last-message "$RAW_FILE" --ephemeral)
