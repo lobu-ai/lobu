@@ -104,7 +104,7 @@ async function setup(
 async function completeRun(
   h: Harness,
   extracted: Record<string, unknown>,
-  options: { client?: TestApiClient; beforeComplete?: (runId: number) => Promise<void> } = {}
+  options: { client?: TestApiClient; limit?: number; beforeComplete?: (runId: number) => Promise<void> } = {}
 ) {
   const client = options.client ?? h.api;
   await h.sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '10 minutes' WHERE id = ${h.automationId}`;
@@ -127,6 +127,7 @@ async function completeRun(
   }).knowledge.read({
     automation_id: h.automationId,
     run_id: queued.runId,
+    ...(options.limit ? { limit: options.limit } : {}),
   })) as { window_token: string };
   await options.beforeComplete?.(Number(queued.runId));
   await client.automations.completeWindow({
@@ -522,6 +523,43 @@ describe('Automation event output entity_ids', () => {
       expect(await canRead(workspace.owner, id)).toBe(true);
       expect(await canRead(workspace.member, id)).toBe(false);
       await grant(member.id, groups[1].id);
+      expect(await canRead(workspace.member, id)).toBe(true);
+    });
+
+    it('adds the groups a reaction reads after its run completed', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      const { workspace } = h;
+      const { owner, member } = workspace.users;
+      const [first, later] = [await addGroup(h), await createTestEntity({
+        name: 'Later group', entity_type: '$resource', organization_id: workspace.org.id, created_by: owner.id,
+      })];
+      const grantLater = (userId: string) =>
+        grantTestResource({ organizationId: workspace.org.id, userId, resourceId: later.id });
+      await grantLater(owner.id);
+      // Newest first, so a one-row page leaves the second group unread.
+      await addSource(h, 'org', [later.id]);
+      await addSource(h, 'org', [first]);
+      await h.sql`UPDATE events SET occurred_at = NOW() - INTERVAL '1 minute'
+        WHERE organization_id = ${workspace.org.id} AND ${later.id}::bigint = ANY(entity_ids)`;
+      await h.sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
+      const runId = Number(await completeRun(h, { risks: [] }, { limit: 1 }));
+
+      const reaction = h.api.withAuth({ actingAutomationId: h.automationId, actingRunId: runId });
+      const save = async (content: string) => Number((await reaction.knowledge.save({
+        content, semantic_type: 'note',
+      }) as { id: number }).id);
+      type Page = { content: Array<{ id: number }>; page: { next_cursor?: { occurred_at: string; id: number } } };
+      const read = (cursor?: { occurred_at: string; id: number }) => reaction.knowledge.read({
+        automation_id: h.automationId, run_id: runId, limit: 1,
+        ...(cursor ? { before_occurred_at: cursor.occurred_at, before_id: cursor.id } : {}),
+      }) as Promise<Page>;
+      expect(await canRead(workspace.member, await save('Digest of the first page'))).toBe(true);
+      const { next_cursor: cursor } = (await read()).page;
+      expect((await read(cursor)).content).toHaveLength(1);
+      const id = await save('Digest of both pages');
+      expect(await canRead(workspace.owner, id)).toBe(true);
+      expect(await canRead(workspace.member, id)).toBe(false);
+      await grantLater(member.id);
       expect(await canRead(workspace.member, id)).toBe(true);
     });
 

@@ -15,11 +15,13 @@ import { computePendingWindow } from '../../../utils/window-utils';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
+  addUserToOrganization,
   createTestAgent,
   createTestConnectorDefinition,
   createTestConnection,
   createTestEntity,
   createTestEvent,
+  createTestUser,
   grantTestResource,
   settledArrival,
   seedOwnerContext,
@@ -305,6 +307,53 @@ describe('Automation window claim and recovery', () => {
     const result = await api.knowledge.read({ content_ids: [Number(output.id)] }) as { content: Array<{ id: number }> };
     expect(result.content.map(row => Number(row.id))).toContain(Number(output.id));
   }, 30_000);
+
+  it.each(['its connection carries', 'its feed dropped after the read'] as const)(
+    'keeps the group %s on everything a run makes from a live feed',
+    async (when) => {
+      const feeds = await addLiveSources();
+      const [{ connection_id: connectionId }] = await sql`SELECT connection_id FROM feeds WHERE id = ${feeds[0]}`;
+      const colleague = await createTestUser({ email: 'live-feed-colleague@example.com' });
+      await addUserToOrganization(colleague.id, orgId, 'member');
+      const group = (name: string) => createTestEntity({
+        name, entity_type: '$resource', organization_id: orgId, created_by: userId,
+      });
+      const [finance, hr] = [await group('Finance'), await group('HR')];
+      const grant = (reader: string, resourceId: number) =>
+        grantTestResource({ organizationId: orgId, userId: reader, resourceId });
+      await grant(userId, finance.id);
+      await grant(userId, hr.id);
+      await grant(colleague.id, finance.id);
+      const linkFeeds = (ids: number[]) => sql`UPDATE feeds SET entity_ids = ${pgBigintArray(ids)}::bigint[]
+        WHERE id = ANY(${pgBigintArray(feeds)}::bigint[])`;
+      const onConnection = when === 'its connection carries';
+      await linkFeeds(onConnection ? [finance.id] : [finance.id, hr.id]);
+      await sql`UPDATE connections SET visibility = 'org',
+        entity_ids = ${pgBigintArray(onConnection ? [hr.id] : [])}::bigint[] WHERE id = ${connectionId}`;
+      await sql`INSERT INTO authz_source_acl_state (organization_id, connection_id, acl_support, freshness_state, last_synced_at)
+        VALUES (${orgId}, ${String(connectionId)}, 'full', 'fresh', NOW())`;
+
+      const claimed = await claim({ limit: 10 });
+      expect(claimed.context.sources?.alpha).toHaveLength(3);
+      if (!onConnection) await linkFeeds([finance.id]);
+      const note = await api.knowledge.save({ content: 'Live note', semantic_type: 'note',
+        automation_source: { automation_id: automationId, run_id: claimed.run_id } } as never) as { id: number };
+      await api.automations.completeWindow({ automation_id: String(automationId), run_id: claimed.run_id,
+        window_token: claimed.context.window_token, extracted_data: { signals: [{ content: 'Live output' }] } });
+      const [output] = await sql`SELECT id FROM events WHERE run_id = ${claimed.run_id} AND payload_text = 'Live output'`;
+
+      const made = { note: Number(note.id), output: Number(output.id) };
+      const readable = async (reader: TestApiClient) => {
+        const { content } = await reader.knowledge.read({ content_ids: Object.values(made) }) as { content: Array<{ id: number }> };
+        const ids = content.map((row) => Number(row.id));
+        return Object.entries(made).filter(([, id]) => ids.includes(id)).map(([name]) => name);
+      };
+      const reader = await TestApiClient.for({ organizationId: orgId, userId: colleague.id, memberRole: 'member' });
+      expect(await readable(reader)).toEqual([]);
+      expect(await readable(api)).toEqual(['note', 'output']);
+      await grant(colleague.id, hr.id);
+      expect(await readable(reader)).toEqual(['note', 'output']);
+    }, 30_000);
 
   it('rejects a legacy unbound receipt that omits a queued run live sources', async () => {
     const run = await queuedLiveRun();

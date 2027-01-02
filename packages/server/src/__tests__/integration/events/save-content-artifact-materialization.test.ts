@@ -18,6 +18,7 @@ import {
   ArtifactStore,
   eventArtifactBinding,
 } from '../../../gateway/files/artifact-store';
+import { createPublicFileRoutes } from '../../../gateway/routes/public/files';
 import * as lobuGateway from '../../../lobu/gateway';
 import * as insertEventModule from '../../../utils/insert-event';
 import type { ToolContext } from '../../../tools/registry';
@@ -134,6 +135,30 @@ describe('saveContent > inline attachment materialization', () => {
       }),
     });
     expect(wrongBinding).toBeNull();
+  });
+
+  it('returns a link that opens, also for a file another event holds', async () => {
+    type Saved = { id: number; attachments: Array<{ artifact_id: string; download_url: string }> };
+    const save = async (args: Record<string, unknown>) => await saveContent(
+      { entity_ids: [entityId], content: 'a photo', semantic_type: 'note', ...args } as never, {} as never, ctx()
+    ) as unknown as Saved;
+    const open = async (url: string) => {
+      const { pathname, search } = new URL(url);
+      return (await createPublicFileRoutes(artifactStore).request(pathname.replace(/^\/lobu/, '') + search)).status;
+    };
+    const original = {
+      idempotency_key: 'photo-original',
+      attachments: [{ kind: 'image', filename: 'a.jpg', mime_type: 'image/jpeg', data: Buffer.from('photo').toString('base64') }],
+    };
+    const { attachments } = await save(original);
+    expect(await open(attachments[0].download_url)).toBe(200);
+
+    const copy = await save({ content: 'the same photo', attachments });
+    expect(copy.attachments[0].artifact_id).toBe(attachments[0].artifact_id);
+    expect(await open(copy.attachments[0].download_url)).toBe(200);
+
+    // A retry answers from the stored row, whose own link names no reader.
+    expect(await open((await save(original)).attachments[0].download_url)).toBe(200);
   });
 
   it('deletes what it published when the insert fails', async () => {

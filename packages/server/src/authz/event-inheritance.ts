@@ -89,9 +89,28 @@ function combineLimits(inputs: SourceLimit[]) {
   return { connections, chats, owners, resources, required, unstamped };
 }
 
-/** The combined limits of a run's stored source events and live source feeds. */
+// A live read needs the groups of the feed and of its connection.
+const liveFeedSql = `SELECT f.organization_id, f.connection_id,
+    COALESCE(f.entity_ids, '{}') || COALESCE(c.entity_ids, '{}') AS entity_ids, NULL::jsonb AS metadata
+  FROM feeds f JOIN connections c ON c.id = f.connection_id AND c.organization_id = f.organization_id`;
+
+/** The groups a live read of these feeds needs right now. */
+export async function loadLiveFeedGroups(sql: DbClient, organizationId: string, feedIds: number[]): Promise<number[]> {
+  if (feedIds.length === 0) return [];
+  const rows = await sql.unsafe<SourceLimit>(`
+    SELECT ${sourceLimitsSql()} FROM (
+      ${liveFeedSql} WHERE f.organization_id = $1 AND f.id = ANY($2::bigint[])
+    ) e ${limitJoinSql}`, [organizationId, pgBigintArray(feedIds)]);
+  return [...new Set(rows.flatMap((row) => parsePgNumberArray(row.resources)))];
+}
+
+/**
+ * The combined limits of a run's stored source events and live source feeds.
+ * `readGroupIds` are the groups its feeds had when they were read: a feed can
+ * be linked elsewhere before the run writes what it learned from it.
+ */
 export async function loadRunSourceAccess(
-  sql: DbClient, organizationId: string, eventIds: number[], feedIds: number[],
+  sql: DbClient, organizationId: string, eventIds: number[], feedIds: number[], readGroupIds: number[] = [],
 ) {
   if (eventIds.length === 0 && feedIds.length === 0) return combineLimits([]);
   const rows = await sql.unsafe<SourceLimit>(`
@@ -100,24 +119,26 @@ export async function loadRunSourceAccess(
       SELECT organization_id, connection_id, entity_ids, metadata FROM events
       WHERE organization_id = $1 AND id = ANY($2::bigint[])
       UNION ALL
-      SELECT organization_id, connection_id, entity_ids, NULL::jsonb FROM feeds
-      WHERE organization_id = $1 AND id = ANY($3::bigint[])
+      ${liveFeedSql} WHERE f.organization_id = $1 AND f.id = ANY($3::bigint[])
     ) e ${limitJoinSql} ORDER BY e.connection_id`, [organizationId, pgBigintArray(eventIds), pgBigintArray(feedIds)]);
-  return combineLimits(rows.map(sourceLimit));
+  const access = combineLimits(rows.map(sourceLimit));
+  for (const id of readGroupIds) access.resources.add(id);
+  return access;
 }
 
 /** Server-owned `runs.run_metadata` key: what a run has read so far. */
 export const RUN_READ_SOURCES_KEY = 'read_sources';
 
 /**
- * Remember what a running Automation was given, before it is given it. Its
- * event links are only written at completion, but it can save earlier. One
- * event stands for every other with the same limits, so this stays small.
+ * Remember what an Automation run was given, before it is given it. Its event
+ * links are only written at completion, but it can save earlier, and its
+ * reaction can read on afterwards. One event stands for every other with the
+ * same limits, so this stays small.
  */
 export async function recordRunReads(
   sql: DbClient,
   caller: Pick<ToolContext, 'organizationId' | 'userId' | 'agentId' | 'clientId' | 'actingAutomationId' | 'actingRunId' | 'sourceContext'>,
-  automationId: number, runId: number, eventIds: number[], feedIds: number[],
+  automationId: number, runId: number, eventIds: number[], feedIds: number[], feedGroupIds: number[],
 ): Promise<void> {
   const { organizationId } = caller;
   const session = trustedSessionAutomation(caller);
@@ -137,7 +158,7 @@ export async function recordRunReads(
       if (!events.has(limits)) events.set(limits, Number(row.id));
     }
   }
-  const read = { event_ids: [...events.values()], feed_ids: [...new Set(feedIds)] };
+  const read = { event_ids: [...events.values()], feed_ids: [...new Set(feedIds)], group_ids: feedGroupIds };
   if (read.event_ids.length === 0 && read.feed_ids.length === 0) return;
   const merged = (key: keyof typeof read) => sql`(
     SELECT COALESCE(jsonb_agg(DISTINCT item), '[]'::jsonb) FROM jsonb_array_elements(
@@ -145,11 +166,11 @@ export async function recordRunReads(
     ) item)`;
   await sql`
     UPDATE runs SET run_metadata = COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object(
-      ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object('event_ids', ${merged('event_ids')}, 'feed_ids', ${merged('feed_ids')}))
+      ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object('event_ids', ${merged('event_ids')},
+        'feed_ids', ${merged('feed_ids')}, 'group_ids', ${merged('group_ids')}))
     WHERE id = ${runId} AND organization_id = ${organizationId} AND run_type = 'automation'
       AND automation_id = ${automationId}
-      AND status IN ('claimed', 'running')
-      ${ownsSession ? sql`` : sql`AND status = 'running' AND claimed_by = ${externalOwner} AND expires_at > current_timestamp`}
+      ${ownsSession ? sql`AND status IN ('claimed', 'running', 'completed')` : sql`AND status = 'running' AND claimed_by = ${externalOwner} AND expires_at > current_timestamp`}
       AND NOT COALESCE(run_metadata -> ${RUN_READ_SOURCES_KEY}::text, '{}'::jsonb) @> ${sql.json(read)}::jsonb
   `;
 }
@@ -160,7 +181,7 @@ export async function loadAutomationRunAccess(
 ) {
   const [row] = await sql<{
     status: string; event_ids: unknown; coverage: Array<{ feed_id: number }> | null;
-    read: { event_ids: number[]; feed_ids: number[] } | null;
+    read: { event_ids: number[]; feed_ids: number[]; group_ids?: number[] } | null;
   }>`
     SELECT r.status, ARRAY(
       SELECT event_id FROM automation_run_events WHERE run_id = r.id
@@ -178,7 +199,7 @@ export async function loadAutomationRunAccess(
     completed: row.status === 'completed',
     sources: await loadRunSourceAccess(sql, organizationId,
       [...parsePgNumberArray(row.event_ids), ...(row.read?.event_ids ?? [])],
-      [...(row.coverage ?? []).map(source => source.feed_id), ...(row.read?.feed_ids ?? [])]),
+      [...(row.coverage ?? []).map(source => source.feed_id), ...(row.read?.feed_ids ?? [])], row.read?.group_ids),
   };
 }
 

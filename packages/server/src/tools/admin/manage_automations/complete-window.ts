@@ -251,7 +251,8 @@ export async function handleCompleteWindow(
   let runTriggerSignals: unknown[] = [];
   const runRows = await sql`
     SELECT (r.approved_input->>'version_id')::bigint AS version_id,
-           r.status, r.approved_input
+           r.status, r.approved_input,
+           r.run_metadata #> ARRAY[${RUN_READ_SOURCES_KEY}, 'group_ids']::text[] AS read_group_ids
     FROM runs r
     JOIN automations a
       ON a.id = r.automation_id
@@ -684,7 +685,8 @@ export async function handleCompleteWindow(
     const validContentIds = new Set(batchContentIds);
     // All declared event rows and the change set quote the same window.
     const sourceAccess = Object.keys(outputs ?? {}).length
-      ? await loadRunSourceAccess(tx, automationOrgId, [...validContentIds], requiredSources.map(source => source.feed_id))
+      ? await loadRunSourceAccess(tx, automationOrgId, [...validContentIds], requiredSources.map(source => source.feed_id),
+        (runRows[0].read_group_ids as number[] | null) ?? [])
       : undefined;
 
     // ============================================

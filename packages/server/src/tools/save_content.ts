@@ -826,11 +826,22 @@ async function saveContentImpl(
       connection_id: savedEvent.connection_id == null ? undefined : Number(savedEvent.connection_id),
       feed_id: savedEvent.feed_id == null ? undefined : Number(savedEvent.feed_id),
     };
+    const artifactStore = getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore();
     refreshEventArtifactDownloadUrls({
-      items: [item], ctx, publicGatewayUrl: resolvePublicGatewayUrl(),
-      artifactStore: getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore(),
+      items: [item], ctx, publicGatewayUrl: resolvePublicGatewayUrl(), artifactStore,
     });
-    savedEvent.attachments = item.attachments;
+    // A file taken from another event stays bound to that event, so a link made
+    // for this one cannot open it. Hand back the link the caller gave. The row
+    // is committed by now: an unreachable store must not fail the save.
+    const binding = eventArtifactBinding({
+      organizationId: ctx.organizationId, connectionId: item.connection_id, feedId: item.feed_id, originId: item.origin_id,
+    });
+    savedEvent.attachments = await Promise.all(
+      (savedEvent.attachments as Array<{ artifact_id?: unknown }>).map(async (given, index) =>
+        typeof given.artifact_id === 'string'
+          && await artifactStore.inspect(given.artifact_id, { binding }).catch(() => given) === null
+          ? given : item.attachments[index])
+    );
   }
 
   const inlinePayload =
