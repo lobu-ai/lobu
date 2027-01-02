@@ -1,5 +1,6 @@
 import { compileRunConnectionVisibility } from '../authz/connection-visibility';
 import { eventReadScopeFromToolContext, eventReadSqlLiteral } from '../authz/event-read-scope';
+import { recordSourceReads } from '../authz/private-reads';
 import { visibleAutomationReactions } from '../utils/automation-reactions';
 import { identityMemberIdsSql } from '../utils/entity-identity';
 import { resolveAutomationExecutor } from './admin/manage_automations/executors';
@@ -444,6 +445,7 @@ async function getAutomationImpl(
   }
   const outputsByRunId = new Map<number, unknown>();
   if (fittingRunIds.length > 0) {
+    await recordSourceReads(pgSql, ctx, 'earlier_run', { runIds: fittingRunIds });
     // PG array literal, not a JS array bind: see the reactions query below.
     const outputRows = (await sql.unsafe(
       `SELECT id, action_output FROM runs WHERE id = ANY($1::bigint[])`,

@@ -45,12 +45,12 @@ beforeEach(() => {
 function read(chatAccess: ChatTurnAccess | null) {
   return readSourceFeed({
     feedId: 1, deadlineAt: Date.now() + 5000,
-    scope: sourceReadScopeFromToolContext({
+    scope: { ...sourceReadScopeFromToolContext({
       organizationId: 'synthetic-org',
       userId: chatAccess === 'member' ? 'synthetic-member' : null,
       tokenType: chatAccess ? 'pat' : null,
       sourceContext: chatAccess ? { chatAccess } : null,
-    }),
+    }), reader: null },
   });
 }
 
@@ -86,7 +86,7 @@ it('also gates an unpinned native device source', async () => {
 it('refuses org-shared chat even when the read principal is the device owner', async () => {
   await expect(readSourceFeed({
     feedId: 1, deadlineAt: Date.now() + 5000,
-    scope: { organizationId: 'synthetic-org', principal: 'synthetic-owner', chatAccess: 'org_shared' },
+    scope: { organizationId: 'synthetic-org', principal: 'synthetic-owner', chatAccess: 'org_shared', reader: null },
   })).rejects.toMatchObject({ code: 'PERMISSION' });
   expect(adapterRead).not.toHaveBeenCalled();
   expect(nativeRead).not.toHaveBeenCalled();

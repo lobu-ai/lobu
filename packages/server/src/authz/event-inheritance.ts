@@ -126,10 +126,14 @@ export interface LiveReads {
 /** Server-owned `runs.run_metadata` key: what a run has read so far. */
 export const RUN_READ_SOURCES_KEY = 'read_sources';
 
-interface RunReads { event_ids: number[]; feed_ids: number[]; group_ids: number[] }
+/**
+ * `connection_ids` are the private connections the run looked up itself
+ * (`private-reads.ts`). They are recorded only: no output limit reads them yet.
+ */
+interface RunReads { event_ids: number[]; feed_ids: number[]; group_ids: number[]; connection_ids: number[] }
 
 /** A run's list. One that completed before the list existed has only its feed coverage. */
-const runReadsSql = (sql: DbClient) => sql`COALESCE(run_metadata -> ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object(
+export const runReadsSql = (sql: DbClient) => sql`COALESCE(run_metadata -> ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object(
   'feed_ids', jsonb_path_query_array(COALESCE(run_metadata, '{}'::jsonb), '$.source_coverage[*].feed_id')))`;
 
 /** The `$resource` groups among the records a live source was linked to. */
@@ -143,14 +147,15 @@ async function groupsAmong(sql: DbClient, organizationId: string, entityIds: num
 }
 
 /** A run's metadata with more reads on its list. Nothing is ever taken off. */
-function withReads(sql: DbClient, read: RunReads) {
+export function withReads(sql: DbClient, read: Partial<RunReads>) {
   const merged = (key: keyof RunReads) => sql`(
     SELECT COALESCE(jsonb_agg(DISTINCT item), '[]'::jsonb) FROM jsonb_array_elements(
-      COALESCE(${runReadsSql(sql)} -> ${key}::text, '[]'::jsonb) || ${sql.json(read[key])}::jsonb
+      COALESCE(${runReadsSql(sql)} -> ${key}::text, '[]'::jsonb) || ${sql.json(read[key] ?? [])}::jsonb
     ) item)`;
   return sql`COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object(
     ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object('event_ids', ${merged('event_ids')},
-      'feed_ids', ${merged('feed_ids')}, 'group_ids', ${merged('group_ids')}))`;
+      'feed_ids', ${merged('feed_ids')}, 'group_ids', ${merged('group_ids')},
+      'connection_ids', ${merged('connection_ids')}))`;
 }
 
 /**

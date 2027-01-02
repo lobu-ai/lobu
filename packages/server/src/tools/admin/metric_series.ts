@@ -33,6 +33,7 @@ import { QUERY_SQL_STATEMENT_TIMEOUT_MS } from '../../utils/content-read-bounds'
 import { ToolUserError, toolErrorHttpStatus } from '../../utils/errors';
 import logger from '../../utils/logger';
 import type { ToolContext } from '../registry';
+import { recordSqlReads } from '../../authz/private-reads';
 import { authzScopeFromToolContext } from '../../authz/scope';
 import { withValidatedArgs } from '../validate-args';
 import { canReadWorkspaceIdentity, isAdminOrOwnerRole, memberReadRole } from '../access-control';
@@ -170,7 +171,7 @@ async function metricSeriesImpl(
   // Members may chart their org's operational data; the auth/identity tables
   // (oauth_tokens, oauth_clients, user) stay admin-only.
   const readRestrictions = await entityReadRestrictions(getDb(), ctx);
-  const { sql: scopedSql, params, scope } = validateAndScopeQuery(args.sql, orgId, {
+  const { sql: scopedSql, params, scope, tableRefs } = validateAndScopeQuery(args.sql, orgId, {
     // Emit the safe column allowlist (not SELECT *) so a member charting e.g.
     // `connections` can't pull credential columns the allowlist withholds.
     safeColumns: SAFE_COLUMN_DEFS,
@@ -189,6 +190,7 @@ async function metricSeriesImpl(
     entityReadRestrictions: readRestrictions,
   });
   const db = getDb();
+  await recordSqlReads(db, ctx, scope, tableRefs);
   // One row past the cap tells "too many" apart without loading the rest. The
   // newline keeps a trailing `--` comment from swallowing the parenthesis.
   const cappedSql = `SELECT * FROM (${scopedSql.replace(/;\s*$/, '')}\n) AS __q LIMIT ${MAX_ROWS + 1}`;

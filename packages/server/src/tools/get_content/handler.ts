@@ -27,6 +27,7 @@ import {
 } from '../../interactions/template-action-capability';
 import { withFileLinks } from '../../authz/event-files';
 import { eventReadScopeFromToolContext, eventReadSqlLiteral } from '../../authz/event-read-scope';
+import { recordSourceReads } from '../../authz/private-reads';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { ToolUserError } from '../../utils/errors';
 import { readSourceRecordActivity } from '../../utils/source-record-reads';
@@ -247,7 +248,18 @@ async function stampPendingProposalCounts(
 // Main Function
 // ============================================
 
-export const getContent = withValidatedArgs('read_knowledge', GetContentSchema, getContentImpl);
+export const getContent = withValidatedArgs('read_knowledge', GetContentSchema, async (
+  args: GetContentArgs, env: Env, ctx: ToolContext,
+): Promise<GetContentResult> => {
+  const result = await getContentImpl(args, env, ctx);
+  // Live rows and an Automation's window are recorded where they are read.
+  if (!args.record && (!args.automation_id || args.view)) {
+    await recordSourceReads(getDb(), ctx, 'stored_items', {
+      eventIds: result.content.map((item) => Number((item as { id?: unknown }).id)),
+    });
+  }
+  return result;
+});
 
 async function getContentImpl(
   args: GetContentArgs,

@@ -10,6 +10,7 @@ import { type Static, Type } from '@sinclair/typebox';
 import type { QueryContext } from '@lobu/connector-sdk';
 import { parseCollectionSelection } from '@lobu/core/contracts/tools/collection-selection';
 import { attributeFilterSql } from '../../utils/attribute-filters';
+import { recordSqlReads } from '../../authz/private-reads';
 import { type AuthzScope, authzScopeFromToolContext } from '../../authz/scope';
 import { getDb, pgTextArray } from '../../db/client';
 import { entityReadRestrictions } from '../../authz/entity-read-policy';
@@ -477,6 +478,7 @@ export async function querySqlImpl(
         deadlineAt: earliestDeadline(options?.deadlineAt, ctx.deadlineAt),
         signal: ctx.abortSignal,
         callerClass: sourceCallerClass(ctx),
+        reader: ctx,
         deviceContext: ctx,
         limit,
         offset,
@@ -612,6 +614,7 @@ export async function querySqlImpl(
   const dataSql = `SELECT *, COUNT(*) OVER () AS "${TOTAL_COL}" FROM (${scopedSql}) AS _t ${searchWhere} ${orderBy} LIMIT ${limit} OFFSET ${offset}`;
   const plainDataSql = `SELECT * FROM (${scopedSql}) AS _t ${searchWhere} ${orderBy} LIMIT ${limit} OFFSET ${offset}`;
 
+  await recordSqlReads(getDb(), ctx, scope, tableRefs);
   try {
     const signal = ctx.abortSignal;
     // Postgres caps each statement at 5s, and the caller's abort (a closed

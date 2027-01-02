@@ -29,6 +29,7 @@ import { canReadWorkspaceIdentity, isInProcessSystemCall, isPublicReader, member
 import { AUDIT_SEMANTIC_TYPE, MEMBER_ENTITY_TYPE_SLUG } from './constants';
 import { canSeeMemberEmail, canSeeMemberList, redactMemberEmail, resolveMemberSchemaFieldsFromSchema } from '../utils/member-entity-type';
 import { type EventReadScope, eventReadScopeFromToolContext, eventReadSql, eventReadSqlLiteral } from '../authz/event-read-scope';
+import { recordSourceReads } from '../authz/private-reads';
 import { type AuthzScope, authzScopeFromToolContext } from '../authz/scope';
 import { compileConnectionRowVisibility } from '../authz/connection-visibility';
 import { hasNoVisibleConnections } from '../utils/connections';
@@ -2322,12 +2323,25 @@ async function searchImpl(
   // when a read before or after them (grants, guardrails, read policy) hangs.
   const { signal } = readBoundsUntil(deadlineAt + SEARCH_ANSWER_GRACE_MS, ctx.abortSignal);
   try {
-    return await raceAbort(searchBeforeDeadline(args, env, { ...ctx, deadlineAt }), signal);
+    return await raceAbort(searchAndRecord(args, env, { ...ctx, deadlineAt }), signal);
   } catch (error) {
     ctx.abortSignal?.throwIfAborted();
     if (error instanceof DOMException && error.name === 'TimeoutError') throw searchTimedOut();
     throw error;
   }
+}
+
+async function searchAndRecord(
+  args: SearchArgs,
+  env: Env,
+  ctx: AccountToolContext & { deadlineAt: number }
+): Promise<UnifiedSearchResult> {
+  const result = await searchBeforeDeadline(args, env, ctx);
+  await recordSourceReads(getDb(), ctx, 'stored_items', {
+    eventIds: result.content?.map((item) => item.id),
+    messageIds: result.conversation_messages?.map((item) => item.message_id),
+  });
+  return result;
 }
 
 async function searchBeforeDeadline(

@@ -28,6 +28,7 @@ import { isPersonInWebApp } from "../../../../auth/direct-user-context";
 import { POLICY_PERSON_ID_METADATA_KEY, resolvePolicyPerson } from "../../../../authz/policy-person";
 import { latestPolicyCodeResults, POLICY_CODE_METADATA_KEY, type PolicyCodeLookup } from "../../../../authz/policy-code";
 import { POLICY_CONVERSATION_METADATA_KEY, type PolicyConversationRef, readPolicyConversation, resolvePolicyConversation } from "../../../../authz/policy-conversation";
+import { recordSourceReads } from "../../../../authz/private-reads";
 import { authzScopeFromToolContext } from "../../../../authz/scope";
 import { type DbClient, getDb, parsePgNumberArray } from "../../../../db/client";
 import { chatAccessOfToolContext, DEVICE_ACCESS_REFUSED, decideDeviceAccess } from "../../../../authz/device-access";
@@ -1354,6 +1355,10 @@ export async function handleExecute(
       error: "This SQLite query requires approval. Use operations.execute to request approval from the device owner.",
     }, "PERMISSION");
   }
+	// A connector's own inner call answers to the operation that made it.
+	if (!delegation && operation.kind === "read") {
+		await recordSourceReads(sql, ctx, "operation", { connectionIds: [Number(connection.id)] });
+	}
 	// Denied operations must not publish a copy of an adopted run artifact.
 	await preparedFiles.publishAdoptions();
 	const notificationContext: ActionApprovalNotificationContext = {

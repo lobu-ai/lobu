@@ -16,6 +16,7 @@ import {
   resolveActingPrincipal,
   resolveWritePolicyDecision,
 } from '../../authz/entity-policy';
+import { logPrivateRunChange } from '../../authz/private-reads';
 import { feedDefinitionSelection } from '../../connectors/feed-definition-selection';
 import { getDb } from '../../db/client';
 import { getScheduledJob } from '../../scheduled/scheduled-jobs-service';
@@ -55,6 +56,12 @@ export const ACTION_NOUNS: Record<string, string> = {
   save_memory: 'saved note',
   delete_knowledge: 'saved note',
 };
+
+/**
+ * Not changes to shared data: a saved note and a notification carry the limits
+ * of what the run read, and a message or an operation goes to its connection.
+ */
+const KEEPS_OWN_LIMITS = new Set(['save_memory', 'notify', 'manage_conversations', 'manage_operations']);
 
 const DECISION_RANK: Record<EntityPolicyDecision, number> = { allow: 0, require_approval: 1, deny: 2 };
 
@@ -156,6 +163,9 @@ export async function governAction(
   if (governance === undefined) {
     if (getRequiredAccessLevel(toolName, { action }, false) === 'read') return null;
     throw new Error(`${toolName}.${action} changes the workspace but has no entry in ACTION_GOVERNANCE.`);
+  }
+  if (governance !== 'not_a_change' && !KEEPS_OWN_LIMITS.has(toolName)) {
+    await logPrivateRunChange(getDb(), ctx, { tool: toolName, action });
   }
   if (typeof governance === 'string') return null;
 

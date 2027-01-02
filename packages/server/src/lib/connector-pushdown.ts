@@ -32,6 +32,7 @@ import { DEVICE_ACCESS_REFUSED, DEVICE_READ_NEEDS_OWNER, decideDeviceAccess } fr
 import { runsWithoutHold } from '../authz/connector-policy';
 import { resolveActingPrincipal, resolveConnectorPolicy } from '../authz/entity-policy';
 import { DEVICE_FEED_READ_ACTION_KEY } from './device-feed-read-protocol';
+import { recordSourceReads, type RunReader } from '../authz/private-reads';
 import type { AuthzScope, SourceReadScope } from '../authz/scope';
 import { getDb, parsePgNumberArray } from '../db/client';
 import { dbEgressConfig, isCloudMode } from '../utils/cloud-mode';
@@ -77,6 +78,8 @@ interface ConnectorQueryParams {
   signal?: AbortSignal;
   /** Admission class (`lib/source-admission.ts`): public visitors leave members a slot. */
   callerClass: SourceCallerClass;
+  /** Who reads: a run that queries a private connection is recorded (authz/private-reads.ts). */
+  reader: RunReader | null;
   deviceContext?: ToolContext;
 }
 
@@ -176,6 +179,7 @@ export async function runConnectorQuery(p: ConnectorQueryParams): Promise<Connec
     );
   }
   const conn = connRows[0] as QueryConnection;
+  if (p.reader) await recordSourceReads(sql, p.reader, 'live_read', { connectionIds: [Number(conn.id)] });
   try {
     return await queryConnection(p, conn, deadlineAt);
   } catch (error) {
@@ -679,6 +683,7 @@ async function readSourceFeedWithinDeadline(
     );
   }
   const feed = feedRows[0];
+  if (p.scope.reader) await recordSourceReads(sql, p.scope.reader, 'live_read', { feedIds: [p.feedId] });
   if (p.automationId != null) {
     const actor = await resolveActingPrincipal(sql, { organizationId: p.scope.organizationId, sessionAutomationId: p.automationId });
     const policy = await resolveConnectorPolicy({ skipCallerAllowlists: true, organizationId: p.scope.organizationId, connectionId: Number(feed.connection_id), actor,

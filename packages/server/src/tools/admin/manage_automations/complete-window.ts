@@ -26,6 +26,7 @@ import logger from '../../../utils/logger';
 import { promoteAutomationEntityOutput } from '../../../utils/promote-keyed-entities';
 import type { DeferredMutation } from '../../../authz/entity-mutation-gate';
 import { insertEvent } from '../../../utils/insert-event';
+import { logPrivateRunChange } from '../../../authz/private-reads';
 import { inheritEventAccess, loadAutomationRunAccess, recordCompletedReads, RUN_READ_SOURCES_KEY } from '../../../authz/event-inheritance';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { validateStableKeyComponents } from '../../../utils/stable-keys';
@@ -799,6 +800,7 @@ export async function handleCompleteWindow(
 
     // One run-level change set covers every entity output.
     if (entityChanges.length > 0) {
+      await logPrivateRunChange(tx, runId, { tool: 'manage_automations', action: 'complete_window' }, { eventIds: batchContentIds });
       // Count each kind explicitly. Deriving one by subtraction silently
       // mislabels every kind added later — `denied` would have counted as
       // `updated`, reporting a refusal as a write.

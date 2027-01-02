@@ -50,6 +50,7 @@ import { indexingStatusFields, loadIndexingStatuses, type ReadableEventIds } fro
 import type { GetContentResult, IndexingStatus, IndexingStatusFields } from './types';
 import { parseJson, parseRecordArray, toNullableScore } from './types';
 import { stableJson } from '../../utils/insert-event';
+import { recordSourceReads } from '../../authz/private-reads';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { entityReadRestrictions } from '../../authz/entity-read-policy';
 import { withFileLinks } from '../../authz/event-files';
@@ -60,7 +61,7 @@ import { type LiveReads, recordRunReads } from '../../authz/event-inheritance';
 // Content Query (inlined from automation-content-query)
 // ============================================
 
-interface ContentQueryParams extends Pick<ToolContext, 'agentId' | 'actingAutomationId' | 'abortSignal'> {
+interface ContentQueryParams extends Pick<ToolContext, 'agentId' | 'clientId' | 'actingAutomationId' | 'actingRunId' | 'abortSignal'> {
   /** The caller's chat tier source; required so a device-backed live read is gated (authz/device-access.ts). */
   sourceContext: ToolContext['sourceContext'] | null;
   tokenType: ToolContext['tokenType'] | null;
@@ -417,6 +418,7 @@ async function queryContentData(
           // declared measure rather than the reader-driven SQL rule.
           excludeMemberEntities: false,
           entityReadRestrictions: readRestrictions,
+          reader: params,
         });
       } catch (err) {
         if (params.throwOnSourceError) throw err;
@@ -1035,6 +1037,8 @@ export async function handleAutomationMode(
     // The requested Automation selects sources, never the caller's authority.
     agentId: context.agentId,
     actingAutomationId: context.actingAutomationId,
+    actingRunId: context.actingRunId,
+    clientId: context.clientId,
     sourceContext: context.sourceContext,
     tokenType: context.tokenType,
     abortSignal: context.abortSignal,
@@ -1117,6 +1121,8 @@ export async function handleAutomationMode(
     if (tokenRunId != null) {
       await recordRunReads(sql, context, automationId, tokenRunId, contentIds, contentData.liveReads);
     }
+    // The run reading this window need not be the run the window belongs to.
+    await recordSourceReads(sql, context, 'stored_items', { eventIds: contentIds });
   };
   const signWindow = () => generateWindowToken(
     {

@@ -5,6 +5,7 @@
  */
 
 import type { EntityMetrics } from "@lobu/connector-sdk";
+import { recordSqlReads, type RunReader } from "../authz/private-reads";
 import { authzScopeFromToolContext } from "../authz/scope";
 import { getDb } from "../db/client";
 import type { EntityReadRestrictions } from "../authz/entity-read-policy";
@@ -73,6 +74,8 @@ interface RunMetricInput {
   signal?: AbortSignal;
   /** Admission class of a connection-backed read (`lib/source-admission.ts`); defaults to member. */
   callerClass?: SourceCallerClass;
+  /** Who reads: a run whose metric covers private content is recorded (authz/private-reads.ts). */
+  reader: RunReader | null;
 }
 
 /**
@@ -126,6 +129,7 @@ export async function runMetric(input: RunMetricInput): Promise<Record<string, u
     excludeMemberEntities: input.excludeMemberEntities,
     entityReadRestrictions: input.entityReadRestrictions,
   });
+  if (input.reader) await recordSqlReads(sql, input.reader, scoped.scope, scoped.tableRefs);
 
   let rows: unknown;
   try {
@@ -184,6 +188,7 @@ async function runPushdownMetric(
       limit: METRIC_PUSHDOWN_MAX_ROWS,
       signal: input.signal,
       callerClass: input.callerClass ?? 'member',
+      reader: input.reader,
     });
   } catch (err) {
     throw pushdownFailureError(err, backingSource, "metric", input.signal);
