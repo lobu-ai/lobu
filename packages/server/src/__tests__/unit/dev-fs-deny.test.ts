@@ -13,9 +13,9 @@ import { devViteFsAllow, devViteFsDeny } from "../../utils/dev-fs-deny";
 
 /**
  * `/@fs/` served the embedded Postgres cluster, the agent scratch dir and the
- * per-agent worker tree to anyone who could reach the dev server — which a
- * public Daytona preview now lets be the whole internet. Proven on a real
- * sandbox before this fix: an anonymous GET of
+ * per-agent worker tree to anyone who could reach the dev server — the whole
+ * internet when it sits behind a public preview URL. Proven on a real public
+ * preview before this fix: an anonymous GET of
  * `/@fs/workspace/lobu/.lobu/probe.json` returned 200 with the file body.
  *
  * This boots a real Vite dev server over real HTTP rather than asserting
@@ -115,7 +115,7 @@ describe("devViteFsDeny", () => {
 /**
  * `fs.allow` defaulted to the whole workspace root, so `/@fs/` served every
  * file in the repo. Measured on this checkout before narrowing:
- * `/@fs/<root>/scripts/sandbox.ts` and `/@fs/<root>/bun.lock` both returned
+ * `/@fs/<root>/scripts/land.sh` and `/@fs/<root>/bun.lock` both returned
  * 200. The allowlist is the first layer and the deny list the second.
  */
 describe("devViteFsAllow", () => {
@@ -133,7 +133,7 @@ describe("devViteFsAllow", () => {
 			"packages/web/src/main.js",
 			"packages/core/src/refs.js",
 			"node_modules/dep/index.js",
-			"scripts/sandbox.ts",
+			"scripts/land.sh",
 			"bun.lock",
 			"deploy/values.yaml",
 		]) {
@@ -175,7 +175,7 @@ describe("devViteFsAllow", () => {
 		(await fetch(`${origin}/@fs${path.join(servedRoot, rel)}`)).status;
 
 	it("refuses repo trees the SPA never loads from", async () => {
-		for (const blocked of ["scripts/sandbox.ts", "bun.lock", "deploy/values.yaml"]) {
+		for (const blocked of ["scripts/land.sh", "bun.lock", "deploy/values.yaml"]) {
 			expect(await status(blocked)).toBe(403);
 		}
 	});

@@ -36,9 +36,7 @@ case "$1" in
  *) exit 99 ;;
 esac
 MOCK
-# Explicit Boat selection must not invoke Daytona.
-printf '#!/usr/bin/env bash\nexit 92\n' > "$base/bin/daytona"
-chmod +x "$base/bin/boat" "$base/bin/daytona"
+chmod +x "$base/bin/boat"
 export PATH="$base/bin:$PATH" BOAT_CALL_LOG="$base/calls" BOAT_ARCHIVE="$base/tree.tar.gz"
 runner="$base/repo/scripts/run-remote-ci.sh"
 run_rc() { local rc=0; bash "$runner" "$@" > "$base/output" 2>&1 || rc=$?; echo "$rc"; }
@@ -79,6 +77,8 @@ export BOAT_MOCK_REMOTE="$base/remote"
 unset BOAT_MOCK_REMOTE
 export REMOTE_CI_PROVIDER=depot
 [ "$(run_rc unit)" = 2 ] || fail 'removed Depot provider accepted'
+export REMOTE_CI_PROVIDER=daytona
+[ "$(run_rc unit)" = 2 ] || fail 'removed Daytona provider accepted'
 export REMOTE_CI_PROVIDER=boat
 printf 'unstaged\n' >> "$base/repo/input.txt"
 rm -f "$BOAT_CALL_LOG"
@@ -105,26 +105,11 @@ for tool in bash dirname git mkdir mktemp tar gzip awk rm grep tail cp cat; do
  ln -s "$(command -v "$tool")" "$base/fallback-bin/$tool"
 done
 export REMOTE_CI_PROVIDER=auto
-[ "$(PATH="$base/fallback-bin" run_rc unit)" = 91 ] || fail 'absent CLIs did not choose local'
+[ "$(PATH="$base/fallback-bin" run_rc unit)" = 91 ] || fail 'absent Boat did not choose local'
 git -C "$base/repo" add -- input.txt packages/owletto
 cp "$base/bin/boat" "$base/fallback-bin/boat"
-[ "$(PATH="$base/fallback-bin" run_rc unit)" = 0 ] || fail "absent Daytona did not choose available Boat: $(cat "$base/output")"
+[ "$(PATH="$base/fallback-bin" run_rc unit)" = 0 ] || fail "auto did not choose available Boat: $(cat "$base/output")"
 export BOAT_STATUS_RC=1
 [ "$(PATH="$base/fallback-bin" run_rc unit)" = 2 ] || fail 'faulty Boat fallback was accepted'
 unset BOAT_STATUS_RC
-if command -v jq >/dev/null; then
- ln -s "$(command -v jq)" "$base/fallback-bin/jq"
- cat > "$base/fallback-bin/daytona" <<'DAYTONA'
-#!/usr/bin/env bash
-[ "$1" = list ] && exit 0
-exit 1
-DAYTONA
- chmod +x "$base/fallback-bin/daytona"
- rm -f "$BOAT_CALL_LOG"
- [ "$(PATH="$base/fallback-bin" GATE_SKIP_SETTLED_CHECK=1 run_rc unit)" = 1 ] || fail "Daytona fallback did not fail on create: $(cat "$base/output")"
- grep -q 'provider: daytona' "$base/output" || fail 'auto did not prefer available Daytona'
- [ ! -e "$BOAT_CALL_LOG" ] || fail 'Boat ran despite available Daytona'
- printf '#!/usr/bin/env bash\nexit 1\n' > "$base/fallback-bin/daytona"
- [ "$(PATH="$base/fallback-bin" run_rc unit)" = 2 ] || fail 'faulty Daytona fell through to Boat'
-fi
 echo 'ok - Boat dispatch, exact staged archive, secrets, failure and timeout guards'

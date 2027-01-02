@@ -2,7 +2,7 @@
 # Runs the Lobu Linux CI graph (ci.yml) jobs as local commands.
 #
 # This is the shared payload behind `make pr-full` / `make pr-fast`: the same
-# script executes inside a Boat/Daytona ephemeral sandbox (after provision) and as
+# script executes inside a Boat ephemeral VM (after provision) and as
 # the local fallback when remote CLIs are absent. GitHub CI remains the
 # canonical gate; this runner is a convenience preflight.
 #

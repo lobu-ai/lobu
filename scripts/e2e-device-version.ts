@@ -1,11 +1,11 @@
 // Two members, real `lobu daemon` processes, one team workspace: checks the
 // team device version rule and who may approve a run on a member's own device.
 //
-// Runs inside `make sandbox` against its dev server (not CI — it needs the
-// stack and spawns daemons):
-//   make sandbox-sync
-//   make sandbox-run CMD='pgrep -af postgres'   # the embedded Postgres port (-p)
-//   make sandbox-run CMD='E2E_BASE_URL=http://127.0.0.1:8787 E2E_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:<port>/postgres bun scripts/e2e-device-version.ts'
+// Runs against a local dev server (not CI — it needs the stack and spawns
+// daemons):
+//   make dev-embedded
+//   pgrep -af postgres   # the embedded Postgres port (-p)
+//   E2E_BASE_URL=http://127.0.0.1:8787 E2E_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:<port>/postgres bun scripts/e2e-device-version.ts
 //
 // A "newer" device is an overlay copy of the CLI whose generated os.shell
 // manifest is bumped to E2E_NEWER_VERSION; the stock checkout is the "older" one.
