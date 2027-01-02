@@ -21,6 +21,17 @@ on:
 
 permissions: {}
 
+# Requests for one PR take turns from start to end. The test is the same as the
+# request job's `if`, so no other comment can displace a waiting request.
+concurrency:
+  group: >-
+    ${{ github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/codex-review') &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+        format('codex-review-pr-{0}', github.event.issue.number) ||
+        format('codex-review-run-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 jobs:
   request:
     if: >-
@@ -51,6 +62,10 @@ jobs:
             <<< "$pr" >/dev/null \
             || { echo '::error::Only open same-repository PRs to main can be reviewed.'; exit 1; }
           head_sha="$(jq -r .head.sha <<< "$pr")"
+          # pi-review belongs to the commit, so two PRs must not both decide it.
+          same="$(gh api "repos/$REPO/commits/$head_sha/pulls?per_page=100" \
+            | jq --arg sha "$head_sha" '[.[] | select(.state == "open" and .head.sha == $sha)] | length')"
+          [ "$same" = 1 ] || { echo "::error::Expected one open PR with this commit as its head, found $same."; exit 1; }
           # The driver publishes success only on green CI, so an earlier review
           # would have to be run twice.
           green="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head_sha&status=success&per_page=1" --jq .total_count)"
@@ -66,10 +81,6 @@ jobs:
     timeout-minutes: 45
     cache-mode: write
     environment: codex-review
-    # pi-review belongs to the commit, so two requests for one commit take turns.
-    concurrency:
-      group: codex-review-${{ needs.request.outputs.head_sha }}
-      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
