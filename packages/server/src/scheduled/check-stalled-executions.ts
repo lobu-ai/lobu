@@ -73,6 +73,7 @@ import {
 } from '../tools/admin/approval-events';
 import { approvedRunName } from '../tools/admin/manage_operations/handlers/approvals';
 import { expireStaleConnectTokens } from '../utils/connect-tokens';
+import { deleteRunFiles } from '../utils/inline-attachments';
 import logger from '../utils/logger';
 import { reconcileAutomationRuns, sweepStaleAutomationRuns } from '../automations/automation';
 import {
@@ -775,6 +776,9 @@ function stopStaleRunReaper(): void {
   }
 }
 
+/** Recurring jobs wait behind this task, so a slow disk may not hold it longer. */
+const RUN_FILE_CLEANUP_MS = 15_000;
+
 /**
  * Periodic housekeeping run by the 5-minute `check-stalled-executions`
  * TaskScheduler cron: automation reconcile + stale automation sweep + connect-token
@@ -812,20 +816,40 @@ export async function checkStalledExecutions(_env: Env): Promise<void> {
   // Clean up old ended runs of every lane. A longer configured retention
   // applies; a shorter one is for the lobu-queue lanes, which their own sweep
   // prunes, so the other lanes keep 30 days. Delete in bounded batches to
-  // avoid long-held locks.
+  // avoid long-held locks. Only a run's own readers can open the files it
+  // returned, so they go first. A run whose files cannot be deleted stays for a
+  // later pass, and the random order keeps such runs from using up every pass.
   const retentionDays = Math.max(30, intervals.runsRetentionDays);
   const failedRetentionDays = Math.max(30, intervals.failedRunsRetentionDays);
-  const deleted = await sql`
-    DELETE FROM runs
+  const ended = await sql<{ id: number | string; artifact_ids: unknown[] }>`
+    SELECT id,
+      COALESCE(jsonb_path_query_array(action_output, '$.attachments[*].artifact_id'), '[]') AS artifact_ids
+    FROM runs
     WHERE id IN (
       SELECT id FROM runs
       WHERE status IN ('completed', 'failed', 'timeout', 'cancelled')
         AND completed_at < current_timestamp - ${retentionDays}::int * interval '1 day'
         AND (status <> 'failed'
           OR completed_at < current_timestamp - ${failedRetentionDays}::int * interval '1 day')
+      ORDER BY random()
       LIMIT 1000
     )
+    ORDER BY random()
   `;
+  const runIds: number[] = [];
+  const stopAt = Date.now() + RUN_FILE_CLEANUP_MS;
+  for (const run of ended) {
+    if (Date.now() >= stopAt) break;
+    try {
+      if (await deleteRunFiles(Number(run.id), run.artifact_ids, stopAt)) {
+        runIds.push(Number(run.id));
+      }
+    } catch (error) {
+      logger.error({ error, run_id: run.id }, '[StalledRuns] Cannot delete the files of an old run');
+    }
+  }
+  if (runIds.length === 0) return;
+  const deleted = await sql`DELETE FROM runs WHERE id = ANY(${pgBigintArray(runIds)}::bigint[])`;
   if (deleted.count > 0) {
     logger.info(`[StalledRuns] Cleaned up ${deleted.count} old runs (> ${retentionDays} days)`);
   }
