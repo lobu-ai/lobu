@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  MAX_REMINDER_GAP_MS,
   NEEDS_DECISION_WINDOW_MS,
   planTaskWork,
   type ReconcileTaskRecord,
@@ -323,7 +324,7 @@ describe("task work planning", () => {
     }
   });
 
-  test("an open question outlives newer versions, then goes quiet and wakes on new work", () => {
+  test("an open question outlives newer versions and silence, and is asked again", () => {
     const v1 = version(10, "Claude Code");
     const work = planTaskWork(makeTask(), [v1], T0).nextWork;
     const asked = planTaskWork(
@@ -344,17 +345,43 @@ describe("task work planning", () => {
       versions: [{ id: 12 }],
     });
 
+    const day = NEEDS_DECISION_WINDOW_MS;
+    const askAt = (work: typeof waiting, ms: number) =>
+      planTaskWork(makeTask({ work }), [v2], after(ms));
+    const reminded = askAt(waiting, day);
+    expect(reminded).toMatchObject({
+      needsNotify: true,
+      nextWork: {
+        phase: "needs_decision",
+        phase_at: T0.toISOString(),
+        deadline_at: after(2 * day).toISOString(),
+        decision_prompt: waiting?.decision_prompt,
+        notified: false,
+      },
+    });
+    expect(askAt(reminded.nextWork, 2 * day).nextWork?.deadline_at).toBe(
+      after(4 * day).toISOString()
+    );
+    expect(askAt(reminded.nextWork, 30 * day).nextWork?.deadline_at).toBe(
+      after(30 * day + MAX_REMINDER_GAP_MS).toISOString()
+    );
+  });
+
+  test("paused work wakes on a new version", () => {
     const paused = planTaskWork(
-      makeTask({ work: waiting }),
-      [v2],
-      after(NEEDS_DECISION_WINDOW_MS)
+      makeTask({
+        work: planTaskWork(makeTask(), [version(10, "Claude Code")], T0)
+          .nextWork,
+      }),
+      [],
+      after(WORKING_WINDOW_MS)
     ).nextWork;
-    expect(paused).toMatchObject({ phase: "paused", accepted_event_id: null });
+    expect(paused?.phase).toBe("paused");
     expect(
       planTaskWork(
         makeTask({ work: paused }),
-        [version(13, "Claude Code", [v1, v2])],
-        after(NEEDS_DECISION_WINDOW_MS + 60_000)
+        [version(13, "Claude Code")],
+        after(WORKING_WINDOW_MS + 60_000)
       ).nextWork?.phase
     ).toBe("working");
   });

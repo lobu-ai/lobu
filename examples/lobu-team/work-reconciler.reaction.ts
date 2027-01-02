@@ -103,7 +103,9 @@ export const MAX_LINES = 5;
 const MAX_NAMES_STORED = 20;
 /** How long the latest version may wait for someone to check or improve it. */
 export const WORKING_WINDOW_MS = 24 * 60 * 60_000;
+/** An unanswered question is asked again: after a day, then ever less often. */
 export const NEEDS_DECISION_WINDOW_MS = 24 * 60 * 60_000;
+export const MAX_REMINDER_GAP_MS = 7 * NEEDS_DECISION_WINDOW_MS;
 /** Assistants that keep replacing each other's work are not converging. */
 export const VERSIONS_BEFORE_ASKING = 8;
 /** Reads are batched, so plan more tasks than one run may write. */
@@ -624,10 +626,17 @@ export function planTaskWork(
   const expired =
     work.deadline_at !== null && now.getTime() >= Date.parse(work.deadline_at);
 
-  // A person's question stays open: newer versions show up, but only the
-  // person (or a day of silence) closes it.
+  // A person's question stays open until the person closes it. Silence asks
+  // again, waiting as long as it has already waited, up to a week.
   if (work.phase === "needs_decision") {
-    if (expired) return moveTo("paused", "decision_expired");
+    if (expired) {
+      const waited = now.getTime() - Date.parse(work.phase_at);
+      return moveTo("needs_decision", "decision_reminder", {
+        phase_at: work.phase_at,
+        deadline_at: later(now, Math.min(waited, MAX_REMINDER_GAP_MS)),
+        decision_prompt: work.decision_prompt,
+      });
+    }
     return {
       changed: !structuralEqual(prev, work),
       nextWork: work,
@@ -1064,8 +1073,10 @@ export default async function reconcileTaskWork(
             `${ready?.summary ?? ""}\n\nBy ${ready?.author ?? UNIDENTIFIED}, checked by ${ready?.reviewers.join(", ")}.`,
           recipients: "admins",
           resource_url: entity.view_url,
-          // One per phase change, also when a crash makes a later run send it.
-          idempotency_key: `task-work-decision:${task.id}:${work.phase_at}`,
+          // One per phase change or reminder, also when a crash makes a later
+          // run send it. A reminder's deadline can equal a later phase_at, so
+          // the key needs both.
+          idempotency_key: `task-work-decision:${task.id}:${work.phase_at}:${work.deadline_at}`,
         });
         totals.notified++;
         await writeWork(task, work, { ...work, notified: true });
