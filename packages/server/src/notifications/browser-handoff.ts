@@ -284,7 +284,11 @@ async function releaseOwnBrowserDraft(
 	`;
 	if (released.length === 0) return false;
 	// Dismissed while it was being filled: the owner no longer wants it offered.
-	const offered = await tx`SELECT 1 FROM notification_targets WHERE browser_run_id = ${runId} LIMIT 1`;
+	const offered = await tx`
+		SELECT 1 FROM notification_targets
+		WHERE browser_run_id = ${runId} AND user_id = ${userId}
+		LIMIT 1
+	`;
 	if (offered.length === 0) await withdrawUnopenedDraft(tx, organizationId, userId, runId);
 	return true;
 }

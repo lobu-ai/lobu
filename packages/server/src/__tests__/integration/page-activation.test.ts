@@ -347,7 +347,7 @@ describe("page-activated operation runs", () => {
 		expect(await draft()).toMatchObject({ status: "pending", completed_at: null });
 	});
 
-	async function ownBrowserDraft(approvalStatus: "auto" | "approved" = "auto") {
+	async function ownBrowserDraft(approvalStatus: "auto" | "approved" = "auto", otherRecipients: string[] = []) {
 		const seeded = await seed();
 		const page = "https://x.com/ada/status/123";
 		const card = await createTestEvent({
@@ -355,11 +355,11 @@ describe("page-activated operation runs", () => {
 		});
 		await sql`UPDATE events SET run_id = ${seeded.run.id}, interaction_type = 'approval', interaction_status = 'approved' WHERE id = ${card.id}`;
 		await sql`UPDATE runs SET approval_status = ${approvalStatus} WHERE id = ${seeded.run.id}`;
-		const notice = async (userId: string) => (await createNotificationForUsers([userId], {
+		const notice = async (userId: string, ...otherUserIds: string[]) => (await createNotificationForUsers([userId, ...otherUserIds], {
 			organizationId: seeded.org.id, type: "agent_message", title: "Prepare a draft",
 			browserUrl: page, browserRunId: seeded.run.id,
 		})).eventId;
-		const own = await notice(seeded.user.id);
+		const own = await notice(seeded.user.id, ...otherRecipients);
 		const phone = appFor(seeded.user.id, seeded.org.id, undefined, "phone");
 		const send = (body: object, app = phone, id = own) => app.request(`/notifications/${id}/read`, {
 			method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ draft: body }),
@@ -399,12 +399,17 @@ describe("page-activated operation runs", () => {
 		expect(await d.run()).toMatchObject({ status: "completed" });
 	});
 
-	it.each(["filled", "failed"] as const)("lets only the claiming browser report %s after the notice is dismissed", async (state) => {
-		const d = await ownBrowserDraft("approved");
+	it.each([
+		{ state: "filled", shared: false },
+		{ state: "failed", shared: false },
+		{ state: "filled", shared: true },
+		{ state: "failed", shared: true },
+	] as const)("lets only the claiming browser report $state after the notice is dismissed (shared: $shared)", async ({ state, shared }) => {
+		const other = await createTestUser({ email: `page-dismissed-${Date.now()}@test.com` });
+		const d = await ownBrowserDraft("approved", shared ? [other.id] : []);
 		expect(await d.say("filling")).toBe(true);
 		expect((await d.phone.request(`/notifications/${d.own}`, { method: "DELETE" })).status).toBe(200);
 		expect(await d.run()).toMatchObject({ status: "running" });
-		const other = await createTestUser({ email: `page-dismissed-${Date.now()}@test.com` });
 		const elsewhere = await createTestOrganization({ name: "Other browser workspace" });
 		for (const app of [
 			appFor(d.user.id, d.org.id, undefined, "laptop"),
@@ -415,6 +420,9 @@ describe("page-activated operation runs", () => {
 		expect(await d.say(state)).toBe(true);
 		// Given back, it is withdrawn: its owner no longer wants it offered.
 		expect(await d.run()).toMatchObject({ status: state === "filled" ? "completed" : "cancelled" });
+		expect(await d.chrome()).toBe("unavailable");
+		expect(await sql`SELECT user_id FROM notification_targets WHERE browser_run_id = ${d.runId}`)
+			.toEqual(shared ? [{ user_id: other.id }] : []);
 		expect(await d.say(state)).toBe(false);
 		expect(await d.say("filling")).toBe(false);
 	});
