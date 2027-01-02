@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { app } from '../../index';
 import { DEVICE_MANIFESTS_BY_PLATFORM } from "@lobu/connector-worker/daemon/device-manifests";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { encodeExternalAutomationClaimOwner } from "../../automations/external-claim-owner";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import { POLICY_PAT_PRINCIPAL_METADATA_KEY } from "../../authz/operation-run-policy";
 import { executeConnectorOperation } from "../../worker-api/execute-operation";
@@ -11,6 +12,7 @@ import {
   createTestAgent,
   createTestConnection,
   createTestConnectorDefinition,
+  createTestEvent,
   createTestPAT,
   createTestUser,
   seedOwnerContext,
@@ -38,7 +40,7 @@ function completionBody(shell: Awaited<ReturnType<typeof executeDaemonBuiltin>>)
         ...(shell.errorCode ? { error_code: shell.errorCode } : {}),
       };
 }
-async function fixture() {
+async function fixture(manifest = shellManifest) {
   const { org, user, ctx } = await seedOwnerContext();
   await sql`UPDATE organization SET metadata = ${sql.json({ personal_org_for_user_id: user.id })} WHERE id=${org.id}`;
   const agent = await createTestAgent({
@@ -57,7 +59,7 @@ async function fixture() {
         platform: "headless",
         app_version: "9.9.0",
         capabilities: { "os.shell": true },
-        connector_manifests: [shellManifest],
+        connector_manifests: [manifest],
         capacity_available: 0,
       },
     });
@@ -135,16 +137,26 @@ describe("connector delegation through the public operation lifecycle", () => {
       })
     ).rejects.toThrow(/idempotency/i);
   });
-  it("lists a private device account on the Automation run behind the connector", async () => {
-    const { params, org, user } = await fixture();
+  it.each(["a script", "an app"])("lists a private device account on the Automation run of %s behind the connector", async (caller) => {
+    const readable = structuredClone(shellManifest);
+    readable.actions_schema!.run.kind = "read";
+    const { params, org, user } = await fixture(readable);
     await upsertEntityApprovalPolicy(org.id, { resourceClass: "connector_action", connectorKey: "os.shell", effects: { execute: "auto" } });
     await sql`UPDATE connections SET visibility='private' WHERE id=${params.request.connection_id}`;
-    await sql`UPDATE device_workers SET connector_manifests=jsonb_set(connector_manifests,'{os.shell,manifest,actions_schema,run,kind}','"read"')`;
     const [automation] = await sql`INSERT INTO automations(id,automation_group_id,organization_id,created_by,name,slug)
       VALUES(1,1,${org.id},${user.id},'Delegating','delegating') RETURNING id`;
-    const [run] = await sql`INSERT INTO runs(organization_id,run_type,automation_id,status) VALUES(${org.id},'automation',${automation.id},'running') RETURNING id`;
-    await sql`UPDATE runs SET automation_id=${automation.id} WHERE id=${params.parentRunId}`;
-    await executeConnectorOperation(params);
+    const lease = caller === "an app" ? encodeExternalAutomationClaimOwner({ userId: user.id, agentId: null, clientId: "app-one" }) : null;
+    const [run] = await sql`INSERT INTO runs(organization_id,run_type,automation_id,status,claimed_by,expires_at)
+      VALUES(${org.id},'automation',${automation.id},'running',${lease},now()+interval '10 minutes') RETURNING id`;
+    if (lease) {
+      await sql`UPDATE runs SET policy_principal_kind='user', policy_principal_id=${user.id} WHERE id=${params.parentRunId}`;
+      await sql`INSERT INTO oauth_clients(id,client_name,redirect_uris) VALUES('app-one','App','{}') ON CONFLICT DO NOTHING`;
+      const card = await createTestEvent({ organization_id: org.id, content: "Run card" });
+      await sql`UPDATE events SET run_id=${params.parentRunId}, client_id='app-one' WHERE id=${card.id}`;
+    } else {
+      await sql`UPDATE runs SET automation_id=${automation.id} WHERE id=${params.parentRunId}`;
+    }
+    expect(await executeConnectorOperation(params)).toMatchObject({ status: "in_progress" });
     const [listed] = await sql`SELECT run_metadata->'read_sources'->'connection_ids' AS ids FROM runs WHERE id=${run.id}`;
     expect(listed.ids).toEqual([params.request.connection_id]);
   });

@@ -386,6 +386,7 @@ describe('rowsNameTheirEvent', () => {
     'WITH x AS (SELECT payload_text FROM events) SELECT 1 AS id, payload_text FROM x',
     'SELECT id, title FROM events UNION SELECT 1, payload_text FROM events',
     'SELECT title FROM events',
+    'SELECT id, text AS payload_text FROM channel_messages',
     'not sql',
   ])('refuses what may show another event: %s', (query) => {
     expect(rowsNameTheirEvent(query)).toBe(false);

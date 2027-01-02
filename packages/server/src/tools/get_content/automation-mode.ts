@@ -1188,7 +1188,6 @@ export async function handleAutomationMode(
     excludeOperationalTrail: false,
     excludeWorkspaceAudit: context.excludeWorkspaceAudit ?? false,
     actingAutomationId: trustedSessionAutomation(context)?.automationId,
-    reader: context,
   };
 
   // Compute unprocessed ranges when no specific date range requested

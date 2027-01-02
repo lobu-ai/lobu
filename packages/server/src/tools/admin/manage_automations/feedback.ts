@@ -220,7 +220,7 @@ export async function handleGetFeedback(
   if (!args.automation_id) throw new ToolUserError('automation_id is required', 400);
 
   const feedback = await readAutomationFeedback(
-    { ...await eventReadScopeFromToolContext(getDb(), ctx), actingAutomationId: trustedSessionAutomation(ctx)?.automationId, reader: ctx },
+    { ...await eventReadScopeFromToolContext(getDb(), ctx), actingAutomationId: trustedSessionAutomation(ctx)?.automationId },
     Number(args.automation_id), args.limit ?? 50, args.run_id
   );
   return {

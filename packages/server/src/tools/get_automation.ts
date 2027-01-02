@@ -1,7 +1,6 @@
 import { compileRunConnectionVisibility } from '../authz/connection-visibility';
 import { eventReadScopeFromToolContext, eventReadSqlLiteral } from '../authz/event-read-scope';
 import { RUN_READ_SOURCES_KEY } from '../authz/event-inheritance';
-import { recordSourceReads } from '../authz/private-reads';
 import { visibleAutomationReactions } from '../utils/automation-reactions';
 import { identityMemberIdsSql } from '../utils/entity-identity';
 import { resolveAutomationExecutor } from './admin/manage_automations/executors';
@@ -462,8 +461,6 @@ async function getAutomationImpl(
   // did (or why it failed).
   const reactionsMap: Map<number, AutomationWindowReaction[]> = new Map();
   if (runIds.length > 0) {
-    // Before any output or reaction result of these windows is returned.
-    await recordSourceReads(ctx, 'earlier_run', { runIds });
     // PG array literal, not a JS array bind: the pool runs fetch_types:false,
     // so postgres.js ships a one-element JS array as a scalar and PG throws
     // `malformed array literal` (same trap as the reconciler regression
@@ -678,7 +675,7 @@ async function getAutomationImpl(
     const fits = outputsByRunId.has(runId);
     const metadata = w.run_metadata && { ...w.run_metadata };
     if (metadata?.[RUN_READ_SOURCES_KEY]) {
-      // For the server only: a run takes over the list of a run it read, whoever's connections those are.
+      // The private connections a run looked up are for the server only.
       const { connection_ids: _private, ...reads } = metadata[RUN_READ_SOURCES_KEY] as Record<string, unknown>;
       metadata[RUN_READ_SOURCES_KEY] = reads;
     }

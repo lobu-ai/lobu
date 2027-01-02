@@ -432,7 +432,6 @@ export function buildClientSDK(
 					// The calling agent's or Automation's record read blocks.
 					entityReadRestrictions: readRestrictions,
 				});
-				await recordSqlReads(workspaceCtx, scoped.scope, scoped.tableRefs);
 				// Outer LIMIT caps rows at the source so a broad SELECT can't
 				// materialize an unbounded result set host-side.
 				const boundedSql = `SELECT * FROM (${scoped.sql.replace(/;\s*$/, "")}) AS __q LIMIT ${CLIENT_QUERY_MAX_ROWS}`;
@@ -450,6 +449,7 @@ export function buildClientSDK(
 					const failure = classifyReadQueryFailure(error);
 					throw new ToolUserError(failure.message, toolErrorHttpStatus(failure.code), failure.code);
 				}
+				await recordSqlReads(workspaceCtx, scoped.scope, scoped.tableRefs);
 				return rows.map((r) => ({ ...r }));
 			};
 		},

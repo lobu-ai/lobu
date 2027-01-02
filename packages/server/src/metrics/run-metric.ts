@@ -129,7 +129,6 @@ export async function runMetric(input: RunMetricInput): Promise<Record<string, u
     excludeMemberEntities: input.excludeMemberEntities,
     entityReadRestrictions: input.entityReadRestrictions,
   });
-  if (input.reader) await recordSqlReads(input.reader, scoped.scope, scoped.tableRefs);
 
   let rows: unknown;
   try {
@@ -147,6 +146,7 @@ export async function runMetric(input: RunMetricInput): Promise<Record<string, u
     const failure = classifyReadQueryFailure(err);
     throw new ToolUserError(failure.message, toolErrorHttpStatus(failure.code), failure.code);
   }
+  if (input.reader) await recordSqlReads(input.reader, scoped.scope, scoped.tableRefs);
   return rows as Record<string, unknown>[];
 }
 

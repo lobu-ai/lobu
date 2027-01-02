@@ -5,8 +5,8 @@
  * read by the whole workspace. Its declared sources are already on
  * `runs.run_metadata.read_sources`; this module adds the private connections it
  * looked up itself (an operation, a live read, a stored item, a SQL query), as
- * `connection_ids`. A run that reads another run's result takes over its list,
- * which may name someone else's connections, so no API returns it.
+ * `connection_ids`. Only what came from the account itself counts: the result of
+ * another run is that run's to limit. The list is internal, so no API returns it.
  *
  * It records only. Nothing here hides a result or refuses a change, and
  * `connection_ids` is not read by any visibility rule. So a list that cannot be
@@ -21,6 +21,9 @@ import { runReadsSql, withReads } from './event-inheritance';
 import { chatConnectionSql, neverGraphedSql, SOURCE_CONNECTIONS } from './resource-visibility';
 import type { AuthzScope } from './scope';
 
+/** `runs.run_metadata` key of an operation run: whether the operation reads or writes. */
+export const OPERATION_KIND_KEY = 'operation_kind';
+
 /** Who is reading: enough to find the Automation run behind a call. */
 export type RunReader = Pick<
   ToolContext,
@@ -28,7 +31,7 @@ export type RunReader = Pick<
 >;
 
 /** How a run reached a private connection, for the log line only. */
-type ReadVia = 'operation' | 'live_read' | 'stored_items' | 'sql_query' | 'earlier_run';
+type ReadVia = 'operation' | 'live_read' | 'stored_items' | 'sql_query';
 
 /** What was read, in the reader's workspace. */
 interface ReadSources {
@@ -37,8 +40,8 @@ interface ReadSources {
   eventIds?: number[];
   /** `channel_messages` rows. */
   messageIds?: number[];
-  /** Automation runs, whose results carry whatever they read. */
-  runIds?: number[];
+  /** Operation runs. Only a read that ran, or is on its way to run, counts. */
+  operationIds?: number[];
 }
 
 /**
@@ -62,9 +65,16 @@ async function runsOfReader(sql: DbClient, reader: RunReader) {
     return rows.length === 0 ? null : { ids: rows.map((row) => Number(row.id)), held: (db: DbClient) => db`TRUE` };
   }
   if (!reader.userId && !reader.agentId && !reader.clientId) return null;
+  // A connector's inner call for an app names no app, only the operation the app
+  // made, whose card does.
+  const [parent] = reader.actingRunId == null || reader.clientId ? [] : await sql<{ client_id: string }>`
+    SELECT e.client_id FROM runs r JOIN events e ON e.run_id = r.id AND e.organization_id = r.organization_id
+    WHERE r.id = ${reader.actingRunId} AND r.organization_id = ${reader.organizationId} AND r.run_type = 'action'
+      AND e.client_id IS NOT NULL ORDER BY e.id LIMIT 1`;
+  const claimedBy = encodeExternalAutomationClaimOwner({ ...reader, clientId: reader.clientId ?? parent?.client_id });
   const held = (db: DbClient) => db`organization_id = ${reader.organizationId}
     AND run_type = 'automation' AND automation_id IS NOT NULL AND status = 'running'
-    AND claimed_by = ${encodeExternalAutomationClaimOwner(reader)} AND expires_at > current_timestamp`;
+    AND claimed_by = ${claimedBy} AND expires_at > current_timestamp`;
   const rows = await sql<{ id: number }>`SELECT id FROM runs WHERE ${held(sql)}`;
   return rows.length === 0 ? null : { ids: rows.map((row) => Number(row.id)), held };
 }
@@ -81,28 +91,23 @@ async function privateConnectionsOf(sql: DbClient, organizationId: string, sourc
       AND et.organization_id = r.organization_id AND et.slug = '$resource'
     WHERE r.id = ANY(${entityIds}))`);
   const rows = await sql<{ id: number }>`
-    WITH earlier AS MATERIALIZED (
-      SELECT id, ${runReadsSql(sql)} AS read FROM runs
-      WHERE id = ANY(${ids('runIds')}::bigint[]) AND organization_id = ${organizationId} AND run_type = 'automation'
-    ), item AS MATERIALIZED (
+    WITH item AS MATERIALIZED (
       SELECT e.connection_id, e.entity_ids, e.metadata -> ${SOURCE_CONNECTIONS}::text AS others
-      FROM events e WHERE e.organization_id = ${organizationId} AND e.id = ANY(${ids('eventIds')}::bigint[] || ARRAY(
-        SELECT jsonb_array_elements_text(read -> 'event_ids')::bigint FROM earlier
-        UNION ALL
-        SELECT link.event_id FROM automation_run_events link JOIN earlier ON link.run_id = earlier.id
-        UNION ALL
-        SELECT made.id FROM events made JOIN earlier ON made.run_id = earlier.id
-        WHERE made.organization_id = ${organizationId} AND made.metadata ? 'automation_output'))
+      FROM events e WHERE e.organization_id = ${organizationId} AND e.id = ANY(${ids('eventIds')}::bigint[])
     ), used AS (
       SELECT unnest(${ids('connectionIds')}::bigint[]) AS connection_id, TRUE AS grouped
       UNION ALL
-      -- Already found private: a chat on the list is there because it named no group.
-      SELECT jsonb_array_elements_text(read -> 'connection_ids')::bigint, FALSE FROM earlier
+      SELECT r.connection_id, TRUE FROM runs r
+      WHERE r.id = ANY(${ids('operationIds')}::bigint[]) AND r.run_type = 'action'
+        AND r.approval_status IN ('auto', 'approved')
+        AND (r.claimed_at IS NOT NULL OR r.status IN ('pending', 'claimed', 'running'))
+        AND r.run_metadata -> 'not_started' IS DISTINCT FROM 'true'::jsonb
+        -- A run from before the kind was kept may have been a read.
+        AND COALESCE(r.run_metadata ->> ${OPERATION_KIND_KEY}::text, 'read') = 'read'
       UNION ALL
       SELECT f.connection_id, ${grouped("COALESCE(f.entity_ids, '{}') || COALESCE(c.entity_ids, '{}')")}
       FROM feeds f JOIN connections c ON c.id = f.connection_id
-      WHERE f.id = ANY(${ids('feedIds')}::bigint[] || ARRAY(
-        SELECT jsonb_array_elements_text(read -> 'feed_ids')::bigint FROM earlier))
+      WHERE f.id = ANY(${ids('feedIds')}::bigint[])
       UNION ALL
       SELECT connection_id, ${grouped('item.entity_ids')} FROM item
       UNION ALL

@@ -11,7 +11,6 @@ import {
 	type ManageOperationsResult,
 } from "../schemas";
 import type { Static } from "@sinclair/typebox";
-import { trustedSessionAutomation } from "../../../../automations/automation-source";
 import {
 	getDb,
 	pgBigintArray,
@@ -179,24 +178,13 @@ function runDeviceAttribution(sql: ReturnType<typeof getDb>) {
     END`;
 }
 
-/**
- * Results of runs this caller did not start carry what those runs read: an
- * operation its connection's data, an Automation run everything on its list.
- * A caller's own operation was recorded when it was made, unless it then
- * waited for someone's approval.
- */
+/** An operation's result, or the error it ended with, is a read of its connection, whoever started it. */
 async function recordResultReads(
   ctx: ToolContext,
   rows: ReadonlyArray<Record<string, unknown>>,
 ): Promise<void> {
-  const acting = trustedSessionAutomation(ctx)?.runId;
-  const recorded = (row: Record<string, unknown>) => acting != null &&
-    (Number(row.id) === acting || (Number(row.parent_run_id) === acting && row.approval_status !== "approved"));
-  const results = rows.filter((row) => (row.output != null || row.error_message != null) && !recorded(row));
-  await recordSourceReads(ctx, "earlier_run", {
-    connectionIds: results.flatMap((row) => row.connection_id == null ? [] : [Number(row.connection_id)]),
-    runIds: results.flatMap((row) => row.run_type === "automation" ? [Number(row.id)] : []),
-  });
+  const answered = rows.filter((row) => row.output != null || row.error_message != null);
+  await recordSourceReads(ctx, "operation", { operationIds: answered.map((row) => Number(row.id)) });
 }
 
 export async function handleListRuns(
