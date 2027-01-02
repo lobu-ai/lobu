@@ -1,5 +1,5 @@
 import { encodeExternalAutomationClaimOwner } from '../../../automations/external-claim-owner';
-import { releasedByOwnerPredicate } from '../../../automations/external-activity';
+import { assertNotReleasedByOwner } from '../../../automations/external-activity';
 import type {
   AutomationClaimNextWindowContext,
   AutomationClaimNextWindowResult,
@@ -12,6 +12,7 @@ import {
   createAutomationRunInTransaction,
   automationConfigDigest,
   planBoundedExternalWindow,
+  REQUEUED_FROM_RUN_KEY,
 } from '../../../runs/queue-service';
 import { classifyRunOutcome, SUPERSEDED_BY_ARRIVAL_MARK } from '../../../runs/run-outcome';
 import { ToolUserError } from '../../../utils/errors';
@@ -70,7 +71,7 @@ async function assertNoNativeModuleClaim(sql: DbClient, runId: number): Promise<
   }
 }
 
-const DEFAULT_LEASE_SECONDS = 900;
+export const DEFAULT_LEASE_SECONDS = 900;
 const MIN_LEASE_SECONDS = 30;
 const MAX_LEASE_SECONDS = 3600;
 const SCRIPT_EXTERNAL_CLAIM_ERROR =
@@ -290,8 +291,10 @@ export async function handleClaimNextWindow(
         executor_kind: string | null;
         agent_id: string | null;
         device_worker_id: string | null;
+        requeued: boolean;
       }>`
         SELECT id, approved_input->>'window_end' AS window_end,
+               COALESCE(run_metadata ? ${REQUEUED_FROM_RUN_KEY}, false) AS requeued,
                approved_input->'executor'->>'kind' AS executor_kind,
                approved_input->>'agent_id' AS agent_id,
                approved_input->>'device_worker_id' AS device_worker_id
@@ -330,20 +333,8 @@ export async function handleClaimNextWindow(
            new Date(automation.next_run_at).getTime() > now.getTime())) {
         throw new ToolUserError('This external Automation is not due. Read its schedule and next_run_at before checking again.', 409);
       }
-      // A queued run was asked for since, so only a new window waits.
-      if (!queued) {
-        const [cooling] = await tx`
-          SELECT 1 FROM automations a
-          WHERE a.id = ${automationId} AND ${releasedByOwnerPredicate(tx, 'a', owner)}
-        `;
-        if (cooling) {
-          throw new ToolUserError(
-            `You released Automation ${automationId}'s window. Another client can claim it now; ` +
-              'you can claim it again once the lease you released would have expired.',
-            409
-          );
-        }
-      }
+      // A run queued since the release was asked for anew; the released work is not.
+      if (!queued || queued.requeued) await assertNotReleasedByOwner(tx, automationId, owner);
       if (queued) windowEnd = new Date(queued.window_end);
       // A planned bound ends the window before the horizon, so the inspection
       // below fingerprints the range the run will cover. It holds only for the

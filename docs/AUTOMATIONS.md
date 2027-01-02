@@ -550,9 +550,11 @@ await client.automations.releaseWindow({
 
 The run ends `failed` with your reason, the mark stays where it was, and the same
 arrivals are due again: at once for another client, and for you once the lease
-you gave up would have expired. Letting the lease expire has the same effect,
-later and without a reason. Either counts as a failure, so an Automation nobody
-can process pauses for a person to review instead of being skipped quietly.
+you gave up would have expired. Work started by Run now or an event is queued again
+as a new run. Letting the lease expire also fails the run, later and without a
+reason, and only scheduled work comes back. Either counts as a failure, so an
+Automation nobody can process pauses for a person to review instead of being
+skipped quietly.
 
 To leave notes for whoever takes the window next, save them with `knowledge.save`,
 and replace them with `supersedes_event_id` as the work moves on.

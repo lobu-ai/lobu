@@ -12,6 +12,7 @@ import { handleCompleteWindow } from '../../../tools/admin/manage_automations/co
 import { handleReleaseWindow } from '../../../tools/admin/manage_automations/release-window';
 import { handleListDue } from '../../../tools/admin/manage_automations/list-due';
 import { sweepStaleAutomationRuns } from '../../../automations/automation';
+import { createAutomationEventRun } from '../../../runs/queue-service';
 import { asReadTimeout } from '../../../utils/bounded-read';
 
 const NOTE = 'Read the whole window; it held nothing to report.';
@@ -477,13 +478,76 @@ describe('external MCP claim then completion', () => {
     expect(state.schedule_auto_paused_at).not.toBeNull();
   });
 
-  it('releases a triggered run nobody has leased yet', async () => {
-    const run = await api.automations.trigger({ automation_id: String(automationId) });
-    const context = (await api.knowledge.read({ automation_id: automationId, run_id: run.run_id })) as { window_token: string };
-    expect(await api.automations.releaseWindow({ automation_id: String(automationId), run_id: run.run_id,
-      window_token: context.window_token, reason: REASON })).toMatchObject({ status: 'released' });
-    const [row] = await sql`SELECT status FROM runs WHERE id = ${run.run_id}`;
-    expect(row.status).toBe('failed');
+  it.each([
+    { label: 'has no schedule', overrides: { triggers: [] } },
+    { label: 'is not due yet on its schedule', overrides: {} },
+  ])('hands a run started by hand to another assistant when the Automation $label', async ({ overrides }) => {
+    const id = await createScheduled(overrides);
+    await sql`UPDATE automations SET next_run_at = CASE WHEN schedule IS NULL THEN NULL ELSE NOW() + INTERVAL '1 day' END
+      WHERE id = ${Number(id)}`;
+    const [first, second] = [assistant('assistant-a'), assistant('assistant-b')];
+    await api.automations.trigger({ automation_id: id });
+    const claim = await claimAs(id, first);
+    await releaseAs(id, claim, first);
+    await releaseAs(id, claim, first);
+
+    const [run] = await sql`SELECT status FROM runs WHERE id = ${claim.run_id}`;
+    expect(run.status).toBe('failed');
+    expect(await dueIds(first)).not.toContain(id);
+    await expect(claimAs(id, first)).rejects.toMatchObject({ httpStatus: 409, message: expect.stringMatching(/released/) });
+    expect(await dueIds(second)).toContain(id);
+    const taken = await claimAs(id, second);
+    expect(taken.run_id).not.toBe(claim.run_id);
+    expect(taken.context.window_start).toBe(claim.context.window_start);
+    await handleCompleteWindow({ action: 'complete_window', automation_id: id, run_id: taken.run_id,
+      window_token: taken.context.window_token, extracted_data: { summary: 'Done by the second assistant.' } } as never, ENV, second);
+    expect(await dueIds(second)).not.toContain(id);
+  });
+
+  it('lets a person run released work again at once', async () => {
+    const id = await createScheduled({ triggers: [] });
+    const first = assistant('assistant-a');
+    await api.automations.trigger({ automation_id: id });
+    await releaseAs(id, await claimAs(id, first), first);
+    expect(await dueIds(first)).not.toContain(id);
+    await api.automations.trigger({ automation_id: id });
+    expect(await dueIds(first)).toContain(id);
+    await claimAs(id, first);
+  });
+
+  it('does not queue released work again once the Automation is paused', async () => {
+    const id = await createScheduled({ triggers: [] });
+    await sql`UPDATE automations SET consecutive_scheduled_failures = 4 WHERE id = ${Number(id)}`;
+    const first = assistant('assistant-a');
+    await api.automations.trigger({ automation_id: id });
+    await releaseAs(id, await claimAs(id, first), first);
+    const open = await sql`SELECT id FROM runs WHERE automation_id = ${Number(id)} AND status IN ('pending', 'claimed', 'running')`;
+    expect(open).toEqual([]);
+  });
+
+  it('hands back a triggered run nobody has leased yet, and its event signal with it', async () => {
+    const id = await createScheduled({ triggers: [] });
+    const [first, second] = [assistant('assistant-a'), assistant('assistant-b')];
+    const event = await createAutomationEventRun({
+      organizationId: orgId,
+      automationId: Number(id),
+      trigger: { kind: 'event', connector_key: 'github', event_types: ['pull_request.created'], execution: 'window', output: 'silent' },
+      signal: { connector_key: 'github', event_type: 'pull_request.created', delivery_id: 'delivery-1',
+        label: 'Synthetic event', occurred_at: '2026-01-01T00:00:00.000Z', labels: {} },
+    });
+    const context = (await api.knowledge.read({ automation_id: Number(id), run_id: event.runId! })) as { window_token: string };
+    await releaseAs(id, { run_id: event.runId!, context }, first);
+
+    const [failed, queued] = await sql`SELECT id, status, approved_input->'delivery_ids' AS deliveries
+      FROM runs WHERE automation_id = ${Number(id)} ORDER BY id`;
+    expect(failed.status).toBe('failed');
+    expect(queued).toMatchObject({ status: 'pending', deliveries: ['delivery-1'] });
+    const [state] = await sql`SELECT consecutive_scheduled_failures FROM automations WHERE id = ${Number(id)}`;
+    expect(state.consecutive_scheduled_failures).toBe(1);
+    expect(await dueIds(first)).not.toContain(id);
+    expect(await dueIds(second)).toContain(id);
+    const again = (await api.knowledge.read({ automation_id: Number(id), run_id: Number(queued.id) })) as { window_token: string };
+    await expect(releaseAs(id, { run_id: Number(queued.id), context: again }, first)).rejects.toMatchObject({ httpStatus: 409 });
   });
 
   it('refuses a release that is unexplained, foreign, expired or already completed', async () => {

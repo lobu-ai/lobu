@@ -3,24 +3,27 @@
  *
  * The explicit form of letting a lease expire. The run fails with the client's
  * reason and counts as one failure; the arrival mark and the schedule cursor
- * stay put, so the same content is due again. Without it a client that cannot
+ * stay put, and work the schedule would not offer again is queued again, so
+ * another client can take it at once. Without it a client that cannot
  * do the work has only two moves: wait in silence, or complete the window and
  * lose its input.
  */
 
 import type { AutomationReleaseWindowResult } from '@lobu/core/contracts/tools/manage-automations';
 import { getErrorMessage } from '@lobu/core';
+import { assertNotReleasedByOwner } from '../../../automations/external-activity';
 import { encodeExternalAutomationClaimOwner } from '../../../automations/external-claim-owner';
 import { recordAutomationRunFailure } from '../../../automations/scheduled-failure-policy';
 import { getDb } from '../../../db/client';
 import type { Env } from '../../../index';
-import { claimPendingAutomationRun } from '../../../runs/queue-service';
+import { claimPendingAutomationRun, REQUEUED_FROM_RUN_KEY, requeueReleasedAutomationRun } from '../../../runs/queue-service';
 import { classifyRunOutcome, RELEASED_RUN_ERROR_PREFIX } from '../../../runs/run-outcome';
 import { AUTOMATION_RUN_TYPE } from '../../../runs/run-types.js';
 import { ToolUserError } from '../../../utils/errors';
 import { verifyWindowToken } from '../../../utils/jwt';
 import type { ToolContext } from '../../registry';
 import type { ManageAutomationsArgs } from '../manage_automations';
+import { DEFAULT_LEASE_SECONDS } from './claim-next-window';
 import { isExternallyExecutedRun } from './executors';
 import { requireAutomationAccess, requireExplanation } from './shared';
 
@@ -71,10 +74,12 @@ export async function handleReleaseWindow(
       claimed_by: string | null;
       expires_at: string | Date | null;
       released: boolean;
+      requeued: boolean;
       approved_input: Record<string, unknown> | null;
     }>`
       SELECT status, claimed_by, expires_at, approved_input,
-             COALESCE(run_metadata ? 'released_at', false) AS released
+             COALESCE(run_metadata ? 'released_at', false) AS released,
+             COALESCE(run_metadata ? ${REQUEUED_FROM_RUN_KEY}, false) AS requeued
       FROM runs
       WHERE id = ${runId}
         AND organization_id = ${ctx.organizationId}
@@ -94,7 +99,9 @@ export async function handleReleaseWindow(
 
     if (run.status === 'pending') {
       // A triggered run is completed without a separate claim, so it is
-      // released the same way: claimed and failed in one transaction.
+      // released the same way: claimed and failed in one transaction. It gets
+      // the lease a claim would have had, so its releaser waits just as long.
+      if (run.requeued) await assertNotReleasedByOwner(tx, automationId, owner);
       const agentId = approvedInput.agent_id;
       if (ctx.agentId && agentId && agentId !== ctx.agentId) {
         throw new ToolUserError('This external Automation belongs to another agent.', 403);
@@ -104,6 +111,7 @@ export async function handleReleaseWindow(
         automationId,
         claimedBy: owner,
         status: 'running',
+        expiresAt: new Date(Date.now() + DEFAULT_LEASE_SECONDS * 1000),
       });
       if (!claimed) {
         throw new ToolUserError(
@@ -140,8 +148,10 @@ export async function handleReleaseWindow(
     `;
     await recordAutomationRunFailure(tx, automationId, {
       dispatchSource: approvedInput.dispatch_source as string | undefined,
-      executorKind: (approvedInput.executor as { kind?: string } | undefined)?.kind,
+      // An event run carries no executor when the lane was inferred.
+      executorKind: 'external',
     });
+    await requeueReleasedAutomationRun(tx, runId);
     return receipt;
   });
 }
