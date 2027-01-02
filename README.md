@@ -25,6 +25,8 @@ npx @lobu/cli@latest run
 
 Leave that running. In a second terminal, connect the agents you use. Each one opens your browser once, so you can approve its access.
 
+These addresses use port 8787. If it was already taken, `init` chose another port and printed it in the API docs address. Use that port here instead.
+
 ```bash
 npx @lobu/cli@latest connect claude-code --url http://localhost:8787/mcp
 npx @lobu/cli@latest connect codex --url http://localhost:8787/mcp
