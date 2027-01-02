@@ -289,10 +289,12 @@ describe('external MCP claim then completion', () => {
       WHERE id = ${first.run_id}
     `;
     expect((await sweepStaleAutomationRuns(sql)).timedOut).toBe(0);
-    // A renewal returns the first page again, and its token replaces that
-    // page's: only the newest lease can complete.
+    // Repeating the last page call renews the lease, and its token replaces
+    // that page's: only the newest lease can complete.
     const renewed = await api.automations.claimNextWindow({
-      automation_id: String(automationId), run_id: first.run_id, limit: 1, lease_seconds: 3600,
+      automation_id: String(automationId), run_id: first.run_id,
+      before_occurred_at: cursor.occurred_at, before_id: cursor.id,
+      limit: 1, lease_seconds: 3600,
     });
     await expect(api.automations.completeWindow({
       automation_id: String(automationId), run_id: first.run_id,
@@ -301,7 +303,7 @@ describe('external MCP claim then completion', () => {
     })).rejects.toThrow(/does not own the current Automation lease/);
     const completed = await api.automations.completeWindow({
       automation_id: String(automationId), run_id: first.run_id,
-      window_tokens: [renewed.context.window_token, second.context.window_token],
+      window_tokens: [first.context.window_token, renewed.context.window_token],
       extracted_data: { signals: [] }, note: NOTE,
     });
     expect(completed.completed_now).toBe(true);

@@ -190,6 +190,23 @@ describe('Automation response byte budget', () => {
     }
   });
 
+  // One row is about 33 KB here and the pinned prompt 72 KB, so each window fits
+  // the cap only when the prompt's reservation gives way.
+  it.each([
+    ['trims to the unreserved cap when the reservation leaves no row', 980_000, '@feed:FEED', 1],
+    ['returns every row when a trimmed page could not be continued', 920_000,
+      'SELECT id, payload_text, semantic_type FROM events WHERE feed_id = FEED ORDER BY occurred_at DESC LIMIT 2', 2],
+  ] as const)('%s', async (name, contextBytes, query, rows) => {
+    const created = await automation(name.replaceAll(' ', '-').slice(0, 40), contextBytes, query.replace('FEED', String(feedId)));
+    await api.automations.createVersion({
+      automation_id: created.automation_id, prompt: 'Review all source rows. '.repeat(3_000),
+    });
+    const claimed = await api.automations.claimNextWindow({ automation_id: created.automation_id, limit: 500 });
+    if (claimed.status !== 'claimed') throw new Error('Expected a window claim');
+    expect(claimed.context.content).toHaveLength(rows);
+    expect(claimed.context.instructions?.prompt.length).toBeGreaterThan(70_000);
+  });
+
   it.each([true, false])('budgets duplicate events using source precedence (primary first: %s)', async (primaryFirst) => {
     const primary = { name: 'content', query: `@feed:${feedId}` };
     const duplicate = {

@@ -1342,13 +1342,13 @@ export async function handleAutomationMode(
       'No source rows were skipped and the window was not completed.',
     422
   );
-  // Rows are dropped to honor the reservation, but a response that fits without
-  // it is never refused: a script can still reduce it before returning.
-  const fitsUnreserved = initialBytes <= AUTOMATION_READ_MAX_BYTES;
-  if (!contentPage) {
-    if (fitsUnreserved) return returnInitial();
-    throw cannotFit();
-  }
+  // Rows are dropped to honor the reservation, but it never refuses a response
+  // that fits without it: a script can still reduce it before returning.
+  const returnUntrimmed = () => {
+    if (initialBytes > AUTOMATION_READ_MAX_BYTES) throw cannotFit();
+    return returnInitial();
+  };
+  if (!contentPage) return returnUntrimmed();
 
   const normalizedBytes = new Map(initial.content.map((row) => {
     const record = row as Record<string, unknown>;
@@ -1361,6 +1361,7 @@ export async function handleAutomationMode(
   const seenPrimaryIds = new Set<number>();
 
   let retained = 0;
+  let retainedUnreserved = 0;
   for (const [index, row] of primaryRows.entries()) {
     const id = Number((row as Record<string, unknown>).id);
     usedBytes += serializedBytes(row) + 1;
@@ -1371,16 +1372,15 @@ export async function handleAutomationMode(
     // A primary row can replace a larger auxiliary representation of the same
     // event, so later prefixes may fit even if an earlier prefix did not.
     if (usedBytes <= rowBudget) retained = index + 1;
+    if (usedBytes <= AUTOMATION_READ_MAX_BYTES) retainedUnreserved = index + 1;
   }
-  if (retained === 0 || retained === primaryRows.length) {
-    if (fitsUnreserved) return returnInitial();
-    throw cannotFit();
-  }
+  if (retained === 0 && initialBytes > AUTOMATION_READ_MAX_BYTES) retained = retainedUnreserved;
+  if (retained === 0 || retained === primaryRows.length) return returnUntrimmed();
 
   const keptRows = primaryRows.slice(0, retained);
   const last = keptRows[keptRows.length - 1] as Record<string, unknown>;
   const lastId = Number(last.id);
-  if (!last.occurred_at || !Number.isFinite(lastId)) throw cannotFit();
+  if (!last.occurred_at || !Number.isFinite(lastId)) return returnUntrimmed();
   sourcesContent = { ...sourcesContent, content: keptRows };
   allContent = normalizeEventSources(sourcesContent, eventSourceNames, indexingStatuses);
   contentIds = allContent.map(item => Math.trunc(Number((item as Record<string, unknown>).id)))
