@@ -193,30 +193,26 @@ post_review_status() {
     || { echo ">> could not post '$PI_REVIEW_STATUS_CONTEXT' (${reason//$'\n'/ })" >&2; return 1; }
 }
 
-# REVIEW_YIELD=1 (the Codex Review workflow) never replaces a verdict that
-# another machine published on this commit; the commit lock is per machine.
-# With "start" it also leaves another machine's running review alone. Returns 0
-# to yield, 1 to go on, and 2 when the status cannot be read: then no verdict is
-# published, only the exit trap's error, which blocks the merge and can be rerun.
-# GitHub has no conditional status write, so a verdict landing between this read
-# and the next write is still replaced, as between any two machines.
-review_yields_to_verdict() {
-  [ "${REVIEW_YIELD:-}" = 1 ] && [ "$GH_AVAILABLE" = 1 ] || return 1
-  local attempt taken=""
+# REVIEW_YIELD=1 (the Codex Review workflow, which only starts on a commit with
+# no verdict): a failure that another machine posted meanwhile outranks this run.
+# GitHub has no conditional status write, so this looks at the full status
+# history after publishing: a failure posted before our write is put back, and
+# one posted after it already stands. Returns 1 when there is none to restore.
+review_restore_other_failure() {
+  local attempt history other
   for attempt in 1 2 3; do
-    if taken="$(gh api "repos/{owner}/{repo}/commits/$HEAD_SHA/status?per_page=100" \
-        | jq -er --arg context "$PI_REVIEW_STATUS_CONTEXT" --arg at "${1:-}" \
-          '[.statuses[] | select(.context == $context)
-            | select(IN(.state; "success", "failure")
-              or ($at == "start" and .state == "pending" and (.target_url // "") == ""))]
-            | length')"; then
-      [ "$taken" != 0 ] || return 1
-      echo ">> another run owns '$PI_REVIEW_STATUS_CONTEXT' on this commit; leaving it"
+    if history="$(gh api "repos/{owner}/{repo}/commits/$HEAD_SHA/statuses?per_page=100")" &&
+       other="$(jq -c --arg context "$PI_REVIEW_STATUS_CONTEXT" \
+         '[.[] | select(.context == $context and .state == "failure")][0] // empty' <<<"$history")"; then
+      [ -n "$other" ] || return 1
+      echo ">> another review of this commit failed; its verdict stands"
+      post_review_status failure "$(jq -r '.description // ""' <<<"$other")" \
+        "$(jq -r '.target_url // ""' <<<"$other")" || return 2
       return 0
     fi
     sleep "$((attempt * 2))"
   done
-  echo "!! could not read '$PI_REVIEW_STATUS_CONTEXT'; not publishing a verdict" >&2
+  echo "!! could not check for another review of this commit" >&2
   return 2
 }
 
@@ -233,12 +229,6 @@ finalize_review_status() {
     REVIEW_STATUS_FINALIZED=1
     return 2
   fi
-  local yield_status=0
-  review_yields_to_verdict || yield_status=$?
-  case "$yield_status" in
-    0) REVIEW_STATUS_FINALIZED=1; exit 0 ;;
-    2) exit 2 ;;
-  esac
   if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ] ||
      { [ "$1" = success ] && [ -n "$(git status --porcelain)" ]; }; then
     post_review_status error "HEAD or working tree changed before final status"
@@ -249,6 +239,16 @@ finalize_review_status() {
     echo ">> rerun to publish the saved verdict" >&2
     return 1
   }
+  if [ "${REVIEW_YIELD:-}" = 1 ] && [ "$GH_AVAILABLE" = 1 ] && [ "$1" != failure ]; then
+    local restored=0
+    review_restore_other_failure || restored=$?
+    # Unchecked: the exit trap replaces this verdict with an error.
+    [ "$restored" != 2 ] || exit 2
+    if [ "$restored" = 0 ]; then
+      REVIEW_STATUS_FINALIZED=1
+      exit 1
+    fi
+  fi
   REVIEW_STATUS_FINALIZED=1
 }
 
@@ -383,8 +383,7 @@ review_exit_cleanup() {
   review_bb_cancel_owned
   review_process_abort_inline
   if [ "$ec" -ne 0 ] && \
-     [ "$REVIEW_STATUS_STARTED" = "1" ] && [ "$REVIEW_STATUS_FINALIZED" != "1" ] && \
-     ! review_yields_to_verdict; then
+     [ "$REVIEW_STATUS_STARTED" = "1" ] && [ "$REVIEW_STATUS_FINALIZED" != "1" ]; then
     post_failure_status=1
   fi
   if [ "$post_failure_status" = "1" ]; then
@@ -536,9 +535,6 @@ while :; do
     else
       review_require_reviewer
     fi
-    yield_status=0
-    review_yields_to_verdict start || yield_status=$?
-    [ "$yield_status" = 1 ] || exit "$yield_status"
     # The pending post also proves that this login can publish the verdict.
     # Cloud agent sessions can read GitHub but may not write commit statuses.
     post_review_status pending "$REVIEWER_CLI_SELECTED review running" || {

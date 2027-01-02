@@ -89,10 +89,13 @@ jobs:
             fi
             # An error is an unfinished review, not a verdict. The driver adds a
             # link only once a review ends, so a linked pending status is a
-            # finished review that was waiting for CI.
+            # finished review that was waiting for CI. One without a link is a
+            # running review, or an abandoned one after an hour.
             state="$(gh api "repos/$REPO/commits/$head_sha/status?per_page=100" \
               --jq '[.statuses[] | select(.context == "pi-review")][0]
-                | if .state == "pending" and (.target_url // "") != "" then "waiting" else .state // empty end')"
+                | if .state == "pending" and
+                    ((.target_url // "") != "" or now - (.updated_at | fromdate) > 3600)
+                  then "waiting" else .state // empty end')"
             case "$state" in ''|error|waiting) ;; *) skip "pi-review is already $state." ;; esac
           fi
           {
