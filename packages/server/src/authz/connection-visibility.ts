@@ -174,6 +174,30 @@ export function compileSourceEventVisibility(
 }
 
 /**
+ * Predicate for reading a source live through a connection. The shared login
+ * answers with rows that carry no per-reader permissions, so the read is judged
+ * as an event the feed would store: the caller needs every restricted group the
+ * feed or its connection is linked to, and a connection that syncs permissions
+ * is refused unless the feed names its group. The connection's creator can
+ * always read their own source. Aliases are trusted SQL.
+ */
+export function compileLiveSourceVisibility(scope: AuthzScope, connectionAlias: string, feedAlias?: string): string {
+  const links = [connectionAlias, ...(feedAlias ? [feedAlias] : [])]
+    .map((alias) => `COALESCE(${alias}.entity_ids, '{}'::bigint[])`).join(' || ');
+  return `AND (${scope.principal == null ? 'FALSE' : `${connectionAlias}.created_by = ${sqlLiteral(scope.principal)}`}
+    OR EXISTS (
+      SELECT 1 FROM (SELECT ${connectionAlias}.id AS connection_id, ${links} AS entity_ids,
+        'none' AS interaction_type, NULL::jsonb AS metadata) live
+      WHERE TRUE ${inlineResourceVisibility(scope, 'live')}
+    ))`;
+}
+
+function inlineResourceVisibility(scope: AuthzScope, tableAlias: string): string {
+  const { sql, params } = compileResourceVisibility(scope, 1, tableAlias);
+  return inlineSqlParams(sql, params);
+}
+
+/**
  * {@link proposedChangeReadPolicySql} on a `runs` alias as plain SQL. It decides the
  * content of the change only: the run stays listed, because an agent follows the
  * status of its own proposal by run id.

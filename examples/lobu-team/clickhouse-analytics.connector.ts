@@ -285,7 +285,7 @@ async function jsonResponse(response: Response): Promise<unknown> {
           : `Analytics query failed (HTTP ${response.status})`) +
           (hint ? `. Hint: ${hint}` : "")
       ),
-      { status }
+      { status, ...(code !== null && { sourceCode: code }) }
     );
   }
   return readBoundedJson(response, "Analytics");
@@ -442,7 +442,7 @@ export default class ClickHouseAnalyticsConnector extends ConnectorRuntime<
   > = {
     key: "clickhouse.analytics",
     name: "ClickHouse analytics",
-    version: "2.0.6",
+    version: "2.0.7",
     description:
       "Run governed read-only SQL against an organization-owned ClickHouse analytics endpoint. Discover accessible tables and columns with SELECT from system.tables and system.columns; information_schema requires separate grants. A parameterized view (its create_table_query has {name:Type} placeholders) lists no columns; call it with arguments, e.g. SELECT * FROM db.view(name = 'value'). An alias is visible everywhere in the query, so never alias an aggregate with the name of a column it reads.",
     authSchema: {

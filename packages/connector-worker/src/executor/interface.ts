@@ -309,6 +309,14 @@ export function toConnectorErrorCode(value: unknown): ConnectorErrorCode | undef
     : undefined;
 }
 
+/**
+ * The source's own error code, for telemetry only. Guest-reported, so the host
+ * keeps it only when it is shaped like a code and cannot be prose or a secret.
+ */
+export function toSourceErrorCode(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Z0-9_]{1,64}$/.test(value) ? value : undefined;
+}
+
 export interface ConnectorExecutionDiagnostics {
   exitCode: number | null;
   exitSignal: string | null;
@@ -317,6 +325,8 @@ export interface ConnectorExecutionDiagnostics {
   httpStatus?: number;
   /** Validated PostgreSQL SQLSTATE; distinct from connector outcome codes. */
   pgCode?: string;
+  /** See {@link toSourceErrorCode}. Never affects retries, callers or permissions. */
+  sourceCode?: string;
   /**
    * The connector's own outcome, or the code of a host capability failure (a
    * browser step's, say) the connector let propagate.
@@ -331,6 +341,7 @@ export class ConnectorExecutionError extends Error implements ConnectorExecution
   exitReason: ConnectorExitReason;
   httpStatus?: number;
   pgCode?: string;
+  sourceCode?: string;
   code?: ConnectorErrorCode | ToolErrorCode;
 
   constructor(
@@ -346,6 +357,7 @@ export class ConnectorExecutionError extends Error implements ConnectorExecution
     this.exitReason = diagnostics.exitReason;
     this.httpStatus = diagnostics.httpStatus;
     if (diagnostics.pgCode) this.pgCode = diagnostics.pgCode;
+    if (diagnostics.sourceCode) this.sourceCode = diagnostics.sourceCode;
     if (diagnostics.code) this.code = diagnostics.code;
   }
 }

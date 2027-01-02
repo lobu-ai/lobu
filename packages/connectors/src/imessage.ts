@@ -582,6 +582,18 @@ function parseSentinel(stdout: string): number | null {
 
 type ShellErrorDetails = { stdout?: string; stdout_head?: string };
 
+// Apple does not document Messages error codes. In observed sends, a chat refused
+// with 22 never accepted a message, so the advice is to check, not retry.
+const UNREACHABLE_RECIPIENT_ERROR = 22;
+
+function refusedSendError(code: number): string {
+  return `Messages refused to deliver this message (Messages error ${code}). ${
+    code === UNREACHABLE_RECIPIENT_ERROR
+      ? 'The recipient may not be reachable on iMessage, so sending again is unlikely to help. Check the chat in Messages on the Mac.'
+      : 'Check the chat in Messages on the Mac before sending again.'
+  }`;
+}
+
 /** The shell's nonzero-exit error JSON, or null for a pre-run failure. */
 function parseShellError(error: string): ShellErrorDetails | null {
   try {
@@ -919,9 +931,10 @@ export default class IMessageConnector extends ConnectorRuntime {
       message,
     };
     // Messages wrote the outgoing row with a non-zero error: it ran the send
-    // and refused delivery.
+    // and refused delivery. `output` carries the receipt, so the error text
+    // leaves out the message body and recipient.
     return output.status === 'failed'
-      ? { success: false, error: JSON.stringify(output), output, error_code: 'ACTION_FAILED' }
+      ? { success: false, error: refusedSendError(message.error), output, error_code: 'ACTION_FAILED' }
       : { success: true, output };
   }
 }

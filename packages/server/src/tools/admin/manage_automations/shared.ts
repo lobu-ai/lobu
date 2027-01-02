@@ -131,6 +131,21 @@ export function normalizeExtractedData(value: unknown): Record<string, unknown> 
   });
 }
 
+const EXPLANATION_MIN_CHARS = 20;
+const EXPLANATION_MAX_CHARS = 1000;
+
+/** The sentence a client owes about its own run: `note` on an empty result, `reason` on a release. */
+export function requireExplanation(value: unknown, field: 'note' | 'reason'): string {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (text.length < EXPLANATION_MIN_CHARS || text.length > EXPLANATION_MAX_CHARS) {
+    throw new ToolUserError(
+      `${field} must be ${EXPLANATION_MIN_CHARS}-${EXPLANATION_MAX_CHARS} characters of text.`,
+      400
+    );
+  }
+  return text;
+}
+
 export function parseJsonInput<T>(value: unknown, label: string): T | undefined {
   return coerceJson<T>(value, { onError: 'throw', label });
 }

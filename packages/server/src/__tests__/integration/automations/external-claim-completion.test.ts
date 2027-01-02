@@ -9,9 +9,13 @@ import type { Env } from '../../../index';
 import type { ToolContext } from '../../../tools/registry';
 import { handleClaimNextWindow } from '../../../tools/admin/manage_automations/claim-next-window';
 import { handleCompleteWindow } from '../../../tools/admin/manage_automations/complete-window';
+import { handleReleaseWindow } from '../../../tools/admin/manage_automations/release-window';
+import { handleListDue } from '../../../tools/admin/manage_automations/list-due';
 import { sweepStaleAutomationRuns } from '../../../automations/automation';
+import { createAutomationEventRun } from '../../../runs/queue-service';
 import { asReadTimeout } from '../../../utils/bounded-read';
 
+const NOTE = 'Read the whole window; it held nothing to report.';
 const ENV = { JWT_SECRET: 'test-jwt-secret-for-testing-only' } as Env;
 
 /**
@@ -93,7 +97,7 @@ describe('external MCP claim then completion', () => {
       automation_id: String(automationId),
       run_id: claimed.run_id,
       window_token: claimed.context.window_token,
-      extracted_data: { signals: [] },
+      extracted_data: { signals: [] }, note: NOTE,
     })) as { run_id: number; completed_now: boolean };
 
     expect(completed).toMatchObject({ run_id: claimed.run_id, completed_now: true });
@@ -170,7 +174,7 @@ describe('external MCP claim then completion', () => {
         automation_id: String(automationId),
         run_id: claimed.run_id,
         window_token: claimed.context.window_token,
-        extracted_data: { signals: [] },
+        extracted_data: { signals: [] }, note: NOTE,
       } as never,
       ENV,
       completeSession
@@ -221,7 +225,7 @@ describe('external MCP claim then completion', () => {
         expect(repaired.context.instructions).toMatchObject({ prompt: 'Repaired instructions.', skills: [] });
         await api.automations.completeWindow({
           automation_id: String(automationId), run_id: repaired.run_id,
-          window_token: repaired.context.window_token, extracted_data: { signals: [] },
+          window_token: repaired.context.window_token, extracted_data: { signals: [] }, note: NOTE,
         });
         const [original] = await sql`SELECT skills FROM automation_versions WHERE id = ${pinned.current_version_id}`;
         expect(original.skills).toEqual(skills);
@@ -285,7 +289,7 @@ describe('external MCP claim then completion', () => {
     const completed = await api.automations.completeWindow({
       automation_id: String(automationId), run_id: first.run_id,
       window_tokens: [first.context.window_token, second.context.window_token],
-      extracted_data: { signals: [] },
+      extracted_data: { signals: [] }, note: NOTE,
     });
     expect(completed.completed_now).toBe(true);
     const [after] = await sql`SELECT next_window_start FROM automations WHERE id = ${automationId}`;
@@ -304,7 +308,7 @@ describe('external MCP claim then completion', () => {
     expect((await sweepStaleAutomationRuns(sql)).timedOut).toBe(0);
     const completed = await api.automations.completeWindow({
       automation_id: String(automationId), run_id: claimed.run_id,
-      window_token: claimed.context.window_token, extracted_data: { signals: [] },
+      window_token: claimed.context.window_token, extracted_data: { signals: [] }, note: NOTE,
     });
     expect(completed.completed_now).toBe(true);
   });
@@ -332,12 +336,250 @@ describe('external MCP claim then completion', () => {
     expect(retry.context.window_start).toBe(claimed.context.window_start);
     await expect(api.automations.completeWindow({
       automation_id: String(automationId), run_id: claimed.run_id,
-      window_token: claimed.context.window_token, extracted_data: { signals: [] },
+      window_token: claimed.context.window_token, extracted_data: { signals: [] }, note: NOTE,
     })).rejects.toThrow(/already claimed by another executor/);
     const completed = await api.automations.completeWindow({
       automation_id: String(automationId), run_id: retry.run_id,
-      window_token: retry.context.window_token, extracted_data: { signals: [] },
+      window_token: retry.context.window_token, extracted_data: { signals: [] }, note: NOTE,
     });
     expect(completed.completed_now).toBe(true);
+  });
+
+  // Provider wording on purpose: the client's own words must not be read back as a platform error code.
+  const REASON = 'GitHub answered every read with "rate limit exceeded", so no report was checked.';
+
+  /** A second assistant of the same person: another OAuth client, another claim owner. */
+  function assistant(clientId: string): ToolContext {
+    return { ...ownerCtx, clientId, tokenType: 'oauth' } as ToolContext;
+  }
+
+  async function createScheduled(overrides: Record<string, unknown> = {}): Promise<string> {
+    const created = (await api.automations.create({
+      slug: 'external-scheduled',
+      name: 'External scheduled',
+      prompt: 'Report what arrived.',
+      triggers: [{ kind: 'schedule', cron: '*/5 * * * *', timezone: 'UTC', skip_if_unchanged: false }],
+      ...overrides,
+    } as never)) as { automation_id: string };
+    await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 minute',
+      next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${Number(created.automation_id)}`;
+    return created.automation_id;
+  }
+
+  const claimAs = (id: string, ctx: ToolContext, args: Record<string, unknown> = {}) =>
+    handleClaimNextWindow({ action: 'claim_next_window', automation_id: id, ...args } as never, ENV, ctx);
+  const releaseAs = (
+    id: string,
+    claim: { run_id: number; context: { window_token: string } },
+    ctx: ToolContext,
+    reason: unknown = REASON
+  ) =>
+    handleReleaseWindow(
+      { action: 'release_window', automation_id: id, run_id: claim.run_id,
+        window_token: claim.context.window_token, reason } as never,
+      ENV,
+      ctx
+    );
+  const dueIds = async (ctx: ToolContext) =>
+    (await handleListDue({ action: 'list_due', limit: 20 } as never, ctx)).due.map((item) => String(item.automation_id));
+
+  it.each([
+    { label: 'an empty object', data: {} },
+    { label: 'a health signal alone', data: { $automation_health: { status: 'healthy' } } },
+    { label: 'only empty lists', data: { reports: [], skipped: [] } },
+    { label: 'nested empty values', data: { report: { items: [{}], text: '  ', next: null } } },
+  ])('refuses $label without a note and keeps the claim for a retry', async ({ data }) => {
+    const id = await createScheduled();
+    const claim = await api.automations.claimNextWindow({ automation_id: id });
+    const submit = (extra: Record<string, unknown> = {}) => api.automations.completeWindow({
+      automation_id: id, run_id: claim.run_id, window_token: claim.context.window_token,
+      extracted_data: data, ...extra,
+    } as never);
+
+    await expect(submit()).rejects.toMatchObject({
+      httpStatus: 400, message: expect.stringMatching(/`note`.*releaseWindow/s),
+    });
+    await expect(submit({ note: 'nothing' })).rejects.toMatchObject({ httpStatus: 400 });
+    await expect(submit({ note: 'x'.repeat(1001) })).rejects.toMatchObject({ httpStatus: 400 });
+    // Free-form metadata is not the note, even under the stored key.
+    await expect(submit({ run_metadata: { completion_note: REASON } })).rejects.toMatchObject({ httpStatus: 400 });
+    const [held] = await sql`SELECT status FROM runs WHERE id = ${claim.run_id}`;
+    expect(held.status).toBe('running');
+
+    const note = 'Read all 12 new posts; none of them were bug reports.';
+    expect(await submit({ note: `  ${note} ` })).toMatchObject({ completed_now: true });
+    const [done] = await sql`SELECT status, run_metadata FROM runs WHERE id = ${claim.run_id}`;
+    expect(done).toMatchObject({ status: 'completed', run_metadata: { completion_note: note } });
+    // A replay of a completed run stays an idempotent receipt.
+    expect(await submit()).toMatchObject({ completed_now: false });
+  });
+
+  it.each([{ checked: 0 }, { ok: false }, { reports: [], summary: 'Nothing new.' }])(
+    'accepts a result with content and no note: %j',
+    async (data) => {
+      const id = await createScheduled();
+      const claim = await api.automations.claimNextWindow({ automation_id: id });
+      expect(await api.automations.completeWindow({
+        automation_id: id, run_id: claim.run_id, window_token: claim.context.window_token, extracted_data: data,
+      })).toMatchObject({ completed_now: true });
+    }
+  );
+
+  it('releases a window it could not do: failed with the reason, still due, and nothing booked', async () => {
+    const id = await createScheduled();
+    const [first, second] = [assistant('assistant-a'), assistant('assistant-b')];
+    const claim = await claimAs(id, first);
+
+    const released = await releaseAs(id, claim, first);
+    expect(released).toEqual({ action: 'release_window', automation_id: id, run_id: claim.run_id, status: 'released' });
+
+    const [run] = await sql`SELECT status, outcome, error_message, action_output FROM runs WHERE id = ${claim.run_id}`;
+    expect(run).toMatchObject({ status: 'failed', outcome: 'infra_error', error_message: expect.stringContaining(REASON), action_output: null });
+    const [state] = await sql`SELECT next_window_start, next_run_at <= NOW() AS due, consecutive_scheduled_failures
+      FROM automations WHERE id = ${Number(id)}`;
+    expect(new Date(state.next_window_start).toISOString()).toBe(claim.context.window_start);
+    expect(state).toMatchObject({ due: true, consecutive_scheduled_failures: 1 });
+    const listed = (await api.automations.get({ automation_id: id })) as { automation: Record<string, unknown> };
+    expect(listed.automation).toMatchObject({ health: 'degraded', automation_run_error_code: null,
+      health_reasons: [expect.stringContaining(REASON)] });
+
+    // Repeating the release is a receipt, not a second failure.
+    expect(await releaseAs(id, claim, first)).toEqual(released);
+    const [repeated] = await sql`SELECT consecutive_scheduled_failures FROM automations WHERE id = ${Number(id)}`;
+    expect(repeated.consecutive_scheduled_failures).toBe(1);
+
+    // The assistant that gave it up waits out its own lease; another takes it now.
+    expect(await dueIds(first)).not.toContain(id);
+    await expect(claimAs(id, first)).rejects.toMatchObject({ httpStatus: 409, message: expect.stringMatching(/released/) });
+    expect(await dueIds(second)).toContain(id);
+    const taken = await claimAs(id, second);
+    expect(taken.context.window_start).toBe(claim.context.window_start);
+    await expect(handleCompleteWindow({ action: 'complete_window', automation_id: id, run_id: claim.run_id,
+      window_token: claim.context.window_token, extracted_data: { summary: 'late' } } as never, ENV, first))
+      .rejects.toMatchObject({ httpStatus: 409 });
+  });
+
+  it('lets the releasing assistant claim again once its original lease has passed', async () => {
+    const id = await createScheduled();
+    const first = assistant('assistant-a');
+    const claim = await claimAs(id, first);
+    await releaseAs(id, claim, first);
+    await sql`UPDATE runs SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${claim.run_id}`;
+    expect(await dueIds(first)).toContain(id);
+    expect((await claimAs(id, first)).run_id).not.toBe(claim.run_id);
+  });
+
+  it('pauses the Automation on the fifth failure in a row, like an expired lease', async () => {
+    const id = await createScheduled();
+    await sql`UPDATE automations SET consecutive_scheduled_failures = 4 WHERE id = ${Number(id)}`;
+    const first = assistant('assistant-a');
+    await releaseAs(id, await claimAs(id, first), first);
+    const [state] = await sql`SELECT consecutive_scheduled_failures, schedule_auto_paused_at FROM automations WHERE id = ${Number(id)}`;
+    expect(state.consecutive_scheduled_failures).toBe(5);
+    expect(state.schedule_auto_paused_at).not.toBeNull();
+  });
+
+  it.each([
+    { label: 'has no schedule', overrides: { triggers: [] } },
+    { label: 'is not due yet on its schedule', overrides: {} },
+  ])('hands a run started by hand to another assistant when the Automation $label', async ({ overrides }) => {
+    const id = await createScheduled(overrides);
+    await sql`UPDATE automations SET next_run_at = CASE WHEN schedule IS NULL THEN NULL ELSE NOW() + INTERVAL '1 day' END
+      WHERE id = ${Number(id)}`;
+    const [first, second] = [assistant('assistant-a'), assistant('assistant-b')];
+    await api.automations.trigger({ automation_id: id });
+    const claim = await claimAs(id, first);
+    await releaseAs(id, claim, first);
+    await releaseAs(id, claim, first);
+
+    const [run] = await sql`SELECT status FROM runs WHERE id = ${claim.run_id}`;
+    expect(run.status).toBe('failed');
+    expect(await dueIds(first)).not.toContain(id);
+    await expect(claimAs(id, first)).rejects.toMatchObject({ httpStatus: 409, message: expect.stringMatching(/released/) });
+    expect(await dueIds(second)).toContain(id);
+    const taken = await claimAs(id, second);
+    expect(taken.run_id).not.toBe(claim.run_id);
+    expect(taken.context.window_start).toBe(claim.context.window_start);
+    await handleCompleteWindow({ action: 'complete_window', automation_id: id, run_id: taken.run_id,
+      window_token: taken.context.window_token, extracted_data: { summary: 'Done by the second assistant.' } } as never, ENV, second);
+    expect(await dueIds(second)).not.toContain(id);
+  });
+
+  it('lets a person run released work again at once', async () => {
+    const id = await createScheduled({ triggers: [] });
+    const first = assistant('assistant-a');
+    await api.automations.trigger({ automation_id: id });
+    await releaseAs(id, await claimAs(id, first), first);
+    expect(await dueIds(first)).not.toContain(id);
+    await api.automations.trigger({ automation_id: id });
+    expect(await dueIds(first)).toContain(id);
+    await claimAs(id, first);
+  });
+
+  it('does not queue released work again once the Automation is paused', async () => {
+    const id = await createScheduled({ triggers: [] });
+    await sql`UPDATE automations SET consecutive_scheduled_failures = 4 WHERE id = ${Number(id)}`;
+    const first = assistant('assistant-a');
+    await api.automations.trigger({ automation_id: id });
+    await releaseAs(id, await claimAs(id, first), first);
+    const open = await sql`SELECT id FROM runs WHERE automation_id = ${Number(id)} AND status IN ('pending', 'claimed', 'running')`;
+    expect(open).toEqual([]);
+  });
+
+  it('hands back a triggered run nobody has leased yet, and its event signal with it', async () => {
+    const id = await createScheduled({ triggers: [] });
+    const [first, second] = [assistant('assistant-a'), assistant('assistant-b')];
+    const event = await createAutomationEventRun({
+      organizationId: orgId,
+      automationId: Number(id),
+      trigger: { kind: 'event', connector_key: 'github', event_types: ['pull_request.created'], execution: 'window', output: 'silent' },
+      signal: { connector_key: 'github', event_type: 'pull_request.created', delivery_id: 'delivery-1',
+        label: 'Synthetic event', occurred_at: '2026-01-01T00:00:00.000Z', labels: {} },
+    });
+    const context = (await api.knowledge.read({ automation_id: Number(id), run_id: event.runId! })) as { window_token: string };
+    await releaseAs(id, { run_id: event.runId!, context }, first);
+
+    const [failed, queued] = await sql`SELECT id, status, approved_input->'delivery_ids' AS deliveries
+      FROM runs WHERE automation_id = ${Number(id)} ORDER BY id`;
+    expect(failed.status).toBe('failed');
+    expect(queued).toMatchObject({ status: 'pending', deliveries: ['delivery-1'] });
+    const [state] = await sql`SELECT consecutive_scheduled_failures FROM automations WHERE id = ${Number(id)}`;
+    expect(state.consecutive_scheduled_failures).toBe(1);
+    expect(await dueIds(first)).not.toContain(id);
+    expect(await dueIds(second)).toContain(id);
+    const again = (await api.knowledge.read({ automation_id: Number(id), run_id: Number(queued.id) })) as { window_token: string };
+    await expect(releaseAs(id, { run_id: Number(queued.id), context: again }, first)).rejects.toMatchObject({ httpStatus: 409 });
+  });
+
+  it('refuses a release that is unexplained, foreign, expired or already completed', async () => {
+    const id = await createScheduled();
+    const [first, second] = [assistant('assistant-a'), assistant('assistant-b')];
+    const claim = await claimAs(id, first);
+    for (const reason of [null, '', '   too short    ', 'x'.repeat(1001)]) {
+      await expect(releaseAs(id, claim, first, reason)).rejects.toMatchObject({ httpStatus: 400 });
+    }
+    await expect(releaseAs(id, { ...claim, context: { window_token: 'not-a-token' } }, first)).rejects.toMatchObject({ httpStatus: 400 });
+    await expect(releaseAs(id, { ...claim, run_id: claim.run_id + 1 }, first)).rejects.toMatchObject({ httpStatus: 409 });
+    await expect(releaseAs(String(automationId), claim, first)).rejects.toMatchObject({ httpStatus: 409 });
+    await expect(releaseAs(id, claim, second)).rejects.toMatchObject({ httpStatus: 409 });
+    const [held] = await sql`SELECT status FROM runs WHERE id = ${claim.run_id}`;
+    expect(held.status).toBe('running');
+
+    await handleCompleteWindow({ action: 'complete_window', automation_id: id, run_id: claim.run_id,
+      window_token: claim.context.window_token, extracted_data: { summary: 'Done.' } } as never, ENV, first);
+    await expect(releaseAs(id, claim, first)).rejects.toMatchObject({ httpStatus: 409 });
+
+    await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 minute',
+      next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${Number(id)}`;
+    const next = await claimAs(id, first);
+    await sql`UPDATE runs SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${next.run_id}`;
+    await expect(releaseAs(id, next, first)).rejects.toMatchObject({ httpStatus: 409 });
+  });
+
+  it('refuses a release from outside the workspace', async () => {
+    const id = await createScheduled();
+    const claim = await claimAs(id, ownerCtx);
+    const outsider = (await seedOwnerContext()).ctx as ToolContext;
+    await expect(releaseAs(id, claim, outsider)).rejects.toMatchObject({ httpStatus: 403 });
   });
 });

@@ -101,7 +101,7 @@ describe('Automation run history read access', () => {
       runs[key] = await createAutomationResultRun({
         automationId: Number(automationId), organizationId: ws.org.id,
         windowStart: `2026-11-0${day + 1}T00:00:00Z`, windowEnd: `2026-11-0${day + 2}T00:00:00Z`,
-        extractedData: { summary: `${key}-result`, status: "blocked", reason: `${key}-refusal` },
+        extractedData: { summary: `${key}-result`, $automation_health: { status: "blocked", reason: `${key}-refusal` } },
       });
       await sql`
         INSERT INTO automation_run_events (run_id, event_id, automation_id)

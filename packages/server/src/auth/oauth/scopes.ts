@@ -64,8 +64,19 @@ export const POLICY_WRITE_SCOPE = 'policies:write';
  */
 export const ENTITY_MANUAL_EDIT_SCOPE = 'entities:manual_edit';
 
+/**
+ * Lets a client outside Lobu (such as a Codex CLI in CI) call the model proxy
+ * with the token owner's own subscription sign-in. Exclusive: it is minted
+ * alone and with an expiry, and a token carrying it opens no other surface.
+ */
+export const INFERENCE_RUN_SCOPE = 'inference:run';
+
 /** Scopes only a person in a web session may put on a PAT. */
-export const HUMAN_MINTED_PAT_SCOPES = [POLICY_WRITE_SCOPE, ENTITY_MANUAL_EDIT_SCOPE] as const;
+export const HUMAN_MINTED_PAT_SCOPES = [
+  POLICY_WRITE_SCOPE,
+  ENTITY_MANUAL_EDIT_SCOPE,
+  INFERENCE_RUN_SCOPE,
+] as const;
 
 /** A human-minted scope that admits a PAT to one human-only write surface. */
 export type HumanMintedPatScope = (typeof HUMAN_MINTED_PAT_SCOPES)[number];

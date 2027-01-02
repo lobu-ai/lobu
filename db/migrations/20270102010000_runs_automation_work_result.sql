@@ -19,12 +19,7 @@ $heal$;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_runs_automation_work_result
   ON public.runs (automation_id, id DESC)
   WHERE run_type = 'automation' AND status = 'completed'
-    AND action_output IS NOT NULL
-    AND (action_output->>'status' IN ('blocked', 'done', 'completed', 'success')
-      OR (jsonb_typeof(action_output->'health_error') = 'string'
-          AND btrim(action_output->>'health_error') <> '')
-      OR (action_output->>'status' IS NULL
-          AND action_output->'health_error' = 'null'::jsonb));
+    AND action_output #>> '{$automation_health,status}' IN ('blocked', 'healthy');
 
 -- migrate:down transaction:false
 

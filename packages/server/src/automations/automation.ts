@@ -171,28 +171,19 @@ export function buildLatestAutomationRunJoinSql(
       LIMIT 1
     ) ${runAlias} ON true
     LEFT JOIN LATERAL (
-      SELECT CASE WHEN true
+      SELECT CASE WHEN report.action_output #>> '{$automation_health,status}' = 'blocked'
         ${compileRunConnectionVisibility(read.scope, "report", read.restrictions)}
       THEN CASE
-        WHEN jsonb_typeof(report.action_output->'health_error') = 'string'
-          AND btrim(report.action_output->>'health_error') <> ''
-          THEN left(report.action_output->>'health_error', 500)
-        WHEN report.action_output->>'status' = 'blocked' THEN
-          CASE WHEN jsonb_typeof(report.action_output->'reason') = 'string'
-            THEN coalesce(nullif(btrim(left(report.action_output->>'reason', 500)), ''), 'Blocked')
-            ELSE 'Blocked' END
+        WHEN jsonb_typeof(report.action_output #> '{$automation_health,reason}') = 'string'
+          THEN coalesce(nullif(left(btrim(report.action_output #>> '{$automation_health,reason}', E' \\t\\n\\r'), 500), ''), 'Blocked')
+        ELSE 'Blocked'
       END END AS reported_error
       FROM runs report
       WHERE report.automation_id = ${automationAlias}.id
-        -- Match idx_runs_automation_work_result. Run ID defines precedence,
-        -- even when an older run finishes after a newer one.
+        -- Match idx_runs_automation_work_result. A late completion of an
+        -- older run must not reverse a newer explicit health report.
         AND report.run_type = 'automation' AND report.status = 'completed'
-        AND report.action_output IS NOT NULL
-        AND (report.action_output->>'status' IN ('blocked', 'done', 'completed', 'success')
-          OR (jsonb_typeof(report.action_output->'health_error') = 'string'
-              AND btrim(report.action_output->>'health_error') <> '')
-          OR (report.action_output->>'status' IS NULL
-              AND report.action_output->'health_error' = 'null'::jsonb))
+        AND report.action_output #>> '{$automation_health,status}' IN ('blocked', 'healthy')
       ORDER BY report.id DESC
       LIMIT 1
     ) work_result ON true

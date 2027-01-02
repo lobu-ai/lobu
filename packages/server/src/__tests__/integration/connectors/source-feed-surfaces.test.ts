@@ -30,6 +30,7 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
+  grantTestResource,
   ownerToolContext,
 } from '../../setup/test-fixtures';
 
@@ -306,6 +307,48 @@ describe('explicit feed source reads', () => {
     expect(result.results[0].ok).toBe(true);
     expect(result.results[1]).toMatchObject({ ok: false, error_code: 'NOT_FOUND' });
   }, 60_000);
+  it('refuses a live read the stored rows of that feed would not allow, before the connector runs', async () => {
+    const db = getTestDb();
+    const colleague = await createTestUser({ email: 'live-group-reader@test.com' });
+    await addUserToOrganization(colleague.id, orgId, 'admin');
+    const ctx: ToolContext = { ...memberCtx(), userId: colleague.id, memberRole: 'admin' };
+    const read = async (as: ToolContext) => {
+      const result = await manageFeeds({ action: 'read_feeds', reads: [{ feed_id: publicFeedId, limit: 1 }] }, {}, as);
+      if (result.action !== 'read_feeds') throw new Error('expected read_feeds');
+      return result.results[0];
+    };
+    const denied = { ok: false, error_code: 'NOT_FOUND' };
+    const groups = [];
+    for (const name of ['Finance', 'HR']) {
+      groups.push((await createTestEntity({ name, entity_type: '$resource', organization_id: orgId, created_by: ownerId })).id);
+    }
+    const [{ connection_id: connectionId }] = await db`SELECT connection_id FROM feeds WHERE id = ${publicFeedId}`;
+    try {
+      // One group on the feed and one on its connection: both are required.
+      await db`UPDATE feeds SET entity_ids = ARRAY[${groups[0]}::bigint] WHERE id = ${publicFeedId}`;
+      await db`UPDATE connections SET entity_ids = ARRAY[${groups[1]}::bigint] WHERE id = ${connectionId}`;
+      expect(await read(ctx)).toMatchObject(denied);
+      await grantTestResource({ organizationId: orgId, userId: colleague.id, resourceId: groups[0] });
+      expect(await read(ctx)).toMatchObject(denied);
+      await grantTestResource({ organizationId: orgId, userId: colleague.id, resourceId: groups[1] });
+      expect(await read(ctx)).toMatchObject({ ok: true, rows: [{ name: 'apple' }] });
+
+      // The connection syncs its own permissions, but this feed does not say
+      // whose rows it returns: the shared login must not answer for everyone.
+      await db`UPDATE feeds SET entity_ids = NULL WHERE id = ${publicFeedId}`;
+      await db`UPDATE connections SET entity_ids = NULL WHERE id = ${connectionId}`;
+      expect(await read(ctx)).toMatchObject({ ok: true });
+      await db`INSERT INTO authz_source_acl_state (organization_id, connection_id, acl_support, freshness_state, last_synced_at)
+        VALUES (${orgId}, ${String(connectionId)}, 'full', 'fresh', NOW())`;
+      expect(await read(ctx)).toMatchObject(denied);
+      expect(await read(ownerCtx)).toMatchObject({ ok: true });
+    } finally {
+      await db`DELETE FROM authz_source_acl_state WHERE organization_id = ${orgId}`;
+      await db`UPDATE feeds SET entity_ids = NULL WHERE id = ${publicFeedId}`;
+      await db`UPDATE connections SET entity_ids = NULL WHERE id = ${connectionId}`;
+    }
+  }, 60_000);
+
   it('headless Automation reads use only its durable creators private sources', async () => {
     const db = getTestDb();
     const [{ id }] = await db`SELECT nextval('automations_id_seq') AS id`;

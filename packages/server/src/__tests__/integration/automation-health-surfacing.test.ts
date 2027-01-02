@@ -215,7 +215,7 @@ describe("automation health surfacing (#2033)", () => {
   it("keeps a reported block through retry errors until work succeeds", async () => {
     const { automationId, ctx } = await createScheduledAutomation();
     const sql = getTestDb();
-    const record = async (output: Record<string, string | null> | null) => {
+    const record = async (output: Record<string, string | null | Record<string, string>> | null) => {
       await sql`
         INSERT INTO runs (organization_id, run_type, automation_id, status,
           approval_status, action_output, error_message, completed_at)
@@ -238,7 +238,9 @@ describe("automation health surfacing (#2033)", () => {
       }
     };
 
-    await record({ status: "blocked", reason: "account suspended" });
+    await record({ status: "blocked", reason: "ticket dependency", health_error: "item error" });
+    await check();
+    await record({ $automation_health: { status: "blocked", reason: "account suspended" } });
     await check("account suspended");
     await record(null);
     await check("account suspended", true);
@@ -252,19 +254,25 @@ describe("automation health surfacing (#2033)", () => {
         'auto', '{}'::jsonb, now() FROM generate_series(1, 150)
     `;
     await check("account suspended");
-    await record({ status: "done" });
+    await record({ status: "done", health_error: null });
+    await record({ $automation_health: { status: "waiting" } });
+    await record({ $automation_health: "healthy" });
+    await check("account suspended");
+    await record({ $automation_health: { status: "healthy" } });
     // A late completion of an older run must not revive the block.
     await sql`
       UPDATE runs SET completed_at = clock_timestamp()
-      WHERE automation_id = ${automationId} AND action_output->>'status' = 'blocked'
+      WHERE automation_id = ${automationId} AND action_output #>> '{$automation_health,status}' = 'blocked'
     `;
     await check();
-    await record({ health_error: "source unavailable" });
+    await record({ $automation_health: { status: "blocked" } });
+    await check("Blocked");
+    await record({ $automation_health: { status: "blocked", reason: "source unavailable" } });
     await check("source unavailable");
     await sql`UPDATE automations SET schedule_auto_paused_at = now(),
       consecutive_scheduled_failures = 5 WHERE id = ${automationId}`;
     await check("source unavailable");
-    await record({ health_error: null });
+    await record({ $automation_health: { status: "healthy" } });
     await check("auto-paused");
   });
 

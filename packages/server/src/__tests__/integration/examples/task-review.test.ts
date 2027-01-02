@@ -201,6 +201,7 @@ async function setup() {
           run_id: claimed.run_id,
           window_token: claimed.context.window_token,
           extracted_data: { reports: [], ...(await judge(claimed)) },
+          note: "Read the whole window; it held nothing to report.",
           ...(claimedClientId ? { client_id: claimedClientId } : {}),
         });
         const [reaction] = await sql`SELECT id FROM runs

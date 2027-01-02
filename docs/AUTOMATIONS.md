@@ -166,6 +166,46 @@ Project evaluations belong in `examples/<project>/evals/` and drive real SDK
 handlers against disposable Postgres. Model-driven evaluations use the existing
 Agent API and `packages/promptfoo-provider`.
 
+## Reporting a block and recovery
+
+A script can include an optional top-level `$automation_health` in its return
+value. A window processor can include it in `automations.completeWindow`
+`extracted_data` alongside the actual work. Use this shape for the signal:
+
+```ts
+type AutomationHealthReport =
+  | { status: "blocked"; reason: string }
+  | { status: "healthy" };
+```
+
+For example, a script can finish processing records but lose access to a
+supplementary source. Report both the result and the state of that check.
+
+```ts
+return {
+  records,
+  $automation_health: sourceError
+    ? { status: "blocked", reason: sourceError.message }
+    : { status: "healthy" },
+};
+```
+
+Send a healthy report only after verifying recovery. Omit the field if the
+check did not run. The highest completed run ID with either recognized status
+wins, even if an older run finishes later. Other results, failed retries and
+unrecognized signals leave that report in place. Ordinary output fields such
+as `status`, `reason` and `health_error` have no platform meaning. Historical
+outputs without the signal are not reinterpreted.
+
+A block adds a reason to Automation health for readers of the reporting run.
+Use a short, non-sensitive reason. The display uses up to 500 characters and
+shows `Blocked` for a missing, blank or non-string reason. Recovery clears
+only this signal. A schedule pause or other execution error can still apply.
+
+The signal does not change scheduling, retry policy or the window completion
+rules. An external client must still explain an empty result with `note`.
+If it could not process the window, use `automations.releaseWindow` instead.
+
 ## Scheduling and admission
 
 Feeds and scheduled Automations share cron parsing, due-item materialization,
@@ -267,9 +307,10 @@ workspace after `client.org(slug)`.
    run's pinned version, never a cached copy. A `status: "completed"` receipt
    needs no further call.
 3. `automations.completeWindow({ automation_id, run_id, window_token,
-   extracted_data })` finishes every window you processed, quiet ones included
-   with empty output. A 409 means the work changed or another client claimed it:
-   refresh `listDue`.
+   extracted_data })` finishes every window you processed, quiet ones included.
+   An empty result needs a `note` saying what you checked. If you could not do
+   the work, call `automations.releaseWindow` instead. A 409 means the work
+   changed or another client claimed it: refresh `listDue`.
 
 Claiming and completing a window write to the workspace, so only callers with
 workspace write access (owners, admins, and Automation or agent tokens) see due
@@ -512,17 +553,48 @@ await client.automations.completeWindow({
 **Every window you processed must end in a `completeWindow` call, including one
 that held nothing worth acting on.** The arrival mark advances only inside the
 completion transaction, so submit whatever the extraction contract allows for an
-empty result. Completion advances over the entire assigned arrival range,
+empty result, plus a `note` of 20 to 1,000 characters saying what you checked:
+
+```ts
+await client.automations.completeWindow({
+  automation_id: "42",
+  run_id: claim.run_id,
+  window_token: claim.context.window_token,
+  extracted_data: { reports: [] },
+  note: "Read all 12 new posts; none were bug reports.",
+});
+```
+
+From an external client, a result with no content (`{}`, or only empty lists,
+text and nulls) and no `note` is refused with HTTP 400, and the claim stays yours
+to retry. Numbers and booleans count as content. The note is saved in the run's
+metadata as `completion_note`. Managed agents, devices and scripts are exempt.
+
+Completion advances over the entire assigned arrival range,
 including unread rows. A partial read is sufficient only when it fulfills the
 Automation instructions; an empty page with a continuation does not prove an empty
 window.
 
 **If you could not do the work, do not complete the window.** This covers a source
 or tool that is down, missing access, and work meant for another client. Completing
-it marks those arrivals handled, and no later run sees them. Stop instead: the
-lease expires, the run ends `timeout`, the mark stays where it was, and the same
-arrivals are due again. The expiry counts as a failure, so an Automation nobody
-can process pauses for a person to review instead of being skipped quietly.
+it marks those arrivals handled, and no later run sees them. Give it back instead:
+
+```ts
+await client.automations.releaseWindow({
+  automation_id: "42",
+  run_id: claim.run_id,
+  window_token: claim.context.window_token,
+  reason: "The issue tracker refused every read, so no report was checked.",
+});
+```
+
+The run ends `failed` with your reason, the mark stays where it was, and the same
+arrivals are due again: at once for another client, and for you once the lease
+you gave up would have expired. Work started by Run now or an event is queued again
+as a new run. Letting the lease expire also fails the run, later and without a
+reason, and only scheduled work comes back. Either counts as a failure, so an
+Automation nobody can process pauses for a person to review instead of being
+skipped quietly.
 
 To leave notes for whoever takes the window next, save them with `knowledge.save`,
 and replace them with `supersedes_event_id` as the work moves on.
@@ -891,10 +963,23 @@ The change set and digest notification of a completed run inherit its source
 limits. Inbox reads and queued chat delivery check current access. If a source
 becomes private before dispatch, a shared channel cannot receive the digest.
 
+What a run or its reaction saves with `save_memory` follows the same rules. An
+external processor's save does too, while it holds the window lease and names the
+run in `automation_source`. Attachments follow their event: when a reader loses
+access to it, the download links they were given stop working. Take links from
+`knowledge.read`: the one stored in the `attachments` column does not open. A
+`context: true` source gets working links when its rows select the event's `id`.
+
 The run's event sources, triggering events and live feeds count. Sources marked
 `context: true`, channel, entity and metric sources, and anything the agent looks
 up during the run do not, and neither do entity outputs. Sharing a connection
 also shares its other content, subject to the remaining resource limits.
+
+A live read through a connection is checked like a stored event, before the
+connector runs. A reader needs every restricted group the feed or connection is
+linked to. If the connection syncs its own permissions and the feed names no
+group, only the person who made the connection can read it live, because a shared
+login cannot tell readers apart.
 
 `@connection:` sources return what the connection collected, not outputs that
 Automations made from it.
