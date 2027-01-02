@@ -686,7 +686,7 @@ export async function handleCompleteWindow(
     // under the run's lock, after its events were linked above.
     const sourceAccess = Object.keys(outputs ?? {}).length
       ? (await loadAutomationRunAccess(tx, automationOrgId, { automationId: Number(automationId), runId },
-        requiredSources.map((source) => source.feed_id)))?.sources
+        tokenPayloads.flatMap((token) => token.source_pages ?? []).map((page) => page.feed_id)))?.sources
       : undefined;
 
     // ============================================

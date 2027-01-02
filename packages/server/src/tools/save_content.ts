@@ -514,10 +514,10 @@ async function saveContentImpl(
 
   // Guidance is injected workspace-wide without a per-reader gate. A parent,
   // replacement, or explicit link must not turn restricted inputs into it.
-  if (isOrgGuidance && (access.connectionId != null || Object.keys(access.metadata).length)) {
+  if (isOrgGuidance && !prior && (access.connectionId != null || Object.keys(access.metadata).length)) {
     throw new ToolUserError('Workspace guidance cannot depend on a source connection.', 422, 'VALIDATION');
   }
-  if (isOrgGuidance && access.entityIds.length > 0) {
+  if (isOrgGuidance && !prior && access.entityIds.length > 0) {
     const [restricted] = await sql`SELECT e.id FROM entities e
       JOIN entity_types et ON et.id = e.entity_type_id AND et.organization_id = e.organization_id
       WHERE e.organization_id = ${ctx.organizationId} AND et.slug = '$resource'

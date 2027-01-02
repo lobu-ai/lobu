@@ -326,6 +326,27 @@ describe('Automation window claim and recovery', () => {
     expect(parsePgNumberArray(linked)).not.toContain(Number(group.id));
   }, 30_000);
 
+  it('leaves the group of a feed it never read off everything a run makes', async () => {
+    const run = await queuedLiveRun();
+    const group = await createTestEntity({
+      name: 'Never read', entity_type: '$resource', organization_id: orgId, created_by: userId,
+    });
+    await grantTestResource({ organizationId: orgId, userId, resourceId: group.id });
+    await sql`UPDATE feeds SET entity_ids = ${pgBigintArray([group.id])}::bigint[] WHERE organization_id = ${orgId}`;
+    // A page further into the stored events does not read the live feeds.
+    const page = await api.knowledge.read({ automation_id: automationId, run_id: run.runId,
+      before_occurred_at: new Date().toISOString(), before_id: 1 }) as ClaimContext;
+    expect(page.sources?.alpha ?? []).toEqual([]);
+    await api.automations.completeWindow({ automation_id: String(automationId), run_id: run.runId,
+      window_token: page.window_token, extracted_data: { signals: [{ content: 'Stored digest' }] } });
+    const note = await api.withAuth({ actingAutomationId: automationId, actingRunId: run.runId })
+      .knowledge.save({ content: 'Note', semantic_type: 'note' } as never) as { id: number };
+    const made = await sql`SELECT entity_ids FROM events
+      WHERE id = ${note.id} OR (run_id = ${run.runId} AND payload_text = 'Stored digest')`;
+    expect(made).toHaveLength(2);
+    for (const row of made) expect(parsePgNumberArray(row.entity_ids)).not.toContain(Number(group.id));
+  }, 30_000);
+
   it.each(['its connection carries', 'its feed dropped after the read'] as const)(
     'keeps the group %s on everything a run makes from a live feed',
     async (when) => {

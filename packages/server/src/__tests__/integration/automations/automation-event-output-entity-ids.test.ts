@@ -413,7 +413,8 @@ describe('Automation event output entity_ids', () => {
     it('answers a repeated save although its run has since read what a new save would refuse', async () => {
       const h = await setup({ risks: { event: 'observation' } });
       // Newest first, so a one-row page reads the chat and leaves the group unread.
-      await addSource(h, 'org', [await addGroup(h)]);
+      const group = await addGroup(h);
+      await addSource(h, 'org', [group]);
       await h.sql`UPDATE events SET occurred_at = NOW() - INTERVAL '1 minute' WHERE organization_id = ${h.workspace.org.id}`;
       await addChat(h);
       await h.sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
@@ -430,6 +431,12 @@ describe('Automation event output entity_ids', () => {
       await read({ before_occurred_at: next!.occurred_at, before_id: next!.id });
       await expect(save('later-digest')).rejects.toMatchObject({ httpStatus: 409 });
       expect((await save('chat-digest')).id).toBe(first.id);
+      // A key reused for something else says so, whatever the first note carries.
+      const reuse = (semantic_type: string, entity_ids?: number[]) => h.api.knowledge.save({
+        content: 'Kept for the group', semantic_type, idempotency_key: 'group-note', entity_ids,
+      });
+      await reuse('note', [group]);
+      await expect(reuse('guidance')).rejects.toThrow(/already belongs to semantic type 'note'/);
     });
 
     it('keeps a chat message stamped by its own group readable to that group', async () => {

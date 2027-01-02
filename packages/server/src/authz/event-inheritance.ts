@@ -189,7 +189,7 @@ export async function loadAutomationRunAccess(
   sql: DbClient, organizationId: string, run: { automationId: number; runId: number }, feedIds: number[] = [],
 ) {
   const [row] = await sql<{
-    status: string; event_ids: unknown; coverage: Array<{ feed_id: number }> | null;
+    status: string; event_ids: unknown; coverage: Array<{ feed_id: number; axis: string | null }> | null;
     read: { event_ids: number[]; feed_ids: number[]; group_ids?: number[] } | null;
   }>`
     SELECT r.status, ARRAY(
@@ -204,11 +204,13 @@ export async function loadAutomationRunAccess(
       AND r.run_type = 'automation'
   `;
   if (!row) return null;
+  // Coverage lists every pinned feed; one the run never read has no axis.
+  const readFeeds = (row.coverage ?? []).filter((source) => source.axis != null).map((source) => source.feed_id);
   return {
     completed: row.status === 'completed',
     sources: await loadRunSourceAccess(sql, organizationId,
       [...parsePgNumberArray(row.event_ids), ...(row.read?.event_ids ?? [])],
-      [...feedIds, ...(row.coverage ?? []).map(source => source.feed_id), ...(row.read?.feed_ids ?? [])], row.read?.group_ids),
+      [...feedIds, ...readFeeds, ...(row.read?.feed_ids ?? [])], row.read?.group_ids),
   };
 }
 
