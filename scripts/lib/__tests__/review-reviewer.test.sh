@@ -6,8 +6,6 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 
 # shellcheck source=scripts/lib/review-reviewer.sh
 . "$repo_root/scripts/lib/review-reviewer.sh"
-# shellcheck source=scripts/lib/review-cache.sh
-. "$repo_root/scripts/lib/review-cache.sh"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -47,6 +45,17 @@ if review_select_reviewer invalid >/dev/null 2>&1; then
   fail "invalid reviewer override unexpectedly succeeded"
 fi
 
+for allowed_model in fable opus claude-opus-4-6 claude-opus-4-5-20251101; do
+  review_validate_claude_model "$allowed_model" ||
+    fail "allowed Claude reviewer model '$allowed_model' was rejected"
+done
+
+for rejected_model in "" sonnet claude-sonnet-4-6 haiku claude-haiku-4-5 arbitrary; do
+  if review_validate_claude_model "$rejected_model" >/dev/null 2>&1; then
+    fail "disallowed Claude reviewer model '$rejected_model' was accepted"
+  fi
+done
+
 # Versions compare as numbers, whatever order the catalog lists them in.
 [ "$(printf 'gpt-6-astra\ngpt-6.9-astra\ngpt-6.10-astra\ngpt-7-sol\n' | review_newest_model '^gpt-[0-9.]+-astra$')" = gpt-6.10-astra ] ||
   fail "the newest version of the family must win"
@@ -69,21 +78,13 @@ esac
 
 review_script="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/review.sh"
 # Configuration is dotenv data, with explicit shell values taking priority.
-# Models are the exception: only the Codex catalog decides them.
+# The Codex model is the exception: only its catalog decides it.
 config_dir="$(mktemp -d /tmp/lobu-review-config.XXXXXX)"
 trap 'rm -rf "$config_dir"' EXIT
 codex() {
   [ "$*" = 'debug models' ] || return 1
   echo '{"models":[{"slug":"gpt-6.2-astra","visibility":"list"},{"slug":"gpt-6.3-astra","visibility":"list"},{"slug":"gpt-6.4-astra","visibility":"hide"},{"slug":"gpt-7-sol","visibility":"list"}]}'
 }
-# Like the real CLI, reply with the model the alias stands for. Anything but a
-# local command would start a model, and a person's settings can redirect it.
-claude() {
-  [ "$(cat)" = /cost ] && [ -z "${ANTHROPIC_DEFAULT_OPUS_MODEL+x}" ] || return 1
-  case "$*" in *'--setting-sources project'*'"ANTHROPIC_DEFAULT_OPUS_MODEL":""'*'--strict-mcp-config'*) ;; *) return 1 ;; esac
-  printf '{"type":"system","subtype":"init","model":"%s"}\n{"type":"result"}\n' "$claude_model"
-}
-claude_model=claude-opus-5-6
 cat > "$config_dir/.env" <<'ENV'
 CLAUDE_REVIEW_MODEL=fable
 CODEX_REVIEW_MODEL=old-model
@@ -97,17 +98,17 @@ CODEX_REVIEW_EFFORT=xhigh
 REVIEWER_CLI=codex
 ENV
 (
-  unset CLAUDE_REVIEW_EFFORT CODEX_REVIEW_EFFORT REVIEWER_CLI
-  export CLAUDE_REVIEW_MODEL=fable CODEX_REVIEW_MODEL=shell-model ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-6
+  unset CLAUDE_REVIEW_MODEL CLAUDE_REVIEW_EFFORT CODEX_REVIEW_EFFORT REVIEWER_CLI
+  export CODEX_REVIEW_MODEL=shell-model
   review_load_config "$config_dir"
+  (
+    review_resolve_model claude
+    [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = /fable ] || fail "a direct Claude review must use its configured model alone"
+    CLAUDE_REVIEW_MODEL='' review_require_model claude >/dev/null 2>&1 && fail "a missing Claude model must fail closed"
+    true
+  )
   review_resolve_model codex
   [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = gpt-6.3-astra/ ] || fail "the newest listed Astra was not used alone"
-  review_resolve_model claude
-  [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = /claude-opus-5-6 ] || fail "the Opus the CLI names was not used alone"
-  signature="$(review_reviewer_signature)"
-  claude_model=claude-opus-5-7
-  review_resolve_model claude
-  [ "$(review_reviewer_signature)" != "$signature" ] || fail "a newer Opus must not reuse an older one's verdict"
   [ "$CLAUDE_REVIEW_EFFORT" = high ] || fail "local effort did not win"
   [ "$REVIEWER_CLI" = codex ] || fail "reviewer selection did not load"
   [ -z "${UNRELATED_REVIEW_SECRET+x}" ] || fail "unrelated secrets must not load"
@@ -122,15 +123,6 @@ ENV
     review_resolve_model codex
     review_require_model codex >/dev/null 2>&1 && fail "a broken Codex catalog must fail closed: $reply"
   done
-  review_resolve_model claude
-  review_require_model claude || fail "a Claude review must not need the Codex catalog"
-  init='{"subtype":"init","model":"claude-opus-4-6"}'
-  for reply in 'return 0' "echo '$init'; return 1" "echo '${init/opus/sonnet}'" \
-    "echo '$init'; echo '{\"model_restriction\":{\"effective_model\":\"claude-opus-4-6\"}}'"; do
-    eval "claude() { $reply; }"
-    review_resolve_model claude
-    review_require_model claude >/dev/null 2>&1 && fail "an unknown or restricted Opus must fail closed: $reply"
-  done
   true
 )
 printf 'CODEX_REVIEW_EFFORT=$(touch %s/executed)\n' "$config_dir" > "$config_dir/.env.local"
@@ -139,7 +131,7 @@ printf 'CODEX_REVIEW_EFFORT=$(touch %s/executed)\n' "$config_dir" > "$config_dir
   review_load_config "$config_dir"
   [ ! -e "$config_dir/executed" ] || fail "dotenv must not execute shell code"
 )
-unset -f codex claude
+unset -f codex
 rm -rf "$config_dir"
 trap - EXIT
 

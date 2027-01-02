@@ -20,9 +20,19 @@ review_select_reviewer() {
   esac
 }
 
-# Reviews always run on the newest model of a fixed family: Astra for Codex,
-# Opus for Claude. Nothing configures them, because a model pinned in a copied
-# .env outlived two releases unnoticed.
+review_validate_claude_model() {
+  case "$1" in
+    fable|opus|claude-opus-?*) return 0 ;;
+    *)
+      echo "invalid CLAUDE_REVIEW_MODEL=$1 (only fable, opus, or a claude-opus-* model is allowed)" >&2
+      return 2
+      ;;
+  esac
+}
+
+# Reviews run on the newest model of a fixed family: Astra for Codex, Opus for
+# Claude. A model pinned in a copied .env outlived two releases unnoticed, so
+# only a Claude review outside BB, which has no catalog to ask, still has one.
 #
 # review_newest_model <regex>: from model ids on stdin, one per line, the id
 # matching <regex> with the highest version number; empty if none matches.
@@ -31,53 +41,30 @@ review_newest_model() {
     | max_by(match("[0-9]+([.-][0-9]+)*").string | [splits("[.-]") | tonumber]) // empty'
 }
 
-# review_resolve_model <codex|claude>: set the selected reviewer's model and
-# clear the other's, so it never marks this reviewer's verdicts. The ids come
-# from whatever runs the review: BB's catalog inside BB, else the Codex CLI's.
-# The Claude CLI has no catalog, so it names the model its `opus` alias stands for
-# when it runs a local command, which starts no model. Direct Claude runs skip a
-# person's own settings, which can redirect or restrict Opus, and the alias
-# ignores a version pinned in the repository's.
-# The model stays empty when a lookup fails, so runs that need no review still
-# work; review_require_model refuses the rest.
+# review_resolve_model <codex|claude>: set the selected reviewer's model from the
+# catalog of whatever runs the review (BB inside BB, else the Codex CLI), and
+# clear the other's, so it never marks this reviewer's verdicts. The model stays
+# empty when the catalog fails, so runs that need no review still work;
+# review_require_model refuses the rest.
 review_resolve_model() {
-  local out ids pattern='^gpt-[0-9]+([.][0-9]+)*-astra$' filter='.[].id'
-  CLAUDE_REVIEW_MODEL='' CODEX_REVIEW_MODEL=''
-  unset ANTHROPIC_DEFAULT_OPUS_MODEL
+  local out ids configured="${CLAUDE_REVIEW_MODEL:-}"
+  local pattern='^gpt-[0-9]+([.][0-9]+)*-astra$' filter='.[].id'
   # A dated snapshot id would outrank newer releases, so only plain versions count.
   [ "$1" = codex ] || pattern='^claude-opus-[0-9]{1,2}(-[0-9]{1,2})?$'
+  CLAUDE_REVIEW_MODEL='' CODEX_REVIEW_MODEL=''
   if declare -F review_bb_wants_run >/dev/null && review_bb_wants_run; then
     out="$(review_bb_cli_invoke provider models "$(review_bb_provider_for "$1")" --json 2>/dev/null)" || return 0
   elif [ "$1" = codex ]; then
     filter='.models[] | select(.visibility == "list") | .slug'
     out="$(codex debug models 2>/dev/null)" || return 0
   else
-    # `model_restriction` reports an administrator's policy swapping in another model.
-    filter='if any(.[]; .model_restriction) then empty else .[] | select(.subtype == "init") | .model end'
-    out="$(claude -p --model opus --setting-sources project \
-      --settings '{"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":""}}' --tools '' \
-      --strict-mcp-config --mcp-config '{"mcpServers":{}}' --no-session-persistence \
-      --output-format stream-json --verbose <<< /cost 2>/dev/null | jq -s .)" || return 0
+    CLAUDE_REVIEW_MODEL="$configured"
+    return 0
   fi
   ids="$(jq -r "$filter" 2>/dev/null <<< "$out")" || return 0
   ids="$(review_newest_model "$pattern" <<< "$ids")"
   # shellcheck disable=SC2034 # read by the scripts that source this file
   if [ "$1" = codex ]; then CODEX_REVIEW_MODEL="$ids"; else CLAUDE_REVIEW_MODEL="$ids"; fi
-}
-
-# review_claude_result <file>: replace a Claude run's stream-json output with its
-# final answer, which a run with a schema puts in structured_output. The CLI can
-# fall back to another model mid-run, so fail and keep nothing unless
-# CLAUDE_REVIEW_MODEL wrote every message.
-review_claude_result() {
-  local answer='' status=0
-  answer="$(jq -rs --arg model "$CLAUDE_REVIEW_MODEL" '
-    ([.[] | select(.type == "assistant") | .message.model] | unique) as $used
-    | if $used != [$model] then error("expected \($model), but \($used) answered") else . end
-    | [.[] | select(.type == "result")] | last | .structured_output // .result // error("no final answer")
-  ' "$1")" || { answer=''; status=1; }
-  printf '%s\n' "$answer" > "$1"
-  return "$status"
 }
 
 review_fail_closed_message() {
@@ -117,8 +104,8 @@ for (const file of ['.env', '.env.local']) {
   const name = path.join(root, file);
   if (fs.existsSync(name)) Object.assign(values, parseEnv(fs.readFileSync(name, 'utf8')));
 }
-const keys = ['CLAUDE_REVIEW_EFFORT', 'CODEX_REVIEW_EFFORT', 'REVIEWER_CLI',
-  'REVIEW_MAX_AUTOFIX_PASSES'];
+const keys = ['CLAUDE_REVIEW_MODEL', 'CLAUDE_REVIEW_EFFORT', 'CODEX_REVIEW_EFFORT',
+  'REVIEWER_CLI', 'REVIEW_MAX_AUTOFIX_PASSES'];
 for (const key of keys) {
   if (Object.hasOwn(values, key)) console.log(key + '=' + JSON.stringify(values[key]));
 }
@@ -138,9 +125,10 @@ review_require_model() {
   local family=Astra model="${CODEX_REVIEW_MODEL:-}"
   [ "$1" = codex ] || { family=Opus; model="${CLAUDE_REVIEW_MODEL:-}"; }
   [ -n "$model" ] || {
-    echo "No $family model is listed for the $1 reviewer. Install, update or sign in to its CLI, or to BB inside a BB thread." >&2
+    echo "No $family model is available for the $1 reviewer. Install, update or sign in to its CLI, or to BB inside a BB thread. A Claude review outside BB needs CLAUDE_REVIEW_MODEL." >&2
     return 2
   }
+  [ "$1" = codex ] || review_validate_claude_model "$model"
 }
 
 # Internal write-phase result, separate from the stable read-only verdict.

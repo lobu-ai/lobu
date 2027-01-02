@@ -295,16 +295,14 @@ run_reviewer_inline() {
         CI_CHECKS_FILE="$CI_CHECKS_FILE" \
         claude -p "$(cat "$prompt_file")" \
           --model "$CLAUDE_REVIEW_MODEL" \
-          --setting-sources project \
           --effort "$CLAUDE_REVIEW_EFFORT" \
           --json-schema "$(cat "$SCHEMA_FILE")" \
-          --output-format stream-json --verbose \
+          --output-format text \
           --no-session-persistence \
           --strict-mcp-config \
           --mcp-config '{"mcpServers":{}}' \
           --tools Bash,Read,Grep,LS \
-          --permission-mode bypassPermissions < /dev/null > "$raw_file" &&
-        review_claude_result "$raw_file"
+          --permission-mode bypassPermissions < /dev/null > "$raw_file"
       ;;
     codex)
       # The review subcommand cannot combine --base with the Lobu prompt. Use
