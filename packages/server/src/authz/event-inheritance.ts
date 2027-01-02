@@ -94,20 +94,10 @@ const liveFeedSql = `SELECT f.organization_id, f.connection_id,
     COALESCE(f.entity_ids, '{}') || COALESCE(c.entity_ids, '{}') AS entity_ids, NULL::jsonb AS metadata
   FROM feeds f JOIN connections c ON c.id = f.connection_id AND c.organization_id = f.organization_id`;
 
-/** The groups a live read of these feeds needs right now. */
-export async function loadLiveFeedGroups(sql: DbClient, organizationId: string, feedIds: number[]): Promise<number[]> {
-  if (feedIds.length === 0) return [];
-  const rows = await sql.unsafe<SourceLimit>(`
-    SELECT ${sourceLimitsSql()} FROM (
-      ${liveFeedSql} WHERE f.organization_id = $1 AND f.id = ANY($2::bigint[])
-    ) e ${limitJoinSql}`, [organizationId, pgBigintArray(feedIds)]);
-  return [...new Set(rows.flatMap((row) => parsePgNumberArray(row.resources)))];
-}
-
 /**
  * The combined limits of a run's stored source events and live source feeds.
- * `readGroupIds` are the groups its feeds had when they were read: a feed can
- * be linked elsewhere before the run writes what it learned from it.
+ * `readGroupIds` are the groups they had when they were read: either can be
+ * linked elsewhere before the run writes what it learned from it.
  */
 export async function loadRunSourceAccess(
   sql: DbClient, organizationId: string, eventIds: number[], feedIds: number[], readGroupIds: number[] = [],
@@ -126,19 +116,26 @@ export async function loadRunSourceAccess(
   return access;
 }
 
+/** The feeds one page read live, with everything they and their connections were linked to. */
+export interface LiveReads {
+  feedIds: number[];
+  linkedEntityIds: number[];
+}
+
 /** Server-owned `runs.run_metadata` key: what a run has read so far. */
 export const RUN_READ_SOURCES_KEY = 'read_sources';
 
 /**
  * Remember what an Automation run was given, before it is given it. Its event
  * links are only written at completion, but it can save earlier, and its
- * reaction can read on afterwards. One event stands for every other with the
+ * reaction can read on afterwards. Groups are kept as they were at the read, and
+ * nothing is ever taken off the list. One event stands for every other with the
  * same limits, so this stays small.
  */
 export async function recordRunReads(
   sql: DbClient,
   caller: Pick<ToolContext, 'organizationId' | 'userId' | 'agentId' | 'clientId' | 'actingAutomationId' | 'actingRunId' | 'sourceContext'>,
-  automationId: number, runId: number, eventIds: number[], feedIds: number[], feedGroupIds: number[],
+  automationId: number, runId: number, eventIds: number[], live: LiveReads,
 ): Promise<void> {
   const { organizationId } = caller;
   const session = trustedSessionAutomation(caller);
@@ -147,18 +144,27 @@ export async function recordRunReads(
     ? encodeExternalAutomationClaimOwner(caller) : null;
   if (!ownsSession && externalOwner == null) return;
   const events = new Map<string, number>();
+  const groups = new Set<number>();
+  if (live.linkedEntityIds.length > 0) {
+    const rows = await sql<{ id: number }>`
+      SELECT r.id FROM entities r JOIN entity_types et ON et.id = r.entity_type_id
+        AND et.organization_id = r.organization_id AND et.slug = '$resource'
+      WHERE r.organization_id = ${organizationId} AND r.id = ANY(${pgBigintArray(live.linkedEntityIds)}::bigint[])`;
+    for (const row of rows) groups.add(Number(row.id));
+  }
   if (eventIds.length > 0) {
     const rows = await sql.unsafe<SourceLimit & { id: number }>(`
       SELECT e.id, ${sourceLimitsSql()} FROM events e ${limitJoinSql}
       WHERE e.organization_id = $1 AND e.id = ANY($2::bigint[])`, [organizationId, pgBigintArray(eventIds)]);
     for (const row of rows) {
       const resources = parsePgNumberArray(row.resources).sort((a, b) => a - b);
+      for (const id of resources) groups.add(id);
       if (row.connection_id == null && !row.additional_connections && resources.length === 0) continue;
       const limits = JSON.stringify([row.connection_id, row.additional_connections, resources]);
       if (!events.has(limits)) events.set(limits, Number(row.id));
     }
   }
-  const read = { event_ids: [...events.values()], feed_ids: [...new Set(feedIds)], group_ids: feedGroupIds };
+  const read = { event_ids: [...events.values()], feed_ids: [...new Set(live.feedIds)], group_ids: [...groups] };
   if (read.event_ids.length === 0 && read.feed_ids.length === 0) return;
   const merged = (key: keyof typeof read) => sql`(
     SELECT COALESCE(jsonb_agg(DISTINCT item), '[]'::jsonb) FROM jsonb_array_elements(
@@ -170,14 +176,17 @@ export async function recordRunReads(
         'feed_ids', ${merged('feed_ids')}, 'group_ids', ${merged('group_ids')}))
     WHERE id = ${runId} AND organization_id = ${organizationId} AND run_type = 'automation'
       AND automation_id = ${automationId}
-      ${ownsSession ? sql`AND status IN ('claimed', 'running', 'completed')` : sql`AND status = 'running' AND claimed_by = ${externalOwner} AND expires_at > current_timestamp`}
+      ${ownsSession ? sql`` : sql`AND status = 'running' AND claimed_by = ${externalOwner} AND expires_at > current_timestamp`}
       AND NOT COALESCE(run_metadata -> ${RUN_READ_SOURCES_KEY}::text, '{}'::jsonb) @> ${sql.json(read)}::jsonb
   `;
 }
 
-/** The combined limits of everything the server recorded an Automation run reading or producing. */
+/**
+ * The combined limits of everything the server recorded an Automation run
+ * reading or producing, and of `feedIds` it has not recorded yet.
+ */
 export async function loadAutomationRunAccess(
-  sql: DbClient, organizationId: string, run: { automationId: number; runId: number },
+  sql: DbClient, organizationId: string, run: { automationId: number; runId: number }, feedIds: number[] = [],
 ) {
   const [row] = await sql<{
     status: string; event_ids: unknown; coverage: Array<{ feed_id: number }> | null;
@@ -199,7 +208,7 @@ export async function loadAutomationRunAccess(
     completed: row.status === 'completed',
     sources: await loadRunSourceAccess(sql, organizationId,
       [...parsePgNumberArray(row.event_ids), ...(row.read?.event_ids ?? [])],
-      [...(row.coverage ?? []).map(source => source.feed_id), ...(row.read?.feed_ids ?? [])], row.read?.group_ids),
+      [...feedIds, ...(row.coverage ?? []).map(source => source.feed_id), ...(row.read?.feed_ids ?? [])], row.read?.group_ids),
   };
 }
 

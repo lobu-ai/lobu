@@ -184,6 +184,7 @@ export async function readSourceFeedPage(
     columns: result.columns,
     window: result.window,
     sourceRevision: result.sourceRevision,
+    linkedEntityIds: result.linkedEntityIds,
     ...(result.total === undefined ? {} : { total: result.total }),
     ...(hasMore
       ? {

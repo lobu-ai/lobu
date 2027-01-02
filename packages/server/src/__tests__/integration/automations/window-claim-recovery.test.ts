@@ -5,7 +5,7 @@ import { fingerprintAutomationSources } from '../../../tools/get_content/automat
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as unchangedWindow from '../../../automations/unchanged-window';
 import { clearAuthCacheForTests } from '../../../auth';
-import { closeDbSingleton, pgBigintArray, type DbClient } from '../../../db/client';
+import { closeDbSingleton, parsePgNumberArray, pgBigintArray, type DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
 import { runAutomationReactionTask } from '../../../automations/reaction-task';
 import { createAutomationRun, planBoundedExternalWindow } from '../../../runs/queue-service';
@@ -306,6 +306,24 @@ describe('Automation window claim and recovery', () => {
     const [output] = await sql`SELECT id FROM events WHERE run_id = ${claimed.run_id} AND payload_text = 'Live resource digest'`;
     const result = await api.knowledge.read({ content_ids: [Number(output.id)] }) as { content: Array<{ id: number }> };
     expect(result.content.map(row => Number(row.id))).toContain(Number(output.id));
+  }, 30_000);
+
+  it('leaves out the group of a feed that a page did not read', async () => {
+    const [alpha, beta] = await addLiveSources();
+    await sql`UPDATE connections SET visibility = 'org' WHERE id = (SELECT connection_id FROM feeds WHERE id = ${alpha})`;
+    const group = await createTestEntity({
+      name: 'Briefly linked', entity_type: '$resource', organization_id: orgId, created_by: userId,
+    });
+    await grantTestResource({ organizationId: orgId, userId, resourceId: group.id });
+    const link = (ids: number[]) => sql`UPDATE feeds SET entity_ids = ${pgBigintArray(ids)}::bigint[] WHERE id = ${beta}`;
+    const first = await claim({ limit: 2 });
+    await link([group.id]);
+    await claim({ run_id: first.run_id, limit: 2, source_name: 'alpha', source_cursor: first.context.window_token });
+    await link([]);
+    const note = await api.knowledge.save({ content: 'Note', semantic_type: 'note',
+      automation_source: { automation_id: automationId, run_id: first.run_id } } as never) as { id: number };
+    const [{ entity_ids: linked }] = await sql`SELECT entity_ids FROM events WHERE id = ${note.id}`;
+    expect(parsePgNumberArray(linked)).not.toContain(Number(group.id));
   }, 30_000);
 
   it.each(['its connection carries', 'its feed dropped after the read'] as const)(

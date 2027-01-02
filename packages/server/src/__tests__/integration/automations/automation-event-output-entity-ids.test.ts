@@ -410,6 +410,28 @@ describe('Automation event output entity_ids', () => {
       expect(await outputRows(h)).toEqual([]);
     });
 
+    it('answers a repeated save although its run has since read what a new save would refuse', async () => {
+      const h = await setup({ risks: { event: 'observation' } });
+      // Newest first, so a one-row page reads the chat and leaves the group unread.
+      await addSource(h, 'org', [await addGroup(h)]);
+      await h.sql`UPDATE events SET occurred_at = NOW() - INTERVAL '1 minute' WHERE organization_id = ${h.workspace.org.id}`;
+      await addChat(h);
+      await h.sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
+      const runId = Number(await completeRun(h, { risks: [] }, { limit: 1 }));
+      const reaction = h.api.withAuth({ actingAutomationId: h.automationId, actingRunId: runId });
+      const save = (idempotency_key: string) => reaction.knowledge.save({
+        content: 'Digest of the chat', semantic_type: 'note', idempotency_key,
+      }) as Promise<{ id: number }>;
+      const first = await save('chat-digest');
+      const read = (cursor: object = {}) => reaction.knowledge.read({
+        automation_id: h.automationId, run_id: runId, limit: 1, ...cursor,
+      }) as Promise<{ page: { next_cursor?: { occurred_at: string; id: number } } }>;
+      const { next_cursor: next } = (await read()).page;
+      await read({ before_occurred_at: next!.occurred_at, before_id: next!.id });
+      await expect(save('later-digest')).rejects.toMatchObject({ httpStatus: 409 });
+      expect((await save('chat-digest')).id).toBe(first.id);
+    });
+
     it('keeps a chat message stamped by its own group readable to that group', async () => {
       const h = await setup({ risks: { event: 'observation' } });
       await addChat(h, [await addGroup(h)]);
@@ -556,6 +578,9 @@ describe('Automation event output entity_ids', () => {
       expect(await canRead(workspace.member, await save('Digest of the first page'))).toBe(true);
       const { next_cursor: cursor } = (await read()).page;
       expect((await read(cursor)).content).toHaveLength(1);
+      // A group its source loses after the read still counts.
+      await h.sql`UPDATE events SET entity_ids = array_remove(entity_ids, ${later.id}::bigint)
+        WHERE organization_id = ${workspace.org.id} AND ${later.id}::bigint = ANY(entity_ids)`;
       const id = await save('Digest of both pages');
       expect(await canRead(workspace.owner, id)).toBe(true);
       expect(await canRead(workspace.member, id)).toBe(false);

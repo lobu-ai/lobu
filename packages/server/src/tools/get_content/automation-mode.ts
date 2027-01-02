@@ -53,7 +53,7 @@ import { stableJson } from '../../utils/insert-event';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { entityReadRestrictions } from '../../authz/entity-read-policy';
 import { eventReadSqlLiteral } from '../../authz/event-read-scope';
-import { loadLiveFeedGroups, recordRunReads } from '../../authz/event-inheritance';
+import { type LiveReads, recordRunReads } from '../../authz/event-inheritance';
 import { ArtifactStore } from '../../gateway/files/artifact-store';
 import { getLobuCoreServices } from '../../lobu/gateway';
 import { resolvePublicGatewayUrl } from '../../utils/public-origin';
@@ -209,8 +209,8 @@ async function queryContentData(
   sourcesPage: Record<string, { returned: number; limit: number; has_more: boolean; next_cursor?: string; window_axis?: string; feed_id?: number }>;
   sourcePages: SourceWindowPage[];
   requiredSources: Array<{ name: string; feed_id: number }>;
-  /** The groups those feeds needed when this read began. */
-  liveFeedGroups: number[];
+  /** The feeds this page read live, and what they were linked to at that moment. */
+  liveReads: LiveReads;
   totalCount: number;
   totalCountChars: number;
   exceedsRowLimit: boolean;
@@ -261,11 +261,7 @@ async function queryContentData(
   const metricSources = params.sourcePage ? [] : normalizedSources.filter(isMetricSource);
   const feedSources = normalizedSources.filter((source) => source.kind === 'feed');
   const requiredSources = feedSources.map((source) => ({ name: source.name, feed_id: source.feedId! }));
-  // Before the live reads, which can take a while: a group dropped meanwhile
-  // still counts, and one added meanwhile is looked up again when the run saves.
-  const liveFeedGroups = await loadLiveFeedGroups(
-    sql, params.organizationId, requiredSources.map((source) => source.feed_id)
-  );
+  const liveReads: LiveReads = { feedIds: [], linkedEntityIds: [] };
   const sourcePages: SourceWindowPage[] = [];
   if (params.sourcePage && !requiredSources.some((source) => source.name === params.sourcePage!.name && source.feed_id === params.sourcePage!.feed_id)) {
     throw new ToolUserError('Source continuation no longer matches this Automation source.', 409);
@@ -504,6 +500,8 @@ async function queryContentData(
       })));
     for (const { source, result } of livePages) {
       results[source.name] = result.rows;
+      liveReads.feedIds.push(source.feedId!);
+      liveReads.linkedEntityIds.push(...result.linkedEntityIds!);
       const receipt: SourceWindowPage = {
         name: source.name, feed_id: source.feedId!, revision: result.sourceRevision!,
         axis: result.window!.axis, returned: result.rows.length,
@@ -576,7 +574,7 @@ async function queryContentData(
     sourcesPage,
     sourcePages,
     requiredSources,
-    liveFeedGroups,
+    liveReads,
     page: pageResult,
     totalCount,
     totalCountChars,
@@ -1149,8 +1147,7 @@ export async function handleAutomationMode(
   const tokenRunId = boundRunId ?? null;
   const recordReads = async () => {
     if (tokenRunId != null) {
-      await recordRunReads(sql, context, automationId, tokenRunId, contentIds,
-        contentData.requiredSources.map((source) => source.feed_id), contentData.liveFeedGroups);
+      await recordRunReads(sql, context, automationId, tokenRunId, contentIds, contentData.liveReads);
     }
   };
   const signWindow = () => generateWindowToken(

@@ -26,7 +26,7 @@ import logger from '../../../utils/logger';
 import { promoteAutomationEntityOutput } from '../../../utils/promote-keyed-entities';
 import type { DeferredMutation } from '../../../authz/entity-mutation-gate';
 import { insertEvent } from '../../../utils/insert-event';
-import { inheritEventAccess, loadRunSourceAccess, RUN_READ_SOURCES_KEY } from '../../../authz/event-inheritance';
+import { inheritEventAccess, loadAutomationRunAccess, RUN_READ_SOURCES_KEY } from '../../../authz/event-inheritance';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { validateStableKeyComponents } from '../../../utils/stable-keys';
 import { deriveAutomationExtractionSchema } from '../../../utils/automation-extraction-schema';
@@ -251,8 +251,7 @@ export async function handleCompleteWindow(
   let runTriggerSignals: unknown[] = [];
   const runRows = await sql`
     SELECT (r.approved_input->>'version_id')::bigint AS version_id,
-           r.status, r.approved_input,
-           r.run_metadata #> ARRAY[${RUN_READ_SOURCES_KEY}, 'group_ids']::text[] AS read_group_ids
+           r.status, r.approved_input
     FROM runs r
     JOIN automations a
       ON a.id = r.automation_id
@@ -683,10 +682,11 @@ export async function handleCompleteWindow(
     // The content this window_token actually granted. Promotion (8.5) validates
     // agent-supplied content references against it.
     const validContentIds = new Set(batchContentIds);
-    // All declared event rows and the change set quote the same window.
+    // All declared event rows and the change set quote the same window. Read
+    // under the run's lock, after its events were linked above.
     const sourceAccess = Object.keys(outputs ?? {}).length
-      ? await loadRunSourceAccess(tx, automationOrgId, [...validContentIds], requiredSources.map(source => source.feed_id),
-        (runRows[0].read_group_ids as number[] | null) ?? [])
+      ? (await loadAutomationRunAccess(tx, automationOrgId, { automationId: Number(automationId), runId },
+        requiredSources.map((source) => source.feed_id)))?.sources
       : undefined;
 
     // ============================================

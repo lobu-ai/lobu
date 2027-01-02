@@ -35,7 +35,7 @@ import { getConfiguredEmbeddingModel, indexingStatusSql } from '../utils/embeddi
 import { ArtifactStore, eventArtifactBinding } from '../gateway/files/artifact-store';
 import { getLobuCoreServices } from '../lobu/gateway';
 import { resolvePublicGatewayUrl } from '../utils/public-origin';
-import { detachArtifactLinks, refreshEventArtifactDownloadUrls } from './get_content/render';
+import { refreshEventArtifactDownloadUrls } from './get_content/render';
 import {
   deleteMaterializedArtifacts,
   materializeInlineAttachments,
@@ -503,12 +503,14 @@ async function saveContentImpl(
   const leased = session || !args.automation_source ? null
     : await leasedAutomationId(sql, ctx, args.automation_source);
   const run = session ?? { automationId: leased, runId: args.automation_source?.run_id ?? null };
-  const runAccess = run.automationId != null && run.runId != null
+  // A repeat answers with what the first call stored. Its limits are not worked
+  // out again: the run may since have read something a new save would refuse.
+  const runAccess = !prior && run.automationId != null && run.runId != null
     ? await loadAutomationRunAccess(sql, ctx.organizationId, { automationId: run.automationId, runId: run.runId })
     : null;
-  const access = await inheritEventAccess(
-    sql, ctx.organizationId, finalEntityIds, parent, predecessor, runAccess?.sources, false
-  );
+  const access = prior
+    ? { entityIds: (prior.entity_ids ?? []).map(Number), connectionId: null, metadata: {} }
+    : await inheritEventAccess(sql, ctx.organizationId, finalEntityIds, parent, predecessor, runAccess?.sources, false);
 
   // Guidance is injected workspace-wide without a per-reader gate. A parent,
   // replacement, or explicit link must not turn restricted inputs into it.
@@ -602,7 +604,7 @@ async function saveContentImpl(
     // Publishing escapes the insert: every path below that does not end in a row
     // referencing these artifacts has to delete them, or a failed save leaks bytes
     // onto the volume with no owner.
-    let attachments = args.attachments && detachArtifactLinks(args.attachments).stored;
+    let attachments = args.attachments;
     let publishedArtifactIds: string[] = [];
     if (Array.isArray(attachments) && attachments.length > 0) {
       const materialized = await materializeInlineAttachments(
@@ -830,13 +832,7 @@ async function saveContentImpl(
       items: [item], ctx, publicGatewayUrl: resolvePublicGatewayUrl(),
       artifactStore: getLobuCoreServices()?.getArtifactStore() ?? new ArtifactStore(),
     });
-    // A file taken from another event stays bound to that event, so a link made
-    // for this one cannot open it. Hand back the link this call came with.
-    const { links } = detachArtifactLinks(args.attachments ?? []);
-    savedEvent.attachments = (item.attachments as Array<{ artifact_id?: string }>).map((attachment) => {
-      const given = links.get(attachment.artifact_id ?? '');
-      return given ? { ...attachment, download_url: given } : attachment;
-    });
+    savedEvent.attachments = item.attachments;
   }
 
   const inlinePayload =
