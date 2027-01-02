@@ -503,19 +503,21 @@ async function saveContentImpl(
   const leased = session || !args.automation_source ? null
     : await leasedAutomationId(sql, ctx, args.automation_source);
   const run = session ?? { automationId: leased, runId: args.automation_source?.run_id ?? null };
-  const runAccess = run.automationId != null && run.runId != null
+  // A repeat answers with what the first call stored. Its limits are not worked
+  // out again: the run may since have read something a new save would refuse.
+  const runAccess = !prior && run.automationId != null && run.runId != null
     ? await loadAutomationRunAccess(sql, ctx.organizationId, { automationId: run.automationId, runId: run.runId })
     : null;
-  const access = await inheritEventAccess(
-    sql, ctx.organizationId, finalEntityIds, parent, predecessor, runAccess?.sources, false
-  );
+  const access = prior
+    ? { entityIds: (prior.entity_ids ?? []).map(Number), connectionId: null, metadata: {} }
+    : await inheritEventAccess(sql, ctx.organizationId, finalEntityIds, parent, predecessor, runAccess?.sources, false);
 
   // Guidance is injected workspace-wide without a per-reader gate. A parent,
   // replacement, or explicit link must not turn restricted inputs into it.
-  if (isOrgGuidance && (access.connectionId != null || Object.keys(access.metadata).length)) {
+  if (isOrgGuidance && !prior && (access.connectionId != null || Object.keys(access.metadata).length)) {
     throw new ToolUserError('Workspace guidance cannot depend on a source connection.', 422, 'VALIDATION');
   }
-  if (isOrgGuidance && access.entityIds.length > 0) {
+  if (isOrgGuidance && !prior && access.entityIds.length > 0) {
     const [restricted] = await sql`SELECT e.id FROM entities e
       JOIN entity_types et ON et.id = e.entity_type_id AND et.organization_id = e.organization_id
       WHERE e.organization_id = ${ctx.organizationId} AND et.slug = '$resource'

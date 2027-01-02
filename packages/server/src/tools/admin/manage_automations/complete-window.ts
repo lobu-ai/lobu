@@ -26,7 +26,7 @@ import logger from '../../../utils/logger';
 import { promoteAutomationEntityOutput } from '../../../utils/promote-keyed-entities';
 import type { DeferredMutation } from '../../../authz/entity-mutation-gate';
 import { insertEvent } from '../../../utils/insert-event';
-import { inheritEventAccess, loadRunSourceAccess, RUN_READ_SOURCES_KEY } from '../../../authz/event-inheritance';
+import { inheritEventAccess, loadAutomationRunAccess, recordCompletedReads, RUN_READ_SOURCES_KEY } from '../../../authz/event-inheritance';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { validateStableKeyComponents } from '../../../utils/stable-keys';
 import { deriveAutomationExtractionSchema } from '../../../utils/automation-extraction-schema';
@@ -702,9 +702,11 @@ export async function handleCompleteWindow(
     // The content this window_token actually granted. Promotion (8.5) validates
     // agent-supplied content references against it.
     const validContentIds = new Set(batchContentIds);
-    // All declared event rows and the change set quote the same window.
+    await recordCompletedReads(tx, automationOrgId, runId, tokenPayloads.flatMap((token) => token.source_pages ?? []));
+    // All declared event rows and the change set quote the same window. Read
+    // under the run's lock, after its events and feeds were recorded above.
     const sourceAccess = Object.keys(outputs ?? {}).length
-      ? await loadRunSourceAccess(tx, automationOrgId, [...validContentIds], requiredSources.map(source => source.feed_id))
+      ? (await loadAutomationRunAccess(tx, automationOrgId, { automationId: Number(automationId), runId }))?.sources
       : undefined;
 
     // ============================================

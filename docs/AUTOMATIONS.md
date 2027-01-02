@@ -930,14 +930,18 @@ access to it, the download links they were given stop working. Take links from
 `knowledge.read`: the one stored in the `attachments` column does not open. A
 `context: true` source gets working links when its rows select the event's `id`.
 
-The run's event sources, triggering events and live feeds count. Sources marked
+The run's event sources, triggering events and live feeds count, and so does a
+later page its reaction reads with the same `automation_id` and `run_id`. A live
+feed counts with its connection's groups and its own, as they were when the run
+read it and as they are when it writes. Sources marked
 `context: true`, channel, entity and metric sources, and anything the agent looks
 up during the run do not, and neither do entity outputs. Sharing a connection
 also shares its other content, subject to the remaining resource limits.
 
 A live read through a connection is checked like a stored event, before the
 connector runs. A reader needs every restricted group the feed or connection is
-linked to. If the connection syncs its own permissions and the feed names no
+linked to, except the person who made the connection, who can always read it
+live. If the connection syncs its own permissions and the feed names no
 group, only the person who made the connection can read it live, because a shared
 login cannot tell readers apart.
 

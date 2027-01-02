@@ -3,6 +3,7 @@ import { trustedSessionAutomation } from '../automations/automation-source';
 import { encodeExternalAutomationClaimOwner } from '../automations/external-claim-owner';
 import type { ToolContext } from '../tools/registry';
 import { ToolUserError } from '../utils/errors';
+import type { SourceWindowPage } from '../utils/jwt';
 import { type EventReadScope, eventReadSql } from './event-read-scope';
 import { chatConnectionSql, SOURCE_CONNECTIONS } from './resource-visibility';
 
@@ -89,9 +90,18 @@ function combineLimits(inputs: SourceLimit[]) {
   return { connections, chats, owners, resources, required, unstamped };
 }
 
-/** The combined limits of a run's stored source events and live source feeds. */
+// A live read needs the groups of the feed and of its connection.
+const liveFeedSql = `SELECT f.organization_id, f.connection_id,
+    COALESCE(f.entity_ids, '{}') || COALESCE(c.entity_ids, '{}') AS entity_ids, NULL::jsonb AS metadata
+  FROM feeds f JOIN connections c ON c.id = f.connection_id AND c.organization_id = f.organization_id`;
+
+/**
+ * The combined limits of a run's stored source events and live source feeds.
+ * `readGroupIds` are the groups they had when they were read: either can be
+ * linked elsewhere before the run writes what it learned from it.
+ */
 export async function loadRunSourceAccess(
-  sql: DbClient, organizationId: string, eventIds: number[], feedIds: number[],
+  sql: DbClient, organizationId: string, eventIds: number[], feedIds: number[], readGroupIds: number[] = [],
 ) {
   if (eventIds.length === 0 && feedIds.length === 0) return combineLimits([]);
   const rows = await sql.unsafe<SourceLimit>(`
@@ -100,24 +110,60 @@ export async function loadRunSourceAccess(
       SELECT organization_id, connection_id, entity_ids, metadata FROM events
       WHERE organization_id = $1 AND id = ANY($2::bigint[])
       UNION ALL
-      SELECT organization_id, connection_id, entity_ids, NULL::jsonb FROM feeds
-      WHERE organization_id = $1 AND id = ANY($3::bigint[])
+      ${liveFeedSql} WHERE f.organization_id = $1 AND f.id = ANY($3::bigint[])
     ) e ${limitJoinSql} ORDER BY e.connection_id`, [organizationId, pgBigintArray(eventIds), pgBigintArray(feedIds)]);
-  return combineLimits(rows.map(sourceLimit));
+  const access = combineLimits(rows.map(sourceLimit));
+  for (const id of readGroupIds) access.resources.add(id);
+  return access;
+}
+
+/** The feeds one page read live, with everything they and their connections were linked to. */
+export interface LiveReads {
+  feedIds: number[];
+  linkedEntityIds: number[];
 }
 
 /** Server-owned `runs.run_metadata` key: what a run has read so far. */
 export const RUN_READ_SOURCES_KEY = 'read_sources';
 
+interface RunReads { event_ids: number[]; feed_ids: number[]; group_ids: number[] }
+
+/** A run's list. One that completed before the list existed has only its feed coverage. */
+const runReadsSql = (sql: DbClient) => sql`COALESCE(run_metadata -> ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object(
+  'feed_ids', jsonb_path_query_array(COALESCE(run_metadata, '{}'::jsonb), '$.source_coverage[*].feed_id')))`;
+
+/** The `$resource` groups among the records a live source was linked to. */
+async function groupsAmong(sql: DbClient, organizationId: string, entityIds: number[]): Promise<number[]> {
+  if (entityIds.length === 0) return [];
+  const rows = await sql<{ id: number }>`
+    SELECT r.id FROM entities r JOIN entity_types et ON et.id = r.entity_type_id
+      AND et.organization_id = r.organization_id AND et.slug = '$resource'
+    WHERE r.organization_id = ${organizationId} AND r.id = ANY(${pgBigintArray(entityIds)}::bigint[])`;
+  return rows.map((row) => Number(row.id));
+}
+
+/** A run's metadata with more reads on its list. Nothing is ever taken off. */
+function withReads(sql: DbClient, read: RunReads) {
+  const merged = (key: keyof RunReads) => sql`(
+    SELECT COALESCE(jsonb_agg(DISTINCT item), '[]'::jsonb) FROM jsonb_array_elements(
+      COALESCE(${runReadsSql(sql)} -> ${key}::text, '[]'::jsonb) || ${sql.json(read[key])}::jsonb
+    ) item)`;
+  return sql`COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object(
+    ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object('event_ids', ${merged('event_ids')},
+      'feed_ids', ${merged('feed_ids')}, 'group_ids', ${merged('group_ids')}))`;
+}
+
 /**
- * Remember what a running Automation was given, before it is given it. Its
- * event links are only written at completion, but it can save earlier. One
- * event stands for every other with the same limits, so this stays small.
+ * Remember what an Automation run was given, before it is given it. Its event
+ * links are only written at completion, but it can save earlier, and its
+ * reaction can read on afterwards. Groups are kept as they were at the read, and
+ * nothing is ever taken off the list. One event stands for every other with the
+ * same limits, so this stays small.
  */
 export async function recordRunReads(
   sql: DbClient,
   caller: Pick<ToolContext, 'organizationId' | 'userId' | 'agentId' | 'clientId' | 'actingAutomationId' | 'actingRunId' | 'sourceContext'>,
-  automationId: number, runId: number, eventIds: number[], feedIds: number[],
+  automationId: number, runId: number, eventIds: number[], live: LiveReads,
 ): Promise<void> {
   const { organizationId } = caller;
   const session = trustedSessionAutomation(caller);
@@ -126,49 +172,55 @@ export async function recordRunReads(
     ? encodeExternalAutomationClaimOwner(caller) : null;
   if (!ownsSession && externalOwner == null) return;
   const events = new Map<string, number>();
+  const groups = new Set(await groupsAmong(sql, organizationId, live.linkedEntityIds));
   if (eventIds.length > 0) {
     const rows = await sql.unsafe<SourceLimit & { id: number }>(`
       SELECT e.id, ${sourceLimitsSql()} FROM events e ${limitJoinSql}
       WHERE e.organization_id = $1 AND e.id = ANY($2::bigint[])`, [organizationId, pgBigintArray(eventIds)]);
     for (const row of rows) {
       const resources = parsePgNumberArray(row.resources).sort((a, b) => a - b);
+      for (const id of resources) groups.add(id);
       if (row.connection_id == null && !row.additional_connections && resources.length === 0) continue;
       const limits = JSON.stringify([row.connection_id, row.additional_connections, resources]);
       if (!events.has(limits)) events.set(limits, Number(row.id));
     }
   }
-  const read = { event_ids: [...events.values()], feed_ids: [...new Set(feedIds)] };
+  const read = { event_ids: [...events.values()], feed_ids: [...new Set(live.feedIds)], group_ids: [...groups] };
   if (read.event_ids.length === 0 && read.feed_ids.length === 0) return;
-  const merged = (key: keyof typeof read) => sql`(
-    SELECT COALESCE(jsonb_agg(DISTINCT item), '[]'::jsonb) FROM jsonb_array_elements(
-      COALESCE(run_metadata #> ARRAY[${RUN_READ_SOURCES_KEY}, ${key}]::text[], '[]'::jsonb) || ${sql.json(read[key])}::jsonb
-    ) item)`;
   await sql`
-    UPDATE runs SET run_metadata = COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object(
-      ${RUN_READ_SOURCES_KEY}::text, jsonb_build_object('event_ids', ${merged('event_ids')}, 'feed_ids', ${merged('feed_ids')}))
+    UPDATE runs SET run_metadata = ${withReads(sql, read)}
     WHERE id = ${runId} AND organization_id = ${organizationId} AND run_type = 'automation'
       AND automation_id = ${automationId}
-      AND status IN ('claimed', 'running')
       ${ownsSession ? sql`` : sql`AND status = 'running' AND claimed_by = ${externalOwner} AND expires_at > current_timestamp`}
       AND NOT COALESCE(run_metadata -> ${RUN_READ_SOURCES_KEY}::text, '{}'::jsonb) @> ${sql.json(read)}::jsonb
   `;
+}
+
+/**
+ * Add what a completed window's signed pages say was read live. A person can
+ * read and complete a run without claiming it, so those pages may not be listed.
+ */
+export async function recordCompletedReads(
+  tx: DbClient, organizationId: string, runId: number, pages: SourceWindowPage[],
+): Promise<void> {
+  const read = {
+    event_ids: [], feed_ids: [...new Set(pages.map((page) => page.feed_id))],
+    group_ids: await groupsAmong(tx, organizationId, pages.flatMap((page) => page.linked_entity_ids ?? [])),
+  };
+  await tx`UPDATE runs SET run_metadata = ${withReads(tx, read)} WHERE id = ${runId}`;
 }
 
 /** The combined limits of everything the server recorded an Automation run reading or producing. */
 export async function loadAutomationRunAccess(
   sql: DbClient, organizationId: string, run: { automationId: number; runId: number },
 ) {
-  const [row] = await sql<{
-    status: string; event_ids: unknown; coverage: Array<{ feed_id: number }> | null;
-    read: { event_ids: number[]; feed_ids: number[] } | null;
-  }>`
+  const [row] = await sql<{ status: string; event_ids: unknown; read: Partial<RunReads> }>`
     SELECT r.status, ARRAY(
       SELECT event_id FROM automation_run_events WHERE run_id = r.id
       UNION ALL
       SELECT id FROM events WHERE run_id = r.id AND organization_id = r.organization_id
         AND metadata ? 'automation_output'
-    ) AS event_ids, r.run_metadata->'source_coverage' AS coverage,
-      r.run_metadata -> ${RUN_READ_SOURCES_KEY}::text AS read
+    ) AS event_ids, ${runReadsSql(sql)} AS read
     FROM runs r WHERE r.organization_id = ${organizationId}
       AND r.id = ${run.runId} AND r.automation_id = ${run.automationId}
       AND r.run_type = 'automation'
@@ -177,8 +229,7 @@ export async function loadAutomationRunAccess(
   return {
     completed: row.status === 'completed',
     sources: await loadRunSourceAccess(sql, organizationId,
-      [...parsePgNumberArray(row.event_ids), ...(row.read?.event_ids ?? [])],
-      [...(row.coverage ?? []).map(source => source.feed_id), ...(row.read?.feed_ids ?? [])]),
+      [...parsePgNumberArray(row.event_ids), ...(row.read.event_ids ?? [])], row.read.feed_ids ?? [], row.read.group_ids),
   };
 }
 

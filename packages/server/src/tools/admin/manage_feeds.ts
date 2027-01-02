@@ -654,7 +654,7 @@ async function handleReadFeeds(
   const results = await Promise.all(
     args.reads.slice(0, 10).map(async (read) => {
       try {
-        const { window: _window, sourceRevision: _revision, row_cursors: _rowCursors, ...result } =
+        const { window: _window, sourceRevision: _revision, linkedEntityIds: _linked, row_cursors: _rowCursors, ...result } =
           await readSourceFeedPage(read, timeoutMs, scope, ctx.abortSignal, ctx.actingAutomationId, deriveBrowserActionContext(ctx)?.flow_id);
         return result;
       } catch (err) {
