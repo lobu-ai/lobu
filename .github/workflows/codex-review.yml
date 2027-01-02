@@ -1,9 +1,10 @@
 name: Codex Review
 
-# Runs the `make review` driver for a PR whose author session cannot. Adding the
-# `codex-review` label to a PR with green CI asks for one review; the label is
-# removed when it starts. Nothing runs without the label, so this never competes
-# with a local `make review` that nobody asked it to.
+# Runs the `make review` driver for a PR whose author session cannot. A PR
+# comment that starts with `/codex-review`, once CI is green, asks for one
+# review. Nothing runs without it. Like two machines running `make review`, a
+# later review of the same commit replaces an earlier one: ask for it instead of
+# a local review, not alongside one.
 # Codex reaches the model through Lobu's proxy with an `inference:run` token, so
 # the ChatGPT sign-in itself stays in Lobu (docs/SECURITY.md, Credentials).
 #
@@ -13,26 +14,61 @@ name: Codex Review
 #                                  (secret, so this public log masks the ids)
 #   variable CODEX_REVIEW_MODEL    a model that agent lists
 on:
-  # Runs main's copy of this file, and no step executes PR code (see below).
-  # Only people and apps with triage access can add a label.
-  pull_request_target:
-    types: [labeled]
+  # Runs main's copy of this file. GitHub's default policy for public
+  # repositories blocks pull_request_target, so a label cannot start it.
+  issue_comment:
+    types: [created]
 
 permissions: {}
 
 jobs:
-  review:
+  request:
     if: >-
-      github.event.label.name == 'codex-review' &&
-      github.event.pull_request.state == 'open' &&
-      github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/codex-review') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      head_ref: ${{ steps.pr.outputs.head_ref }}
+    steps:
+      - name: Check the PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          pr="$(gh api "repos/$REPO/pulls/$PR")"
+          jq -e --arg repo "$REPO" \
+            '.state == "open" and .base.ref == "main" and .head.repo.full_name == $repo' \
+            <<< "$pr" >/dev/null \
+            || { echo '::error::Only open same-repository PRs to main can be reviewed.'; exit 1; }
+          head_sha="$(jq -r .head.sha <<< "$pr")"
+          # The driver publishes success only on green CI, so an earlier review
+          # would have to be run twice.
+          green="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head_sha&status=success&per_page=1" --jq .total_count)"
+          [ "$green" != 0 ] || { echo '::error::CI is not green for this commit yet. Ask again once it is.'; exit 1; }
+          {
+            echo "head_sha=$head_sha"
+            echo "head_ref=$(jq -r .head.ref <<< "$pr")"
+          } >> "$GITHUB_OUTPUT"
+
+  review:
+    needs: request
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: codex-review
+    # pi-review belongs to the commit, so two requests for one commit take turns.
     concurrency:
-      group: codex-review-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+      group: codex-review-${{ needs.request.outputs.head_sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
@@ -41,22 +77,6 @@ jobs:
       pull-requests: write
       statuses: write
     steps:
-      - name: Accept the request
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          CONFIGURED: ${{ secrets.LOBU_INFERENCE_TOKEN != '' && secrets.LOBU_CODEX_BASE_URL != '' && vars.CODEX_REVIEW_MODEL != '' }}
-        run: |
-          set -euo pipefail
-          gh api -X DELETE "repos/$REPO/issues/$PR/labels/codex-review" >/dev/null
-          [ "$CONFIGURED" = true ] || { echo '::error::The codex-review environment is not configured.'; exit 1; }
-          # The driver publishes success only on green CI, so an earlier review
-          # would have to be run twice.
-          green="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&status=success&per_page=1" --jq .total_count)"
-          [ "$green" != 0 ] || { echo '::error::CI is not green for this commit yet. Add the label again once it is.'; exit 1; }
-
       # The driver, its prompt and its schema come from main. The PR tree is the
       # thing under review: nothing in it is executed outside Codex's sandbox.
       - uses: actions/checkout@v7
@@ -67,10 +87,18 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ needs.request.outputs.head_sha }}
           fetch-depth: 0
           path: pr
           persist-credentials: false
+
+      # The driver saves its verdict here, so a run that could not publish it can
+      # be rerun without asking the model again.
+      - uses: actions/cache/restore@v6
+        with:
+          path: pr/.git/lobu-review-cache
+          key: codex-review-${{ needs.request.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: codex-review-${{ needs.request.outputs.head_sha }}-
 
       - uses: actions/setup-node@v7
         with:
@@ -89,9 +117,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           LOBU_INFERENCE_TOKEN: ${{ secrets.LOBU_INFERENCE_TOKEN }}
           BASE_URL: ${{ secrets.LOBU_CODEX_BASE_URL }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          REVIEW_PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ needs.request.outputs.head_sha }}
+          HEAD_REF: ${{ needs.request.outputs.head_ref }}
+          REVIEW_PR: ${{ github.event.issue.number }}
           REVIEWER_CLI: codex
           CODEX_REVIEW_MODEL: ${{ vars.CODEX_REVIEW_MODEL }}
           CODEX_REVIEW_EFFORT: xhigh
@@ -116,3 +144,9 @@ jobs:
           git checkout -q -B "$HEAD_REF" --track "origin/$HEAD_REF"
           [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ] || { echo '::error::Superseded by a newer commit.'; exit 1; }
           bash ../trusted/scripts/review.sh
+
+      - uses: actions/cache/save@v6
+        if: always()
+        with:
+          path: pr/.git/lobu-review-cache
+          key: codex-review-${{ needs.request.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
