@@ -59,7 +59,7 @@ case "$REVIEWER_CLI_SELECTED" in
   claude)
     claude -p \
       --model "$CLAUDE_REVIEW_MODEL" \
-      --settings "$REVIEW_CLAUDE_SETTINGS" \
+      --setting-sources project \
       --effort "$CLAUDE_REVIEW_EFFORT" \
       --json-schema "$(cat "$SCHEMA_FILE")" \
       --output-format text \

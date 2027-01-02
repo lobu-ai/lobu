@@ -76,12 +76,14 @@ codex() {
   [ "$*" = 'debug models' ] || return 1
   echo '{"models":[{"slug":"gpt-6.2-astra","visibility":"list"},{"slug":"gpt-6.3-astra","visibility":"list"},{"slug":"gpt-6.4-astra","visibility":"hide"},{"slug":"gpt-7-sol","visibility":"list"}]}'
 }
-# Resolving a model must never start one.
+# Like the real CLI, reply with the model the alias stands for. Anything but a
+# local command would start a model, and a person's settings can redirect it.
 claude() {
-  [ "$*" = --version ] || return 1
-  echo "$claude_version"
+  [ "$(cat)" = /cost ] && [ -z "${ANTHROPIC_DEFAULT_OPUS_MODEL+x}" ] || return 1
+  case "$*" in *'--setting-sources project'*'--strict-mcp-config'*) ;; *) return 1 ;; esac
+  printf '{"type":"system","subtype":"init","model":"%s"}\n{"type":"result"}\n' "$claude_model"
 }
-claude_version=9.0.1
+claude_model=claude-opus-5-6
 cat > "$config_dir/.env" <<'ENV'
 CLAUDE_REVIEW_MODEL=fable
 CODEX_REVIEW_MODEL=old-model
@@ -96,18 +98,16 @@ REVIEWER_CLI=codex
 ENV
 (
   unset CLAUDE_REVIEW_EFFORT CODEX_REVIEW_EFFORT REVIEWER_CLI
-  export CLAUDE_REVIEW_MODEL=fable CODEX_REVIEW_MODEL=shell-model
+  export CLAUDE_REVIEW_MODEL=fable CODEX_REVIEW_MODEL=shell-model ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-6
   review_load_config "$config_dir"
   review_resolve_model codex
   [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = gpt-6.3-astra/ ] || fail "the newest listed Astra was not used alone"
   review_resolve_model claude
-  [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = /opus ] || fail "the Opus alias was not used alone"
+  [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = /claude-opus-5-6 ] || fail "the Opus the CLI names was not used alone"
   signature="$(review_reviewer_signature)"
+  claude_model=claude-opus-5-7
   review_resolve_model claude
-  [ "$(review_reviewer_signature)" = "$signature" ] || fail "an unchanged Claude CLI must reuse its verdict"
-  claude_version=9.0.2
-  review_resolve_model claude
-  [ "$(review_reviewer_signature)" != "$signature" ] || fail "a new Claude CLI can move the alias, so it must not reuse a verdict"
+  [ "$(review_reviewer_signature)" != "$signature" ] || fail "a newer Opus must not reuse an older one's verdict"
   [ "$CLAUDE_REVIEW_EFFORT" = high ] || fail "local effort did not win"
   [ "$REVIEWER_CLI" = codex ] || fail "reviewer selection did not load"
   [ -z "${UNRELATED_REVIEW_SECRET+x}" ] || fail "unrelated secrets must not load"
@@ -124,10 +124,12 @@ ENV
   done
   review_resolve_model claude
   review_require_model claude || fail "a Claude review must not need the Codex catalog"
-  for reply in 'return 0' 'echo 9.0.2; return 1'; do
+  init='{"subtype":"init","model":"claude-opus-4-6"}'
+  for reply in 'return 0' "echo '$init'; return 1" "echo '${init/opus/sonnet}'" \
+    "echo '$init'; echo '{\"model_restriction\":{\"effective_model\":\"claude-opus-4-6\"}}'"; do
     eval "claude() { $reply; }"
     review_resolve_model claude
-    review_require_model claude >/dev/null 2>&1 && fail "an unknown Claude CLI release must fail closed: $reply"
+    review_require_model claude >/dev/null 2>&1 && fail "an unknown or restricted Opus must fail closed: $reply"
   done
   true
 )

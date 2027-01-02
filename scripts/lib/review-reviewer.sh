@@ -31,23 +31,18 @@ review_newest_model() {
     | max_by(match("[0-9]+([.-][0-9]+)*").string | [splits("[.-]") | tonumber]) // empty'
 }
 
-# Passed to every direct Claude run. A machine's own settings can redirect the
-# `opus` alias to an older model, and command-line settings outrank them; an
-# empty value restores the alias.
-# shellcheck disable=SC2034 # read by the scripts that source this file
-REVIEW_CLAUDE_SETTINGS='{"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":""}}'
-
 # review_resolve_model <codex|claude>: set the selected reviewer's model and
 # clear the other's, so it never marks this reviewer's verdicts. The ids come
 # from whatever runs the review: BB's catalog inside BB, else the Codex CLI's.
-# The Claude CLI has no catalog, so it gets its `opus` alias. What the alias means
-# changes only with a CLI release, so CLAUDE_REVIEW_ALIAS_CLI joins the cached
-# verdict's identity; asking the model itself would spend tokens on runs that
-# need no review. The model stays empty when a lookup fails, so those runs still
+# The Claude CLI has no catalog, so it names the model its `opus` alias stands for
+# when it runs a local command, which starts no model. Direct Claude runs load
+# only the repository's settings: a person's own can redirect or restrict Opus.
+# The model stays empty when a lookup fails, so runs that need no review still
 # work; review_require_model refuses the rest.
 review_resolve_model() {
   local out ids pattern='^gpt-[0-9]+([.][0-9]+)*-astra$' filter='.[].id'
-  CLAUDE_REVIEW_MODEL='' CODEX_REVIEW_MODEL='' CLAUDE_REVIEW_ALIAS_CLI=''
+  CLAUDE_REVIEW_MODEL='' CODEX_REVIEW_MODEL=''
+  unset ANTHROPIC_DEFAULT_OPUS_MODEL
   # A dated snapshot id would outrank newer releases, so only plain versions count.
   [ "$1" = codex ] || pattern='^claude-opus-[0-9]{1,2}(-[0-9]{1,2})?$'
   if declare -F review_bb_wants_run >/dev/null && review_bb_wants_run; then
@@ -56,10 +51,11 @@ review_resolve_model() {
     filter='.models[] | select(.visibility == "list") | .slug'
     out="$(codex debug models 2>/dev/null)" || return 0
   else
-    out="$(claude --version 2>/dev/null)" && [ -n "$out" ] || return 0
-    # shellcheck disable=SC2034 # read by review_reviewer_signature
-    CLAUDE_REVIEW_MODEL=opus CLAUDE_REVIEW_ALIAS_CLI="$out"
-    return 0
+    # `model_restriction` reports an administrator's policy swapping in another model.
+    filter='if any(.[]; .model_restriction) then empty else .[] | select(.subtype == "init") | .model end'
+    out="$(claude -p --model opus --setting-sources project --tools '' \
+      --strict-mcp-config --mcp-config '{"mcpServers":{}}' --no-session-persistence \
+      --output-format stream-json --verbose <<< /cost 2>/dev/null | jq -s .)" || return 0
   fi
   ids="$(jq -r "$filter" 2>/dev/null <<< "$out")" || return 0
   ids="$(review_newest_model "$pattern" <<< "$ids")"

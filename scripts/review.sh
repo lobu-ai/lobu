@@ -295,7 +295,7 @@ run_reviewer_inline() {
         CI_CHECKS_FILE="$CI_CHECKS_FILE" \
         claude -p "$(cat "$prompt_file")" \
           --model "$CLAUDE_REVIEW_MODEL" \
-          --settings "$REVIEW_CLAUDE_SETTINGS" \
+          --setting-sources project \
           --effort "$CLAUDE_REVIEW_EFFORT" \
           --json-schema "$(cat "$SCHEMA_FILE")" \
           --output-format text \

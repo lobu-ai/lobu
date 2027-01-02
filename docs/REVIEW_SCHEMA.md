@@ -90,7 +90,8 @@ of spawning repeated replacements. No silent model fallback occurs.
 Reviews always use the newest Astra (Codex) or Opus (Claude) model, and stop when
 it cannot be established. No setting changes that. BB's catalog decides inside
 BB, and the Codex CLI's outside it. A direct Claude run uses the newest Opus its
-installed CLI knows, so keep that CLI updated. Effort and
+installed CLI knows, so keep that CLI updated; it loads only the repository's
+Claude settings, and an administrator's managed settings still apply. Effort and
 reviewer selection come from the exported environment, then `.env.local`, then
 `.env`; dotenv is parsed as data, never executed.
 `REVIEWER_CLI=auto` selects the other harness; `claude|codex` is an explicit
