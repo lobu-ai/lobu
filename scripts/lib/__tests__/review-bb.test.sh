@@ -196,6 +196,18 @@ true
   review_require_model claude 2>/dev/null && fail "an unavailable BB catalog must fail closed"
   true
 )
+# The UI check runs the CLI directly, but takes its model from the same catalog.
+(
+  ui_dir="$TEST_DIR/ui"
+  mkdir "$ui_dir"
+  printf '%s\n' '#!/bin/bash' 'cat > /dev/null' "printf '%s\n' \"\$*\" > '$ui_dir/args'" \
+    "echo '{\"has_ui_surface\":false,\"reasoning\":\"r\",\"verification_summary\":\"v\"}'" > "$ui_dir/claude"
+  chmod +x "$ui_dir/claude"
+  echo context > "$ui_dir/context"
+  PATH="$ui_dir:$PATH" REVIEWER_CLI=claude CLAUDE_REVIEW_MODEL=fable \
+    bash "$repo_root/scripts/ui-review-agent.sh" "$ui_dir/context" "$ui_dir/out" || fail "the UI check failed inside BB"
+  grep -q -- '--model claude-opus-5-5 ' "$ui_dir/args" || fail "the UI check ignored BB's newest Opus"
+)
 review_bb_check_effort codex gpt-6-astra xhigh || fail "listed effort must pass"
 review_bb_check_effort codex gpt-6-astra max >/dev/null 2>&1 && fail "unlisted effort must fail explicitly"
 review_bb_check_effort codex missing-model xhigh >/dev/null 2>&1 && fail "missing catalog model must fail explicitly"

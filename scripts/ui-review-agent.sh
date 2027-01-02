@@ -20,6 +20,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib/review-reviewer.sh"
+# Only for BB's model catalog: this check itself runs the reviewer CLI directly.
+# shellcheck source=scripts/lib/review-bb.sh
+. "$SCRIPT_DIR/lib/review-bb.sh"
 
 CONTEXT_FILE="${1:?usage: ui-review-agent.sh <context-file> <out-file>}"
 OUT_FILE="${2:?usage: ui-review-agent.sh <context-file> <out-file>}"
