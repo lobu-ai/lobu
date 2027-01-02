@@ -25,7 +25,7 @@ npx @lobu/cli@latest run
 
 Leave that running. In a second terminal, connect the agents you use. Each one opens your browser once, so you can approve its access.
 
-These addresses use port 8787. If it was already taken, `init` chose another port and printed it in the API docs address. Use that port here instead.
+The addresses on this page use port 8787. If it was already taken, `init` chose another port and printed it in the API docs address. Use that port everywhere below instead.
 
 ```bash
 npx @lobu/cli@latest connect claude-code --url http://localhost:8787/mcp
@@ -40,7 +40,7 @@ Then ask the other one:
 
 > Check Lobu: when does Atlas launch, and did the date change?
 
-Open `http://localhost:8787` to see what was saved and to connect more sources. Apps that use a browser sign-in, such as Gmail, get it [through a Lobu Cloud account](docs/managed-auth.md), while their data stays in your local install.
+Open `http://localhost:8787` (or the port `init` chose) to see what was saved and to connect more sources. Apps that use a browser sign-in, such as Gmail, get it [through a Lobu Cloud account](docs/managed-auth.md), while their data stays in your local install.
 
 ### Use the hosted version
 
