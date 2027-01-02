@@ -80,6 +80,7 @@ cat "$FINDINGS_FILE" >> "$bounded_prompt"
 PROMPT_FILE="$bounded_prompt"
 
 FIXER_CLI="$(review_select_reviewer "${REVIEWER_CLI:-auto}")"
+review_resolve_model "$FIXER_CLI"
 review_require_model "$FIXER_CLI" || exit $?
 
 if review_bb_wants_run; then

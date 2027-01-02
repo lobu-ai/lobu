@@ -31,14 +31,32 @@ review_newest_model() {
     | max_by(match("[0-9]+([.-][0-9]+)*").string | [splits("[.-]") | tonumber]) // empty'
 }
 
-# Claude's own `opus` alias already means the newest Opus. Codex has no alias,
-# so the id comes from its model catalog. Empty when Codex is absent, so paths
-# that never call a model still work; review_require_model refuses the rest.
-review_resolve_models() {
-  export CLAUDE_REVIEW_MODEL=opus CODEX_REVIEW_MODEL
-  CODEX_REVIEW_MODEL="$(codex debug models 2>/dev/null |
-    jq -r '.models[] | select(.visibility == "list") | .slug' 2>/dev/null |
-    review_newest_model '^gpt-[0-9]+([.][0-9]+)*-astra$' || true)"
+# review_resolve_model <codex|claude>: set the selected reviewer's model and
+# clear the other's, so it never marks this reviewer's verdicts. The ids come
+# from whichever catalog runs the review: BB's inside BB, else the Codex CLI's.
+# The Claude CLI lists none, so a direct run passes its `opus` alias, which means
+# the newest Opus once the variable that can redirect it is gone. The model stays
+# empty when a catalog is unavailable, so paths that never call one still work;
+# review_require_model refuses the rest.
+review_resolve_model() {
+  local models='' pattern='^gpt-[0-9]+([.][0-9]+)*-astra$'
+  CLAUDE_REVIEW_MODEL='' CODEX_REVIEW_MODEL=''
+  unset ANTHROPIC_DEFAULT_OPUS_MODEL
+  # A dated snapshot id would outrank newer releases, so only plain versions count.
+  [ "$1" = codex ] || pattern='^claude-opus-[0-9]{1,2}(-[0-9]{1,2})?$'
+  if declare -F review_bb_wants_run >/dev/null && review_bb_wants_run; then
+    models="$(review_bb_cli_invoke provider models "$(review_bb_provider_for "$1")" --json 2>/dev/null |
+      jq -r '.[].id' 2>/dev/null || true)"
+  elif [ "$1" = codex ]; then
+    models="$(codex debug models 2>/dev/null |
+      jq -r '.models[] | select(.visibility == "list") | .slug' 2>/dev/null || true)"
+  else
+    CLAUDE_REVIEW_MODEL=opus
+    return 0
+  fi
+  models="$(review_newest_model "$pattern" <<< "$models")"
+  # shellcheck disable=SC2034 # read by the scripts that source this file
+  if [ "$1" = codex ]; then CODEX_REVIEW_MODEL="$models"; else CLAUDE_REVIEW_MODEL="$models"; fi
 }
 
 review_fail_closed_message() {
@@ -93,14 +111,15 @@ JS
       export "$key"
     fi
   done <<< "$settings"
-  review_resolve_models
 }
 
 review_require_model() {
-  if [ "$1" = codex ] && [ -z "${CODEX_REVIEW_MODEL:-}" ]; then
-    echo "'codex debug models' lists no Astra model. Install, update or sign in to the Codex CLI." >&2
+  local family=Astra model="${CODEX_REVIEW_MODEL:-}"
+  [ "$1" = codex ] || { family=Opus; model="${CLAUDE_REVIEW_MODEL:-}"; }
+  [ -n "$model" ] || {
+    echo "No $family model is listed for the $1 reviewer. Install, update or sign in to its CLI, or to BB inside a BB thread." >&2
     return 2
-  fi
+  }
 }
 
 # Internal write-phase result, separate from the stable read-only verdict.

@@ -94,31 +94,6 @@ review_bb_provider_for() {
   esac
 }
 
-# review_bb_model_for <codex|claude> <model>: resolve the reviewer model to a
-# BB catalog model id. Codex ids pass through. A Claude family alias (`opus`)
-# becomes its newest id in the live catalog; a renamed catalog fails explicitly
-# instead of spawning on the wrong model.
-review_bb_model_for() {
-  local reviewer="$1" model="$2" provider catalog match
-  provider="$(review_bb_provider_for "$reviewer")" || return 2
-  if [ "$reviewer" = "codex" ]; then
-    printf '%s\n' "$model"
-    return 0
-  fi
-  catalog="$(review_bb_cli_invoke provider models "$provider" --json 2>/dev/null)" || {
-    echo "review_bb_model_for: could not list models for provider '$provider'" >&2
-    return 1
-  }
-  # A dated snapshot id would outrank newer releases, so only plain versions count.
-  match="$(printf '%s\n' "$catalog" | jq -r '.[].id' |
-    review_newest_model "^claude-$model-[0-9]{1,2}(-[0-9]{1,2})?\$" || true)"
-  if [ -z "$match" ]; then
-    echo "review_bb_model_for: no '$provider' catalog model matches '$model'" >&2
-    return 1
-  fi
-  printf '%s\n' "$match"
-}
-
 # review_bb_check_effort <provider> <model> <effort>: refuse an effort level
 # the catalog does not list for the resolved model.
 review_bb_check_effort() {
@@ -438,7 +413,7 @@ review_bb_request_correction() {
 review_bb_run_reviewer() {
   local prompt_file="$1" head_sha="$2" base_branch="$3" diff_hash="$4"
   local reviewer="$5" model="$6" effort="$7" schema_jq="$8" ci_file="$9"
-  local provider bb_model title pr worktree child bb_prompt status pending out verdict
+  local provider title pr worktree child bb_prompt status pending out verdict
   RAW=""
   REVIEWER_EXIT=1
   if ! review_bb_active; then
@@ -450,12 +425,8 @@ review_bb_run_reviewer() {
     RAW="review_bb: unknown reviewer '$reviewer'"
     return 0
   }
-  bb_model="$(review_bb_model_for "$reviewer" "$model")" || {
-    RAW="review_bb: could not resolve model '$model' for provider '$provider'; refusing silent fallback to the invisible CLI"
-    return 0
-  }
-  review_bb_check_effort "$provider" "$bb_model" "$effort" || {
-    RAW="review_bb: effort '$effort' not supported for model '$bb_model'"
+  review_bb_check_effort "$provider" "$model" "$effort" || {
+    RAW="review_bb: effort '$effort' not supported for model '$model'"
     return 0
   }
 
@@ -522,7 +493,7 @@ review_bb_run_reviewer() {
       bb_prompt="$(review_bb_inline_prompt "$prompt_file" "$head_sha" "$base_branch" "$ci_file" review)" || return 0
       review_bb_register_child "$previous"
       if ! delivery="$(review_bb_cli_invoke thread tell "$previous" --message-file "$bb_prompt" \
-          --mode auto --model "$bb_model" --reasoning-level "$effort" --json)" ||
+          --mode auto --model "$model" --reasoning-level "$effort" --json)" ||
          ! printf '%s\n' "$delivery" | jq -e '.delivery == "sent"' >/dev/null; then
         RAW="review_bb: reviewer continuation was not dispatched; inspect @thread:$previous"
         rm -f "$bb_prompt"
@@ -546,7 +517,7 @@ review_bb_run_reviewer() {
     # `auto`, like the fixer: the reviewer runs read-only checks such as
     # `bun test`, and accept-edits stops each one on a human approval prompt,
     # which an unattended review waits out until it times out and fails closed.
-    review_bb_spawn "$bb_prompt" "$title" "$provider" "$bb_model" "$effort" \
+    review_bb_spawn "$bb_prompt" "$title" "$provider" "$model" "$effort" \
       auto --environment "$(review_bb_environment_arg "$worktree")" || {
       RAW="review_bb: failed to spawn a visible BB child; refusing silent fallback to the invisible CLI"
       rm -f "$bb_prompt"
@@ -769,11 +740,7 @@ review_bb_run_fixer() {
     return 1
   }
   if [ "$fixer_cli" = "claude" ]; then
-    bb_model="$(review_bb_model_for claude "${CLAUDE_REVIEW_MODEL:-}")" || {
-      echo "review_bb: could not resolve Claude fixer model; refusing silent fallback" >&2
-      rm -f "$fixer_prompt" "$input_desc" "$input_patch"
-      return 1
-    }
+    bb_model="${CLAUDE_REVIEW_MODEL:-}"
     effort="${CLAUDE_REVIEW_EFFORT:-high}"
   else
     bb_model="${CODEX_REVIEW_MODEL:-}"

@@ -89,9 +89,13 @@ ENV
 (
   unset CLAUDE_REVIEW_EFFORT CODEX_REVIEW_EFFORT REVIEWER_CLI
   export CLAUDE_REVIEW_MODEL=fable CODEX_REVIEW_MODEL=shell-model
+  export ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-6
   review_load_config "$config_dir"
-  [ "$CLAUDE_REVIEW_MODEL" = opus ] || fail "a configured Claude model was used"
-  [ "$CODEX_REVIEW_MODEL" = gpt-6.3-astra ] || fail "the newest listed Astra was not used"
+  review_resolve_model codex
+  [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = gpt-6.3-astra/ ] || fail "the newest listed Astra was not used alone"
+  review_resolve_model claude
+  [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = /opus ] || fail "the Opus alias was not used alone"
+  [ -z "${ANTHROPIC_DEFAULT_OPUS_MODEL+x}" ] || fail "the Opus alias can still be redirected"
   [ "$CLAUDE_REVIEW_EFFORT" = high ] || fail "local effort did not win"
   [ "$REVIEWER_CLI" = codex ] || fail "reviewer selection did not load"
   [ -z "${UNRELATED_REVIEW_SECRET+x}" ] || fail "unrelated secrets must not load"
@@ -99,10 +103,10 @@ ENV
   review_load_config "$config_dir"
   [ -z "$CODEX_REVIEW_EFFORT" ] || fail "explicit empty effort was overridden"
   [ "$CLAUDE_REVIEW_EFFORT" = max ] || fail "exported effort was overridden"
-  # Without a catalog the config still loads, and only a Codex review stops.
   codex() { return 1; }
-  review_load_config "$config_dir"
+  review_resolve_model codex
   review_require_model codex >/dev/null 2>&1 && fail "a Codex review without an Astra model must fail closed"
+  review_resolve_model claude
   review_require_model claude || fail "a Claude review must not need the Codex catalog"
 )
 printf 'CODEX_REVIEW_EFFORT=$(touch %s/executed)\n' "$config_dir" > "$config_dir/.env.local"

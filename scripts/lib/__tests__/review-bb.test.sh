@@ -26,7 +26,7 @@ mkdir -p "$FAKE_BIN" "$FAKE_STATE"
 export BB_CLI="$FAKE_BIN/bb"
 export BB_THREAD_ID="thr_parent1"
 unset BB_ENVIRONMENT_ID
-export CODEX_REVIEW_MODEL=gpt-6-astra CLAUDE_REVIEW_MODEL=opus
+export CODEX_REVIEW_MODEL=gpt-6-astra CLAUDE_REVIEW_MODEL=claude-opus-5-5
 
 cleanup() {
   rm -rf "$TEST_DIR"
@@ -185,10 +185,17 @@ review_bb_active || fail "valid BB context must load"
 [ "$(review_bb_provider_for claude)" = "claude-code" ] || fail "claude provider mapping"
 review_bb_provider_for pi >/dev/null 2>&1 && fail "unknown reviewer must fail"
 true
-[ "$(review_bb_model_for codex gpt-6-astra)" = "gpt-6-astra" ] || fail "codex model passthrough"
-[ "$(review_bb_model_for claude opus)" = "claude-opus-5-5" ] || fail "opus must resolve to the newest plain catalog id"
-review_bb_model_for claude does-not-exist >/dev/null 2>&1 && fail "unknown model must fail explicitly"
-true
+# Inside BB its catalog decides, whatever the local CLI lists.
+(
+  codex() { echo '{"models":[{"slug":"gpt-9-astra","visibility":"list"}]}'; }
+  review_resolve_model codex
+  [ "$CODEX_REVIEW_MODEL" = gpt-6-astra ] || fail "BB's newest Astra was not used"
+  review_resolve_model claude
+  [ "$CLAUDE_REVIEW_MODEL" = claude-opus-5-5 ] || fail "opus must resolve to the newest plain catalog id"
+  BB_CLI=false review_resolve_model claude
+  review_require_model claude 2>/dev/null && fail "an unavailable BB catalog must fail closed"
+  true
+)
 review_bb_check_effort codex gpt-6-astra xhigh || fail "listed effort must pass"
 review_bb_check_effort codex gpt-6-astra max >/dev/null 2>&1 && fail "unlisted effort must fail explicitly"
 review_bb_check_effort codex missing-model xhigh >/dev/null 2>&1 && fail "missing catalog model must fail explicitly"
@@ -505,16 +512,6 @@ grep -q '^thread stop thr_err1' "$FAKE_STATE/calls.log" || fail "an errored chil
 [ -z "$REVIEW_BB_CHILD_ID" ] || fail "an errored child must release ownership"
 rm -rf "$FAKE_STATE/show-queue"
 cp "$TEST_DIR/child-show.saved" "$FAKE_STATE/child-show.json"
-
-# 13b. A disallowed Claude model fails before any spawn (reviewer flow).
-printf '[]\n' > "$FAKE_STATE/list.json"
-reset_calls
-RAW=""; REVIEWER_EXIT=99
-review_bb_run_reviewer "$PROMPT" "$HEAD_SHA_SCRATCH" "origin/main" "abcdef123456" \
-  claude claude-sonnet-5-5 high '(.ok == true)' "/tmp/ci.txt" >/dev/null 2>&1
-[ "$REVIEWER_EXIT" = "1" ] || fail "disallowed reviewer model must fail closed"
-[ "$(spawn_calls)" = "0" ] || fail "disallowed reviewer model must never spawn"
-case "$RAW" in *could\ not\ resolve*|*invalid*|*allowlist*) ;; *) fail "failure must name the model policy, got: $RAW" ;; esac
 
 # 13. Wait timeout stops ONLY the owned child and fails.
 export BB_FAKE_WAIT_RC=1

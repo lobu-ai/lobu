@@ -127,6 +127,7 @@ case "$REVIEW_MAX_AUTOFIX_PASSES" in
   *) echo "REVIEW_MAX_AUTOFIX_PASSES must be 0, 1, or 2" >&2; exit 2 ;;
 esac
 REVIEWER_CLI_SELECTED="$(review_select_reviewer "$REVIEWER_CLI")"
+review_resolve_model "$REVIEWER_CLI_SELECTED"
 
 # Only the actual review run needs the reviewer CLI. A skip-eligible diff
 # (REVIEWER_MODE=light) or a cached verdict reuses the gate without one, so the

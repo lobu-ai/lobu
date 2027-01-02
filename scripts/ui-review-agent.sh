@@ -36,6 +36,7 @@ SCHEMA_JQ='(.has_ui_surface | type == "boolean") and (.reasoning | type == "stri
 [ -f "$PROMPT_FILE" ] || { echo "prompt not found: $PROMPT_FILE" >&2; exit 2; }
 
 REVIEWER_CLI_SELECTED="$(review_select_reviewer "$REVIEWER_CLI")"
+review_resolve_model "$REVIEWER_CLI_SELECTED"
 review_require_model "$REVIEWER_CLI_SELECTED" || exit $?
 command -v "$REVIEWER_CLI_SELECTED" >/dev/null 2>&1 || {
   review_fail_closed_message "$REVIEWER_CLI_SELECTED" "command not found on PATH" >&2
