@@ -891,14 +891,55 @@ describe("lobu-team task review", () => {
     expect(await f.state()).toMatchObject({ status: "in_progress", phase: "review" });
   });
 
-  it("pauses a helper subtask nobody answered after two retries", async () => {
+  it("keeps the draft and checkpoint until another app can check it", async () => {
+    const f = await withDraft();
+    await f.sql`UPDATE entities SET metadata = metadata || jsonb_build_object('home_cycle_at', (now() - interval '46 minutes')::text)
+      WHERE id = ${f.job}`;
+    const before = await f.task(f.job);
+    await f.alpha.run(respond("pass", REVIEW_NOTE));
+    expect(await f.task(f.job)).toEqual(before);
+    await f.nudge();
+    await f.beta.run(respond("revise", REVIEW_NOTE));
+    await f.sql`UPDATE entities SET metadata = metadata || jsonb_build_object('home_cycle_at', (now() - interval '46 minutes')::text)
+      WHERE id = ${f.job}`;
+    const revision = await f.task(f.job);
+    await f.nudge();
+    await f.beta.run(() => ({}));
+    expect(await f.task(f.job)).toEqual(revision);
+    await f.nudge();
+    await f.alpha.run(respond("rewrite", DRAFT + " Confirm the row count."));
+    await f.beta.run(respond("pass", REVIEW_NOTE));
+    expect(await f.state()).toMatchObject({ phase: "done", previous: DRAFT });
+  });
+
+  it("releases capacity when only the writer is available and protects deferred drafts", async () => {
+    const f = await withDraft();
+    await f.sql`UPDATE entities SET metadata = metadata || jsonb_build_object('home_cycle_at', (now() - interval '136 minutes')::text)
+      WHERE id = ${f.job}`;
+    await f.nudge();
+    await f.alpha.run(() => ({}));
+    expect(await f.state()).toMatchObject({ phase: "paused", retries: 0, draft: DRAFT, status: "blocked" });
+    await f.sql`UPDATE entities SET created_at = now() - interval '2 days', metadata = metadata || '{"status":"deferred"}'::jsonb
+      WHERE id = ${f.job}`;
+    await f.nudge();
+    await f.alpha.run((window) => {
+      const chunks = window.context.sources?.home_tasks as unknown as Array<{
+        tasks: Array<{ task_id: number; can_prepare: boolean }>;
+      }>;
+      expect(chunks.flatMap((chunk) => chunk.tasks)
+        .find((row) => Number(row.task_id) === f.parent)?.can_prepare).toBe(false);
+      return {};
+    });
+  });
+
+  it("pauses after two missed independent reviews without making a duplicate draft", async () => {
     const f = await withDraft();
     const phases: unknown[] = [];
     for (let look = 0; look < 3; look++) {
       await f.sql`UPDATE entities SET metadata = metadata || jsonb_build_object('home_cycle_at', (now() - interval '46 minutes')::text)
         WHERE id = ${f.job}`;
       await f.nudge();
-      await f.alpha.run(() => ({}));
+      await f.beta.run(() => ({}));
       const { phase, retries } = await f.state();
       phases.push([phase, retries]);
     }
@@ -907,6 +948,22 @@ describe("lobu-team task review", () => {
       ["review", 2],
       ["paused", 2],
     ]);
+    await f.sql`UPDATE entities SET created_at = now() - interval '2 days' WHERE id = ${f.job}`;
+    await f.nudge();
+    await f.alpha.run((window) => {
+      const chunks = window.context.sources?.home_tasks as unknown as Array<{
+        tasks: Array<{ task_id: number; can_prepare: boolean }>;
+      }>;
+      const parent = chunks.flatMap((chunk) => chunk.tasks)
+        .find((row) => Number(row.task_id) === f.parent);
+      expect(parent?.can_prepare).toBe(false);
+      return rank([f.parent], helperFor(f.parent));
+    });
+    expect(await f.helpers(f.parent)).toEqual([f.job]);
+    await f.choose(f.job, "retry/resume-draft");
+    await f.alpha.run(() => ({}));
+    await f.beta.run(respond("pass", REVIEW_NOTE));
+    expect(await f.state()).toMatchObject({ phase: "done", draft: DRAFT });
   });
 
   it("starts helpers only for tasks in the published ranking", async () => {

@@ -66,7 +66,10 @@ const CAN_PREPARE = `coalesce((
     AND NOT EXISTS (SELECT 1 FROM entities c WHERE ${live("c")} AND c.parent_id=t.id AND ${cycle("c", "v")}='1'
       AND (${cycle("c", "phase")} IN ${RUNNING}
         OR (${cycle("c", "phase")} IN ('done','stopped','decision') AND c.created_at>=current_timestamp-interval '30 days')
-        OR (${cycle("c", "phase")}='paused' AND c.created_at>=current_timestamp-interval '24 hours')))
+        OR (${cycle("c", "phase")}='paused' AND (
+          c.created_at>=current_timestamp-interval '24 hours'
+          OR (${field("c", "status")} IN ('blocked','deferred') AND ${cycle("c", "draft")} IS NOT NULL
+            AND ${cycle("c", "snapshot")}=to_char(t.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))))))
     AND NOT EXISTS (SELECT 1 FROM (${OCCUPIED}) seats OFFSET 2)
     AND NOT ${assigned("t")}
     AND NOT ${blocked("t")}
