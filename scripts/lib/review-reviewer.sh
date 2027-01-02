@@ -34,13 +34,15 @@ review_newest_model() {
 # review_resolve_model <codex|claude>: set the selected reviewer's model and
 # clear the other's, so it never marks this reviewer's verdicts. The ids come
 # from whatever runs the review: BB's catalog inside BB, else the Codex CLI's.
-# The Claude CLI has no catalog, so a one-word prompt asks which Opus its alias
-# means, once the variable that can redirect the alias is gone. The model stays
-# empty when any step fails, so paths that never call one still work;
+# The Claude CLI has no catalog, so it gets its `opus` alias, once the variable
+# that can redirect the alias is gone. What the alias means changes only with a
+# CLI release, so CLAUDE_REVIEW_ALIAS_CLI joins the cached verdict's identity;
+# asking the model itself would spend tokens on runs that need no review. The
+# model stays empty when a catalog fails, so those runs still work;
 # review_require_model refuses the rest.
 review_resolve_model() {
   local out ids pattern='^gpt-[0-9]+([.][0-9]+)*-astra$' filter='.[].id'
-  CLAUDE_REVIEW_MODEL='' CODEX_REVIEW_MODEL=''
+  CLAUDE_REVIEW_MODEL='' CODEX_REVIEW_MODEL='' CLAUDE_REVIEW_ALIAS_CLI=''
   unset ANTHROPIC_DEFAULT_OPUS_MODEL
   # A dated snapshot id would outrank newer releases, so only plain versions count.
   [ "$1" = codex ] || pattern='^claude-opus-[0-9]{1,2}(-[0-9]{1,2})?$'
@@ -50,9 +52,10 @@ review_resolve_model() {
     filter='.models[] | select(.visibility == "list") | .slug'
     out="$(codex debug models 2>/dev/null)" || return 0
   else
-    filter='.modelUsage | keys[] | sub("\\[.*"; "")'
-    out="$(claude -p --model opus --output-format json --no-session-persistence --tools '' \
-      2>/dev/null <<< 'Reply OK')" || return 0
+    CLAUDE_REVIEW_MODEL=opus
+    # shellcheck disable=SC2034 # read by review_reviewer_signature
+    CLAUDE_REVIEW_ALIAS_CLI="$(claude --version 2>/dev/null || true)"
+    return 0
   fi
   ids="$(jq -r "$filter" 2>/dev/null <<< "$out")" || return 0
   ids="$(review_newest_model "$pattern" <<< "$ids")"

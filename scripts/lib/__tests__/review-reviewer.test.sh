@@ -6,6 +6,8 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 
 # shellcheck source=scripts/lib/review-reviewer.sh
 . "$repo_root/scripts/lib/review-reviewer.sh"
+# shellcheck source=scripts/lib/review-cache.sh
+. "$repo_root/scripts/lib/review-cache.sh"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -74,10 +76,12 @@ codex() {
   [ "$*" = 'debug models' ] || return 1
   echo '{"models":[{"slug":"gpt-6.2-astra","visibility":"list"},{"slug":"gpt-6.3-astra","visibility":"list"},{"slug":"gpt-6.4-astra","visibility":"hide"},{"slug":"gpt-7-sol","visibility":"list"}]}'
 }
+# Resolving a model must never start one.
 claude() {
-  [ -z "${ANTHROPIC_DEFAULT_OPUS_MODEL+x}" ] || fail "the Opus alias can still be redirected"
-  echo '{"modelUsage":{"claude-haiku-9":{},"claude-opus-5-6[1m]":{}}}'
+  [ "$*" = --version ] || return 1
+  echo "$claude_version"
 }
+claude_version=9.0.1
 cat > "$config_dir/.env" <<'ENV'
 CLAUDE_REVIEW_MODEL=fable
 CODEX_REVIEW_MODEL=old-model
@@ -98,7 +102,14 @@ ENV
   review_resolve_model codex
   [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = gpt-6.3-astra/ ] || fail "the newest listed Astra was not used alone"
   review_resolve_model claude
-  [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = /claude-opus-5-6 ] || fail "the Opus behind the alias was not used alone"
+  [ "$CODEX_REVIEW_MODEL/$CLAUDE_REVIEW_MODEL" = /opus ] || fail "the Opus alias was not used alone"
+  [ -z "${ANTHROPIC_DEFAULT_OPUS_MODEL+x}" ] || fail "the Opus alias can still be redirected"
+  signature="$(review_reviewer_signature)"
+  review_resolve_model claude
+  [ "$(review_reviewer_signature)" = "$signature" ] || fail "an unchanged Claude CLI must reuse its verdict"
+  claude_version=9.0.2
+  review_resolve_model claude
+  [ "$(review_reviewer_signature)" != "$signature" ] || fail "a new Claude CLI can move the alias, so it must not reuse a verdict"
   [ "$CLAUDE_REVIEW_EFFORT" = high ] || fail "local effort did not win"
   [ "$REVIEWER_CLI" = codex ] || fail "reviewer selection did not load"
   [ -z "${UNRELATED_REVIEW_SECRET+x}" ] || fail "unrelated secrets must not load"
@@ -115,10 +126,6 @@ ENV
   done
   review_resolve_model claude
   review_require_model claude || fail "a Claude review must not need the Codex catalog"
-  claude() { return 1; }
-  review_resolve_model claude
-  review_require_model claude >/dev/null 2>&1 && fail "an unknown Opus version must fail closed"
-  true
 )
 printf 'CODEX_REVIEW_EFFORT=$(touch %s/executed)\n' "$config_dir" > "$config_dir/.env.local"
 (

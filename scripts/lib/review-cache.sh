@@ -48,7 +48,7 @@ review_diff_hash() {
 review_reviewer_signature() {
   printf 'evidence-v2|%s|%s|%s|%s|%s|%s\n' \
     "${REVIEWER_CLI_SELECTED:-}" \
-    "${CLAUDE_REVIEW_MODEL:-}" \
+    "${CLAUDE_REVIEW_MODEL:-}${CLAUDE_REVIEW_ALIAS_CLI:+@$CLAUDE_REVIEW_ALIAS_CLI}" \
     "${CLAUDE_REVIEW_EFFORT:-}" \
     "${CODEX_REVIEW_MODEL:-}" \
     "${CODEX_REVIEW_EFFORT:-}" \
